@@ -80,6 +80,27 @@ static const char *const failure_requested_keys[] = {
 static const char *const failure_object_keys[] = {"code", "reason", "type"};
 
 static bool
+explicit_availability(const json_t *root, const json_t *response, const json_t *error)
+{
+    static const char availability[] = "server_error internal_server_error bad_gateway "
+        "service_unavailable service_unavailable_error server_is_overloaded gateway_timeout";
+    const json_t *fields[] = {
+        json_object_get(error, "code"), json_object_get(error, "reason"),
+        json_object_get(error, "type"), json_object_get(error, "error_type"),
+        json_object_get(json_object_get(error, "metadata"), "error_type"),
+        json_object_get(root, "error_type"), json_object_get(response, "error_type")
+    };
+    bool advertised = false;
+    for (size_t i = 0u; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+        if (!fields[i] || json_is_null(fields[i])) continue;
+        const char *value = snag_json_bounded_string(fields[i], 63u);
+        if (!value || !snag_string_in(value, availability)) return false;
+        advertised = true;
+    }
+    return advertised;
+}
+
+static bool
 is_refusal_alias(const char *value)
 {
     if (!value || !*value) return false;
@@ -211,6 +232,7 @@ snag_provider_failure_from_json(const json_t *root, struct snag_provider_failure
             json_object_get(root, "type")))
         object = (json_t *)root;
     if (!json_is_object(object)) return object && !json_is_null(object) ? -1 : 0;
+    failure->explicit_availability = explicit_availability(root, response, object);
     const char *metadata_type = snag_json_string(json_object_get(object, "metadata"), "error_type");
     if (!typed || (!is_refusal_name(typed) && metadata_type && is_refusal_name(metadata_type)))
         typed = metadata_type;

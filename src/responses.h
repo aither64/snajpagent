@@ -19,6 +19,7 @@ struct snag_provider_failure {
     uint64_t requested_input_tokens;
     enum snag_output_correction output_correction;
     char clarification_skipped[128];
+    bool explicit_availability; /* Structured provider reason, independent of HTTP status. */
     bool new_input;
     uint32_t retry_after_ms;
 };
