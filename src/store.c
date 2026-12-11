@@ -115,6 +115,29 @@ snag_store_close(struct snag_store *store)
     free(store->root_path);
     snag_store_init(store);
 }
+
+int
+snag_store_open_history(struct snag_store *store, const char *dotdir, char *error, size_t size)
+{
+    if (!snag_path_root_len(dotdir) || !snag_text_valid(dotdir, 0u, SNAG_PATH_MAX_BYTES))
+        return snag_fail(error, size, EINVAL, "history requires an absolute UTF-8 state root");
+
+    store->root_path = snag_strdup_checked(dotdir, SNAG_PATH_MAX_BYTES);
+    if (!store->root_path) return -1;
+    store->root_fd = open_dir_path(store->root_path);
+    if (store->root_fd >= 0 &&
+        !snag_store_verify_private_fd(store->root_fd, true, "state root", error, size)) {
+        store->sessions_fd = snag_open_read_security_at(store->root_fd, "sessions", true);
+        if (store->sessions_fd >= 0 &&
+            !snag_store_verify_private_fd(store->sessions_fd, true, "sessions", error, size))
+            return 0;
+    }
+
+    int saved = errno;
+    snag_store_close(store);
+    return snag_fail(error, size, saved, "cannot open private history root: %s", strerror(saved));
+}
+
 int
 snag_store_open(struct snag_store *store, const char *dotdir, char *error, size_t error_size)
 {
@@ -4084,8 +4107,8 @@ history_tail_valid(const struct snag_journal_cursor *tail)
 {
     return tail && tail->offset >= 0 && tail->next_seq &&
            snag_hex_is_lower(tail->prev_sha256, SNAG_SHA256_HEX_LEN) &&
-           ((tail->offset == 0) == (tail->next_seq == 1u)) &&
-           (tail->offset || strspn(tail->prev_sha256, "0") == SNAG_SHA256_HEX_LEN);
+           (tail->offset ||
+               (tail->next_seq == 1u && strspn(tail->prev_sha256, "0") == SNAG_SHA256_HEX_LEN));
 }
 
 static int
@@ -4097,7 +4120,7 @@ history_source_open(struct snag_store *store, struct snag_session *session, cons
         !snag_hex_is_lower(id, SNAG_ID_HEX_LEN)) {
         return snag_fail(error, error_size, EINVAL, "invalid source history reader");
     }
-    if (snag_session_locate(store, session, id, NULL, NULL, error, error_size) < 0) return -1;
+    if (snag_store_open_session_directory(store, session, id, error, error_size) < 0) return -1;
     *native = true;
     session->log_fd = snag_open_read_security_at(session->dir_fd, "journal.bin", false);
     if (session->log_fd < 0 && errno == ENOENT) {
