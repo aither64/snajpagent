@@ -17,7 +17,7 @@ struct snag_ui {
     bool prompt_wanted;
     bool active, input_active, input_echoed, input_view_applied;
     bool input_error, input_local;
-    bool input_interface, input_terminal_command;
+    bool input_interface, input_terminal_command, input_captured;
     int input_verbosity;
     /* Owned frontend event from poll; released by the next poll or free. */
     json_t *frontend_message;
