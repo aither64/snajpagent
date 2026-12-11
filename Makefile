@@ -121,6 +121,7 @@ COMMON_SRC += src/vm_input.c src/vm_text.c
 COMMON_SRC += src/vm_public.c src/vm_source.c
 COMMON_SRC += src/vm_transcript.c src/vm_document.c
 COMMON_SRC += src/vm_terminal.c
+COMMON_SRC += src/history_helper.c
 override CPPFLAGS += $(VTERM_CFLAGS)
 override LDLIBS += $(VTERM_LIBS)
 VM_TEST_BIN = tests/test_vm_reader tests/test_vm_grid tests/test_unicode tests/test_vm_workspace tests/test_vm_layout
@@ -190,6 +191,8 @@ endif
 TEST_BIN += tests/test_irc_send
 
 all: $(BIN)
+
+src/history_helper.o src/main.o: src/history_helper.h
 
 .c.o:
 	$(CC) $(OBJECT_CPPFLAGS) $(JANSSON_CFLAGS) $(CURL_CFLAGS) $(CFLAGS) $(DEPFLAGS) -Isrc -c $< -o $@
@@ -678,6 +681,9 @@ endif
 	./tests/test_tools
 	./tests/test_store
 	python3 tests/test_store_history.py ./$(BIN)
+ifeq ($(WITH_VM),1)
+	python3 tests/test_history_helper.py ./$(BIN)
+endif
 	./tests/test_write
 	$(MAKE) rulescheck
 	$(MAKE) toolscheck

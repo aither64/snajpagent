@@ -76,6 +76,9 @@
 - Resume sessions from deeply nested directories. Hosted IRC rooms shorten
   long working-directory topics without changing the working directory.
 
+- Provide a private managed history reader for bounded pages from a verified
+  live or stopped session journal.
+
 - Expose the active native turn ID over SV/1 and accept steering and cancellation
   intent addressed to that exact turn.
 

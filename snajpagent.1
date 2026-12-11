@@ -7556,6 +7556,17 @@ selection, and admitted IRC state.
 Completed tool results and streamed commentary remain in session history across
 checkpoints and resume.
 .PP
+Managed applications can read bounded transcript pages through the private
+.B --internal-history-v1
+protocol in VM-enabled builds. The launcher supplies the exact state root,
+session ID and verified live or stopped scope using the private invocation and
+pipe contract documented in
+.IR design/history-helper.md .
+The live-only
+.B forward
+mode projects bounded assistant previews from the verified committed prefix.
+The reader opens retained journal history without starting a session owner.
+.PP
 Normal exit prints a two-line resume hint for every resumable session.  It
 includes the exact session and a nondefault dotdir. Saved configuration paths,
 documentation roots, presentation and IRC settings, and model/provider/effort

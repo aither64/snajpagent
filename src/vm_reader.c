@@ -78,6 +78,7 @@ struct snag_vm_reader {
     atomic_uint_fast64_t generation;
     atomic_bool stop;
     uint64_t working_generation;
+    uint64_t history_deadline;
     uint64_t progress_generation, progress_bytes, progress_events, progress_total;
     struct snag_vm_read_result *pending, *completed;
     struct source_view *views, *current;
@@ -102,11 +103,18 @@ snag_vm_read_result_free(struct snag_vm_read_result *result)
 }
 
 static bool
+read_superseded(struct snag_vm_reader *reader)
+{
+    return atomic_load(&reader->stop) ||
+           reader->working_generation != atomic_load(&reader->generation);
+}
+
+static bool
 read_canceled(void *opaque)
 {
     struct snag_vm_reader *reader = opaque;
-    return atomic_load(&reader->stop) ||
-           reader->working_generation != atomic_load(&reader->generation);
+    return read_superseded(reader) ||
+        (reader->history_deadline && snag_monotonic_ms() >= reader->history_deadline);
 }
 
 static void
@@ -228,6 +236,7 @@ struct read_page {
     unsigned int verbosity;
     bool project;
     uint64_t before;
+    unsigned int visited;
 };
 
 static int
@@ -239,15 +248,28 @@ read_event(void *opaque, const struct snag_session *state, uint64_t seq, const c
     if (read_canceled(page->reader)) {
         return snag_fail(error, size, ECANCELED, "history read canceled");
     }
+    int step = page->reader->history_deadline && ++page->visited >= 100u
+        ? SNAG_JOURNAL_STOP_AFTER : 0;
     if ((page->before && seq >= page->before) ||
         !snag_presentation_event_selected(page->route, type, data))
-        return 0;
+        return step;
     if (page->project) {
         /* Lower levels load bounded previews from tool result references. */
-        if (page->verbosity < 3u && !strcmp(type, "process_output")) return 0;
+        if (page->verbosity < 3u && !strcmp(type, "process_output")) return step;
+        /* The shared pager merges whole rows by ID. Emit terminal assistant
+         * snapshots through this lane and leave fragment replay to the VM. */
+        if (page->reader->history_deadline && !snag_string_in(type,
+                "input_received steering_added response_completed response_failed "
+                "response_interrupted tool_started tool_finished"))
+            return step;
+        if (page->reader->history_deadline && !strcmp(type, "input_received") &&
+            (json_object_get(data, "origin") ||
+                snag_irc_prompt(snag_json_string(data, "text"))))
+            return step;
         json_t *event =
             json_pack("{s:I,s:s,s:O}", "seq", (json_int_t)seq, "type", type, "data", data);
-        return event ? json_array_append_new(page->events, event) : -1;
+        if (!event || json_array_append_new(page->events, event) < 0) return -1;
+        return step;
     }
     char *text = snag_history_event_data(seq, type, data, &page->reader->secrets, error, size);
     if (!text) return -1;
@@ -960,9 +982,10 @@ project_history(struct snag_vm_reader *reader, struct snag_vm_read_result *resul
         if (json_array_append(
                 events, json_array_get(result->events, request->reverse ? count - i - 1u : i)) < 0)
             goto out;
-    if (load_public(reader, events, result->error, sizeof(result->error)) < 0 ||
-        (request->verbosity &&
-            load_calls(reader, events, result->error, sizeof(result->error)) < 0))
+    if (!request->bounded_history &&
+        (load_public(reader, events, result->error, sizeof(result->error)) < 0 ||
+            (request->verbosity &&
+                load_calls(reader, events, result->error, sizeof(result->error)) < 0)))
         goto out;
     for (size_t i = 0u; request->verbosity == 2u && i < count; ++i) {
         json_t *event = json_array_get(events, i);
@@ -1192,6 +1215,10 @@ read_page(struct snag_vm_reader *reader, struct snag_vm_read_result *result)
     result->tail = snag_vm_cursor_journal(view_tail(view));
     result->best_effort = reader->current->best_effort;
     result->incomplete = reader->current->incomplete;
+    if (request->bounded_history && result->incomplete) {
+        errno = ESTALE;
+        goto failed;
+    }
     int output = read_output(reader, result);
     if (output < 0) goto failed;
     if (output) return;
@@ -1259,6 +1286,11 @@ read_page(struct snag_vm_reader *reader, struct snag_vm_read_result *result)
         json_decref(result->events);
         result->events = NULL;
     }
+    if (request->bounded_history) {
+        struct snag_journal_cursor bound = snag_vm_cursor_canonical(result->tail);
+        if (snag_session_history_refresh(view, &bound, result->error, sizeof(result->error)) < 0)
+            goto failed;
+    }
     return;
 failed:
     result->error_number = errno ? errno : EIO;
@@ -1292,9 +1324,16 @@ reader_main(void *opaque)
         reader->pending = NULL;
         reader->working_generation = result->generation;
         (void)pthread_mutex_unlock(&reader->lock);
+        /* Page budget excludes the one-time authenticated open. The
+         * cooperative deadline also covers open and native index traversal. */
+        reader->history_deadline = result->request.bounded_history
+            ? snag_monotonic_ms() + 5000u : 0u;
         read_page(reader, result);
+        if (reader->history_deadline && snag_monotonic_ms() >= reader->history_deadline)
+            result->error_number = ETIMEDOUT;
+        reader->history_deadline = 0u;
         (void)pthread_mutex_lock(&reader->lock);
-        if (!read_canceled(reader)) {
+        if (!read_superseded(reader)) {
             reader->completed = result;
             result = NULL;
             snag_wakeup_send(reader->wake[1]);
@@ -1455,8 +1494,8 @@ snag_vm_reader_request(struct snag_vm_reader *reader, const struct snag_vm_read_
     if (request->trusted_tail &&
         (bound.offset < 0 || !bound.next_seq ||
             !snag_hex_is_lower(bound.prev_sha256, SNAG_SHA256_HEX_LEN) ||
-            ((bound.offset == 0) != (bound.next_seq == 1u)) ||
-            (!bound.offset && strspn(bound.prev_sha256, "0") != SNAG_SHA256_HEX_LEN))) {
+            (!bound.offset && (bound.next_seq != 1u ||
+                strspn(bound.prev_sha256, "0") != SNAG_SHA256_HEX_LEN)))) {
         errno = EINVAL;
         return 0u;
     }

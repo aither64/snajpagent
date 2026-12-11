@@ -51,6 +51,8 @@ struct snag_vm_read_request {
     /* A saved canonical anchor keeps journal coordinates until FOLLOW resumes. */
     bool canonical;
     bool blocks_only, plain, no_color;
+    /* Fixed helper budget for an exact, passive canonical page. */
+    bool bounded_history;
     unsigned int verbosity, columns;
     /* A projected viewport continues across byte pages until rows fit or its
      * source boundary is reached. Zero preserves single-page scan semantics. */

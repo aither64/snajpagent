@@ -55,9 +55,61 @@ project(json_t *events)
     return blocks;
 }
 
+static void
+expect_preview(const struct snag_vm_preview *preview, const char *want)
+{
+    struct snag_buf text = {.max = SNAG_VM_PREVIEW_BYTES};
+    bool clipped = true;
+    assert(!snag_vm_preview_snapshot(preview, &text, &clipped));
+    assert(!clipped && text.len == strlen(want) && !memcmp(text.data, want, text.len));
+    snag_buf_free(&text);
+}
+
+static void
+test_stream_preview(void)
+{
+    struct snag_vm_preview preview = {0};
+    const char *literals[] = {"test-literal", "test-literal-long", "😀 fixture"};
+    struct snag_wire_secrets protected = {.values = literals, .count = 3u};
+    const char first[] = "Start\033 test-literal";
+    const char second[] = "-long and 😀";
+    const char third[] = " fixture done";
+    assert(!snag_vm_preview_append(&preview, first, sizeof(first) - 1u, &protected, 0u));
+    expect_preview(&preview, "Start? <redacted:secret>");
+    assert(!snag_vm_preview_append(&preview, second, sizeof(second) - 1u, &protected, 0u));
+    expect_preview(&preview, "Start? <redacted:secret> and <redacted:secret>");
+    assert(!snag_vm_preview_append(&preview, third, sizeof(third) - 1u, &protected, 0u));
+    expect_preview(&preview, "Start? <redacted:secret> and <redacted:secret> done");
+    snag_vm_preview_close(&preview);
+
+    assert(!snag_vm_preview_append(&preview, "test-lit", 8u, &protected, 0u));
+    expect_preview(&preview, "<redacted:secret>");
+    assert(!snag_vm_preview_append(&preview, "eralish", 7u, &protected, 0u));
+    expect_preview(&preview, "<redacted:secret>ish");
+    snag_vm_preview_close(&preview);
+
+    const char marker[] = "\n[preview truncated]";
+    char raw[SNAG_VM_PREVIEW_BYTES + 1u];
+    memset(raw, 'z', sizeof(raw));
+    /* A three-byte scalar begins one byte before the preview cut. */
+    memcpy(raw + SNAG_VM_PREVIEW_BYTES - sizeof(marker), "✓", 3u);
+    assert(!snag_vm_preview_append(&preview, raw, sizeof(raw), &protected, 0u));
+    struct snag_buf text = {.max = SNAG_VM_PREVIEW_BYTES};
+    bool clipped = false;
+    assert(!snag_vm_preview_snapshot(&preview, &text, &clipped));
+    assert(clipped && text.len == SNAG_VM_PREVIEW_BYTES - 1u);
+    assert(snag_utf8_valid(text.data, text.len, true));
+    assert(!memcmp(text.data + text.len - sizeof(marker) + 1u, marker, sizeof(marker) - 1u));
+    assert(!snag_vm_preview_append(&preview, "ignored", 7u, &protected, 0u));
+    assert(preview.carry.len == 0u && preview.text.len == text.len);
+    snag_buf_free(&text);
+    snag_vm_preview_close(&preview);
+}
+
 int
 main(void)
 {
+    test_stream_preview();
     json_t *events = json_array();
     assert(events);
     output(events, 0u, 0u, "hello ");
