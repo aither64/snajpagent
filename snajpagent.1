@@ -3473,6 +3473,12 @@ Other fallback errors follow normal recovery or policy-stop handling. A separate
 primary API call can fall back again in the same turn. Each selected provider uses its
 configured credentials and access rules. Sessions using this feature require
 a binary with per-call fallback support for replay and resume.
+.sp
+A subscription provider with
+.B fallback_daybreak
+handles only structured availability failures reported as HTTP 502, 503 or 504.
+Policy decisions, authorization failures and ambiguous gateway responses stay
+on their normal failure paths. See the provider setting for eligibility.
 .TP
 .BR /fast " [on|ultra|off|status]"
 Show or set the requested service tier.
@@ -5499,6 +5505,19 @@ These tokens are never sent to a custom endpoint.  Existing bearer-auth
 Codex-compatible proxies use
 .BR auth=api_key .
 Missing/bad explicit sources never fall back to a stored login.
+.TP
+.B fallback_daybreak
+Boolean. Default: false. Set true on a direct
+.B auth=chatgpt
+provider used as the
+.B /fallback
+target. The current subscription account's catalog must advertise a Daybreak
+program for the requested model and list the selected reasoning effort.
+Snajpagent prefers Blue when both programs are available.
+If the catalog cannot confirm access or the provider rejects the fallback,
+the turn reports the error and stops the automatic attempt.
+An accepted response confirms that the request completed with the option set.
+The provider controls which treatment serves the response.
 .TP
 .B connect_timeout_ms
 Connect timeout, 1000 through 120000.  Default: 30000.

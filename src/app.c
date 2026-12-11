@@ -5700,8 +5700,22 @@ execute_calls(struct app_state *app, const char *turn_id, const struct snag_resp
     return rc;
 }
 
-/* Return the command exit status after the durable transition. Pre-response
- * failures retain process ownership while a retry remains available. */
+static int
+fail_daybreak_setup(struct app_state *app, struct turn_retry *retry, const char *turn_id,
+    const char *response_id, char *error, size_t error_size)
+{
+    char message[256];
+    (void)snprintf(message, sizeof(message), "Fallback Daybreak unavailable: %.212s",
+        error[0] ? error : "catalog lookup interrupted");
+    retry->stop_retries = true;
+    if (snag_ui_fallback_daybreak(
+            &app->ui, &app->session, turn_id, response_id, "unavailable", NULL) < 0 ||
+        snag_app_goal_pause(app, "turn_stopped", error, error_size) < 0)
+        return 3;
+    return snag_app_finish_turn_failure(
+        app, retry, turn_id, NULL, "provider", message, error, error_size);
+}
+
 static int
 finish_user_interrupt(struct app_state *app, const char *turn_id, char *error, size_t error_size)
 {
@@ -5886,6 +5900,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
     bool skip_proactive_compaction = false;
     bool continuing = app->session.active_turn;
     enum { FALLBACK_NONE, FALLBACK_PREPARE, FALLBACK_READY } fallback = FALLBACK_NONE;
+    bool fallback_daybreak = false;
     bool fallback_history_only = false;
     unsigned int next_cycle = continuing ? app->session.active_cycle + 1u : 1u;
     struct snag_credential credential;
@@ -5898,6 +5913,9 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
     int result = 4;
     snag_credential_clear(&credential);
     error[0] = '\0';
+    if (app->ui.fallback_daybreak.status &&
+        snag_ui_fallback_daybreak(&app->ui, &app->session, NULL, NULL, NULL, NULL) < 0)
+        return 3;
     if (!snag_text_valid(prompt, 1u, prompt_max)) {
         (void)app_error(app, queued ? "queued prompt must be nonempty valid UTF-8 within 256 KiB"
                                     : "prompt must be nonempty valid UTF-8 within 1 MiB");
@@ -6106,6 +6124,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             if (!app->execute && set_input_prompt(app, true) < 0) goto fail;
         }
         if (fallback == FALLBACK_PREPARE) fallback = FALLBACK_READY;
+        bool daybreak_call = app->session.turn_fallback_active && fallback_daybreak;
         if (!app->execute && ensure_turn_prompt(app) < 0) goto fail;
 #ifndef SNAJPAGENT_TEST_FIXTURE
         /* Recovery must apply /model and /configure before checking credentials;
@@ -6115,6 +6134,11 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             snag_credential_clear(&credential);
             if (snag_auth_read(app->store.root_fd, app->turn_provider, false, NULL, &credential,
                     snag_app_active_input_pump, app, error, sizeof(error)) < 0) {
+                if (daybreak_call && !app->interrupt_requested && !app->control_requested &&
+                    !app->model_switch_requested && !app->input_closed) {
+                    result = fail_daybreak_setup(app, retry, turn_id, "", error, sizeof(error));
+                    goto out;
+                }
                 result = initial_auth ? 2 : 3;
                 goto report;
             }
@@ -6170,7 +6194,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 app->history_recovery_rebase);
         int build_rc = snag_app_request_build(app, steering, cycle,
             fallback_call && fallback_history_only, &credential, &projection, &count_method,
-            &request_body, error, sizeof(error));
+            error, sizeof(error));
         if (app->input_closed) {
             result = 0;
             goto out;
@@ -6340,6 +6364,37 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         if (app->control_requested ||
             strcmp(request_tier ? request_tier : "", effective_tier ? effective_tier : ""))
             goto rebuild_request;
+        const char *program = NULL;
+        if (daybreak_call) {
+            if (snag_ui_fallback_daybreak(
+                    &app->ui, &app->session, turn_id, response_id, "checking", NULL) < 0)
+                goto fail;
+            provider_rc = snag_app_prepare_daybreak(
+                app, &credential, &projection.create_request, &program, error, sizeof(error));
+            if (app->input_closed) {
+                result = 0;
+                goto out;
+            }
+            bool controlled =
+                app->model_switch_requested || app->control_requested || app->steering_requested;
+            if ((controlled || app->interrupt_requested) &&
+                snag_ui_fallback_daybreak(
+                    &app->ui, &app->session, turn_id, response_id, "interrupted", NULL) < 0)
+                goto fail;
+            if (app->interrupt_requested) goto user_interrupted;
+            if (controlled)
+                goto steered_before_response;
+            if (provider_rc != 0) {
+                result = fail_daybreak_setup(
+                    app, retry, turn_id, response_id, error, sizeof(error));
+                goto out;
+            }
+        }
+        if (snag_app_request_diagnostics(app, &credential, &projection.create_request,
+                &request_body, error, sizeof(error)) < 0) {
+            report_message = "request diagnostics could not be prepared";
+            goto output_fail;
+        }
         if (app->history_recovery_rebase && !fallback_call &&
             commit_event(app, "context_rebased",
                 json_pack("{s:s,s:s}", "reason",
@@ -6361,6 +6416,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
          * can leave this same call pending without reopening the primary. */
         bool sent_with_fallback_history_only = fallback_history_only;
         fallback = FALLBACK_NONE;
+        fallback_daybreak = false;
         fallback_history_only = false;
         compacted_before_response = false;
         app->history_orientation = SNAG_HISTORY_ORIENTATION_NONE;
@@ -6395,7 +6451,13 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         response_begin_ms = snag_time_ms();
         error[0] = '\0';
         if (snag_app_provider_activity(app, true) < 0) goto fail;
-        snag_app_irc_summary_start(app, &projection, &credential);
+        if (daybreak_call) {
+            if (snag_ui_fallback_daybreak(
+                    &app->ui, &app->session, turn_id, response_id, "requested", program) < 0)
+                goto fail;
+        } else {
+            snag_app_irc_summary_start(app, &projection, &credential);
+        }
         provider_rc = snag_app_provider_run(app, prompt, steering, cycle,
             projection.create_request.value, &credential, &graph, &provider_failure, error,
             sizeof(error), &provider_retry_count);
@@ -6433,10 +6495,14 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                                            : "interruption could not be persisted";
                 goto fail;
             }
+            if (daybreak_call && snag_ui_fallback_daybreak(
+                    &app->ui, &app->session, turn_id, response_id, "interrupted", program) < 0)
+                goto fail;
             if (steered || controlled) continue;
             goto user_interrupted;
         }
-        if (provider_failure.output_correction != SNAG_OUTPUT_CORRECTION_NONE &&
+        if (daybreak_call && provider_rc == 3) provider_rc = -1;
+        if (!daybreak_call && provider_failure.output_correction != SNAG_OUTPUT_CORRECTION_NONE &&
             !app->stream_failed) {
             static const char repeated[] =
                 "assistant output remained invalid after one model-facing correction";
@@ -6478,7 +6544,11 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 strcmp(rejected_request_hash, projection.create_request.sha256);
             enum snag_call_action action = snag_app_recover_call(app, retry, turn_id,
                 response_id, cycle, provider_retry_count, &provider_failure, &graph,
-                can_refit, &result, error, sizeof(error));
+                can_refit, daybreak_call, &fallback_daybreak, &result, error, sizeof(error));
+            if (daybreak_call && action != SNAG_CALL_REFIT &&
+                snag_ui_fallback_daybreak(&app->ui, &app->session, turn_id, response_id,
+                    "failed", program) < 0)
+                goto fail;
             switch (action) {
             case SNAG_CALL_ERROR:
                 goto fail;
@@ -6550,6 +6620,9 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                     report_message = error[0] ? error : "late interruption could not be persisted";
                     goto fail;
                 }
+                if (daybreak_call && snag_ui_fallback_daybreak(
+                        &app->ui, &app->session, turn_id, response_id, "interrupted", program) < 0)
+                    goto fail;
                 goto user_interrupted;
             }
             if (input_rc == 1 && app->control_requested) {
@@ -6561,12 +6634,16 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                     report_message = error[0] ? error : "late control could not be persisted";
                     goto fail;
                 }
+                if (daybreak_call && snag_ui_fallback_daybreak(
+                        &app->ui, &app->session, turn_id, response_id, "interrupted", program) < 0)
+                    goto fail;
                 continue;
             }
         }
         if (snag_response_graph_classify(&graph, &decision, error, sizeof(error)) < 0) {
             char failure[256];
             json_t *partial;
+            if (daybreak_call) retry->stop_retries = true;
             (void)snprintf(failure, sizeof(failure), "%s",
                 error[0] ? error : "invalid provider response graph");
             partial = snag_app_partial_public_json(app);
@@ -6579,6 +6656,9 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                     sizeof(error)) < 0) {
                 goto fail;
             }
+            if (daybreak_call && snag_ui_fallback_daybreak(
+                    &app->ui, &app->session, turn_id, response_id, "failed", program) < 0)
+                goto fail;
             (void)app_error(app, failure);
             result = 4;
             goto out;
@@ -6604,6 +6684,12 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             !(strcmp(admitted_tier, "priority") == 0 && strcmp(graph.service_tier, "fast") == 0))
             (void)app_textf(app, SNAG_UI_WARNING, "Provider reported tier %s; requested %s",
                 graph.service_tier, admitted_tier);
+        if (daybreak_call && snag_ui_fallback_daybreak(
+                &app->ui, &app->session, turn_id, response_id,
+                decision.outcome == SNAG_GRAPH_CALLS || decision.outcome == SNAG_GRAPH_FINAL
+                    ? "accepted" : "failed",
+                program) < 0)
+            goto fail;
         /* Bound repeated proactive and hard-budget compactions within one request,
          * not for the whole (possibly very long) active turn. A completed
          * provider response is genuine progress; its new tool/assistant group
@@ -6676,6 +6762,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             const char *message = decision.message
                                       ? decision.message
                                       : "provider response contained conflicting actions";
+            if (daybreak_call) retry->stop_retries = true;
             if (terminalize_pending(app, turn_id, "protocol_conflict", error, sizeof(error)) < 0 ||
                 snag_app_fail_turn(app, retry, turn_id, "protocol_failure", "protocol",
                     message, error, sizeof(error)) < 0) {

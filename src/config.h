@@ -109,6 +109,7 @@ struct snag_provider_config {
     uint32_t auto_compact_input_tokens;
     enum snag_token_count_mode exact_token_count;
     bool native_compaction;
+    bool fallback_daybreak;
     bool parallel_tool_calls;
     /* Endpoints whose chat templates reject instruction roles after the first
      * message (llama.cpp) receive the trailing host boundary in the user

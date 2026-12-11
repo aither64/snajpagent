@@ -170,6 +170,11 @@ int snag_provider_responses_create(const struct snag_provider_connection *connec
 int snag_provider_models_list(const struct snag_provider_connection *connection, json_t **models,
     char *error, size_t error_size);
 
+/* Authenticate fresh capability evidence for this account, model and effort.
+ * The returned spelling is static. A positive result is a pump interruption. */
+int snag_provider_daybreak_program(const struct snag_provider_connection *connection,
+    const char *model, const char *effort, const char **program, char *error, size_t error_size);
+
 int snag_provider_native_compaction_protocol(const struct snag_provider_connection *connection,
     const char *model, bool *responses_v2, char *error, size_t error_size);
 

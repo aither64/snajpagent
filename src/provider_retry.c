@@ -526,7 +526,8 @@ enum snag_call_action
 snag_app_recover_call(struct app_state *app, struct turn_retry *retry, const char *turn_id,
     const char *response_id, unsigned int cycle, unsigned int retry_count,
     struct snag_provider_failure *failure, const struct snag_response_graph *graph,
-    bool can_refit, int *result, char *error, size_t size)
+    bool can_refit, bool daybreak_call, bool *fallback_daybreak, int *result,
+    char *error, size_t size)
 {
     *result = 4;
     struct snag_provider_failure_classification classified =
@@ -535,15 +536,37 @@ snag_app_recover_call(struct app_state *app, struct turn_retry *retry, const cha
     if (failure->retry_after_ms > app->recovery_delay_ms) {
         app->recovery_delay_ms = failure->retry_after_ms;
     }
-    enum snag_call_action action = choose_action(app, retry, failure, kind, graph, can_refit);
-    if (action == SNAG_CALL_REFIT) return action;
+    const char *fallback = snag_app_fallback_model(app);
+    bool daybreak_available = !classified.refusal && failure->explicit_availability &&
+        (failure->http_status == 502 || failure->http_status == 503 ||
+            failure->http_status == 504);
     struct snag_model_selection selected = {0};
-    if (action == SNAG_CALL_FALLBACK) {
+    if (daybreak_available && !app->session.turn_fallback_active && !failure->new_input &&
+        !app->stream_failed && !app->interrupt_requested && !app->input_closed &&
+        !app->model_switch_requested && !app->control_requested && strcmp(fallback, "off")) {
         char warning[256] = {0};
-        if (snag_app_resolve_fallback(app, snag_app_fallback_model(app), &selected, warning,
-                sizeof(warning)) < 0) {
+        if (snag_app_resolve_fallback(app, fallback, &selected, warning, sizeof(warning)) < 0)
+            selected.provider = NULL;
+    }
+    bool use_daybreak = selected.provider && selected.provider->fallback_daybreak;
+    enum snag_call_action action = use_daybreak ? SNAG_CALL_FALLBACK
+        : choose_action(app, retry, failure, kind, graph, can_refit);
+    if (daybreak_call && kind != SNAG_FAILURE_POLICY) {
+        retry->stop_retries = true;
+        action = SNAG_CALL_FINISHED;
+        if (snag_app_goal_pause(app, "turn_stopped", error, size) < 0)
+            return SNAG_CALL_ERROR;
+    }
+    if (action == SNAG_CALL_REFIT) return action;
+    if (action == SNAG_CALL_FALLBACK && !selected.provider) {
+        char warning[256] = {0};
+        if (snag_app_resolve_fallback(app, fallback, &selected, warning, sizeof(warning)) < 0) {
             if (snag_ui_text(&app->ui, SNAG_UI_WARNING, warning) < 0) return SNAG_CALL_ERROR;
             action = SNAG_CALL_FINISHED;
+        } else if (selected.provider->fallback_daybreak) {
+            action = SNAG_CALL_FINISHED;
+            if (kind == SNAG_FAILURE_POLICY)
+                app->turn_policy_stopped = SNAG_POLICY_STOP_PROVIDER;
         }
     }
 
@@ -578,6 +601,7 @@ snag_app_recover_call(struct app_state *app, struct turn_retry *retry, const cha
         if (start_call_fallback(app, turn_id, &selected, message, error, size) < 0) {
             return SNAG_CALL_ERROR;
         }
+        *fallback_daybreak = use_daybreak;
         return action;
     }
 

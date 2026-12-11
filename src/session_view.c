@@ -857,6 +857,7 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             json_array_append_new(features, json_string("input_local")) < 0 ||
             json_array_append_new(features, json_string("input_capture")) < 0 ||
             json_array_append_new(features, json_string("command_chains")) < 0 ||
+            json_array_append_new(features, json_string("fallback_daybreak")) < 0 ||
             json_array_append_new(features, json_string("send")) < 0 ||
             json_array_append_new(features, json_string("queue")) < 0) {
             json_decref(capabilities);

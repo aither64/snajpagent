@@ -111,6 +111,30 @@ snag_app_exact_count_enabled(enum snag_token_count_mode mode, enum snag_count_ca
            (mode == SNAG_TOKEN_COUNT_AUTO && capability != SNAG_COUNT_UNSUPPORTED);
 }
 
+int
+snag_app_prepare_daybreak(struct app_state *app, const struct snag_credential *credential,
+    struct snag_json_document *request, const char **program, char *error, size_t error_size)
+{
+    const struct snag_provider_config *provider = app->turn_provider;
+    const struct snag_provider_connection connection = {
+        .config = app->config, .provider = provider, .credential = credential, .render = &app->ui,
+        .pump = snag_app_provider_input_pump, .pump_opaque = app, .session_id = app->session.id,
+        .retry_allowed = snag_app_retry_allowed, .transport = &app->provider_transport
+    };
+    if (!provider->fallback_daybreak)
+        return snag_fail(error, error_size, EACCES, "Fallback Daybreak was disabled during setup");
+
+    int rc = snag_provider_daybreak_program(&connection,
+        snag_config_model_upstream(provider, app->turn_model), app->turn_effort, program,
+        error, error_size);
+    if (rc != 0) return rc;
+    if (snag_json_set_new(
+            request->value, "access_programs", json_pack("{s:s}", "cyber", *program)) < 0 ||
+        snag_json_document_measure(request, SNAG_CONTEXT_MAX_REQUEST) < 0)
+        return snag_errorf(error, error_size, "Could not prepare the Daybreak request");
+    return 0;
+}
+
 /* Hosted search is executed by the provider; journal and render it as a tool
  * row without ever treating it as a local call the dispatcher could run. */
 static int
