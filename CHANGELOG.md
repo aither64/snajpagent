@@ -76,6 +76,9 @@
 - Resume sessions from deeply nested directories. Hosted IRC rooms shorten
   long working-directory topics without changing the working directory.
 
+- Admit idle workspace Queue requests to the future-turn queue. Workspace
+  Submit and Queue keep any unfinished terminal queue edit open.
+
 - Share one stored provider login and OAuth renewal across managed owners with
   separate dotdirs by passing `--auth-dir`.
 

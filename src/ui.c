@@ -78,7 +78,7 @@ struct ui_hard_exit_watchdog {
 struct ui_action {
     uint64_t received_ms;
     uint64_t attachment;
-    bool interface_input, terminal_command;
+    bool interface_input, terminal_command, captured;
     int verbosity;
     char view_request[SNAG_ID_HEX_LEN + 1u];
     enum snag_term_action action;
@@ -1595,6 +1595,7 @@ view_submit(void *opaque, const char *id, const char *text, const json_t *route,
     item->snapshot.conversation = (struct snag_irc_conversation_target){0};
     if (capture) {
         if (terminal || !generation || input_capture_read(capture, item) < 0) goto stale;
+        item->captured = true;
         item->verbosity = (int)item->snapshot.verbosity;
         json_t *captured_route = item->snapshot.view == SNAG_RENDER_CHAT ?
             snag_irc_conversation_route(&item->snapshot.conversation) : json_null();
@@ -4277,7 +4278,7 @@ snag_ui_poll(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, 
     *text = NULL;
     ui->input_echoed = false;
     ui->input_error = ui->input_local = false;
-    ui->input_interface = ui->input_terminal_command = false;
+    ui->input_interface = ui->input_terminal_command = ui->input_captured = false;
     ui->input_verbosity = -1;
     if (ui->view_request[0] &&
         snag_ui_view_result(ui, ui->view_request, "rejected", 0u, "input was not admitted") < 0)
@@ -4351,6 +4352,7 @@ snag_ui_poll(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, 
     ui->input_error = item->input_error;
     ui->input_local = item->local;
     ui->input_terminal_command = item->terminal_command;
+    ui->input_captured = item->captured;
     ui->input_interface = item->interface_input && !item->terminal_command;
     ui->input_verbosity = ui->input_interface ? item->verbosity : (int)item->snapshot.verbosity;
     ui->input_view = item->snapshot.view;

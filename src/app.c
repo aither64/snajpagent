@@ -1430,6 +1430,14 @@ snag_app_voice_interrupt(
     return *result ? 0 : -1;
 }
 
+static bool
+terminal_composer_input(const struct snag_ui *ui)
+{
+    /* The VM can forward a native editor action over SV/1. Plain semantic
+     * submissions have their own drafts and cannot finish a terminal edit. */
+    return !ui->input_interface || ui->input_captured;
+}
+
 static int
 queue_future_turn(struct app_state *app, const char *text, bool arm, char *error, size_t error_size)
 {
@@ -1464,6 +1472,24 @@ queue_future_turn(struct app_state *app, const char *text, bool arm, char *error
         return snag_errorf(error, error_size, "queued turn acknowledgement could not be rendered");
     return 0;
 }
+
+static int
+queue_input(struct app_state *app, const char *line, bool active)
+{
+    char error[256] = {0};
+    int rc = queue_future_turn(app, line, active, error, sizeof(error));
+    if (rc) {
+        const char *message = error[0] ? error : "queue input was not admitted";
+        (void)app_error(app, message);
+        if (snag_ui_view_result(&app->ui, app->ui.view_request, "rejected", 0u, message) < 0)
+            return -1;
+    }
+    if (set_input_prompt(app, active) < 0) return -1;
+    if (rc && terminal_composer_input(&app->ui) && snag_ui_restore_input(&app->ui, line) < 0)
+        return -1;
+    return rc;
+}
+
 int
 snag_app_goal_resume_input(struct app_state *app, bool active, char *error, size_t size)
 {
@@ -4996,17 +5022,11 @@ again:;
     }
     remember_input(app, line);
     error[0] = '\0';
-    if (app->queue_edit_id[0] && !snag_prompt_command(line)) {
+    if (app->queue_edit_id[0] && terminal_composer_input(&app->ui) && !snag_prompt_command(line)) {
         rc = finish_queue_edit(app, line, true, error, sizeof(error));
         if (rc != 0 && error[0]) (void)snag_ui_text(&app->ui, SNAG_UI_ERROR, error);
     } else if (action == SNAG_TERM_QUEUE) {
-        rc = queue_future_turn(app, line, true, error, sizeof(error));
-        if (rc != 0) {
-            (void)snag_ui_text(&app->ui, SNAG_UI_ERROR, error);
-            if (set_input_prompt(app, true) < 0 || snag_ui_restore_input(&app->ui, line) < 0)
-                rc = -1;
-        } else
-            rc = set_input_prompt(app, true);
+        rc = queue_input(app, line, true);
     } else {
         bool single_line = strchr(line, '\n') == NULL;
         bool handled = false;
@@ -5057,7 +5077,7 @@ again:;
                 if (rc < 0) {
                     (void)snag_ui_text(&app->ui, SNAG_UI_ERROR,
                         error[0] ? error : "active-turn input could not be persisted");
-                    if (set_input_prompt(app, true) == 0)
+                    if (set_input_prompt(app, true) == 0 && terminal_composer_input(&app->ui))
                         (void)snag_ui_restore_input(&app->ui, line);
                 } else {
                     /* A steer during pre-response compaction belongs in the
@@ -7709,7 +7729,8 @@ submit_idle(
         *prompt_ready = false;
         return discard_model_input(app) < 0 ? 3 : 0;
     }
-    if (app->queue_edit_id[0] && !snag_prompt_command(prompt)) {
+    if (app->queue_edit_id[0] && terminal_composer_input(&app->ui) &&
+        !snag_prompt_command(prompt)) {
         char error[256] = {0};
         rc = finish_queue_edit(app, prompt, false, error, sizeof(error));
         if (rc != 0 && error[0]) (void)app_error(app, error);
@@ -7982,6 +8003,13 @@ interactive_loop(struct app_state *app, const char *initial)
                 if (input_view_toggle(app) < 0) goto ui_failed;
                 continue;
             }
+            if (action == SNAG_TERM_QUEUE && owned && !terminal_composer_input(&app->ui)) {
+                if (snag_app_model_enabled(app)) remember_input(app, owned);
+                rc = queue_input(app, owned, false);
+                app->input_received_ms = app->ui.input_received_ms = 0u;
+                if (rc < 0) goto operation_failed;
+                continue;
+            }
             if (action != SNAG_TERM_SUBMIT || !owned) {
                 if (set_input_prompt(app, false) < 0) goto ui_failed;
                 continue;
@@ -7996,7 +8024,8 @@ interactive_loop(struct app_state *app, const char *initial)
             app, prompt, owned ? app->ui.input_view : snag_ui_view(&app->ui), &prompt_ready);
         app->ui.input_received_ms = 0u;
         if (rc == 3 || rc == 6) {
-            if (app->session.next_seq == before && !snag_prompt_command(prompt))
+            if (app->session.next_seq == before && terminal_composer_input(&app->ui) &&
+                !snag_prompt_command(prompt))
                 restore_submission = prompt;
             goto operation_failed;
         }
