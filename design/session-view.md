@@ -112,6 +112,9 @@ Read-only history opens an observer and shares it between split views. Committed
 bounds and previously displayed bounds are separate, so a coalesced state update
 still causes the history reader to return its new page.
 
+Managed applications use these committed coordinates with the
+[private history helper](history-helper.md) to read canonical transcript pages.
+
 An owner advertising `fallback_daybreak` may include an object of that name in
 its state. It contains `turn_id`, a nullable `response_id`, `status`, and a nullable
 `program` (`daybreak_blue` or `daybreak_red`). Status is `checking`, `unavailable`,

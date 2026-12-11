@@ -20,4 +20,18 @@ const char *snag_vm_public_state(const char *type);
 /* Add source byte counts before the reader drops its unredacted event data. */
 int snag_vm_public_source_bytes(json_t *event, const json_t *source_data);
 
+#define SNAG_VM_PREVIEW_BYTES (16u * 1024u)
+
+struct snag_vm_preview {
+    struct snag_buf text, carry;
+    bool clipped;
+};
+
+int snag_vm_plain_preview(struct snag_buf *, const char *, size_t, bool *clipped);
+/* Input is a complete UTF-8 fragment of an already validated contiguous item. */
+int snag_vm_preview_append(struct snag_vm_preview *, const char *, size_t,
+    const struct snag_wire_secrets *, uint64_t deadline);
+int snag_vm_preview_snapshot(const struct snag_vm_preview *, struct snag_buf *, bool *clipped);
+void snag_vm_preview_close(struct snag_vm_preview *);
+
 #endif

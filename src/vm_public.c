@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+static const char secret_marker[] = "<redacted:secret>";
+
 struct public_item {
     struct snag_buf text;
     char key[SNAG_ID_HEX_LEN + 24u];
@@ -276,9 +278,10 @@ redact_text(const struct public_item *item, const struct snag_wire_secrets *secr
             snag_wire_secret_span(bytes, remaining, !at && item->begin, streaming, secrets);
         if (matched) {
             if (item->source_exact &&
-                snag_vm_source_replace(map, text.len, item->begin + at, 17u, matched) < 0)
+                snag_vm_source_replace(map, text.len, item->begin + at,
+                    sizeof(secret_marker) - 1u, matched) < 0)
                 goto failed;
-            if (snag_buf_append(&text, "<redacted:secret>", 17u) < 0) goto failed;
+            if (snag_buf_append(&text, secret_marker, sizeof(secret_marker) - 1u) < 0) goto failed;
             at += matched;
         } else {
             if (snag_buf_putc(&text, item->text.data[at++]) < 0) goto failed;
@@ -352,4 +355,122 @@ out:
     free(projection.items);
     json_decref(projection.by_key);
     return result;
+}
+
+static int
+preview_scalar(struct snag_buf *text, const unsigned char *input, size_t length, bool *clipped)
+{
+    static const char omitted[] = "\n[preview truncated]";
+    uint32_t ch;
+    size_t bytes = snag_utf8_decode(input, length, &ch);
+    if (!bytes) return snag_errno(EINVAL);
+    if (text->len + bytes > SNAG_VM_PREVIEW_BYTES - sizeof(omitted) + 1u) {
+        *clipped = true;
+        return snag_buf_append(text, omitted, sizeof(omitted) - 1u);
+    }
+    int rc = (ch < 32u && ch != '\n' && ch != '\r' && ch != '\t') ||
+            (ch >= 127u && ch <= 159u)
+        ? snag_buf_putc(text, '?') : snag_buf_append(text, input, bytes);
+    return rc < 0 ? -1 : (int)bytes;
+}
+
+int
+snag_vm_plain_preview(struct snag_buf *text, const char *input, size_t length, bool *clipped)
+{
+    for (size_t i = 0u; i < length && !*clipped;) {
+        int bytes = preview_scalar(text, (const unsigned char *)input + i, length - i, clipped);
+        if (bytes < 0) return -1;
+        i += (size_t)bytes;
+    }
+    return 0;
+}
+
+static bool
+pending_literal(const struct snag_wire_secrets *secrets, const unsigned char *input, size_t size)
+{
+    for (size_t i = 0u; i < secrets->count; ++i) {
+        const char *literal = secrets->values[i];
+        if ((unsigned char)literal[0] == input[0] && strlen(literal) > size &&
+            !memcmp(literal, input, size)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int
+snag_vm_preview_append(struct snag_vm_preview *preview, const char *part, size_t length,
+    const struct snag_wire_secrets *secrets, uint64_t deadline)
+{
+    if (length > SNAG_MAX_PUBLIC_ITEM) return snag_errno(EOVERFLOW);
+    if (preview->clipped) return 0;
+    preview->text.max = SNAG_VM_PREVIEW_BYTES;
+    preview->carry.max = SNAG_WIRE_SECRET_MAX;
+    struct snag_buf joined = {.max = SNAG_MAX_PUBLIC_ITEM + SNAG_WIRE_SECRET_MAX};
+    const unsigned char *input = (const unsigned char *)part;
+    int rc = -1;
+    if (preview->carry.len) {
+        if (snag_buf_reserve(&joined, preview->carry.len + length) < 0 ||
+            snag_buf_append(&joined, preview->carry.data, preview->carry.len) < 0 ||
+            snag_buf_append(&joined, part, length) < 0) {
+            goto out;
+        }
+        input = joined.data;
+        length = joined.len;
+        snag_secret_clear(preview->carry.data, preview->carry.len);
+        preview->carry.len = 0u;
+    }
+
+    size_t steps = 0u;
+    for (size_t at = 0u; at < length && !preview->clipped;) {
+        if (deadline && !(steps++ % 256u) && snag_monotonic_ms() >= deadline) {
+            errno = ETIMEDOUT;
+            goto out;
+        }
+        const unsigned char *suffix = input + at;
+        size_t remaining = length - at;
+        /* Even a full match can grow into a longer literal after the next append. */
+        if (remaining < SNAG_WIRE_SECRET_MAX && pending_literal(secrets, suffix, remaining)) {
+            rc = snag_buf_append(&preview->carry, suffix, remaining);
+            goto out;
+        }
+        size_t match = snag_wire_secret_span(suffix, remaining, false, false, secrets);
+        if (match) {
+            if (snag_vm_plain_preview(&preview->text, secret_marker,
+                    sizeof(secret_marker) - 1u, &preview->clipped) < 0) {
+                goto out;
+            }
+            at += match;
+        } else {
+            int bytes = preview_scalar(&preview->text, suffix, remaining, &preview->clipped);
+            if (bytes < 0) goto out;
+            at += (size_t)bytes;
+        }
+    }
+    rc = 0;
+out:
+    snag_secret_clear(joined.data, joined.len);
+    snag_buf_free(&joined);
+    return rc;
+}
+
+int
+snag_vm_preview_snapshot(const struct snag_vm_preview *preview, struct snag_buf *text,
+    bool *clipped)
+{
+    *clipped = preview->clipped;
+    if (snag_buf_append(text, preview->text.data, preview->text.len) < 0) return -1;
+    if (preview->carry.len) {
+        return snag_vm_plain_preview(text, secret_marker, sizeof(secret_marker) - 1u, clipped);
+    }
+    return 0;
+}
+
+void
+snag_vm_preview_close(struct snag_vm_preview *preview)
+{
+    snag_secret_clear(preview->carry.data, preview->carry.len);
+    snag_buf_free(&preview->carry);
+    snag_buf_free(&preview->text);
+    *preview = (struct snag_vm_preview){0};
 }
