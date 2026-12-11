@@ -979,6 +979,7 @@ parse_setting(struct parse_state *state, const char *key, const char *value)
         {SECTION_PROVIDER, "request_timeout_ms", SET_U32, &provider->request_timeout_ms, 1000,
             3600000},
         {SECTION_PROVIDER, "native_compaction", SET_BOOL, &provider->native_compaction, 0, 0},
+        {SECTION_PROVIDER, "fallback_daybreak", SET_BOOL, &provider->fallback_daybreak, 0, 0},
         {SECTION_PROVIDER, "leading_instructions", SET_BOOL, &provider->leading_instructions, 0, 0},
         {SECTION_PROVIDER, "openrouter_referer", SET_HEADER, provider->openrouter_referer, 0,
             sizeof(provider->openrouter_referer)},
@@ -1570,6 +1571,10 @@ validate_config(struct snag_config *config, bool private_file, char *error, size
         return snag_fail(error, error_size, EACCES,
             "literal secrets require an owner-private configuration file (0600)");
     for (size_t i = 0; i < config->provider_count; ++i) {
+        if (config->providers[i].fallback_daybreak &&
+            config->providers[i].auth != SNAG_AUTH_CHATGPT)
+            return snag_fail(error, error_size, EINVAL,
+                "fallback_daybreak requires a direct ChatGPT subscription");
         if (snag_auth_uses_codex(config->providers[i].auth) &&
             (strcmp(config->providers[i].base_url, SNAG_CHATGPT_BASE) != 0 ||
                 config->providers[i].api_key.kind != SNAG_SECRET_NONE)) {
@@ -1734,6 +1739,8 @@ provider_settings(struct snag_buf *output, const struct snag_provider_config *p)
             p->base_url, p->native_compaction ? "true" : "false",
             p->parallel_tool_calls ? "true" : "false") < 0)
         return -1;
+    if (p->fallback_daybreak && snag_buf_printf(output, "fallback_daybreak = true\n") < 0)
+        return -1;
     return p->api_key.kind == SNAG_SECRET_NONE
                ? 0
                : snag_buf_printf(output, "api_key = %s\n", p->api_key.expression);
@@ -1805,7 +1812,8 @@ replace_settings(const struct snag_buf *input, struct snag_buf *output,
                 s = trim(s);
                 if (provider) {
                     replaced = snag_string_in(s, "auth base_url api_key native_compaction "
-                                                 "parallel_tool_calls leading_instructions");
+                                                 "parallel_tool_calls leading_instructions "
+                                                 "fallback_daybreak");
                 } else {
                     size_t ending = newline ? 1u + (content && line[content - 1u] == '\r') : 0u;
                     for (size_t i = 0u; i < count; ++i) {

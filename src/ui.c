@@ -3715,6 +3715,14 @@ snag_ui_view_state(struct snag_ui *ui, const struct snag_session *session)
         session->service_tier ? session->service_tier : "", "name",
         session->name ? session->name : "");
     if (!state) return -1;
+    if (ui->fallback_daybreak.status &&
+        snag_json_set_new(state, "fallback_daybreak", json_pack("{s:s,s:s?,s:s,s:s?}", "turn_id",
+            ui->fallback_daybreak.turn, "response_id",
+            ui->fallback_daybreak.response[0] ? ui->fallback_daybreak.response : NULL, "status",
+            ui->fallback_daybreak.status, "program", ui->fallback_daybreak.program)) < 0) {
+        json_decref(state);
+        return -1;
+    }
     if ((session->work_context && json_object_set(state, "work_context",
             session->work_context) < 0) ||
         (session->skills_catalog && json_object_set(state, "skills_catalog",
@@ -3750,6 +3758,21 @@ snag_ui_view_state(struct snag_ui *ui, const struct snag_session *session)
     json_decref(state);
     if (!rc) ui->view_state_seq = session->next_seq;
     return rc;
+}
+
+int
+snag_ui_fallback_daybreak(struct snag_ui *ui, const struct snag_session *session,
+    const char *turn, const char *response, const char *status, const char *program)
+{
+    if (!snag_strcpy(ui->fallback_daybreak.turn, sizeof(ui->fallback_daybreak.turn),
+            turn ? turn : "") ||
+        !snag_strcpy(ui->fallback_daybreak.response, sizeof(ui->fallback_daybreak.response),
+            response ? response : ""))
+        return -1;
+    ui->fallback_daybreak.status = status;
+    ui->fallback_daybreak.program = program;
+    ui->view_state_seq = UINT64_MAX;
+    return snag_ui_view_state(ui, session);
 }
 
 int

@@ -1092,8 +1092,27 @@ append_efforts(json_t *out, const json_t *source, bool codex)
     return 0;
 }
 
+struct daybreak_catalog_check {
+    const char *model;
+    const char *effort;
+    const char *program;
+};
+
+static bool
+catalog_has_string(const json_t *values, const char *expected)
+{
+    size_t index;
+    json_t *item;
+
+    json_array_foreach(values, index, item) {
+        const char *value = snag_json_bounded_string(item, SNAG_CONFIG_MODEL_MAX - 1u);
+        if (value && !strcmp(value, expected)) return true;
+    }
+    return false;
+}
+
 static int
-append_model(json_t *out, const json_t *source, bool codex)
+append_model(json_t *out, const json_t *source, bool codex, struct daybreak_catalog_check *check)
 {
     const char *id;
     const char *default_effort = NULL;
@@ -1109,7 +1128,10 @@ append_model(json_t *out, const json_t *source, bool codex)
         return -1;
     for (size_t i = 0; i < json_array_size(out); ++i) {
         const char *existing = snag_json_string(json_array_get(out, i), "id");
-        if (existing && strcmp(existing, id) == 0) return 0;
+        if (existing && strcmp(existing, id) == 0) {
+            if (check && !strcmp(check->model, id)) return snag_errno(EPROTO);
+            return 0;
+        }
     }
     metadata = json_object_get(source, "metadata");
     if (!json_is_object(metadata)) metadata = NULL;
@@ -1139,6 +1161,12 @@ append_model(json_t *out, const json_t *source, bool codex)
             }
         if (!supported) goto fail;
     }
+    if (check && !strcmp(check->model, id) && catalog_has_string(efforts, check->effort)) {
+        const json_t *programs = json_object_get(
+            json_object_get(source, "available_access_programs"), "cyber");
+        if (catalog_has_string(programs, "daybreak_blue")) check->program = "daybreak_blue";
+        else if (catalog_has_string(programs, "daybreak_red")) check->program = "daybreak_red";
+    }
     entry = json_pack("{s:s?,s:O,s:s,s:O}", "default_effort", default_effort, "efforts", efforts,
         "id", id, "limits", limits);
     json_decref(limits);
@@ -1163,7 +1191,8 @@ codex_model_ref_compare(const void *left, const void *right)
 
 static int
 decode_models(const unsigned char *data, size_t len, bool codex, json_t **models, char *error,
-    size_t error_size, const char *compact_model, bool *compact_v2)
+    size_t error_size, const char *compact_model, bool *compact_v2,
+    struct daybreak_catalog_check *check)
 {
     char json_error[128] = {0};
     json_t *root = NULL;
@@ -1239,7 +1268,8 @@ decode_models(const unsigned char *data, size_t len, bool codex, json_t **models
         qsort(refs, ref_count, sizeof(*refs), codex_model_ref_compare);
     }
     for (size_t i = 0; i < (codex ? ref_count : json_array_size(source)); ++i)
-        if (append_model(out, codex ? refs[i].model : json_array_get(source, i), codex) < 0) {
+        if (append_model(
+                out, codex ? refs[i].model : json_array_get(source, i), codex, check) < 0) {
             (void)snag_fail(
                 error, error_size, EPROTO, "model-list response contains an invalid model entry");
             goto out;
@@ -1256,7 +1286,8 @@ out:
 
 static int
 parse_models_body(struct provider_ctx *ctx, bool codex, json_t **models, char *error,
-    size_t error_size, const char *compact_model, bool *compact_v2)
+    size_t error_size, const char *compact_model, bool *compact_v2,
+    struct daybreak_catalog_check *check)
 {
     if (ctx->body_failed) {
         return snag_fail(error, error_size, EOVERFLOW,
@@ -1264,7 +1295,7 @@ parse_models_body(struct provider_ctx *ctx, bool codex, json_t **models, char *e
     }
     return decode_models(
         ctx->error_body.data, ctx->error_body.len, codex, models, error, error_size,
-        compact_model, compact_v2);
+        compact_model, compact_v2, check);
 }
 
 static bool
@@ -1606,7 +1637,8 @@ provider_request_perform(struct provider_ctx *ctx, const char *failure, char *er
 
 static int
 provider_models_list(const struct snag_provider_connection *connection, json_t **models,
-    char *error, size_t error_size, const char *compact_model, bool *compact_v2)
+    char *error, size_t error_size, const char *compact_model, bool *compact_v2,
+    struct daybreak_catalog_check *check)
 {
     struct provider_ctx ctx;
     const char *path;
@@ -1621,10 +1653,13 @@ provider_models_list(const struct snag_provider_connection *connection, json_t *
     codex = provider_uses_codex_catalog(connection->provider);
     path = codex ? SNAG_CODEX_CATALOG_PATH : "/v1/models";
     if (provider_request_setup(&ctx, connection->credential, path, "application/json", NULL, NULL,
-            count_write_cb, error, error_size) == 0 &&
-        provider_request_perform(&ctx, "model discovery failed", error, error_size, &retry_count) ==
-            0)
-        rc = parse_models_body(&ctx, codex, models, error, error_size, compact_model, compact_v2);
+            count_write_cb, error, error_size) == 0) {
+        rc = provider_request_perform(&ctx, "model discovery failed", error, error_size,
+            &retry_count);
+        if (rc == 0)
+            rc = parse_models_body(
+                &ctx, codex, models, error, error_size, compact_model, compact_v2, check);
+    }
     long status = 0;
     if (ctx.curl) (void)curl_easy_getinfo(ctx.curl, CURLINFO_RESPONSE_CODE, &status);
     if (compact_v2 && (status == 404 || status == 405)) {
@@ -1639,7 +1674,34 @@ int
 snag_provider_models_list(const struct snag_provider_connection *connection, json_t **models,
     char *error, size_t error_size)
 {
-    return provider_models_list(connection, models, error, error_size, NULL, NULL);
+    return provider_models_list(connection, models, error, error_size, NULL, NULL, NULL);
+}
+
+int
+snag_provider_daybreak_program(const struct snag_provider_connection *connection,
+    const char *model, const char *effort, const char **program, char *error, size_t error_size)
+{
+    *program = NULL;
+    if (!model || !effort || !connection_valid(connection) ||
+        connection->provider->auth != SNAG_AUTH_CHATGPT ||
+        strcmp(connection->provider->base_url, SNAG_CHATGPT_BASE) ||
+        !connection->credential->account_id[0])
+        return snag_fail(error, error_size, EACCES,
+            "Daybreak requires a direct subscription login");
+
+    /* The normal cache is shared across owners and is not bound to an account. */
+    struct daybreak_catalog_check check = {.model = model, .effort = effort};
+    json_t *models = NULL;
+    int rc = provider_models_list(connection, &models, error, error_size, NULL, NULL, &check);
+    json_decref(models);
+    if (rc < 0)
+        return snag_errorf(error, error_size, "Could not verify the subscription catalog");
+    if (rc > 0) return rc;
+    if (!check.program)
+        return snag_fail(error, error_size, EACCES,
+            "The subscription catalog does not offer Daybreak for the selected model and effort");
+    *program = check.program;
+    return 0;
 }
 
 int
@@ -1650,7 +1712,8 @@ snag_provider_native_compaction_protocol(const struct snag_provider_connection *
     if (!model || !responses_v2) return snag_fail(error, error_size, EINVAL,
         "invalid native compaction protocol discovery");
     *responses_v2 = false;
-    int rc = provider_models_list(connection, &models, error, error_size, model, responses_v2);
+    int rc = provider_models_list(
+        connection, &models, error, error_size, model, responses_v2, NULL);
     json_decref(models);
     return rc;
 }

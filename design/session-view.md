@@ -92,7 +92,8 @@ All message names below are the JSON `type` value. A new client sends
 `session` ID, a random live-owner `instance` ID and `features`.
 The implemented features are `observe`, `control`, `submit`, `cancel`, `quit`,
 `detach`, `receipts`, `drafts`, `commands`, `queue`, `send`, `terminal_commands`, `reports`,
-`irc_queries`, `irc_channels`, `irc_connections` and `editor_feedback`.
+`irc_queries`, `irc_channels`, `irc_connections`, `editor_feedback` and
+`fallback_daybreak`.
 
 After hello, `state` messages contain a `state` object with committed `seq`,
 byte `end`, `sha256`, journal `schema`, `active`, and the next-turn `provider`,
@@ -110,6 +111,18 @@ Malformed or regressing state closes that connection and preserves local drafts.
 Read-only history opens an observer and shares it between split views. Committed
 bounds and previously displayed bounds are separate, so a coalesced state update
 still causes the history reader to return its new page.
+
+An owner advertising `fallback_daybreak` may include an object of that name in
+its state. It contains `turn_id`, a nullable `response_id`, `status`, and a nullable
+`program` (`daybreak_blue` or `daybreak_red`). Status is `checking`, `unavailable`,
+`requested`, `accepted`, `failed` or `interrupted`. An ID assigned before request
+admission may have no corresponding response record. A program appears once
+the account catalog confirms the choice. Accepted means the provider completed
+an actionable response to the request carrying that option. Serving treatment
+requires evidence from the provider. The latest observation survives a client
+reconnect to the same owner. The next turn clears it and a restarted owner
+publishes ordinary journal state. The journal retains the existing fallback,
+response lifecycle and wire digest without storing this observation.
 
 | Request | Response and effect |
 | --- | --- |
