@@ -299,7 +299,7 @@ static void
 test_editor_close_stops_drafts_before_releasing_storage(void)
 {
     for (unsigned int queued = 0u; queued < 2u; ++queued) {
-        struct snag_ui_runtime runtime = {0};
+        struct snag_ui_runtime runtime = {.view_admission = PTHREAD_MUTEX_INITIALIZER};
         runtime.actions.wake[0] = runtime.actions.wake[1] = SNAG_WAKE_INVALID;
         struct snag_ui_display display = {.runtime = &runtime, .direct = true};
         snag_term_init(&display.term);
@@ -1140,7 +1140,7 @@ test_checkpoint_during_output_retains_its_snapshot_and_reply(void)
 {
 #if SNAJPAGENT_VM
     allocation_fails = false;
-    struct snag_ui_runtime runtime = {0};
+    struct snag_ui_runtime runtime = {.view_admission = PTHREAD_MUTEX_INITIALIZER};
     struct snag_ui_display display = {.runtime = &runtime};
     struct snag_term *term = &display.term;
     struct snag_view_channel pair[2];
@@ -1148,7 +1148,7 @@ test_checkpoint_during_output_retains_its_snapshot_and_reply(void)
     display.view = snag_view_server_direct(&pair[1],
         "11111111111111111111111111111111", (struct snag_view_callbacks){
             view_bound, view_submit, view_control, &display, view_feedback, view_draft,
-            view_input_control, view_presented});
+            view_input_control, view_presented, NULL});
     assert(display.view);
     assert(queue_open(&runtime.actions) == 0);
     assert(snag_wakeup_create(runtime.commands) == 0);
@@ -1316,6 +1316,42 @@ test_dictation_control_retains_its_captured_input(void)
 }
 
 static void
+test_exact_turn_admission_retains_attachment_until_commit(void)
+{
+#if SNAJPAGENT_VM
+    struct snag_ui ui;
+    assert(snag_ui_init(&ui) == 0);
+    struct snag_ui_display display = {.runtime = ui.runtime};
+    snag_term_init(&display.term);
+    display.term.input_only = true;
+    const char *request = "11111111111111111111111111111111";
+    const char *turn = "22222222222222222222222222222222";
+    enum snag_term_action action;
+    char *text;
+    assert(view_bound(&display, 7u) == 0);
+    assert(view_turn_input(&display, SNAG_TERM_STEER_TURN, 7u, request, turn, "first") == 0);
+    /* The presentation owner accepted this action, but the controller released
+     * its generation before the engine consumed the mailbox. */
+    assert(view_bound(&display, 0u) == 0);
+    assert(view_bound(&display, 8u) == 0);
+    assert(snag_ui_poll(&ui, 0, &action, &text) == 0);
+    assert(action == SNAG_TERM_NONE && !text && !ui.view_request[0]);
+    assert(view_turn_input(&display, SNAG_TERM_CANCEL_TURN, 8u, request, turn, "") == 0);
+    assert(snag_ui_poll(&ui, 0, &action, &text) == 1);
+    assert(action == SNAG_TERM_CANCEL_TURN && !text);
+    assert(ui.input_attachment == 8u && !strcmp(ui.input_turn_id, turn));
+    /* Release after dequeue still fences the durable admission boundary. */
+    assert(view_bound(&display, 0u) == 0);
+    assert(snag_ui_view_admission_acquire(&ui, ui.input_attachment) < 0 && errno == ESTALE);
+    assert(view_bound(&display, 9u) == 0);
+    assert(snag_ui_view_admission_acquire(&ui, 9u) == 0);
+    snag_ui_view_admission_release(&ui);
+    snag_term_close(&display.term);
+    snag_ui_free(&ui);
+#endif
+}
+
+static void
 test_owner_dictation_control_preserves_capture_and_attachment(void)
 {
 #if SNAJPAGENT_VM
@@ -1392,7 +1428,7 @@ audio_ack_exchange(struct snag_view_server *server, struct snag_view_channel *pe
 static void
 test_capture_waits_for_the_matching_presented_epoch(void)
 {
-    struct snag_ui_runtime runtime = {0};
+    struct snag_ui_runtime runtime = {.view_admission = PTHREAD_MUTEX_INITIALIZER};
     runtime.actions.wake[0] = runtime.actions.wake[1] = SNAG_WAKE_INVALID;
     runtime.commands[0] = runtime.commands[1] = SNAG_WAKE_INVALID;
     struct snag_ui_display display = {.runtime = &runtime, .direct = true};
@@ -1406,7 +1442,7 @@ test_capture_waits_for_the_matching_presented_epoch(void)
     assert(display.view_state && snag_view_channel_pair(pair) == 0);
     display.view = snag_view_server_direct(&pair[1], "11111111111111111111111111111111",
         (struct snag_view_callbacks){view_bound, view_submit, view_control, &display,
-            view_feedback, view_draft, view_input_control, view_presented});
+            view_feedback, view_draft, view_input_control, view_presented, NULL});
     assert(display.view);
     json_t *reply = audio_ack_exchange(display.view, &pair[0],
         json_pack("{s:s,s:i}", "type", "hello", "version", 1), "capabilities");
@@ -1593,6 +1629,7 @@ main(void)
     test_frontend_events_transfer_objects_in_queue_order();
     test_priority_yield_retains_its_captured_input();
     test_dictation_control_retains_its_captured_input();
+    test_exact_turn_admission_retains_attachment_until_commit();
     test_owner_dictation_control_preserves_capture_and_attachment();
 #if SNAJPAGENT_VM
     test_capture_waits_for_the_matching_presented_epoch();
