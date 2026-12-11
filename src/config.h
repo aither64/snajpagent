@@ -119,6 +119,7 @@ struct snag_provider_config {
     struct snag_secret_source api_key;
     /* Borrowed runtime snapshot; the session owner controls its lifetime. */
     struct snag_auth_state *auth_state;
+    const struct snag_auth_directory *auth_directory;
     char openrouter_referer[SNAG_CONFIG_URL_MAX];
     char openrouter_title[SNAG_CONFIG_MODEL_MAX];
     struct snag_provider_model *models;

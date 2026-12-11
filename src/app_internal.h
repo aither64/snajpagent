@@ -80,6 +80,7 @@ struct app_state {
     struct app_voice_import *voice_import;
     struct app_voice_switch *voice_switch;
     struct snag_store store;
+    struct snag_auth_directory auth_directory;
     json_t *draft_content;
     bool attaching;
     struct app_transfer *transfer;

@@ -366,6 +366,7 @@ snag_login_dispatch(const struct snag_cli *cli, bool *handled)
     struct snag_config config;
     struct snag_store store;
     struct snag_provider_config provider = {0};
+    struct snag_auth_directory auth_directory;
     struct snag_auth_tokens tokens, previous;
     struct snag_shutdown shutdown;
     snag_file_info st;
@@ -392,6 +393,11 @@ snag_login_dispatch(const struct snag_cli *cli, bool *handled)
     snag_auth_clear(&previous);
     dotdir = snag_app_dotdir(cli->dotdir, error, sizeof(error));
     if (!dotdir) goto out;
+    if (cli->auth_dir) {
+        root_fd = snag_auth_directory_open(cli->auth_dir, error, sizeof(error));
+        if (root_fd < 0) goto out;
+        auth_directory.fd = root_fd;
+    }
     path = snag_config_path(cli->config_path, dotdir, error, sizeof(error));
     if (!path) goto out;
     first = snag_lstat(path, &st) < 0 && errno == ENOENT;
@@ -406,9 +412,14 @@ snag_login_dispatch(const struct snag_cli *cli, bool *handled)
             snag_secret_source_free(&config.providers[i].api_key);
         config.provider_count = 0u;
     }
-    if (cli->auth_command == SNAG_CLI_LOGIN_STATUS || cli->auth_command == SNAG_CLI_LOGOUT) {
+    if (cli->auth_dir) {
+        for (size_t i = 0; i < config.provider_count; ++i)
+            config.providers[i].auth_directory = &auth_directory;
+    } else {
         root_fd = snag_open_read_security_at(-1, dotdir, true);
         if (root_fd < 0 && errno != ENOENT) goto out;
+    }
+    if (cli->auth_command == SNAG_CLI_LOGIN_STATUS || cli->auth_command == SNAG_CLI_LOGOUT) {
         if (cli->auth_command == SNAG_CLI_LOGIN_STATUS) {
             rc = login_status(&config, root_fd, cli->auth_provider, error, sizeof(error)) < 0 ? 2
                                                                                               : 0;
@@ -437,12 +448,11 @@ snag_login_dispatch(const struct snag_cli *cli, bool *handled)
     if (snag_shutdown_install(&shutdown, cancel_login, false) < 0) goto out;
     signals = true;
     if (choose_provider(cli, &config, &provider, &existing, error, sizeof(error)) < 0) goto out;
+    if (cli->auth_dir) provider.auth_directory = &auth_directory;
     if (first && !cli->model && !snag_isatty(STDIN_FILENO)) {
         snag_errorf(error, sizeof(error), "first noninteractive login needs -m MODEL before login");
         goto out;
     }
-    root_fd = snag_open_read_security_at(-1, dotdir, true);
-    if (root_fd < 0 && errno != ENOENT) goto out;
     if (existing && root_fd >= 0) {
         const struct snag_provider_config *old = snag_config_provider(&config, provider.name);
         if (old && old->auth != provider.auth && old->api_key.kind == SNAG_SECRET_NONE) {

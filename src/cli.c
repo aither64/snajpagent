@@ -205,6 +205,7 @@ parse_options(
         {"--operator-nick", 'o', true, &cli->irc_operator_nick, NULL},
         {"--room-name", 'r', true, &cli->irc_room_name, NULL},
         {"--dotdir", 0, true, &cli->dotdir, NULL},
+        {"--auth-dir", 0, true, &cli->auth_dir, NULL},
         {"--provider", 0, true, &cli->provider, NULL},
         {"--config", 0, true, &cli->config_path, NULL},
         {"--view", 0, true, NULL, NULL},
@@ -291,6 +292,8 @@ parse_options(
                              : set_once(option->slot, value, name, error, error_size)) < 0)
                 return -1;
         } else if (option->slot || flag == 'd') {
+            if (option->slot == &cli->auth_dir && attached && !*attached)
+                return snag_errorf(error, error_size, "--auth-dir requires a directory");
             const char *value =
                 option_argument(argc, argv, index, attached, name, error, error_size);
             if (!value || (option->slot ? set_once(option->slot, value, name, error, error_size)
@@ -404,7 +407,7 @@ snag_cli_parse(struct snag_cli *cli, int argc, char **argv, char *error, size_t 
     if (cli->attach) {
         if (cli->resume || cli->execute || cli->list || cli->last || dashdash ||
             (positional >= 0 && positional < argc) || cli->doc_instructions.count || cli->model ||
-            cli->provider || cli->effort || cli->verbosity || cli->config_path ||
+            cli->provider || cli->effort || cli->verbosity || cli->config_path || cli->auth_dir ||
             cli->update_model_cache || cli->color || cli->markdown || cli->view ||
             cli->irc_listen ||
             cli->irc_no_listen || cli->irc_no_client || cli->irc_client_count ||
@@ -421,6 +424,8 @@ snag_cli_parse(struct snag_cli *cli, int argc, char **argv, char *error, size_t 
         return snag_errorf(error, error_size, "-l accepts one optional stored-session count");
     if (!cli->execute && !cli->resume && !dashdash && positional >= 0 &&
         !strcmp(argv[positional], "mcp")) {
+        if (cli->auth_dir)
+            return snag_errorf(error, error_size, "--auth-dir is for provider credentials");
         cli->mcp = true;
         cli->mcp_argc = argc - positional - 1;
         cli->mcp_argv = argv + positional + 1;
@@ -429,6 +434,8 @@ snag_cli_parse(struct snag_cli *cli, int argc, char **argv, char *error, size_t 
     if (!cli->execute && !cli->resume && !dashdash && positional >= 0 &&
         (strcmp(argv[positional], "login") == 0 || strcmp(argv[positional], "logout") == 0))
         return parse_auth_command(cli, argc, argv, positional, error, error_size);
+    if (cli->list && cli->auth_dir && !cli->update_model_cache)
+        return snag_errorf(error, error_size, "-l uses --auth-dir with --update-model-cache");
     if (cli->list && (cli->resume || cli->execute || cli->last || cli->session_name ||
                          cli->doc_instructions.count || cli->model || cli->provider ||
                          cli->effort || cli->verbosity || cli->irc_listen || cli->irc_no_listen ||
@@ -520,6 +527,7 @@ snag_cli_usage(int fd)
         "  -o, --operator-nick NICK     local operator nick\n"
         "  -r, --room-name ROOM         hosted room name\n"
         "      --dotdir DIR             private application directory\n"
+        "      --auth-dir DIR           existing private provider credential directory\n"
         "      --config FILE            explicit configuration file\n"
         "      --provider NAME          select a configured provider (also on resume)\n"
         "      --effort LEVEL           reasoning effort override\n"
