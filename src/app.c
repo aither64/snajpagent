@@ -3131,7 +3131,8 @@ reload_config(struct app_state *app, char *error, size_t error_size)
             "reloaded prompt cannot be rendered with the current selection");
         goto out;
     }
-    if (snag_auth_config_open(app->store.root_fd, &candidate, error, error_size) < 0) {
+    if (snag_auth_config_open(app->store.root_fd, app->cli->auth_dir ? &app->auth_directory : NULL,
+            &candidate, error, error_size) < 0) {
         goto out;
     }
 #ifndef SNAJPAGENT_TEST_FIXTURE
@@ -7348,7 +7349,8 @@ append_command_option(struct snag_buf *command, const char *option, const char *
 }
 
 char *
-snag_app_resume_command(const char *program, const char *dotdir, const char *id, bool workspace)
+snag_app_resume_command(const char *program, const char *dotdir, const char *auth_dir,
+    const char *id, bool workspace)
 {
     struct snag_buf command = {.max = RESUME_COMMAND_MAX};
     char *resolved = snag_program_path(program && *program ? program : SNAJPAGENT_NAME);
@@ -7366,6 +7368,7 @@ snag_app_resume_command(const char *program, const char *dotdir, const char *id,
     if (snag_command_argument(&command, resolved) < 0 ||
         (workspace && append_command_literal(&command, "vm") < 0) ||
         (!is_default && append_command_option(&command, "--dotdir", dotdir) < 0) ||
+        (auth_dir && append_command_option(&command, "--auth-dir", auth_dir) < 0) ||
         append_command_literal(&command, "--resume") < 0 ||
         snag_command_argument(&command, id) < 0 || snag_command_finish(&command) < 0 ||
         snag_buf_terminate(&command) < 0)
@@ -7382,7 +7385,8 @@ static void
 write_resume_command(struct app_state *app, const char *program, const char *dotdir)
 {
     if (!dotdir || app->session.log_fd < 0 || app->session.delete_requested) return;
-    char *command = snag_app_resume_command(program, dotdir, app->session.id, false);
+    char *command = snag_app_resume_command(program, dotdir, app->cli->auth_dir,
+        app->session.id, false);
     if (command)
         (void)snag_ui_send(
             &app->ui, (struct snag_ui_command){
@@ -8121,6 +8125,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     int rc = 3;
     memset(&app, 0, sizeof(app));
     app.program = program;
+    app.auth_directory.fd = -1;
     app.metrics_started_ms = snag_monotonic_ms();
     app.switch_target = SNAG_RENDER_VIEW_COUNT;
     snag_buf_init(&app.irc_urgent, SNAG_MAX_IRC_SNAPSHOT);
@@ -8177,6 +8182,10 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         invalid_message = error[0] ? error : "dotdir is unavailable";
         goto invalid;
     }
+    if (cli->auth_dir) {
+        app.auth_directory.fd = snag_auth_directory_open(cli->auth_dir, error, sizeof(error));
+        if (app.auth_directory.fd < 0) goto invalid;
+    }
     if (cli->resume) {
         if (snag_store_open(&app.store, dotdir, error, sizeof(error)) < 0) goto fail;
         if (cli->session_name) {
@@ -8219,7 +8228,8 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     config_path = snag_config_path(cli->config_path, dotdir, error, sizeof(error));
     if (!config_path) goto invalid;
     if (!cli->resume && snag_store_open(&app.store, dotdir, error, sizeof(error)) < 0) goto fail;
-    if (snag_auth_config_open(app.store.root_fd, &config, error, sizeof(error)) < 0) {
+    if (snag_auth_config_open(app.store.root_fd, cli->auth_dir ? &app.auth_directory : NULL,
+            &config, error, sizeof(error)) < 0) {
         goto invalid;
     }
     app.mcp = snag_mcp_open(app.store.root_fd, &config);
@@ -8509,6 +8519,7 @@ out:
     snag_session_close(&app.session);
     snag_store_close(&app.store);
     snag_auth_config_close(&config);
+    if (app.auth_directory.fd >= 0) (void)close(app.auth_directory.fd);
     snag_config_free(&config);
     if (signal_handlers_installed) snag_shutdown_finish(&signal_handlers);
     if (app.shutdown_signal > 0 && app.shutdown_signal < 128) rc = 128 + app.shutdown_signal;
@@ -8840,7 +8851,7 @@ int
 snag_app_owner_main(int argc, char **argv)
 {
     int report_fd = 3;
-    if (argc != 5 || snag_fd_cloexec(4) < 0 || snag_fd_cloexec(report_fd) < 0 ||
+    if ((argc != 5 && argc != 7) || snag_fd_cloexec(4) < 0 || snag_fd_cloexec(report_fd) < 0 ||
         snag_session_peer_verify(report_fd) < 0) {
         char error[256];
         (void)snprintf(
@@ -8851,6 +8862,13 @@ snag_app_owner_main(int argc, char **argv)
     struct snag_cli cli;
     snag_cli_init(&cli);
     cli.dotdir = argv[2];
+    if (argc == 7) {
+        if (strcmp(argv[5], "--auth-dir")) {
+            owner_report(&report_fd, NULL, "Invalid owner launch arguments");
+            return 2;
+        }
+        cli.auth_dir = argv[6];
+    }
     if (!strcmp(argv[3], "--resume") && snag_hex_is_lower(argv[4], SNAG_ID_HEX_LEN)) {
         cli.resume = true;
         cli.resume_id = argv[4];

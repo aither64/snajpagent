@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "app.h"
+#include "auth.h"
 #include "base.h"
 #include "cli.h"
 #include "login.h"
@@ -31,6 +32,10 @@ run(int argc, char **argv)
     int rc;
 
     snag_ignore_sigpipe();
+#ifdef __linux__
+    if (argc > 1 && !strcmp(argv[1], "--internal-codex-enrollment-v1"))
+        return snag_auth_enrollment_main(argc);
+#endif
     if (argc == 3 && !strcmp(argv[1], "--internal-ui-frontend"))
         return snag_ui_frontend_main(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "skills")) return snag_skills_main(argc - 2, argv + 2);

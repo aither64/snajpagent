@@ -5869,7 +5869,7 @@ test_provider_auth(void)
     assert(strcmp(credential.value, "stored-key") == 0);
     assert(credential.root_fd == store.root_fd);
     /* Offline voice handoff checks must use the owner's retained login. */
-    assert(snag_auth_config_open(store.root_fd, &config, error, sizeof(error)) == 0);
+    assert(snag_auth_config_open(store.root_fd, NULL, &config, error, sizeof(error)) == 0);
     assert(snag_auth_logout(
                store.root_fd, &config.providers[0], NULL, NULL, error, sizeof(error)) == 0);
     assert(snag_auth_load(store.root_fd, &config.providers[0], &loaded, error, sizeof(error)) == 0);
