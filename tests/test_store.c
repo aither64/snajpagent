@@ -123,6 +123,51 @@ commit_event(struct snag_session *session, const char *type, json_t *data)
     assert(rc == 0);
 }
 
+void fixture_history_response(struct snag_session *session);
+
+static int
+seed_history_helper(const char *dotdir, const char *cwd, bool append)
+{
+    struct snag_store store;
+    struct snag_session session;
+    struct snag_instruction_set instructions = {0};
+    char error[256] = "";
+    snag_store_init(&store);
+    snag_session_init(&session);
+    assert(!snag_store_open(&store, dotdir, error, sizeof(error)));
+    if (append) {
+        assert(!snag_session_open(&store, &session, cwd, error, sizeof(error)));
+        commit_event(&session, "retry_auto_changed",
+            checked_json(json_pack("{s:s}", "value", "off")));
+        goto out;
+    }
+    assert(!snag_session_create(&store, &session, cwd, "default", "fixture", "default",
+        error, sizeof(error)));
+    char text[20001];
+    for (unsigned int i = 0u; i < 16u; ++i) {
+        int head = snprintf(text, sizeof(text), "fixture %u credential-marker ", i);
+        assert(head > 0 && (size_t)head < sizeof(text));
+        memset(text + head, '<', sizeof(text) - (size_t)head - 1u);
+        text[sizeof(text) - 1u] = '\0';
+        commit_event(&session, "input_received",
+            checked_json(json_pack("{s:s,s:s,s:s,s:s,s:b,s:I,s:o}",
+                "text", text, "provider", "default", "model", "fixture", "effort", "default",
+                "read_only", 0, "received_at_ms", (json_int_t)1700000000000,
+                "instructions", snag_instructions_metadata_json(&instructions))));
+        commit_event(&session, "input_cancelled", checked_json(json_object()));
+    }
+    fixture_history_response(&session);
+    for (unsigned int i = 0u; i < 100u; ++i) {
+        commit_event(&session, "retry_auto_changed",
+            checked_json(json_pack("{s:s}", "value", "on")));
+    }
+out:
+    assert(puts(session.id) >= 0);
+    snag_session_close(&session);
+    snag_store_close(&store);
+    return 0;
+}
+
 struct listed_session {
     const char *prefix;
     struct snag_buf *text;
@@ -3474,6 +3519,8 @@ main(int argc, char **argv)
     if (argc == 7 && !strcmp(argv[1], "--create-legacy")) {
         return legacy_fixture_command(argv[2], argv[3], argv[4], argv[5], argv[6]);
     }
+    if (argc == 4 && snag_string_in(argv[1], "--seed-history-helper --append-history-helper"))
+        return seed_history_helper(argv[2], argv[3], !strcmp(argv[1], "--append-history-helper"));
     assert(argc == 1);
     test_store_binary();
     test_store_optimize();

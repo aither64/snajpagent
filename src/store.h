@@ -345,6 +345,8 @@ const char *snag_goal_wait_for(const struct snag_session *session);
 void snag_store_init(struct snag_store *store);
 void snag_store_close(struct snag_store *store);
 int snag_store_open(struct snag_store *store, const char *dotdir, char *error, size_t error_size);
+/* Open an existing private root and sessions directory for passive history. */
+int snag_store_open_history(struct snag_store *, const char *dotdir, char *, size_t);
 
 void snag_session_init(struct snag_session *session);
 void snag_session_close(struct snag_session *session);

@@ -2189,6 +2189,36 @@ response_data(void)
         "source_bound", 0, "steering_ids", "turn_id", GOAL_ID));
 }
 
+void fixture_history_response(struct snag_session *session);
+
+void
+fixture_history_response(struct snag_session *session)
+{
+    json_t *paths = checked_json(json_array());
+    commit_data(session, "turn_started",
+        direct_turn_data(session->cwd, "Terminal projection fixture.", GOAL_ID, 1u, false, paths));
+    json_decref(paths);
+    commit_data(session, "response_started", response_data());
+
+    struct snag_response_graph partial = {0}, final = {0};
+    assert(!snag_response_graph_add_public(&partial, SNAG_ITEM_ASSISTANT,
+        SNAG_PHASE_FINAL_ANSWER, "partial", "Fixture answer credential-"));
+    commit_data(session, "response_output", json_pack(
+        "{s:s,s:s,s:i,s:i,s:i,s:O}", "turn_id", GOAL_ID, "response_id", OTHER_ID,
+        "cycle", 1, "index", 0, "offset", 0, "item", json_array_get(partial.items, 0u)));
+    assert(!snag_response_graph_add_public(&final, SNAG_ITEM_ASSISTANT,
+        SNAG_PHASE_FINAL_ANSWER, "final", "Fixture answer credential-marker"));
+    assert(!snag_response_graph_add_call(&final, "call", "call", "read_file",
+        json_pack("{s:s}", "path", "private-tool-argument")));
+    commit_data(session, "response_completed", json_pack(
+        "{s:s,s:s,s:i,s:s,s:s,s:O,s:{s:i,s:i,s:i,s:i}}", "turn_id", GOAL_ID,
+        "response_id", OTHER_ID, "cycle", 1, "status", "completed",
+        "provider_response_id", "fixture", "items", final.items, "usage",
+        "input_tokens", 17, "output_tokens", 7, "reasoning_tokens", 3, "total_tokens", 24));
+    snag_response_graph_free(&partial);
+    snag_response_graph_free(&final);
+}
+
 static void
 test_host_literal_candidates(void)
 {
