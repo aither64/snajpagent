@@ -5,7 +5,7 @@
 #include "cli.h"
 char *snag_app_dotdir(const char *override, char *error, size_t error_size);
 /* Caller owns the complete, shell-quoted command. */
-char *snag_app_resume_command(const char *program, const char *dotdir,
+char *snag_app_resume_command(const char *program, const char *dotdir, const char *auth_dir,
     const char *id, bool workspace);
 
 int snag_app_run(const struct snag_cli *cli, const char *program);

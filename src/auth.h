@@ -14,10 +14,17 @@ struct snag_auth_tokens {
     uint64_t expires_at_ms;
 };
 
+/* The invocation owns this descriptor; provider configurations borrow it. */
+struct snag_auth_directory {
+    int fd;
+};
+
+int snag_auth_directory_open(const char *path, char *error, size_t error_size);
 void snag_auth_clear(struct snag_auth_tokens *tokens);
 /* Snapshot every provider at owner startup or explicit configuration reload.
  * Missing/invalid inactive logins remain errors until the next snapshot. */
-int snag_auth_config_open(int root_fd, struct snag_config *config, char *error, size_t error_size);
+int snag_auth_config_open(int root_fd, const struct snag_auth_directory *directory,
+    struct snag_config *config, char *error, size_t error_size);
 void snag_auth_config_close(struct snag_config *config);
 int snag_auth_config_check(
     const struct snag_provider_config *provider, char *error, size_t error_size);

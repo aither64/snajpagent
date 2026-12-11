@@ -30,9 +30,12 @@ present config; config-free OpenAI key use has an ordinary `openai` preset.
 First setup chooses the initial provider/model. Config replacement preserves
 unrelated settings, is bounded and atomic, and checks for concurrent edits.
 
-Managed credentials live in `DOTDIR/auth/PROVIDER.json`, with private user-owned regular
-files and directories, no symlink following, bounded strict JSON, and exact
-endpoint/method binding. Access tokens and API keys are limited to 16 KiB;
+Stored credentials default to `DOTDIR/auth/PROVIDER.json`, with private user-owned
+regular files and directories, bounded strict JSON, and exact endpoint/method
+binding. `--auth-dir` selects an existing private directory for stored provider
+credentials. The owner holds that directory open across configuration reloads.
+A managed cold resume supplies the same option and directory again. Both paths
+use the same provider lock and record replacement. Access tokens and API keys are limited to 16 KiB;
 redaction uses the same bound. Stored-login credentials are not embedded in
 config, prompt history, session events, or command arguments. Login input never reaches the
 model. No Codex auth/cache file or keyring is borrowed.

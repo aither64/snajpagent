@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Share one stored provider login and OAuth renewal across managed owners with
+  separate dotdirs by passing `--auth-dir`.
+
 - Enable Daybreak on a configured ChatGPT subscription fallback for eligible
   service outages when the account catalog lists support for the model and effort.
 

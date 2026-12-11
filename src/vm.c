@@ -7010,7 +7010,7 @@ snag_vm_main(int argc, char **argv, const char *program)
     rc = interactive(&vm);
     /* Signal-driven shutdown must finish even when terminal output is stalled. */
     if (rc == 0 && !stopped && vm.workspace->id[0]) {
-        char *command = snag_app_resume_command(vm.program, vm.store.root_path,
+        char *command = snag_app_resume_command(vm.program, vm.store.root_path, NULL,
             vm.workspace->id, true);
         if (command) (void)fprintf(stderr,
             "• You can resume this workspace with the following command%s:\n%s\n",

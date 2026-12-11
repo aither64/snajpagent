@@ -1260,6 +1260,23 @@ its effort. It does not write configuration.
 Use an absolute private application directory instead of
 .IR $HOME/.snajpagent .
 .TP
+.BI \-\-auth-dir " directory"
+Use an existing, absolute, private provider credential directory owned by the
+current user. By default, stored provider logins live in
+.IR DOTDIR/auth .
+Supply the same directory when starting or resuming each managed owner and
+before the
+.BR login ,
+.B login status
+and
+.B logout
+commands. This allows owners with separate application directories to share
+one enrollment and coordinate OAuth renewal. An invalid directory stops the
+operation locally. A running owner keeps its directory through
+.B /configure
+and attachment. Configuration, model cache, MCP credentials and session
+history still use their usual paths.
+.TP
 .BI \-\-config " file"
 Read an absolute configuration path.  This does not move sessions or the model
 cache.  Unlike the default path, an explicit file must exist.
@@ -7495,7 +7512,10 @@ Default configuration.
 Private credentials bound to provider, endpoint, and auth method.  Files must
 be user-owned regular files with no group/other permissions.  Per-provider
 locks coordinate refresh rotation and atomic replacement across processes.
-Do not share or commit these files.  An alternate dotdir has independent logins.
+Keep these files private and out of version control. An alternate dotdir has
+independent logins by default. Use
+.B \-\-auth-dir
+to share a credential directory across owners of the same workspace account.
 .TP
 .I $HOME/.snajpagent/auth/PROVIDER.AUTH.json
 When present, the selected auth method's file takes precedence over PROVIDER.json.

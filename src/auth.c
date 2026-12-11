@@ -105,9 +105,49 @@ provider_valid(const struct snag_provider_config *provider)
 }
 
 static int
-auth_dir(int root_fd, bool create)
+open_private_directory(int parent, const char *path)
 {
-    int fd;
+    int fd = snag_open_read_security_at(parent, path, true);
+    if (fd >= 0 && private_fd(fd, true) < 0) {
+        (void)close(fd);
+        return snag_errno(EACCES);
+    }
+    return fd;
+}
+
+int
+snag_auth_directory_open(const char *path, char *error, size_t error_size)
+{
+    char *name = snag_strdup_checked(path, SNAG_PATH_MAX_BYTES);
+    int fd = -1;
+    if (!name) {
+        snag_errorf(error, error_size, "cannot open --auth-dir");
+        return -1;
+    }
+    snag_path_slashes(name);
+    size_t len = strlen(name), root = snag_path_root_len(name);
+    while (len > root && name[len - 1u] == '/') name[--len] = '\0';
+    if (!root || !snag_utf8_valid((const unsigned char *)name, len, true)) {
+        snag_errorf(error, error_size, "--auth-dir requires an absolute UTF-8 path");
+        goto out;
+    }
+    const char *leaf = strrchr(name, '/');
+    if (!leaf || (strcmp(leaf, "/.") && strcmp(leaf, "/..")))
+        fd = open_private_directory(-1, name);
+    if (fd < 0) {
+        snag_errorf(error, error_size,
+            "--auth-dir requires an existing private directory owned by the current user");
+    }
+out:
+    free(name);
+    return fd;
+}
+
+static int
+auth_dir(int root_fd, const struct snag_provider_config *provider, bool create)
+{
+    if (provider->auth_directory)
+        return open_private_directory(provider->auth_directory->fd, ".");
     if (private_fd(root_fd, true) < 0) return -1;
     if (create) {
         if (snag_mkdir_private_at(root_fd, "auth") == 0) {
@@ -116,12 +156,7 @@ auth_dir(int root_fd, bool create)
             return -1;
         }
     }
-    fd = snag_open_read_security_at(root_fd, "auth", true);
-    if (fd >= 0 && private_fd(fd, true) < 0) {
-        (void)close(fd);
-        return -1;
-    }
-    return fd;
+    return open_private_directory(root_fd, "auth");
 }
 
 static int
@@ -283,7 +318,7 @@ snag_auth_load(int root_fd, const struct snag_provider_config *provider,
         pthread_mutex_unlock(&state->mutex);
         return rc;
     }
-    dir = auth_dir(root_fd, false);
+    dir = auth_dir(root_fd, provider, false);
     if (dir < 0) {
         rc = errno == ENOENT ? 1 : -1;
     } else {
@@ -308,7 +343,7 @@ snag_auth_save(int root_fd, const struct snag_provider_config *provider,
     struct snag_auth_tokens local_previous;
     int dir = -1, lock = -1, rc = -1;
     if (!provider_valid(provider) || !tokens->credential.len) goto out;
-    dir = auth_dir(root_fd, true);
+    dir = auth_dir(root_fd, provider, true);
     if (dir < 0 || (lock = lock_provider(dir, provider->name, pump, opaque)) < 0) goto out;
     if (read_tokens(dir, provider, previous ? previous : &local_previous) < 0) goto out;
     rc = write_tokens(dir, provider, tokens);
@@ -327,7 +362,7 @@ snag_auth_restore(int root_fd, const struct snag_provider_config *provider,
 {
     struct snag_auth_tokens current;
     char path[AUTH_PATH_MAX];
-    int dir = auth_dir(root_fd, false), lock = -1, rc = -1;
+    int dir = auth_dir(root_fd, provider, false), lock = -1, rc = -1;
     if (dir < 0 || (lock = lock_provider(dir, provider->name, NULL, NULL)) < 0 ||
         read_tokens(dir, provider, &current) != 0)
         goto out;
@@ -362,7 +397,7 @@ snag_auth_logout(int root_fd, const struct snag_provider_config *provider, snag_
     struct snag_auth_tokens tokens;
     int dir = -1, lock = -1, rc = -1;
     if (!provider_valid(provider)) goto out;
-    dir = auth_dir(root_fd, false);
+    dir = auth_dir(root_fd, provider, false);
     if (dir < 0) {
         if (errno == ENOENT) rc = 0;
         goto out;
@@ -394,12 +429,14 @@ snag_auth_config_close(struct snag_config *config)
 }
 
 int
-snag_auth_config_open(int root_fd, struct snag_config *config, char *error, size_t error_size)
+snag_auth_config_open(int root_fd, const struct snag_auth_directory *directory,
+    struct snag_config *config, char *error, size_t error_size)
 {
     for (size_t i = 0; i < config->secret_count; ++i)
         snag_secret_source_snapshot(&config->secrets[i]);
     for (size_t i = 0; i < config->provider_count; ++i) {
         struct snag_provider_config *provider = &config->providers[i];
+        provider->auth_directory = directory;
         snag_secret_source_snapshot(&provider->api_key);
         struct snag_auth_state *state = calloc(1u, sizeof(*state));
         if (!state) goto fail;
@@ -446,12 +483,13 @@ refresh_snapshot(int root_fd, const struct snag_provider_config *provider,
 {
     struct snag_auth_tokens current;
     struct snag_auth_tokens next = *tokens;
-    int dir = auth_dir(root_fd, false);
+    int dir = auth_dir(root_fd, provider, false);
     int lock = -1;
     int rc = -1;
     bool same_login = false;
 
     snag_auth_clear(&current);
+    if (dir < 0 && provider->auth_directory) goto out;
     if (dir >= 0) {
         lock = lock_provider(dir, provider->name, pump, opaque);
         if (lock < 0) goto out;
@@ -543,7 +581,7 @@ snag_auth_read(int root_fd, const struct snag_provider_config *provider, bool fo
     if ((provider->auth == SNAG_AUTH_CHATGPT || provider->auth == SNAG_AUTH_META) &&
         (force || tokens.expires_at_ms <= snag_time_ms() + 60000u)) {
         rc = -1;
-        dir = auth_dir(root_fd, false);
+        dir = auth_dir(root_fd, provider, false);
         if (dir < 0 || (lock = lock_provider(dir, provider->name, pump, opaque)) < 0 ||
             read_tokens(dir, provider, &tokens) != 0)
             goto done;
