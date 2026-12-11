@@ -97,6 +97,15 @@ Output capacity still reserves input-budget headroom. Exact input-token
 preflight is unavailable on this route; the existing auto/strict/off policy
 handles that distinction. Generic/API-key transports are unchanged.
 
+For an eligible availability failure, `fallback_daybreak=true` on a direct
+ChatGPT fallback provider reads that account's catalog with the same credential
+snapshot used by the fallback. The shared on-disk catalog has no account binding
+and cannot authorize this option. Resolve the advertised program and effort for
+the upstream model, then include `access_programs.cyber` in the Responses body
+before measuring its final wire digest. The option applies to the single fallback
+generation. The next tool continuation uses the primary selection.
+[Responses access program values](https://github.com/openai/codex/blob/8703d32bd0ea5cf26768859a3dd476df906ba053/codex-rs/codex-api/src/common.rs#L30-L46)
+
 Direct Codex native compaction appends `compaction_trigger` to its input and uses
 the existing `/responses` SSE transport. Request preparation happens before its
 durable hash is calculated. The shared response decoder retains the canonical

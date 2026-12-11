@@ -1024,8 +1024,8 @@ reply_context(const struct app_state *app, struct snag_buf *text)
 int
 snag_app_request_build(struct app_state *app, const json_t *steering, unsigned int cycle,
     bool fallback_history_only, const struct snag_credential *credential,
-    struct snag_context_projection *projection,
-    const char **count_method, struct snag_buf *request_body, char *error, size_t error_size)
+    struct snag_context_projection *projection, const char **count_method,
+    char *error, size_t error_size)
 {
     if (snag_app_recover_cwd(app, error, error_size) < 0 ||
         snag_app_running_snapshot(app) < 0) return -1;
@@ -1081,29 +1081,37 @@ snag_app_request_build(struct app_state *app, const json_t *steering, unsigned i
     projection->irc_count = app->session.irc_admitted_count;
     memcpy(
         projection->continuation_scope, continuation_scope, sizeof(projection->continuation_scope));
+    /* Only the request views and accounting facts survive into the cycle. */
+    json_decref(projection->model_input.value);
+    projection->model_input.value = NULL;
     *count_method = "unknown";
-    rc = 0;
+    return 0;
+}
+
+int
+snag_app_request_diagnostics(struct app_state *app, const struct snag_credential *credential,
+    const struct snag_json_document *request, struct snag_buf *request_body, char *error,
+    size_t error_size)
+{
+    int rc = 0;
     if (snag_ui_enabled(&app->ui, SNAG_PRESENT_PROTOCOL)) {
         struct snag_secret_set secrets = {0};
 
         snag_buf_init(request_body, SNAG_WIRE_BODY_MAX);
         struct snag_buf encoded = {.max = SNAG_WIRE_BODY_MAX};
         if (snag_secret_set_build(&secrets, app->config, credential, error, error_size) < 0 ||
-            snag_media_request_has_images(projection->create_request.value) ||
-            projection->create_request.bytes > SNAG_WIRE_BODY_MAX ||
-            snag_json_canonical(projection->create_request.value, &encoded) < 0 ||
+            snag_media_request_has_images(request->value) ||
+            request->bytes > SNAG_WIRE_BODY_MAX ||
+            snag_json_canonical(request->value, &encoded) < 0 ||
             snag_wire_json_redact(
                 encoded.data, encoded.len, &secrets.wire, request_body, error, error_size) < 0) {
             snag_buf_reset(request_body);
             rc = snag_buf_printf(request_body, "<request body omitted; bytes=%zu; sha256=%s>\n",
-                projection->create_request.bytes, projection->create_request.sha256);
+                request->bytes, request->sha256);
         }
         snag_buf_free(&encoded);
         snag_secret_set_free(&secrets);
     }
-    /* Only the request views and accounting facts survive into the cycle. */
-    json_decref(projection->model_input.value);
-    projection->model_input.value = NULL;
     return rc;
 }
 json_t *

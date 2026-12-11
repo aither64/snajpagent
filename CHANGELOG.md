@@ -76,6 +76,9 @@
 - Resume sessions from deeply nested directories. Hosted IRC rooms shorten
   long working-directory topics without changing the working directory.
 
+- Enable Daybreak on a configured ChatGPT subscription fallback for eligible
+  service outages when the account catalog lists support for the model and effort.
+
 - Keep CoreAudio duplex startup input out of the capture buffer until the audio
   device has started. Loss after startup still stops voice.
 

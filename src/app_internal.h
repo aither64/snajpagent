@@ -398,8 +398,13 @@ uint64_t snag_app_context_estimate(const struct app_state *,
     const struct snag_context_projection *);
 int snag_app_request_build(struct app_state *app, const json_t *steering, unsigned int cycle,
     bool fallback_history_only, const struct snag_credential *credential,
-    struct snag_context_projection *projection,
-    const char **count_method, struct snag_buf *request_body, char *error, size_t error_size);
+    struct snag_context_projection *projection, const char **count_method, char *error,
+    size_t error_size);
+int snag_app_request_diagnostics(struct app_state *app, const struct snag_credential *credential,
+    const struct snag_json_document *request, struct snag_buf *request_body, char *error,
+    size_t error_size);
+int snag_app_prepare_daybreak(struct app_state *app, const struct snag_credential *credential,
+    struct snag_json_document *request, const char **program, char *error, size_t error_size);
 json_t *snag_app_response_started_data(const struct app_state *app, const char *turn_id,
     const char *response_id, unsigned int cycle, const struct snag_context_projection *projection,
     const char *count_method, const char *provider_source_sha256, const json_t *steering);
@@ -479,7 +484,7 @@ unsigned int snag_app_recovery_delay(struct app_state *, bool);
 void snag_app_retry_progress(struct app_state *, struct turn_retry *);
 enum snag_call_action snag_app_recover_call(struct app_state *, struct turn_retry *,
     const char *, const char *, unsigned int, unsigned int, struct snag_provider_failure *,
-    const struct snag_response_graph *, bool, int *, char *, size_t);
+    const struct snag_response_graph *, bool, bool, bool *, int *, char *, size_t);
 enum snag_call_action snag_app_recover_preflight(struct app_state *, struct turn_retry *,
     const char *, int, char *, size_t);
 int snag_app_provider_activity(struct app_state *app, bool active);
