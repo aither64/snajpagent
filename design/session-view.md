@@ -152,7 +152,10 @@ transport/queue receipt, never durable acceptance. `committed` includes `seq`
 and `event` referencing the existing journal admission (`input_received`,
 `steering_added`, a future-turn admission, or durable private-send admission). Receipt publication follows the
 successful store commit and precedes presentation or provider execution.
-The journal format stays unchanged.
+A plain idle `queue` adds a future turn without arming a paused queue. Plain `submit`
+and `queue` leave an unfinished native queue edit open and use their ordinary
+admission paths. The captured terminal frontend retains its keyboard editor
+behavior. The journal format stays unchanged.
 
 The owner retains request IDs, exact routes, text digests and results across
 connection loss. Repeating the same ID/route/text returns the receipt; changing

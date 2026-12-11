@@ -788,6 +788,98 @@ class SessionViewTests(unittest.TestCase):
         self.assertFalse(any(event['type'] == 'input_received' for event in self.events()))
         self.assertEqual(self.identity(), self.owner_identity)
 
+    def test_idle_queue_is_admitted_without_arming(self):
+        self.detach()
+        peer = self.view(bind=True)
+        request = uuid.uuid4().hex
+        action = dict(type='queue', generation=peer.generation, id=request,
+                      text='deliberate idle queue entry', route='rollout')
+        invalid = uuid.uuid4().hex
+        peer.send(**dict(action, id=invalid, text='/not-a-queueable-command'))
+        refused = peer.result(invalid)
+        self.assertEqual(refused['status'], 'rejected', refused)
+        self.assertIn('must use //', refused['event'])
+        peer.send(**action)
+        receipt = peer.result(request)
+        self.assertEqual((receipt['status'], receipt.get('event')),
+                         ('committed', 'future_turn_queued'), receipt)
+        queued = self.wait_event('future_turn_queued')
+        self.assertEqual(queued['seq'], receipt['seq'])
+        self.assertEqual(queued['data']['text'], action['text'])
+        self.assertFalse(queued['data']['armed'])
+        self.assertEqual(self.provider.requests, [])
+        peer.send(**action)
+        self.assertEqual(peer.result(request), receipt)
+        peer.send(type='detach', generation=peer.generation)
+        peer.until('detached')
+        terminal = self.start(['--resume', self.sid])
+        terminal.until(b'Attached session')
+        os.write(terminal.master, b'/next\r')
+        turn = self.wait_event('turn_started', queued['seq'])
+        self.assertEqual(turn['data']['input_kind'], 'queued')
+        self.assertEqual(turn['data']['text'], action['text'])
+        self.wait_event('turn_completed', turn['seq'])
+        self.assertEqual(len([event for event in self.events()
+                              if event['type'] == 'future_turn_queued']), 1)
+
+    def check_submissions_during_terminal_queue_edit(self, active):
+        os.write(self.initial.master, b'/queue terminal queue entry\r')
+        original = self.wait_event('future_turn_queued')
+        if active:
+            started = threading.Event()
+
+            def held(handler, request, sequence):
+                started.set()
+                self.release.wait(15)
+                try:
+                    self.provider.reply(handler, self.provider.response_body(
+                        sequence, 'answer after terminal handoff').encode(), close_header=True)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            self.provider.runtime_handler = held
+            os.write(self.initial.master, b'active before terminal edit\r')
+            self.assertTrue(started.wait(5))
+        os.write(self.initial.master, b'/q 1e\r')
+        self.initial.until(b'edit 1')
+        # Entering a slash command leaves the terminal queue editor open.
+        self.finish(self.initial, b'\x15/s d')
+        self.status('detached')
+        peer = self.view(bind=True)
+        result = peer.result(peer.submit('submission from the semantic composer'))
+        self.assertEqual([event['data']['text'] for event in self.events()
+                          if event['type'] == 'future_turn_edited'], [])
+        self.assertEqual((result['status'], result.get('event')),
+                         ('committed', 'steering_added' if active else 'input_received'), result)
+        if not active:
+            self.wait_event('turn_completed', result['seq'])
+        request = uuid.uuid4().hex
+        peer.send(type='queue', generation=peer.generation, id=request,
+                  text='queue entry from the semantic composer')
+        receipt = peer.result(request)
+        self.assertEqual((receipt['status'], receipt.get('event')),
+                         ('committed', 'future_turn_queued'), receipt)
+        added = self.wait_event('future_turn_queued', original['seq'])
+        self.assertEqual(added['seq'], receipt['seq'])
+        self.assertNotEqual(added['data']['queue_id'], original['data']['queue_id'])
+        self.assertFalse(any(event['type'] == 'future_turn_edited' for event in self.events()))
+        peer.send(type='detach', generation=peer.generation)
+        peer.until('detached')
+        self.release.set()
+        terminal = self.start(['--resume', self.sid])
+        terminal.until(b'Attached session')
+        terminal.until(b'edit 1')
+        os.write(terminal.master, b'\x15replacement from the terminal\r')
+        edited = self.wait_event('future_turn_edited')
+        self.assertEqual(edited['data']['queue_id'], original['data']['queue_id'])
+        self.assertEqual(edited['data']['text'], 'replacement from the terminal')
+
+    def test_idle_submissions_leave_terminal_queue_edit_open(self):
+        self.check_submissions_during_terminal_queue_edit(active=False)
+
+    def test_active_submissions_leave_terminal_queue_edit_open(self):
+        self.check_submissions_during_terminal_queue_edit(active=True)
+
     def test_queue_receipt_keeps_intent_across_reconnect_and_rejects_query_routes(self):
         started = threading.Event()
 

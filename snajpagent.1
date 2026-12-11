@@ -7939,6 +7939,11 @@ and use
 .B /next
 to arm it at idle or during active work.  Arming persists across resume.  An open queue editor prevents automatic draining.  A paused queue
 cannot be skipped by automatic goal continuation.
+A separate workspace composer can add a future turn while the owner is idle.
+Its Queue action leaves a paused queue waiting for
+.BR /next .
+Submitting or queueing from that composer leaves an open terminal queue edit
+in place.
 .TP
 .B A goal continued when I resumed.
 Resume preserves its saved state, and foreground exit does not pause an active
