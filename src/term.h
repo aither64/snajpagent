@@ -74,7 +74,10 @@ enum snag_term_action {
     SNAG_TERM_REMOTE_READY,
     SNAG_TERM_CHECKPOINT,
     SNAG_TERM_EDITORS,
-    SNAG_TERM_FEEDBACK
+    SNAG_TERM_FEEDBACK,
+    /* Owner actions admitted through the bound semantic controller. */
+    SNAG_TERM_STEER_TURN,
+    SNAG_TERM_CANCEL_TURN
 };
 
 struct snag_term_command {

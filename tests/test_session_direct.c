@@ -280,7 +280,7 @@ test_server(void)
     assert(snag_view_channel_pair(pair) == 0);
     struct engine engine = {0};
     struct snag_view_callbacks callbacks = {bound, submit, control, &engine, NULL, NULL,
-        input_control, NULL};
+        input_control, NULL, NULL};
     const char *session = "11111111111111111111111111111111";
     const char *request = "22222222222222222222222222222222";
     struct snag_view_server *server = snag_view_server_direct(&pair[1], session, callbacks);
@@ -407,7 +407,7 @@ test_lost_workspace(void)
     assert(snag_view_channel_pair(pair) == 0);
     struct engine engine = {0};
     struct snag_view_callbacks callbacks = {bound, submit, control, &engine, NULL, NULL,
-        input_control, NULL};
+        input_control, NULL, NULL};
     struct snag_view_server *server = snag_view_server_direct(&pair[1],
         "11111111111111111111111111111111", callbacks);
     assert(server);

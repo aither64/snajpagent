@@ -93,7 +93,7 @@ All message names below are the JSON `type` value. A new client sends
 The implemented features are `observe`, `control`, `submit`, `cancel`, `quit`,
 `detach`, `receipts`, `drafts`, `commands`, `queue`, `send`, `terminal_commands`, `reports`,
 `irc_queries`, `irc_channels`, `irc_connections`, `editor_feedback` and
-`fallback_daybreak`.
+`fallback_daybreak`, `steer` and `cancel_turn`.
 
 After hello, `state` messages contain a `state` object with committed `seq`,
 byte `end`, `sha256`, journal `schema`, `active`, and the next-turn `provider`,
@@ -137,6 +137,8 @@ response lifecycle and wire digest without storing this observation.
 | `draft` with `generation`, `route`, expected `revision`, positive `edit`, `text` and byte `cursor` | A `draft` response echoes `edit`, with `status: accepted` or `conflict` and the current snapshot. The cursor must lie on a grapheme boundary. Unsupported routes and invalid text/cursors leave the draft unchanged. |
 | `editor_feedback` with `generation`, `kind`, `route`, `label` and `text` | `control` with `intent: editor_feedback`. `kind` is `choices` or `cancelled`; an empty label is allowed. Retains presentation in the rollout or exact operator conversation. |
 | `cancel` with `generation` | `control` with `intent: cancel`; the existing owner interrupt path performs cancellation. |
+| `steer` with `generation`, `id`, `turn_id`, and `text` | With the `steer` capability, admit rollout steering on the exact current turn. A committed result identifies `steering_added`. A stale turn is rejected before mutation. |
+| `cancel_turn` with `generation`, `id`, and `turn_id` | With the `cancel_turn` capability, admit cancellation intent on the exact current turn. A committed result identifies `turn_cancel_requested`. Observe `turn_interrupted` separately. Active goals that native interruption would pause cause rejection before mutation. |
 | `detach` with `generation` | `detached`, then connection close. The owner continues. |
 | `quit` with `generation` | `control` with `intent: quit`; normal owner shutdown follows, then `exit` with its `status` and connection close. |
 
@@ -168,6 +170,17 @@ against retained history. Queue entries from a detached generation are rejected
 before admission and receive a rejected receipt. Independent sends remain valid
 across attachment changes. Model `none` returns `discarded` before model-bound
 admission; no input or queue event is added and no draft is cleared.
+The additive `state.active_turn_id` is the current native 32-hex ID or `null`.
+Exact turn requests require a bound controller and the expected 32-hex turn ID.
+The owner checks that turn at the mutation boundary and serializes the append
+with controller release. Exact results echo `turn_id`. The operation, expected
+turn, and text bind the request ID to its original receipt, including after a
+controller reconnect. This receipt is local to the owner instance. The journal
+keeps the existing event payloads as durable evidence. An uncertain journal
+write yields a retained `unknown` result. An exact cancel receipt
+confirms intent only; completion of interruption and goal controls have separate
+contracts. These operations preserve compositor drafts and support rollout only.
+
 Submission refusals include the request ID when it is valid. A control error
 does not resolve a pending submission; clients query that submission's receipt
 before offering recovery.
