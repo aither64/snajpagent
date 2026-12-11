@@ -532,7 +532,7 @@ static void context_observe(struct app_state *app, const char *type, const json_
 
 static int
 commit_event_with_request(struct app_state *app, const char *type, json_t *data,
-    const char *request, char *error, size_t error_size)
+    const char *request, uint64_t generation, bool *admitted, char *error, size_t error_size)
 {
     uint64_t seq;
     enum snag_goal_status previous_goal_status = snag_goals_status(&app->session);
@@ -562,7 +562,15 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     json_t *voice_event = app->voice ? json_incref(data) : NULL;
     json_t *accounting =
         snag_string_in(type, "response_started response_completed") ? json_incref(data) : NULL;
-    int committed = snag_session_commit(&app->session, type, data, &seq, error, error_size);
+    int committed;
+    if (generation && snag_ui_view_admission_acquire(&app->ui, generation) < 0) {
+        json_decref(data);
+        committed = snag_errorf(error, error_size, "originating controller detached");
+    } else {
+        committed = snag_session_commit(&app->session, type, data, &seq, error, error_size);
+        if (generation) snag_ui_view_admission_release(&app->ui);
+    }
+    if (admitted) *admitted = committed == 0;
     if (!committed && voice_event) snag_app_voice_event(app, type, voice_event);
     json_decref(voice_event);
     if (!committed && accounting) context_observe(app, type, accounting);
@@ -615,7 +623,7 @@ int
 snag_app_commit_event(
     struct app_state *app, const char *type, json_t *data, char *error, size_t error_size)
 {
-    return commit_event_with_request(app, type, data, NULL, error, error_size);
+    return commit_event_with_request(app, type, data, NULL, 0u, NULL, error, error_size);
 }
 #define commit_event snag_app_commit_event
 
@@ -698,7 +706,7 @@ commit_input(struct app_state *app, const char *type, json_t *data, const json_t
             ? app->ui.view_request
             : NULL;
     uint64_t before = app->session.next_seq;
-    int rc = commit_event_with_request(app, type, data, request, error, error_size);
+    int rc = commit_event_with_request(app, type, data, request, 0u, NULL, error, error_size);
     if (app->session.next_seq != before) {
         json_decref(app->draft_content);
         app->draft_content = remaining;
@@ -4873,6 +4881,48 @@ snag_app_input_command(
     return rc;
 }
 
+static int
+exact_turn_input(struct app_state *app, enum snag_term_action action, const char *text)
+{
+    const char *id = app->ui.view_request, *turn_id = app->ui.input_turn_id;
+    uint64_t generation = app->ui.input_attachment;
+    bool cancel = action == SNAG_TERM_CANCEL_TURN;
+    const char *refusal = NULL;
+    if (!generation || !app->session.active_turn || strcmp(turn_id, app->session.active_turn_id))
+        refusal = "target turn is no longer active";
+    else if (cancel && snag_goals_status(&app->session) == SNAG_GOAL_ACTIVE)
+        refusal = "cancellation would pause an active goal";
+    else if (app->session.cancel_requested)
+        refusal = "target turn is already being cancelled";
+    else if (!cancel && (app->session.policy_stopped || !snag_app_model_enabled(app)))
+        refusal = "target turn cannot accept steering";
+    if (refusal) return snag_ui_view_result(&app->ui, id, "rejected", 0u, refusal);
+
+    char error[256] = {0};
+    bool admitted = false;
+    uint64_t writes_failed = app->session.write_failures;
+    const char *event = cancel ? "turn_cancel_requested" : "steering_added";
+    json_t *data = cancel ? json_pack("{s:s}", "turn_id", turn_id) :
+        snag_app_steering_added_data(turn_id, id, text[0] == '/' ? text + 1 : text);
+    (void)commit_event_with_request(app, event, data, id, generation, &admitted,
+        error, sizeof(error));
+    if (!admitted) {
+        bool uncertain = app->session.write_failures != writes_failed;
+        return snag_ui_view_result(&app->ui, id, uncertain ? "unknown" : "rejected", 0u,
+            error[0] ? error : "exact turn input could not be retained");
+    }
+    if (cancel) {
+        app->interrupt_requested = true;
+        return 2;
+    }
+    (void)snag_ui_submitted(&app->ui, "Steer › ", text, false);
+    /* The existing steering boundaries still govern when the text can be used. */
+    if (app->session.steering_deferred || app->session.active_compact_id[0]) return 0;
+    app->steering_requested = true;
+    app->provider_request_ready = false;
+    return 1;
+}
+
 /* Local UI commands can finish in the worker without a submitted command line. */
 static int
 poll_input(struct app_state *app, int timeout_ms, enum snag_term_action *action, char **line)
@@ -4973,6 +5023,12 @@ again:;
             }
         }
         return 0;
+    }
+    if (action == SNAG_TERM_STEER_TURN || action == SNAG_TERM_CANCEL_TURN) {
+        rc = exact_turn_input(app, action, line);
+        app->ui.input_received_ms = 0u;
+        free(line);
+        return rc;
     }
     if (action == SNAG_TERM_DICTATE_DONE || action == SNAG_TERM_DICTATE_CANCEL) {
         free(line);
@@ -8115,6 +8171,19 @@ interactive_loop(struct app_state *app, const char *initial)
                 if (timer_due(app)) {
                     rc = run_ready_chains(app);
                     if (rc == 3 || rc == 6) goto operation_failed;
+                }
+                continue;
+            }
+            if (action == SNAG_TERM_STEER_TURN || action == SNAG_TERM_CANCEL_TURN) {
+                rc = exact_turn_input(app, action, owned);
+                app->input_received_ms = app->ui.input_received_ms = 0u;
+                if (rc < 0) goto ui_failed;
+                if (rc == 2) {
+                    char error[256] = {0}, turn_id[SNAG_ID_HEX_LEN + 1u];
+                    memcpy(turn_id, app->session.active_turn_id, sizeof(turn_id));
+                    if (terminalize_pending(app, turn_id, "turn_cancelled", error, sizeof(error)) <
+                            0 || finish_user_interrupt(app, turn_id, error, sizeof(error)) == 3)
+                        goto operation_failed;
                 }
                 continue;
             }

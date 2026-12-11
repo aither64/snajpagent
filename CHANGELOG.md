@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Expose the active native turn ID over SV/1 and accept steering and cancellation
+  intent addressed to that exact turn.
+
 - Admit idle workspace Queue requests to the future-turn queue. Workspace
   Submit and Queue keep any unfinished terminal queue edit open.
 

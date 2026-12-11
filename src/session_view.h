@@ -64,6 +64,8 @@ struct snag_view_callbacks {
     int (*draft)(void *, const json_t *route, const char *text, size_t cursor);
     int (*input_control)(void *, enum snag_term_action, const json_t *capture);
     int (*presented)(void *, uint64_t audio_epoch);
+    int (*turn_input)(void *, enum snag_term_action, uint64_t generation, const char *id,
+        const char *turn_id, const char *text);
 };
 
 #if SNAJPAGENT_VM
