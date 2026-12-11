@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Admit idle workspace Queue requests to the future-turn queue. Workspace
+  Submit and Queue keep any unfinished terminal queue edit open.
+
 - Share one stored provider login and OAuth renewal across managed owners with
   separate dotdirs by passing `--auth-dir`.
 
