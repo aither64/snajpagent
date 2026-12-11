@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Live owners adopt shared configuration and credentials only on explicit reload."""
+import base64
 import http.server
 import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -27,16 +29,40 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def json_reply(self, value):
+        payload = json.dumps(value).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
     def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        raw = self.rfile.read(int(self.headers['Content-Length']))
+        if self.path.startswith('/api/accounts/deviceauth/'):
+            self.server.enrollment.append(self.path)
+            if self.path.endswith('/usercode'):
+                self.json_reply(dict(device_auth_id='fixture-device', user_code='FIXTURE-CODE'))
+            else:
+                assert self.path.endswith('/token')
+                assert json.loads(raw)['device_auth_id'] == 'fixture-device'
+                self.json_reply(dict(authorization_code='fixture-code', code_verifier='fixture-pkce'))
+            return
+        if self.path == '/oauth/token' and raw.startswith(b'grant_type=authorization_code&'):
+            self.server.enrollment.append(self.path)
+            assert b'code=fixture-code&code_verifier=fixture-pkce' in raw
+            claims = {'https://api.openai.com/auth': {'chatgpt_account_id': 'workspace'}}
+            encoded = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip('=')
+            self.json_reply(dict(access_token='fixture-enrolled', id_token='fixture.' + encoded + '.sig',
+                                 refresh_token='refresh-fixture-enrolled', expires_in=30))
+            return
+        body = json.loads(raw)
         if self.path == '/oauth/token':
             self.server.renewals.append(body)
-            payload = json.dumps(dict(access_token='fixture-renewed',
-                refresh_token='refresh-renewed', expires_in=3600)).encode()
-            self.send_response(200)
-            self.send_header('Content-Length', str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+            self.server.renewal_entered.set()
+            assert self.server.renewal_release.wait(10), 'fixture renewal was not released'
+            self.json_reply(dict(access_token='fixture-renewed',
+                                 refresh_token='refresh-renewed', expires_in=3600))
             return
         self.server.requests.append((self.path, self.headers.get('Authorization'),
                                      self.headers.get('ChatGPT-Account-Id'), body))
@@ -64,7 +90,10 @@ class Fixture:
         self.config = self.state / 'config.ini'
         self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.server.daemon_threads = False
-        self.server.requests, self.server.renewals = [], []
+        self.server.requests, self.server.renewals, self.server.enrollment = [], [], []
+        self.server.renewal_entered = threading.Event()
+        self.server.renewal_release = threading.Event()
+        self.server.renewal_release.set()
         self.server.connections = []
         self.server.entered = threading.Event()
         self.server.release = threading.Event()
@@ -94,8 +123,8 @@ class Fixture:
         path.chmod(0o600)
         return path
 
-    def start(self, *args, codex=False, ready=b'READY>'):
-        child = RemoteProcess(self.root, [self.binary, '--dotdir', str(self.state),
+    def start(self, *args, codex=False, ready=b'READY>', state=None):
+        child = RemoteProcess(self.root, [self.binary, '--dotdir', str(state or self.state),
             '--no-listen', '--no-client', *args], wrapped=None, winsize=(30, 200),
             extra_env={'EDITOR': 'false', 'SNAJPAGENT_TEST_OPENAI_BASE': self.base if codex else None,
                        'SNAJPAGENT_TEST_AUTH_BASE': self.base, 'NO_PROXY': '127.0.0.1', 'no_proxy': '127.0.0.1'})
@@ -125,6 +154,7 @@ class Fixture:
 
     def close(self):
         self.server.release.set()
+        self.server.renewal_release.set()
         for child in self.children:
             child.close()
         self.server.shutdown()
@@ -197,6 +227,7 @@ def check(binary):
             check_oauth(f)
             check_cache(f)
             check_secret_files(f)
+            check_shared_oauth(f)
             print('configuration reload: owner isolation, model selection, rollback, PAT name and resume: ok')
         finally:
             f.close()
@@ -257,6 +288,103 @@ def check_oauth(f):
         f.query(child, '/responses', 'fixture-renewed', account='workspace')
         assert path.read_bytes() == saved if replaced else not path.exists()
         f.finish(child)
+
+
+def check_shared_oauth(f):
+    f.save_config(kind='chatgpt')
+    shared = f.root / 'workspace auth'
+    shared.mkdir(mode=0o700)
+    selected = ('--auth-dir', str(shared))
+    workers = [f.root / 'worker-a', f.root / 'worker-b']
+    for state in workers:
+        state.mkdir(mode=0o700)
+        config = state / 'config.ini'
+        config.write_bytes(f.config.read_bytes())
+        config.chmod(0o600)
+
+    def cli(*args, state=f.state, ok=True):
+        env = {**os.environ, 'HOME': str(f.root), 'SNAJPAGENT_TEST_OPENAI_BASE': f.base,
+               'SNAJPAGENT_TEST_AUTH_BASE': f.base, 'NO_PROXY': '127.0.0.1', 'no_proxy': '127.0.0.1'}
+        env.pop('OPENAI_API_KEY', None)
+        result = subprocess.run([f.binary, '--dotdir', str(state), *args], env=env,
+                                cwd=f.root, text=True, capture_output=True, timeout=10)
+        output = result.stdout + result.stderr
+        assert (result.returncode == 0) == ok, output
+        assert 'fixture-enrolled' not in output and 'fixture-renewed' not in output
+        return output
+
+    # Invalid selectors refuse locally even with a usable default-store login.
+    legacy = f.state / 'auth/openai.chatgpt.json'
+    legacy.write_text(json.dumps(dict(kind='chatgpt', base_url='https://chatgpt.com/backend-api/codex',
+        access_token='fixture-standalone', refresh_token='fixture-standalone-refresh',
+        account_id='separate-workspace', expires_at_ms=int(time.time() * 1000) + 3600000)))
+    legacy.chmod(0o600)
+    old_login = legacy.read_bytes()
+    public = f.root / 'public'
+    public.mkdir(mode=0o755)
+    link = f.root / 'auth-link'
+    link.symlink_to(shared, target_is_directory=True)
+    before = len(f.server.requests)
+    renewal_count = len(f.server.renewals)
+    for invalid in ('relative', f.root / 'missing', public, str(link) + '/', legacy):
+        for action in (('login', 'openai', '--openai-device-auth'),
+                       ('login', 'status', 'openai'), ('logout', 'openai'),
+                       ('-e', '--', 'invalid selector')):
+            assert '--auth-dir' in cli('--auth-dir', str(invalid), *action, ok=False)
+    assert f.server.enrollment == [] and len(f.server.requests) == before
+    assert len(f.server.renewals) == renewal_count and legacy.read_bytes() == old_login
+    assert list(shared.iterdir()) == [] and list(public.iterdir()) == []
+
+    # Owners started before enrollment see it only after reloading their snapshots.
+    a, b = [f.start(*selected, codex=True, state=state) for state in workers]
+    cli(*selected, 'login', 'openai', '--openai-device-auth')
+    assert f.server.enrollment == ['/api/accounts/deviceauth/usercode',
+                                   '/api/accounts/deviceauth/token', '/oauth/token']
+    assert 'chatgpt (stored)' in cli(*selected, 'login', 'status', 'openai', state=workers[0])
+    assert 'chatgpt (not logged in)' in cli('login', 'status', 'openai', state=workers[0])
+    for child in (a, b):
+        f.send(child, '/configure', 'configuration reloaded:')
+
+    f.server.renewal_entered.clear()
+    f.server.renewal_release.clear()
+    before = len(f.server.requests)
+    try:
+        for child in (a, b):
+            child.output.clear()
+            os.write(child.master, b'answer with the shared login\r')
+        assert f.server.renewal_entered.wait(5)
+        for child in (a, b):
+            child.until(b'BUSY>', 5)
+    finally:
+        f.server.renewal_release.set()
+    for child in (a, b):
+        child.until(b'RELOAD_OK', 10)
+        child.until_after(b'RELOAD_OK', b'READY>', 10)
+    renewals = f.server.renewals[renewal_count:]
+    assert len(renewals) == 1 and renewals[0]['refresh_token'] == 'refresh-fixture-enrolled'
+    assert [entry[:3] for entry in f.server.requests[before:]] == [
+        ('/responses', 'Bearer fixture-renewed', 'workspace')] * 2
+    stored = shared / 'openai.json'
+    saved = json.loads(stored.read_text())
+    assert saved['access_token'] == 'fixture-renewed' and saved['account_id'] == 'workspace'
+    assert saved['refresh_token'] == 'refresh-renewed' and stored.stat().st_mode & 0o077 == 0
+
+    f.finish(a)
+    f.finish(b)
+    assert b'--auth-dir' in a.output and os.fsencode(shared) in a.output
+    journal, = journal_paths(workers[0])
+    resumed = f.start(*selected, '--resume', journal.parent.name, codex=True, state=workers[0])
+    f.query(resumed, '/responses', 'fixture-renewed', account='workspace')
+    f.finish(resumed)
+    assert journal_paths(workers[0]) == [journal]
+    assert len(f.server.renewals) == renewal_count + 1
+    assert all(not (worker / 'auth').exists() for worker in workers)
+    before = len(f.server.requests)
+    cli(*selected, 'logout', 'openai', state=workers[1])
+    assert 'chatgpt (not logged in)' in cli(*selected, 'login', 'status', 'openai')
+    assert not stored.exists() and legacy.read_bytes() == old_login
+    assert len(f.server.requests) == before and len(f.server.renewals) == renewal_count + 1
+    print('shared auth directory: device login, two owner reloads, one rotation, resume and logout: ok')
 
 
 def check_cache(f):
