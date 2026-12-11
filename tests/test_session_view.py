@@ -740,6 +740,149 @@ class SessionViewTests(unittest.TestCase):
         self.status('attached')
         self.assertEqual(self.identity(), self.owner_identity)
 
+    def test_exact_turn_operations_keep_their_target_through_replacement(self):
+        second_entered = threading.Event()
+        first_entered = threading.Event()
+        steered_entered = threading.Event()
+        finish_first = threading.Event()
+        self.addCleanup(finish_first.set)
+
+        def held(handler, request, sequence):
+            body = json.dumps(request)
+            if 'second task' in body:
+                second_entered.set()
+                self.release.wait(15)
+            elif 'exact correction' in body:
+                steered_entered.set()
+                finish_first.wait(15)
+            else:
+                first_entered.set()
+                finish_first.wait(15)
+            try:
+                self.provider.reply(handler, self.provider.response_body(
+                    sequence, 'exact-target answer').encode(), close_header=True)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        self.provider.runtime_handler = held
+        self.detach()
+        peer = self.view(bind=True)
+        self.assertTrue({'steer', 'cancel_turn'} <= set(peer.capabilities['features']))
+        observer = self.view()
+        idle = observer.until('state')['state']
+        self.assertFalse(idle['active'])
+        self.assertIsNone(idle['active_turn_id'])
+        for kind in ('steer', 'cancel_turn'):
+            request = uuid.uuid4().hex
+            fields = {'text': 'cannot start an idle turn'} if kind == 'steer' else {}
+            peer.send(type=kind, id=request, turn_id=uuid.uuid4().hex,
+                      generation=peer.generation, **fields)
+            self.assertEqual(peer.result(request)['status'], 'rejected')
+        self.assertEqual(self.provider.requests, [])
+
+        ordinary = peer.result(peer.submit('first task'))
+        self.assertEqual(ordinary['status'], 'committed')
+        self.assertNotIn('turn_id', ordinary)
+        self.assertTrue(first_entered.wait(5))
+        first = self.wait_event('turn_started', ordinary['seq'])
+        first_id = first['data']['turn_id']
+        observer.until('state', lambda row: row['state']['active_turn_id'] == first_id)
+        steer = dict(type='steer', id=uuid.uuid4().hex, turn_id=first_id,
+                     text='exact correction')
+        peer.send(generation=peer.generation, **steer)
+        accepted = peer.result(steer['id'])
+        self.assertEqual((accepted['status'], accepted['event'], accepted['turn_id']),
+                         ('committed', 'steering_added', first_id), accepted)
+        self.assertEqual(accepted['draft_cleared'], 0)
+        self.assertTrue(steered_entered.wait(5))
+        finish_first.set()
+        closed = self.wait_event('turn_completed', accepted['seq'])
+        self.assertEqual(closed['data']['turn_id'], first_id)
+        observer.until('state', lambda row: not row['state']['active'])
+        generation = peer.generation
+        peer.send(type='detach', generation=generation)
+        peer.until('detached')
+        peer = self.view(bind=True)
+        self.assertNotEqual(peer.generation, generation)
+        ordinary = peer.result(peer.submit('second task'))
+        self.assertTrue(second_entered.wait(5))
+        second = self.wait_event('turn_started', ordinary['seq'])
+        second_id = second['data']['turn_id']
+        self.assertNotEqual(first_id, second_id)
+        observer.until('state', lambda row: row['state']['active_turn_id'] == second_id)
+
+        for kind in ('steer', 'cancel_turn'):
+            request = uuid.uuid4().hex
+            fields = {'text': 'stale correction'} if kind == 'steer' else {}
+            peer.send(type=kind, id=request, turn_id=second_id, generation=generation, **fields)
+            self.assertEqual(peer.until('error')['id'], request)
+            for stale in (first_id, uuid.uuid4().hex):
+                peer.send(type=kind, id=request, turn_id=stale,
+                          generation=peer.generation, **fields)
+                rejected = peer.result(request)
+                self.assertEqual((rejected['status'], rejected['turn_id']), ('rejected', stale))
+                self.assertIn('no longer active', rejected['event'])
+                request = uuid.uuid4().hex
+
+        peer.send(generation=peer.generation, **steer)
+        self.assertEqual(peer.result(steer['id']), accepted)
+        peer.send(generation=peer.generation, **dict(steer, turn_id=second_id))
+        self.assertEqual(peer.until('error')['id'], steer['id'])
+        peer.send(generation=peer.generation, **dict(steer, text='different correction'))
+        self.assertEqual(peer.until('error')['id'], steer['id'])
+        peer.send(type='cancel_turn', generation=peer.generation, id=steer['id'], turn_id=first_id)
+        self.assertEqual(peer.until('error')['id'], steer['id'])
+        self.assertFalse(any(row['type'] == 'turn_cancel_requested' for row in self.events()))
+
+        cancel = dict(type='cancel_turn', id=uuid.uuid4().hex, turn_id=second_id)
+        peer.send(generation=peer.generation, **cancel)
+        intent = peer.result(cancel['id'])
+        self.assertEqual((intent['status'], intent['event'], intent['turn_id']),
+                         ('committed', 'turn_cancel_requested', second_id), intent)
+        self.release.set()
+        interrupted = self.wait_event('turn_interrupted', intent['seq'])
+        self.assertEqual(interrupted['data']['turn_id'], second_id)
+        peer.send(generation=peer.generation, **cancel)
+        self.assertEqual(peer.result(cancel['id']), intent)
+        observer.send(type='receipt', id=cancel['id'])
+        self.assertEqual(observer.result(cancel['id']), intent)
+        effects = [row for row in self.events()
+                   if row['type'] in ('steering_added', 'turn_cancel_requested')]
+        self.assertEqual([row['seq'] for row in effects], [accepted['seq'], intent['seq']])
+        self.assertEqual(effects[0]['data']['steering_id'], steer['id'])
+        self.assertEqual(effects[0]['data']['turn_id'], first_id)
+        self.assertEqual(effects[1]['data']['turn_id'], second_id)
+        self.assertEqual(len([row for row in self.events() if row['type'] == 'turn_started']), 2)
+
+    def test_exact_cancel_refuses_while_a_goal_is_active(self):
+        started = threading.Event()
+
+        def held(handler, request, sequence):
+            started.set()
+            self.release.wait(15)
+            try:
+                self.provider.reply(handler, self.provider.response_body(
+                    sequence, 'goal answer').encode(), close_header=True)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        self.provider.runtime_handler = held
+        os.write(self.initial.master, b'/goal active before exact cancellation\r')
+        self.assertTrue(started.wait(5))
+        self.wait_event('goal_started')
+        turn = self.wait_event('turn_started')['data']['turn_id']
+        self.detach()
+        peer = self.view(bind=True)
+        request = uuid.uuid4().hex
+        peer.send(type='cancel_turn', generation=peer.generation, id=request, turn_id=turn)
+        receipt = peer.result(request)
+        self.assertEqual((receipt['status'], receipt['turn_id']), ('rejected', turn))
+        self.assertIn('active goal', receipt['event'])
+        self.assertFalse(any(row['type'] in ('turn_cancel_requested', 'goal_paused')
+                             for row in self.events()))
+        peer.send(type='cancel_turn', generation=peer.generation, id=request, turn_id=turn)
+        self.assertEqual(peer.result(request), receipt)
+
     def test_enter_with_idle_capture_steers_the_current_turn(self):
         started = threading.Event()
 

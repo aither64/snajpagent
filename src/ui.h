@@ -26,6 +26,8 @@ struct snag_ui {
     bool command_error, command_report_passthrough;
     bool view_listening;
     char view_request[SNAG_ID_HEX_LEN + 1u];
+    char input_turn_id[SNAG_ID_HEX_LEN + 1u];
+    uint64_t input_attachment;
     uint64_t view_state_seq;
     struct {
         const char *status, *program; /* Static Daybreak observation spellings. */
@@ -130,6 +132,10 @@ int snag_ui_session_direct(struct snag_ui *, struct snag_view_channel *);
 #endif
 int snag_ui_session_listen(struct snag_ui *, const struct snag_session *);
 int snag_ui_view_state(struct snag_ui *, const struct snag_session *);
+/* Serialize the exact-turn journal commit with semantic controller release.
+ * Between acquire and release, the engine must not call the presentation thread. */
+int snag_ui_view_admission_acquire(struct snag_ui *, uint64_t generation);
+void snag_ui_view_admission_release(struct snag_ui *);
 int snag_ui_fallback_daybreak(struct snag_ui *, const struct snag_session *,
     const char *turn, const char *response, const char *status, const char *program);
 int snag_ui_view_result(struct snag_ui *, const char *id, const char *status,

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "session_view.h"
 #include "irc.h"
+#include "store.h"
 #include "turn.h"
 #include "vm_text.h"
 
@@ -246,7 +247,7 @@ struct view_draft {
 
 struct view_receipt {
     char id[SNAG_ID_HEX_LEN + 1u], sha256[SNAG_SHA256_HEX_LEN + 1u];
-    bool independent, echoed, local;
+    bool independent, echoed, local, cancel_turn;
     json_t *result;
     struct view_draft *draft;
     char *command_text;
@@ -483,9 +484,11 @@ finish_receipt(struct snag_view_server *server, struct view_receipt *receipt,
     json_t *result, bool accepted)
 {
     struct view_draft *draft = receipt->draft;
-    bool clear = accepted && receipt->draft_revision &&
+    json_t *turn_id = json_object_get(receipt->result, "turn_id");
+    bool clear = accepted && draft && receipt->draft_revision &&
         receipt->draft_revision == draft->revision && draft->revision < INT64_MAX;
     if (!result || json_object_set_new(result, "type", json_string("result")) < 0 ||
+        (turn_id && json_object_set(result, "turn_id", turn_id) < 0) ||
         json_object_set_new(result, "draft_cleared", json_integer(
             (json_int_t)(clear ? draft->revision + 1u : 0u))) < 0) {
         json_decref(result);
@@ -624,7 +627,8 @@ refuse_request(struct view_peer *peer, const json_t *message, const char *error)
 {
     const char *type = snag_json_string(message, "type");
     const char *id = snag_json_string(message, "id");
-    if (type && snag_string_in(type, "submit command queue send") && request_id(id))
+    if (type && snag_string_in(type, "submit command queue send steer cancel_turn") &&
+        request_id(id))
         return reply(peer, json_pack("{s:s,s:s,s:s}", "type", "error", "id", id, "message", error));
     uint64_t edit;
     if (type && !strcmp(type, "draft") &&
@@ -790,6 +794,54 @@ submit(struct snag_view_server *server, struct view_peer *peer, const json_t *me
 }
 
 static int
+turn_input(struct snag_view_server *server, struct view_peer *peer, const json_t *message,
+    bool cancel)
+{
+    const char *id = snag_json_bounded_string(json_object_get(message, "id"), SNAG_ID_HEX_LEN);
+    const char *turn_id = snag_json_bounded_string(
+        json_object_get(message, "turn_id"), SNAG_ID_HEX_LEN);
+    const char *text = cancel ? "" : snag_json_bounded_string(json_object_get(message, "text"),
+                                        SNAG_MAX_STEERING_TEXT);
+    if (!server->callbacks.turn_input)
+        return refuse_request(peer, message, "exact turn input unavailable");
+    if (!request_id(id) || !request_id(turn_id) || !text || (!cancel &&
+            (snag_text_blank(text) || (text[0] == '/' && text[1] != '/'))))
+        return refuse_request(peer, message, "invalid exact turn input");
+    char digest[SNAG_SHA256_HEX_LEN + 1u];
+    snag_sha256_hex(text, strlen(text), digest);
+    struct view_receipt *receipt = find_receipt(server, id);
+    if (receipt) {
+        const char *expected = snag_json_string(receipt->result, "turn_id");
+        if (!expected || strcmp(expected, turn_id) || receipt->cancel_turn != cancel ||
+            strcmp(receipt->sha256, digest))
+            return refuse_request(peer, message, "request ID already used");
+        return reply(peer, json_incref(receipt->result));
+    }
+    if (server->pending)
+        return refuse_request(peer, message, "submission awaiting owner admission");
+    receipt = calloc(1u, sizeof(*receipt));
+    if (!receipt) return -1;
+    receipt->result = json_pack("{s:s,s:s,s:s,s:s}", "type", "result", "id", id,
+        "status", "pending", "turn_id", turn_id);
+    if (!receipt->result) {
+        free(receipt);
+        return -1;
+    }
+    memcpy(receipt->id, id, sizeof(receipt->id));
+    memcpy(receipt->sha256, digest, sizeof(receipt->sha256));
+    receipt->cancel_turn = cancel;
+    receipt->pending = true;
+    receipt->next = server->receipts;
+    server->receipts = server->pending = receipt;
+    peer->waiting = receipt;
+    if (server->callbacks.turn_input(server->callbacks.opaque,
+            cancel ? SNAG_TERM_CANCEL_TURN : SNAG_TERM_STEER_TURN, peer->generation,
+            id, turn_id, text) < 0)
+        return snag_view_server_result(server, id, "rejected", 0u, "admission unavailable");
+    return reply(peer, json_incref(receipt->result));
+}
+
+static int
 dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
 {
     const char *type = snag_json_string(message, "type");
@@ -799,6 +851,8 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         !strcmp(type, "receipt") ? "type id" :
         !strcmp(type, "presented") ? "type generation audio" :
         !strcmp(type, "send") ? "type id text" :
+        !strcmp(type, "steer") ? "type generation id turn_id text" :
+        !strcmp(type, "cancel_turn") ? "type generation id turn_id" :
         (!strcmp(type, "dictate_done") || !strcmp(type, "dictate_cancel")) ?
             "type generation capture" :
         !strcmp(type, "draft_get") ? "type generation route" :
@@ -860,6 +914,12 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             json_array_append_new(features, json_string("fallback_daybreak")) < 0 ||
             json_array_append_new(features, json_string("send")) < 0 ||
             json_array_append_new(features, json_string("queue")) < 0) {
+            json_decref(capabilities);
+            return -1;
+        }
+        if (server->callbacks.turn_input &&
+            (json_array_append_new(features, json_string("steer")) < 0 ||
+                json_array_append_new(features, json_string("cancel_turn")) < 0)) {
             json_decref(capabilities);
             return -1;
         }
@@ -974,6 +1034,8 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
     }
     if (!strcmp(type, "submit") || !strcmp(type, "command") || !strcmp(type, "queue"))
         return submit(server, peer, message);
+    if (!strcmp(type, "steer") || !strcmp(type, "cancel_turn"))
+        return turn_input(server, peer, message, !strcmp(type, "cancel_turn"));
     if (!strcmp(type, "cancel") || !strcmp(type, "quit")) {
         if (server->callbacks.control(server->callbacks.opaque, !strcmp(type, "quit")) < 0)
             return refuse(peer, "control unavailable");

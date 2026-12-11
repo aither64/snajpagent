@@ -81,6 +81,7 @@ struct ui_action {
     bool interface_input, terminal_command, captured;
     int verbosity;
     char view_request[SNAG_ID_HEX_LEN + 1u];
+    char turn_id[SNAG_ID_HEX_LEN + 1u];
     enum snag_term_action action;
     char *text;
     json_t *frontend_message;
@@ -109,6 +110,7 @@ struct snag_ui_runtime {
     _Atomic uint64_t interrupt;
     _Atomic uint64_t pause_until;
     _Atomic uint64_t session_pending, session_attachment;
+    pthread_mutex_t view_admission;
     _Atomic uint64_t session_releasing, session_failures;
 };
 
@@ -1341,7 +1343,11 @@ view_bound(void *opaque, uint64_t generation)
         if (display->audio_epoch == INT64_MAX) return snag_errno(EOVERFLOW);
         ++display->audio_epoch;
     }
+    /* The relay excludes classic attachments while a semantic controller
+     * is bound. Only semantic bind/release can change this generation. */
+    (void)pthread_mutex_lock(&runtime->view_admission);
     atomic_store(&runtime->session_attachment, generation);
+    (void)pthread_mutex_unlock(&runtime->view_admission);
     atomic_store(&runtime->session_pending, 0u);
     atomic_store(&runtime->session_releasing, 0u);
     snag_wakeup_send(runtime->actions.wake[1]);
@@ -1660,6 +1666,35 @@ stale:
 }
 
 static int
+view_turn_input(void *opaque, enum snag_term_action action, uint64_t generation,
+    const char *id, const char *turn_id, const char *text)
+{
+    struct snag_ui_display *display = opaque;
+    struct snag_ui_runtime *runtime = display->runtime;
+    if (!generation || atomic_load(&runtime->session_attachment) != generation ||
+        display->suspended || display->input_closed)
+        return snag_errno(ESTALE);
+    struct ui_action *item = calloc(1u, sizeof(*item));
+    if (!item) return -1;
+    item->text = action == SNAG_TERM_STEER_TURN ? strdup(text) : NULL;
+    if (action == SNAG_TERM_STEER_TURN && !item->text) {
+        free(item);
+        return -1;
+    }
+    memcpy(item->view_request, id, sizeof(item->view_request));
+    memcpy(item->turn_id, turn_id, sizeof(item->turn_id));
+    item->received_ms = snag_time_ms();
+    item->attachment = generation;
+    item->action = action;
+    item->interface_input = true;
+    take_snapshot(display, &item->snapshot, NULL);
+    if (queue_push(&runtime->actions, item)) return 0;
+    free(item->text);
+    free(item);
+    return snag_errno(EAGAIN);
+}
+
+static int
 view_control(void *opaque, bool quit)
 {
     struct snag_ui_display *display = opaque;
@@ -1917,7 +1952,7 @@ apply_session(struct snag_ui_display *display, const struct snag_ui_command *com
 #if SNAJPAGENT_VM
         struct snag_view_callbacks callbacks = {
             view_bound, view_submit, view_control, display, view_feedback, view_draft,
-            view_input_control, view_presented};
+            view_input_control, view_presented, view_turn_input};
         display->view =
             display->direct
                 ? snag_view_server_direct(display->direct_channel, session->id, callbacks)
@@ -3722,7 +3757,11 @@ snag_ui_view_state(struct snag_ui *ui, const struct snag_session *session)
         session->default_model, "effort", session->default_effort, "service_tier",
         session->service_tier ? session->service_tier : "", "name",
         session->name ? session->name : "");
-    if (!state) return -1;
+    if (!state || json_object_set_new(state, "active_turn_id", session->active_turn ?
+            json_string(session->active_turn_id) : json_null()) < 0) {
+        json_decref(state);
+        return -1;
+    }
     if (ui->fallback_daybreak.status &&
         snag_json_set_new(state, "fallback_daybreak", json_pack("{s:s,s:s?,s:s,s:s?}", "turn_id",
             ui->fallback_daybreak.turn, "response_id",
@@ -3781,6 +3820,23 @@ snag_ui_fallback_daybreak(struct snag_ui *ui, const struct snag_session *session
     ui->fallback_daybreak.program = program;
     ui->view_state_seq = UINT64_MAX;
     return snag_ui_view_state(ui, session);
+}
+
+int
+snag_ui_view_admission_acquire(struct snag_ui *ui, uint64_t generation)
+{
+    struct snag_ui_runtime *runtime = ui->runtime;
+    int rc = pthread_mutex_lock(&runtime->view_admission);
+    if (rc) return snag_errno(rc);
+    if (generation && generation == atomic_load(&runtime->session_attachment)) return 0;
+    (void)pthread_mutex_unlock(&runtime->view_admission);
+    return snag_errno(ESTALE);
+}
+
+void
+snag_ui_view_admission_release(struct snag_ui *ui)
+{
+    (void)pthread_mutex_unlock(&ui->runtime->view_admission);
 }
 
 int
@@ -3897,7 +3953,12 @@ snag_ui_init(struct snag_ui *ui)
         errno = rc;
         goto input_buffer;
     }
-    if (snag_wakeup_create(runtime->input.control) < 0) goto input_mutex;
+    rc = pthread_mutex_init(&runtime->view_admission, NULL);
+    if (rc != 0) {
+        errno = rc;
+        goto input_mutex;
+    }
+    if (snag_wakeup_create(runtime->input.control) < 0) goto view_mutex;
     if (snag_wakeup_create(runtime->commands) < 0) goto input_control;
     if (queue_open(&runtime->actions) < 0) goto commands;
     if (snag_term_signals_block(&runtime->saved_mask) < 0) goto actions;
@@ -3916,6 +3977,8 @@ commands:
     snag_wakeup_close(runtime->commands);
 input_control:
     snag_wakeup_close(runtime->input.control);
+view_mutex:
+    (void)pthread_mutex_destroy(&runtime->view_admission);
 input_mutex:
     (void)pthread_mutex_destroy(&runtime->input.lock);
 input_buffer:
@@ -3958,6 +4021,7 @@ snag_ui_free(struct snag_ui *ui)
     snag_wakeup_close(runtime->commands);
     snag_wakeup_close(runtime->input.control);
     (void)pthread_mutex_destroy(&runtime->input.lock);
+    (void)pthread_mutex_destroy(&runtime->view_admission);
     free(runtime->input.bytes);
     (void)snag_term_signals_restore(&runtime->saved_mask);
     free(runtime);
@@ -4280,6 +4344,8 @@ snag_ui_poll(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, 
     ui->input_error = ui->input_local = false;
     ui->input_interface = ui->input_terminal_command = ui->input_captured = false;
     ui->input_verbosity = -1;
+    ui->input_attachment = 0u;
+    ui->input_turn_id[0] = '\0';
     if (ui->view_request[0] &&
         snag_ui_view_result(ui, ui->view_request, "rejected", 0u, "input was not admitted") < 0)
         return -1;
@@ -4347,6 +4413,8 @@ snag_ui_poll(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, 
             ui, SNAG_UI_WARNING, "UI input discarded: its originating attachment ended.");
     }
     memcpy(ui->view_request, item->view_request, sizeof(ui->view_request));
+    memcpy(ui->input_turn_id, item->turn_id, sizeof(ui->input_turn_id));
+    ui->input_attachment = item->attachment;
     ui->input_received_ms = item->received_ms;
     ui->input_turn_generation = item->snapshot.turn_generation;
     ui->input_error = item->input_error;

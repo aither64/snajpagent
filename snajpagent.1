@@ -2221,6 +2221,12 @@ editing, owner creation/resumption and persistent split layouts.
 Workspace browsing does not start model turns or IRC connections.
 Runtime activation is explicit; ordinary startup retains its terminal interface.
 .PP
+Semantic clients can observe the current native turn ID. A client with the
+controller lease can address steering or cancellation to that exact ID. The
+owner refuses a stale target. A cancellation receipt records the intent;
+the turn interruption is reported separately. An active goal can prevent
+exact-turn cancellation when native interruption would pause that goal.
+.PP
 On POSIX hosts, an attached session runs the ordinary terminal frontend in a
 pseudoterminal sized to its pane. The frontend renders its configured prompt,
 editor, Markdown, colors and activity indicators. Use its ordinary slash commands,
