@@ -70,6 +70,9 @@
   backoff when automatic retry is enabled. Switching to fallback leaves the
   turn retry budget intact across restart.
 
+- Return to the live prompt when entering INSERT from workspace history. The
+  editor receives any queued keystrokes once the prompt is visible.
+
 - Request the Ultrafast service tier with `/fast ultra` without changing the model
   or reasoning effort. `/fast on` selects regular Fast.
 
