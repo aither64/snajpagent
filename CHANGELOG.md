@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- Select the next-turn provider, model and effort at an exact idle SV/1
+  revision. The live owner retains an applied receipt for changes and
+  verified no-ops.
+
 - Provide a private managed history reader for bounded pages from a verified
   live or stopped session journal.
 

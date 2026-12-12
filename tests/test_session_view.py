@@ -5,6 +5,7 @@
 import hashlib
 import json
 import os
+import resource
 import select
 import shlex
 import signal
@@ -151,16 +152,35 @@ class SessionViewTests(unittest.TestCase):
             close_header=True)
         self.config = self.root / 'config.ini'
         harness.write_irc_config(self.config, self.provider.port, 'host-model')
+        if self._testMethodName.startswith('test_select_primary_'):
+            text = self.config.read_text().replace(
+                '[agent]\n', '[agent]\nprovider = fake\nreasoning_effort = medium\n')
+            text += (f'[provider gateway]\nbase_url = http://127.0.0.1:{self.provider.port}/v1\n'
+                     'api_key = ${SNAJPAGENT_IRC_UI_KEY}\n'
+                     'exact_token_count = false\nnative_compaction = false\n'
+                     '[model-limit gateway/configured-model]\nreasoning_efforts = ["high", "xhigh"]\n'
+                     '[model-limit gateway/unlisted-*]\nreasoning_efforts = ["low"]\n')
+            self.config.write_text(text)
         self.prefix = [str(BINARY), '--config', str(self.config), '--dotdir',
                        str(self.root / 'state')]
-        if self._testMethodName == 'test_retention_failure_preserves_bound_and_publishes_error':
+        self.owner_options = []
+        if self._testMethodName.startswith('test_select_primary_'):
+            auth = self.root / 'shared-auth'
+            auth.mkdir(mode=0o700)
+            self.owner_options = ['--auth-dir', str(auth)]
+        limit_file = self._testMethodName in (
+            'test_retention_failure_preserves_bound_and_publishes_error',
+            'test_select_primary_uncertain_write_stays_attributed')
+        if limit_file:
             launcher = self.root / 'limited-owner.py'
             launcher.write_text(
                 'import os, resource, signal, sys\n'
                 'signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n'
-                'resource.setrlimit(resource.RLIMIT_FSIZE, (16384, 16384))\n'
-                'os.execv(sys.argv[1], sys.argv[1:])\n')
-            self.prefix = [sys.executable, str(launcher)] + self.prefix
+                'if sys.argv[1] == "limit":\n'
+                '    resource.setrlimit(resource.RLIMIT_FSIZE, (16384, 16384))\n'
+                'os.execv(sys.argv[2], sys.argv[2:])\n')
+            mode = 'limit' if self._testMethodName.startswith('test_retention') else 'unlimited'
+            self.prefix = [sys.executable, str(launcher), mode] + self.prefix
         self.env = {'SNAJPAGENT_IRC_UI_KEY': 'irc-ui-secret'}
         if self._testMethodName.startswith('test_sleep_'):
             library = self.root / 'sleep-clock.dylib'
@@ -309,7 +329,8 @@ class SessionViewTests(unittest.TestCase):
                              for event in self.events()))
 
     def start(self, args):
-        child = RemoteProcess(self.root, self.prefix + args, wrapped=None, extra_env=self.env)
+        child = RemoteProcess(self.root, self.prefix + self.owner_options + args,
+                              wrapped=None, extra_env=self.env)
         self.children.append(child)
         return child
 
@@ -883,6 +904,305 @@ class SessionViewTests(unittest.TestCase):
                              for row in self.events()))
         peer.send(type='cancel_turn', generation=peer.generation, id=request, turn_id=turn)
         self.assertEqual(peer.result(request), receipt)
+
+    def selection_request(self, peer, state, **target):
+        self.assertIn('select_primary', peer.capabilities['features'])
+        return dict(dict(type='select_primary', id=uuid.uuid4().hex,
+                         generation=peer.generation, session=self.sid,
+                         instance=peer.capabilities['instance'],
+                         expected_settings_revision=state['settings_revision'],
+                         provider='gateway', model='configured-model', effort='high'), **target)
+
+    def selection_events(self):
+        return [row for row in self.events() if row['type'] == 'model_selection_changed']
+
+    def assert_selection_proof(self, receipt, op, seq):
+        self.assertEqual((receipt['operation'], receipt['status'], receipt['changed']),
+                         ('select_primary', 'committed', bool(seq)))
+        self.assertEqual((receipt['seq'], receipt['event'], receipt['draft_cleared']),
+                         (seq, 'model_selection_changed' if seq else '', 0))
+        self.assertEqual(receipt['applied'], {k: op[k] for k in ('provider', 'model', 'effort')})
+        self.assertEqual(receipt['expected'], dict(
+            receipt['applied'], session=op['session'], instance=op['instance'],
+            settings_revision=op['expected_settings_revision']))
+        self.assertRegex(receipt['settings_revision'], r'^[0-9a-f]{64}$')
+        self.assertEqual(receipt['boundary'], read_boundary(self.journal))
+
+    def test_select_primary_applied_noop_receipt_and_cold_owner(self):
+        self.detach()
+        observer = self.view()
+        peer = self.view(bind=True)
+        draft = peer.draft()
+        kept = peer.replace_draft(draft['revision'], 'unsent draft')['draft']
+        queued = uuid.uuid4().hex
+        peer.send(type='queue', generation=peer.generation, id=queued, text='paused entry')
+        queue_receipt = peer.result(queued)
+        self.assertEqual(queue_receipt['status'], 'committed')
+        queue = self.wait_event('future_turn_queued')
+        self.assertFalse(queue['data']['armed'])
+        state = observer.until('state', lambda row: row['state']['seq'] >= queue['seq'])['state']
+        self.assertRegex(state['settings_revision'], r'^[0-9a-f]{64}$')
+        original_config = hashlib.sha256(self.config.read_bytes()).digest()
+
+        op = self.selection_request(peer, state)
+        for override in ({'session': uuid.uuid4().hex}, {'instance': uuid.uuid4().hex},
+                         {'generation': peer.generation + 1}, {'save': True},
+                         {'expected_settings_revision': 'a' * 63}):
+            peer.send(**dict(op, **override))
+            self.assertEqual(peer.until('error')['id'], op['id'])
+        observer.send(**op)
+        self.assertEqual(observer.until('error')['id'], op['id'])
+        peer.send(**op)
+        event = self.wait_event('model_selection_changed', queue['seq'])
+        self.assertEqual(event['data'], dict(
+            old_provider='fake', old_model='host-model', old_effort='medium',
+            new_provider='gateway', new_model='configured-model', new_effort='high'))
+        peer.close()
+        self.status('detached')
+
+        observer.send(type='receipt', id=op['id'])
+        changed = observer.result(op['id'])
+        self.assert_selection_proof(changed, op, event['seq'])
+        self.assertNotEqual(changed['settings_revision'], state['settings_revision'])
+        state = self.view().until('state')['state']
+        self.assertEqual(state['settings_revision'], changed['settings_revision'])
+        peer = self.view(bind=True)
+        peer.send(**op)
+        self.assertEqual(peer.result(op['id']), changed)
+        for override in ({'effort': 'low'}, {'provider': 'fake'}, {'model': 'host-model'},
+                         {'expected_settings_revision': state['settings_revision']}):
+            peer.send(**dict(op, **override))
+            self.assertEqual(peer.until('error')['id'], op['id'])
+        pause = dict(self.pause_request(peer, state), id=op['id'])
+        peer.send(**pause)
+        self.assertEqual(peer.until('error')['id'], op['id'])
+        previous = self.journal.read_bytes()
+        noop = self.selection_request(peer, state)
+        peer.send(**noop)
+        result = peer.result(noop['id'])
+        self.assert_selection_proof(result, noop, 0)
+        self.assertEqual(result['settings_revision'], state['settings_revision'])
+        self.assertEqual(self.journal.read_bytes(), previous)
+        self.assertEqual(peer.draft(), kept)
+        self.assertEqual(self.selection_events(), [event])
+        self.assertEqual(self.provider.requests, [])
+        self.assertEqual(self.provider.catalog_requests, [])
+
+        # The second append survives loss of its owner before the client reads a receipt.
+        last = self.selection_request(peer, state, effort='xhigh')
+        peer.send(**last)
+        second = self.wait_event('model_selection_changed', event['seq'])
+        self.assertEqual(second['data']['new_effort'], 'xhigh')
+        observer.send(type='receipt', id=op['id'])
+        self.assertEqual(observer.result(op['id']), changed)
+        os.kill(self.owner, signal.SIGKILL)
+        self.status('stored')
+        resumed = self.start(['--resume', self.sid])
+        resumed.until('›'.encode(), 10)
+        self.finish(resumed, b'/s d')
+        successor = self.view(bind=True)
+        fresh = successor.until('state')['state']
+        self.assertEqual((fresh['provider'], fresh['model'], fresh['effort']),
+                         ('gateway', 'configured-model', 'xhigh'))
+        self.assertNotEqual(successor.capabilities['instance'], op['instance'])
+        self.assertNotEqual(fresh['settings_revision'], state['settings_revision'])
+        successor.send(type='receipt', id=last['id'])
+        self.assertEqual(successor.result(last['id']),
+                         dict(type='result', id=last['id'], status='unknown'))
+        successor.send(**dict(last, generation=successor.generation))
+        self.assertEqual(successor.until('error')['id'], last['id'])
+        self.assertEqual(self.selection_events(), [event, second])
+        self.assertEqual(hashlib.sha256(self.config.read_bytes()).digest(), original_config)
+        self.assertEqual(self.provider.requests, [])
+        self.assertEqual(self.provider.catalog_requests, [])
+        successor.send(type='quit', generation=successor.generation)
+        self.assertEqual(successor.until('exit')['status'], 0)
+
+    def test_select_primary_authority_and_revision_adoption(self):
+        self.detach()
+        peer = self.view(bind=True)
+        observer = self.view()
+        state = observer.until('state')['state']
+
+        def reject(current, **target):
+            op = self.selection_request(peer, current, **target)
+            peer.send(**op)
+            receipt = peer.result(op['id'])
+            self.assertEqual((receipt['status'], receipt['operation']),
+                             ('rejected', 'select_primary'), receipt)
+            self.assertNotIn('applied', receipt)
+            return receipt['event']
+
+        self.assertIn('unavailable', reject(state, provider='missing'))
+        self.assertIn('unavailable', reject(state, model='unlisted-test', effort='low'))
+        self.assertIn('unavailable', reject(state, effort='default'))
+        self.assertIn('unavailable', reject(state, effort='low'))
+        self.assertIn('unavailable', reject(state, model='none'))
+
+        saved = peer.result(peer.command('/model fake/host-model/medium save'))
+        self.assertEqual(saved['outcome'], 'ok')
+        adopted = observer.until('state', lambda row:
+            row['state']['settings_revision'] != state['settings_revision'])['state']
+        self.assertEqual(adopted['seq'], state['seq'])
+        self.assertIn('stale', reject(state))
+        self.assertEqual(self.view().until('state')['state']['settings_revision'],
+                         adopted['settings_revision'])
+
+        for text in ('/model fake/other/low', '/model fake/host-model/medium'):
+            self.assertEqual(peer.result(peer.command(text))['outcome'], 'ok')
+        aba = observer.until('state', lambda row: row['state']['seq'] >=
+                             self.selection_events()[-1]['seq'])['state']
+        self.assertEqual((aba['provider'], aba['model'], aba['effort']),
+                         (state['provider'], state['model'], state['effort']))
+        self.assertIn('stale', reject(adopted))
+
+        reloaded = peer.result(peer.command('/configure'))
+        self.assertEqual(reloaded['outcome'], 'ok')
+        reload_event = self.wait_event('control_finished', aba['seq'])
+        current = observer.until('state', lambda row:
+                                 row['state']['seq'] >= reload_event['seq'])['state']
+        self.assertEqual(current['model'], aba['model'])
+        self.assertIn('stale', reject(aba))
+
+        # Build trusted synthetic rows with the existing discovery fixture, then adopt
+        # exact on-disk replacements through model listing at the same journal sequence.
+        self.assertEqual(peer.result(peer.command('/model cache'))['outcome'], 'ok')
+        cache_event = self.wait_event('control_finished', reload_event['seq'])
+        current = observer.until('state', lambda row:
+                                 row['state']['seq'] >= cache_event['seq'])['state']
+        catalog = self.root / 'state' / 'models.json'
+        cache = json.loads(catalog.read_text())
+        gateway = next(row for row in cache['providers'] if row['name'] == 'gateway')
+        gateway['models'][0]['limits']['max_context_window_tokens'] = 2048
+        discoveries = list(self.provider.catalog_requests)
+
+        def adopt(previous):
+            replacement = catalog.with_suffix('.next')
+            replacement.write_text(json.dumps(cache))
+            replacement.chmod(0o600)
+            replacement.replace(catalog)
+            self.assertEqual(peer.result(peer.command('/model list'))['outcome'], 'ok')
+            updated = observer.until('state', lambda row: row['state']['settings_revision'] !=
+                                     previous['settings_revision'])['state']
+            self.assertEqual(updated['seq'], previous['seq'])
+            return updated
+
+        for field, wrong in (('protocol', 'codex'), ('base_url', 'http://127.0.0.1:1/v1')):
+            original = gateway[field]
+            gateway[field] = wrong
+            current = adopt(current)
+            self.assertIn('unavailable', reject(current, model='standard-model', effort='medium'))
+            gateway[field] = original
+            current = adopt(current)
+
+        self.assertIn('unavailable', reject(current, model='standard-model', effort='low'))
+        self.assertEqual(peer.result(peer.command('/context 4096'))['outcome'], 'ok')
+        context = self.wait_event('context_selection_changed')
+        current = observer.until('state', lambda row: row['state']['seq'] >= context['seq'])['state']
+        self.assertIn('exceeds', reject(current, model='standard-model', effort='medium'))
+        self.assertEqual(peer.result(peer.command('/context default'))['outcome'], 'ok')
+        context = self.wait_event('context_selection_changed', context['seq'])
+        current = observer.until('state', lambda row: row['state']['seq'] >= context['seq'])['state']
+        final = self.selection_request(peer, current, model='standard-model', effort='medium')
+        peer.send(**final)
+        self.assert_selection_proof(
+            peer.result(final['id']), final, self.selection_events()[-1]['seq'])
+        self.assertEqual(len(self.selection_events()), 3)
+        self.assertEqual(self.provider.requests, [])
+        self.assertEqual(self.provider.catalog_requests, discoveries)
+
+        # A separate ordinary submission later uses the selected defaults.
+        self.provider.AGENTS = {**self.provider.AGENTS, 'standard-model': 'standardbot'}
+        sent = peer.result(peer.submit('explicitly run after primary selection'))
+        self.assertEqual(sent['status'], 'committed')
+        self.wait_event('turn_completed', sent['seq'])
+        request, = self.provider.requests
+        self.assertEqual(request['body']['model'], 'standard-model')
+        self.assertEqual(request['body']['reasoning']['effort'], 'medium')
+        served = self.wait_event('response_started', sent['seq'])
+        self.assertEqual(served['data']['provider'], 'gateway')
+
+    def test_select_primary_refuses_active_turn_and_released_lease(self):
+        started = threading.Event()
+
+        def held(handler, request, sequence):
+            started.set()
+            self.release.wait(15)
+            try:
+                self.provider.reply(handler, self.provider.response_body(
+                    sequence, 'finished').encode(), close_header=True)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        self.provider.runtime_handler = held
+        self.detach()
+        peer = self.view(bind=True)
+        observer = self.view()
+        idle = observer.until('state')['state']
+        previous = peer.submit('keep this active turn')
+        competing = self.selection_request(peer, idle)
+        peer.send(**competing)
+        replies = {}
+        while len(replies) < 2:
+            message = peer.receive()
+            if message['type'] in ('result', 'error') and message.get('status') != 'pending':
+                replies[message['id']] = message
+        self.assertEqual(replies[previous]['status'], 'committed')
+        refused = replies[competing['id']]
+        if refused['type'] == 'error':
+            self.assertIn('awaiting owner admission', refused['message'])
+        else:
+            self.assertEqual(refused['status'], 'rejected')
+        self.assertTrue(started.wait(5))
+        active = observer.until('state', lambda row: row['state']['active'])['state']
+        op = self.selection_request(peer, active)
+        peer.send(**op)
+        refused = peer.result(op['id'])
+        self.assertEqual((refused['status'], refused['operation']),
+                         ('rejected', 'select_primary'))
+        self.assertIn('busy', refused['event'])
+        self.release.set()
+        done = self.wait_event('turn_completed')
+        idle = observer.until('state', lambda row: row['state']['seq'] >= done['seq'])['state']
+        self.assertFalse(idle['active'])
+        op = self.selection_request(peer, idle)
+        peer.send(type='detach', generation=peer.generation)
+        peer.until('detached')
+        successor = self.view(bind=True)
+        successor.send(**op)
+        self.assertEqual(successor.until('error')['id'], op['id'])
+        observer.send(type='receipt', id=op['id'])
+        self.assertEqual(observer.result(op['id'])['status'], 'unknown')
+        self.assertEqual(self.selection_events(), [])
+
+    @unittest.skipUnless(hasattr(resource, 'prlimit'), 'live fixture write limit requires Linux')
+    def test_select_primary_uncertain_write_stays_attributed(self):
+        self.detach()
+        peer = self.view(bind=True)
+        observer = self.view()
+        state = observer.until('state')['state']
+        before = read_boundary(self.journal)
+        op = self.selection_request(peer, state)
+        limits = resource.prlimit(self.owner, resource.RLIMIT_FSIZE)
+        resource.prlimit(self.owner, resource.RLIMIT_FSIZE, (before['end'], limits[1]))
+        try:
+            peer.send(**op)
+            receipt = peer.result(op['id'])
+        finally:
+            resource.prlimit(self.owner, resource.RLIMIT_FSIZE, limits)
+        self.assertEqual((receipt['status'], receipt['operation']),
+                         ('unknown', 'select_primary'), receipt)
+        self.assertNotIn('applied', receipt)
+        self.assertEqual(receipt['expected']['settings_revision'], state['settings_revision'])
+        observer.send(type='receipt', id=op['id'])
+        self.assertEqual(observer.result(op['id']), receipt)
+        unrelated = self.selection_request(peer, state)
+        peer.send(**unrelated)
+        self.assertEqual(peer.result(unrelated['id'])['status'], 'rejected')
+        self.assertEqual(read_boundary(self.journal), before)
+        self.assertEqual(self.selection_events(), [])
+        self.assertEqual(self.provider.requests, [])
+        self.assertEqual(self.provider.catalog_requests, [])
 
     def pause_request(self, peer, state):
         self.assertIn('pause_active_goals', peer.capabilities['features'])

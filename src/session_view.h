@@ -87,7 +87,7 @@ void snag_view_server_step(struct snag_view_server *);
 void snag_view_server_state(struct snag_view_server *, const json_t *);
 int snag_view_server_result(struct snag_view_server *, const char *id,
     const char *status, uint64_t seq, const char *event);
-int snag_view_server_goal_pause_result(struct snag_view_server *, const json_t *);
+int snag_view_server_control_result(struct snag_view_server *, const json_t *);
 int snag_view_server_command_result(struct snag_view_server *, const json_t *);
 int snag_view_server_report(struct snag_view_server *, const json_t *, const char *error);
 bool snag_view_server_attached(const struct snag_view_server *);
