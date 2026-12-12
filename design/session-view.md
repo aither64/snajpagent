@@ -616,6 +616,16 @@ generation through the durable input append. The durable event consumes
 the hold, including when presentation subsequently fails. The existing receipt
 and protected first-page attribution use that event's sequence and request ID.
 
+A managed Linux owner with the official stored `codex` ChatGPT profile bound
+to its shared auth directory also publishes `managed_auth_directory_v1` in
+its inner state. The object contains exactly `dev` and `ino` as canonical
+unsigned 64-bit decimal strings with a nonzero inode. The owner captures the
+tuple once from its open directory descriptor. Reload and passive reconnect
+carry the same value, including after replacement of the directory's name.
+Other modes and configurations without the proved selector omit the field.
+The tuple describes directory custody. Enrollment, the active credential
+snapshot and provider entitlement require their own evidence.
+
 Model create, rewrite and resume goal actions remain held. An explicit
 operator goal start or resume from the attached terminal may arm manual
 continuation. Each new goal turn checks the active goal set and retains the
