@@ -111,6 +111,7 @@ struct snag_responses_stream {
     bool terminal;
     bool failed;
     bool retry_unsafe;
+    bool observed_auxiliary_output;
     char clarification_skipped[128];
     enum snag_output_correction output_correction;
     struct snag_provider_failure provider_failure;

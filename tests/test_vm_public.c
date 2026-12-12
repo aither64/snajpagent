@@ -66,6 +66,33 @@ expect_preview(const struct snag_vm_preview *preview, const char *want)
 }
 
 static void
+test_terminal_protection_group(void)
+{
+    json_t *items = json_array();
+    assert(items && !json_array_append_new(items, public_item("first", "sk-testing-a-secret")));
+    json_t *terminal = json_pack("{s:s,s:o}", "response_id", response, "items", items);
+    assert(terminal);
+    json_t *rows = snag_vm_terminal_rows(terminal, &secrets, snag_monotonic_ms() + 5000u);
+    assert(json_array_size(rows) == 1u);
+    assert(!strcmp(snag_json_string(json_array_get(rows, 0u), "text"), "<redacted:secret>"));
+    json_decref(rows);
+
+    const char *recreated_values[] = {"?"};
+    struct snag_wire_secrets recreated = {.values = recreated_values, .count = 1u};
+    assert(!json_array_append_new(items, public_item("second", "\033")));
+    assert(!snag_vm_terminal_rows(terminal, &recreated, snag_monotonic_ms() + 5000u));
+
+    assert(!json_array_clear(items));
+    /* Whole-group acceptance still needs a live deadline when no row was visited. */
+    assert(!snag_vm_terminal_rows(terminal, &secrets, snag_monotonic_ms()));
+    struct snag_buf preview = {.max = SNAG_VM_PREVIEW_BYTES};
+    assert(snag_vm_terminal_preview(&preview, "", 0u, &secrets, 0u) < 0 &&
+        errno == ETIMEDOUT);
+    snag_buf_free(&preview);
+    json_decref(terminal);
+}
+
+static void
 test_stream_preview(void)
 {
     struct snag_vm_preview preview = {0};
@@ -110,6 +137,7 @@ int
 main(void)
 {
     test_stream_preview();
+    test_terminal_protection_group();
     json_t *events = json_array();
     assert(events);
     output(events, 0u, 0u, "hello ");

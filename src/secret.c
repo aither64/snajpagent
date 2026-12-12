@@ -56,9 +56,12 @@ snag_secret_set_build(struct snag_secret_set *set, const struct snag_config *con
     for (size_t i = 0; i < config->provider_count; ++i) {
         const struct snag_secret_source *source = &config->providers[i].api_key;
         char *value = NULL;
-        if (source->kind == SNAG_SECRET_NONE ||
-            snag_secret_source_resolve(source, &value, NULL, 0u) < 0)
-            continue; /* Inactive providers do not gate the selected one. */
+        if (source->kind == SNAG_SECRET_NONE) continue;
+        if (snag_secret_source_resolve(source, &value, NULL, 0u) < 0) {
+            /* The request can proceed; a complete protection proof cannot. */
+            set->unresolved_sources = true;
+            continue;
+        }
         if (append_secret(set, value) < 0) goto failed;
     }
     for (size_t i = 0u; i < json_array_size(config->mcp_credentials); ++i) {
@@ -71,6 +74,7 @@ snag_secret_set_build(struct snag_secret_set *set, const struct snag_config *con
             return -1;
         if (append_secret(set, value) < 0) goto failed;
     }
+    set->checked_config = true;
     return 0;
 failed:
     return snag_errorf(error, error_size, "cannot retain secret protection snapshot");
@@ -80,6 +84,7 @@ int
 snag_secret_set_merge(struct snag_secret_set *set, const struct snag_secret_set *source,
     char *error, size_t error_size)
 {
+    set->unresolved_sources |= source->unresolved_sources;
     for (size_t i = 0; i < source->wire.count; ++i) {
         if (append_secret(set, snag_strdup_checked(source->values[i], SNAG_WIRE_SECRET_MAX)) < 0)
             return snag_errorf(error, error_size, "cannot retain transport secret protection");

@@ -101,6 +101,7 @@ struct snag_response_graph {
     size_t count;
     size_t encoded_bytes;
     struct snag_response_usage usage;
+    bool observed_auxiliary_output; /* In-memory stream evidence for protection eligibility. */
 };
 
 enum snag_graph_outcome {

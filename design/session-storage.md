@@ -1738,6 +1738,61 @@ intended original observations and obey admission/state/authority rules. It
 applies the enclosed input once at the admission record's sequence. Indexed
 observation lookup and projection composition remain implementation work.
 
+### Optional completed public projection, kind 0x8002
+
+A native owner can append a v1 optional protection record in the batch
+immediately after a verified `response_completed` commit. The terminal graph,
+its source references and reducer state retain their native schema and bytes.
+Older readers skip the optional kind in semantic replay. The authoritative
+sequence and boundary include the optional batch.
+
+The payload is bounded canonical JSON containing the journal session ID and
+creation time, SV/1 producer instance, response ID, policy 1, exact terminal
+sequence/end/digest and the complete ordered public ordinal group. Each row
+holds the native row ID, ordinal, original logical UTF-8 byte interval
+`[0, length)`, and a plain preview. Filtering uses the whole original
+assistant or refusal item and the union of applicable native literals before
+control replacement and clipping. The receipt stores neither a literal
+inventory nor a digest of a credential. The terminal watermark is the ordinary
+journal digest. The payload is limited to 512 KiB and 100 whole public rows,
+using the existing 16 KiB preview limit.
+
+Version 2 preserves the assistant group and adds the direct turn ID and an
+`input` object with the durable input sequence, SV/1 request ID, native row ID,
+source byte interval and printable user preview. The writer retains the
+request and sequence after the managed input commit and binds them when the
+reducer consumes that pending plain input into the first direct turn. The
+committed prompt and the sole assistant item use the same checked literal
+union and whole-source filter. If this input association or preview is
+unavailable, the assistant group can still qualify for version 1. Semantic
+replay skips both optional versions. The current helper can read the
+assistant group from either, and a composite page requires version 2 plus a
+later committed `turn_completed` for the same final item.
+
+The first producer covers the first completed response to a fresh direct
+plain-text request from a private managed native launch with an explicit
+auth directory. It requires complete config inputs, zero IRC context and
+`exact_token_count = false` for the serving provider. Resumed, compacted,
+steered and fallback requests hold, as do requests with external instructions
+or active skills. Work-note text and skill catalog metadata are checked on
+the actual request projection, and observed hosted or other auxiliary provider
+activity holds the response. Message parts qualify for protection when the
+observed text or refusal uses its known fields and carries absent or empty
+annotations. The producer checks each raw part, including terminal-only
+snapshots, before deriving the canonical graph. The same transport collects both credentials
+across a pre-body unauthorized response and authentication refresh. An unfinished
+response or terminal with an occupied following slot has no proof. Incomplete
+collection or exhausted preview work leaves ordinary output and replay in place.
+
+After the terminal durability acknowledgement, the existing binary I/O writer
+admits the optional batch at the terminal's exact frontier. Its normal retry
+reconciles an exact byte prefix at the same slot. A disputed write requires
+recovery and grants no reason to repeat the provider request or terminal event.
+If the owner exits between the two appends, the completed response remains
+valid and the protected reader holds its range. See
+[protected completed ranges](history-helper.md#protected-completed-ranges)
+for the private reader contract.
+
 ## Payload ownership and checkpoint contents
 
 Store each original input, accepted correction, tool argument/result, retained
