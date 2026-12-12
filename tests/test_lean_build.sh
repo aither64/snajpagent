@@ -30,7 +30,7 @@ compile_state() {
 	desc=$1
 	shift
 	for u in $units; do
-		cmd=$("$make_cmd" -n "$@" "src/$u.o" 2>/dev/null | grep -m1 -- " -c src/$u.c")
+		cmd=$("$make_cmd" -n WITH_RESIDENT_VOICE=0 "$@" "src/$u.o" 2>/dev/null | grep -m1 -- " -c src/$u.c")
 		if [ -z "$cmd" ]; then
 			printf 'test_lean_build: FAIL %s: no compile rule for src/%s.o\n' "$desc" "$u"
 			fails=$((fails + 1))
