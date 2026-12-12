@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "app.h"
+#include "auth.h"
 #include "base.h"
 #include "cli.h"
 #include "history_helper.h"
@@ -39,6 +40,8 @@ run(int argc, char **argv)
         return snag_stop_evidence_main(argc - 2, argv + 2);
 #endif
 #ifdef __linux__
+    if (argc > 1 && !strcmp(argv[1], "--internal-codex-enrollment-v1"))
+        return snag_auth_enrollment_main(argc);
     if (argc > 1 && !strcmp(argv[1], "--internal-session-attach-fd")) {
         return snag_session_client_inherited_main(argc);
     }

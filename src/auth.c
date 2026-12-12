@@ -14,6 +14,7 @@
 
 #define AUTH_FILE_MAX (96u * 1024u)
 #define AUTH_PATH_MAX (SNAG_CONFIG_PROVIDER_NAME_MAX + 32u)
+#define AUTH_RENEWAL_WINDOW_MS 60000u
 
 struct snag_auth_state {
     pthread_mutex_t mutex;
@@ -202,11 +203,41 @@ auth_path(int dir, const struct snag_provider_config *provider, char path[AUTH_P
     return 0;
 }
 
-static int
-read_tokens(int dir, const struct snag_provider_config *provider, struct snag_auth_tokens *tokens)
+/* One bounded buffer avoids leaving credential copies in read scratch space. */
+static unsigned char *
+read_auth_text(int fd, size_t *len)
 {
-    char path[AUTH_PATH_MAX], error[128];
+    const size_t capacity = AUTH_FILE_MAX + 1u;
+    unsigned char *text = malloc(capacity);
+    if (!text) return NULL;
+
+    *len = 0u;
+    while (*len < capacity) {
+        ssize_t got = read(fd, text + *len, capacity - *len);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) break;
+        if (got == 0) return text;
+        *len += (size_t)got;
+    }
+    snag_secret_clear(text, *len);
+    free(text);
+    return NULL;
+}
+
+struct auth_sample {
+    char path[AUTH_PATH_MAX];
+    snag_file_info stat;
+    int fd;
+};
+
+static int
+read_tokens_sample(int dir, const struct snag_provider_config *provider,
+    struct snag_auth_tokens *tokens, struct auth_sample *sample)
+{
+    char path[AUTH_PATH_MAX];
     json_t *value = NULL;
+    unsigned char *text = NULL;
+    size_t len;
     const char *kind, *base;
     snag_file_info st;
     int fd, rc = -1;
@@ -215,12 +246,14 @@ read_tokens(int dir, const struct snag_provider_config *provider, struct snag_au
     if (auth_path(dir, provider, path) < 0) return -1;
     fd = snag_open_read_security_at(dir, path, false);
     if (fd < 0) return errno == ENOENT ? 1 : -1;
-    struct snag_buf text = {.max = AUTH_FILE_MAX};
+
     if (private_fd(fd, false) < 0 || snag_fstat(fd, &st) < 0 || st.st_size < 1 ||
-        (uint64_t)st.st_size > AUTH_FILE_MAX)
+        (uint64_t)st.st_size > AUTH_FILE_MAX) {
         goto out;
-    if (snag_buf_read(&text, fd) < 0) goto out;
-    value = snag_json_load_strict(text.data, text.len, AUTH_FILE_MAX, error, sizeof(error));
+    }
+    text = read_auth_text(fd, &len);
+    if (!text) goto out;
+    value = snag_json_load_strict(text, len, AUTH_FILE_MAX, NULL, 0u);
     kind = snag_json_string(value, "kind");
     base = snag_json_string(value, "base_url");
     if (!snag_json_exact_keys(
@@ -249,15 +282,93 @@ read_tokens(int dir, const struct snag_provider_config *provider, struct snag_au
     rc = 0;
 out:
     snag_auth_json_free(value);
-    if (text.data) memset(text.data, 0, text.len);
-    snag_buf_free(&text);
-    (void)close(fd);
+    if (text) snag_secret_clear(text, len);
+    free(text);
+    if (!rc && sample) {
+        (void)snag_strcpy(sample->path, sizeof(sample->path), path);
+        sample->stat = st;
+        sample->fd = fd;
+    } else {
+        (void)close(fd);
+    }
     if (rc < 0) {
         snag_auth_clear(tokens);
         errno = EACCES;
     }
     return rc;
 }
+
+static int
+read_tokens(int dir, const struct snag_provider_config *provider, struct snag_auth_tokens *tokens)
+{
+    return read_tokens_sample(dir, provider, tokens, NULL);
+}
+
+#ifdef __linux__
+static bool
+enrollment_file_unchanged(int dir, const struct snag_provider_config *provider,
+    const struct auth_sample *sample)
+{
+    char path[AUTH_PATH_MAX];
+    snag_file_info named, opened;
+
+    if (auth_path(dir, provider, path) < 0) return false;
+    if (sample->fd < 0) {
+        return !strcmp(path, "codex.json") &&
+            snag_lstat_at(dir, path, &named) < 0 && errno == ENOENT;
+    }
+    return !strcmp(path, sample->path) &&
+        snag_lstat_at(dir, path, &named) == 0 &&
+        snag_fstat(sample->fd, &opened) == 0 &&
+        opened.st_uid == geteuid() && !(opened.st_mode & 077u) && opened.st_nlink == 1u &&
+        snag_file_unchanged(&sample->stat, &opened) &&
+        snag_file_unchanged(&opened, &named);
+}
+
+static const char *
+codex_enrollment(int dir)
+{
+    static const struct snag_provider_config provider = {
+        .name = "codex", .auth = SNAG_AUTH_CHATGPT, .base_url = SNAG_CHATGPT_BASE,
+    };
+    snag_file_info before, after;
+    struct auth_sample sample = {.fd = -1};
+    struct snag_auth_tokens tokens;
+    const char *state = "unknown";
+
+    if (private_fd(dir, true) < 0 || snag_fstat(dir, &before) < 0) return state;
+
+    int rc = read_tokens_sample(dir, &provider, &tokens, &sample);
+    uint64_t now = snag_time_ms();
+    if (rc >= 0 && now != 0u && now != UINT64_MAX &&
+        enrollment_file_unchanged(dir, &provider, &sample) &&
+        snag_fstat(dir, &after) == 0 && after.st_nlink > 0u &&
+        after.st_uid == geteuid() && !(after.st_mode & 077u) &&
+        snag_file_unchanged(&before, &after)) {
+        if (rc == 1) state = "absent";
+        else if (tokens.expires_at_ms <= now) state = "expired";
+        else if (tokens.expires_at_ms - now <= AUTH_RENEWAL_WINDOW_MS) state = "refresh_due";
+        else state = "valid";
+    }
+
+    snag_auth_clear(&tokens);
+    if (sample.fd >= 0) (void)close(sample.fd);
+    return state;
+}
+
+int
+snag_auth_enrollment_main(int argc)
+{
+    const int dir = 3;
+    if (argc != 2) {
+        (void)close(dir);
+        return 2;
+    }
+    const char *state = codex_enrollment(dir);
+    (void)close(dir);
+    return printf("enrollment-v1 %s\n", state) < 0 || fflush(stdout) == EOF ? 2 : 0;
+}
+#endif /* __linux__ */
 
 static int
 write_tokens(
@@ -505,7 +616,7 @@ refresh_snapshot(int root_fd, const struct snag_provider_config *provider,
         }
     }
     if ((force && stale && !strcmp(stale, next.credential.value)) ||
-        next.expires_at_ms <= snag_time_ms() + 60000u) {
+        next.expires_at_ms <= snag_time_ms() + AUTH_RENEWAL_WINDOW_MS) {
         int (*refresh)(struct snag_auth_tokens *, snag_auth_pump_fn, void *, char *, size_t) =
             provider->auth == SNAG_AUTH_META ? snag_auth_refresh_meta : snag_auth_refresh;
         if (refresh(&next, pump, opaque, error, error_size) < 0) goto out;
@@ -545,7 +656,7 @@ read_snapshot(int root_fd, const struct snag_provider_config *provider, bool for
     }
     rc = snag_auth_config_check(provider, error, error_size);
     if (!rc && (provider->auth == SNAG_AUTH_CHATGPT || provider->auth == SNAG_AUTH_META) &&
-        (force || state->tokens.expires_at_ms <= snag_time_ms() + 60000u)) {
+        (force || state->tokens.expires_at_ms <= snag_time_ms() + AUTH_RENEWAL_WINDOW_MS)) {
         rc = refresh_snapshot(
             root_fd, provider, &state->tokens, force, stale, pump, opaque, error, error_size);
     }
@@ -579,14 +690,14 @@ snag_auth_read(int root_fd, const struct snag_provider_config *provider, bool fo
         goto done;
     }
     if ((provider->auth == SNAG_AUTH_CHATGPT || provider->auth == SNAG_AUTH_META) &&
-        (force || tokens.expires_at_ms <= snag_time_ms() + 60000u)) {
+        (force || tokens.expires_at_ms <= snag_time_ms() + AUTH_RENEWAL_WINDOW_MS)) {
         rc = -1;
         dir = auth_dir(root_fd, provider, false);
         if (dir < 0 || (lock = lock_provider(dir, provider->name, pump, opaque)) < 0 ||
             read_tokens(dir, provider, &tokens) != 0)
             goto done;
         if ((force && stale && strcmp(stale, tokens.credential.value) == 0) ||
-            tokens.expires_at_ms <= snag_time_ms() + 60000u) {
+            tokens.expires_at_ms <= snag_time_ms() + AUTH_RENEWAL_WINDOW_MS) {
             int (*refresh)(struct snag_auth_tokens *, snag_auth_pump_fn, void *, char *, size_t) =
                 provider->auth == SNAG_AUTH_META ? snag_auth_refresh_meta : snag_auth_refresh;
             if (refresh(&tokens, pump, opaque, error, error_size) < 0 ||

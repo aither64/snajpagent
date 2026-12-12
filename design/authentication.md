@@ -64,6 +64,38 @@ file for that method. This lets a provider change method while preserving the
 file used by an older running binary. Writes and logout select the same file,
 under the existing provider lock and private-file checks.
 
+## Private local enrollment observation
+
+The Linux host helper runs the selected native binary with the single argument
+`--internal-codex-enrollment-v1` and passes the admitted workspace auth directory
+at FD 3. The native process owns the descriptor. It uses the fixed `codex` ChatGPT
+method and official endpoint without reading CLI configuration, acquiring the
+provider lock or contacting the issuer. An existing `codex.chatgpt.json` takes
+precedence over `codex.json`, including when the preferred record is invalid.
+
+The helper writes one ASCII line, `enrollment-v1 STATE\n`, and exits zero for
+these observations. A malformed invocation exits nonzero with empty output.
+
+| State | Local evidence |
+| --- | --- |
+| `valid` | The selected private record passes native decoding and expires more than 60 seconds after the sampled clock. |
+| `refresh_due` | The expiry is in the future, with at most 60 seconds remaining. |
+| `expired` | The expiry is at or before the sampled clock. |
+| `absent` | Both names were absent in the admitted directory. |
+| `unknown` | The descriptor, record, selection or clock could not supply stable evidence. |
+
+The probe compares the selected name and open file after decoding, including
+the preference for a method-specific file. It rechecks both names for absence.
+An observed change in file or directory metadata yields `unknown`. The process
+clears its credential buffers and closes both descriptors before writing its
+classification. Standard error stays empty.
+
+The caller verifies that the admitted workspace path still names the same
+directory and treats the result as a sample. Login replacement or logout can
+change it immediately. `valid` applies to the stored credential's local shape
+and renewal window. Device enrollment provenance, remote revocation, model
+entitlement and live-owner snapshots require separate evidence.
+
 Configuration and credentials are individually atomic files, not a multi-file
 crash-atomic transaction. Failed configuration installation rolls back the
 new credential only if it still matches the owned write; newer concurrent

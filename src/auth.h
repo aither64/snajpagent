@@ -20,6 +20,10 @@ struct snag_auth_directory {
 };
 
 int snag_auth_directory_open(const char *path, char *error, size_t error_size);
+#ifdef __linux__
+/* Private enrollment observation consumes the caller's directory at FD 3. */
+int snag_auth_enrollment_main(int argc);
+#endif
 void snag_auth_clear(struct snag_auth_tokens *tokens);
 /* Snapshot every provider at owner startup or explicit configuration reload.
  * Missing/invalid inactive logins remain errors until the next snapshot. */
