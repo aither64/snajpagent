@@ -3654,9 +3654,21 @@ snag_irc_core_open(struct snag_irc_core **out, const struct snag_config *config,
             link->line_limit = SNAG_IRC_LINE_MAX;
         }
     }
-    if (strlen(cwd) > IRC_TOPIC_MAX || sanitize_text(irc->topic, sizeof(irc->topic), cwd) < 0) {
-        (void)snag_fail(error, error_size, ENAMETOOLONG, "IRC launch path is too long for a topic");
-        goto fail;
+    if (irc->hosting) {
+        char display[IRC_TOPIC_MAX + 1u];
+        const char *topic = cwd;
+        size_t length = strlen(cwd);
+        if (length > IRC_TOPIC_MAX) {
+            size_t prefix = utf8_chunk(cwd, length, IRC_TOPIC_MAX - 3u);
+            memcpy(display, cwd, prefix);
+            memcpy(display + prefix, "...", sizeof("..."));
+            topic = display;
+            length = prefix + 3u;
+        }
+        /* The topic is display metadata; it cannot prevent IRC startup. */
+        if (!snag_utf8_valid((const unsigned char *)topic, length, true) ||
+            sanitize_text(irc->topic, sizeof(irc->topic), topic) < 0)
+            irc->topic[0] = '\0';
     }
     if (network && irc->hosting) {
         irc->listener = open_listener(irc->listen, error, error_size);

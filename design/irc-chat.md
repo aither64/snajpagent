@@ -183,8 +183,9 @@ Each built-in server owns exactly one room for its lifetime. At startup it:
 1. derives the default room from `gethostname(3)`, replacing bytes that IRC
    cannot carry in a room name with `_` and falling back to `#localhost`;
 2. creates that room before accepting clients; and
-3. sets its initial topic to the absolute working directory from which the
-   server agent was launched.
+3. uses the absolute working directory as the initial topic, shortening long
+   paths at a UTF-8 character boundary and appending `...`. The working directory
+   itself stays unchanged.
 
 The server advertises the canonical room in its registration reply. A
 snajpagent client joins that advertised room automatically and treats failure

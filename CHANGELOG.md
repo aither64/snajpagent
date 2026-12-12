@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Resume sessions from deeply nested directories. Hosted IRC rooms shorten
+  long working-directory topics without changing the working directory.
+
 - Keep CoreAudio duplex startup input out of the capture buffer until the audio
   device has started. Loss after startup still stops voice.
 

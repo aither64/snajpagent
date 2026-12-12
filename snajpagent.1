@@ -822,8 +822,9 @@ and
 change network roles without restarting or switching the current view.
 .SS Routing, identity and history
 Listener mode creates one room.  Its default name is the hostname and its initial
-topic is the server agent's absolute starting working directory.  snajpagent clients join
-the advertised room automatically.
+topic shows the server agent's absolute starting working directory. Long paths
+are shortened in the topic and end in three dots; the actual working directory
+stays unchanged. snajpagent clients join the advertised room automatically.
 .PP
 The local operator and ordinary IRC clients receive channel mode
 .BR +o ;
