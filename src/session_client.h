@@ -61,6 +61,11 @@ struct snag_session_typeahead {
  * Returns the explicit session exit status, or -1 with a diagnostic. */
 int snag_session_client_terminal(int peer, bool attached, uint64_t child,
     snag_session_connect_fn, void *, struct snag_session_typeahead *, char *, size_t);
+#ifdef __linux__
+/* Private launcher entry point. Consumes the attested connected stream at fd 3
+ * on every outcome. The launcher owns exact owner identity verification. */
+int snag_session_client_inherited_main(int argc);
+#endif
 /* Continue an existing SUSPEND reservation through a fresh repaint barrier.
  * First finish pending frames with step; the same reserved peer accepts its
  * in-flight keyboard input, but no newly reserved peer has that permission. */
