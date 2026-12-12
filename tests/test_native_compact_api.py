@@ -15,6 +15,7 @@ from store_history import create_legacy, journal_paths, read_events
 from test_session_listing import append_event
 from test_access_token import response
 from test_remote_terminal import RemoteProcess
+from tmux_terminal import wait_event_count
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -415,10 +416,14 @@ def check_usage_limit_with_goal(binary, *, goal=True):
             child.until_after(b"Compacted", b"once", timeout=30)
             if goal:
                 # Stop the next goal turn only after proving this one recovered.
-                interrupted = next(e["seq"] for e in read_events(journal)
+                events = read_events(journal)
+                interrupted = next(e["seq"] for e in events
                                    if e["type"] == "compaction_interrupted")
+                turn_id = next(e["data"]["turn_id"] for e in reversed(events)
+                               if e["seq"] < interrupted and e["type"] == "turn_started")
                 deadline = time.monotonic() + 10
-                while not any(e["type"] == "turn_completed" and e["seq"] > interrupted
+                while not any(e["type"] == "turn_completed" and e["seq"] > interrupted and
+                              e["data"]["turn_id"] == turn_id
                               for e in read_events(journal)):
                     assert time.monotonic() < deadline, "goal did not finish the pending turn"
                     time.sleep(.02)
@@ -430,6 +435,8 @@ def check_usage_limit_with_goal(binary, *, goal=True):
             interrupted, = [e for e in events if e["type"] == "compaction_interrupted"]
             recovered = next(e for e in events if e["seq"] > interrupted["seq"] and
                              e["type"] == "turn_completed")
+            if goal:
+                assert recovered["data"]["turn_id"] == turn_id
             pending = [e for e in events if interrupted["seq"] <= e["seq"] <= recovered["seq"]]
             assert any(e["type"] == "turn_recovery" for e in pending)
             assert not any(e["type"] in ("goal_paused", "goal_blocked", "turn_failed")
