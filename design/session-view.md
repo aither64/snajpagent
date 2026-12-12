@@ -467,6 +467,48 @@ writing to the host terminal. Command reports use
 immutable presentation files; external I/O uses the capability-gated terminal
 transaction above. The protocol grants no frontend-supplied shell operation.
 
+## Private committed turn evidence
+
+On POSIX, invoke `--internal-stop-evidence-v1 ABS_DOTDIR FULL_NATIVE_ID` on
+private pipes. Write one JSON object and close stdin. The request names
+`directory` and `journal` as `{device,inode}` objects with nonnegative
+integer device numbers and positive integer inode numbers. It has `from`
+and `through` bounds, each shaped as `{seq,end,sha256}`. Sequence and byte
+end are positive signed 64-bit integers. Digests are lowercase SHA-256
+hexadecimal strings. An optional `turn_id` is a full 32-character lowercase
+hexadecimal native turn identity. Omit it to verify the chain alone.
+
+The helper opens the private canonical source read-only and verifies both
+bounds on the same descriptors. Equal bounds must match exactly. Distinct
+bounds advance in both sequence and bytes along the same verified chain.
+Binary bounds address complete batches. Legacy JSONL starts from the
+caller-authenticated exact lower envelope. The supplied upper bound is
+the ceiling even when later bytes exist. The helper checks the descriptor
+and path identities before returning evidence.
+
+The caller supplies the original journal custody and the observed active
+turn at `from`. For a terminal read, the helper verifies all of
+`(from, through]` before accepting the ending. A later turn can start after
+the target ends. Reused target IDs, conflicting endings and invalid tails
+within that interval hold the proof. A response ending or a cancel intent
+supplies no turn ending.
+
+A successful `verified` reply echoes `session_id`, `directory`, `journal`,
+`from` and `through`. When requested, `terminal` contains `turn_id`,
+`sequence`, `origin`, `reason` and one native `kind` from
+`turn_completed`, `turn_completed_silent`, `turn_failed` or
+`turn_interrupted`. Only interruption supplies an origin and reason.
+Its origin is `user`, `recovery` or `output` and its reason is `cancelled`,
+`process_lost`, `output_lost` or `session_recovered`. Other endings use empty
+strings for both fields.
+
+Refusal returns only `{"type":"error","code":CODE}` and exits with status 2.
+Codes are `absent`, `custody`, `invalid_chain`, `unsupported` and `limit`.
+Success exits with status 0. Frames are capped at 2048 bytes. The lower
+prefix is capped at 32 MiB and the interval at 4 MiB and 100 records. The
+five-second deadline is cooperative. The caller can impose an earlier
+process deadline and rechecks custody and authority before using a reply.
+
 ## Verification
 
 `tests/test_session_view.py` drives real native owners and the local fake provider.
@@ -482,6 +524,8 @@ request deduplication across routes, nickname reuse, active-provider privacy,
 query catalogue/reconnect, incoming queries and preserved classic focus.
 `tests/test_session_draft.c` withholds engine admission to verify deterministic
 cross-conversation edit/clear ordering and connection-epoch draft isolation.
+`tests/test_stop_evidence.py` exercises committed binary and legacy ranges,
+turn-ending predicates, custody refusals and passive inventory preservation.
 
 ## Pane verbosity
 
