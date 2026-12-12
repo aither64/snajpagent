@@ -1794,10 +1794,11 @@ class NativePaneTests(unittest.TestCase):
             pane.send_text('i-queued-before-ready\r\x1b:w\r')
             pane.wait('Workspace saved')
             saved = json.loads(snapshot.read_text())['state']
-            self.assertEqual(saved['native_input'][0]['session'], self.owner.sid)
+            pending, = saved['native_input']
+            self.assertEqual(pending['session'], self.owner.sid)
             self.assertEqual(saved['v'], 16)
-            self.assertEqual(saved['native_input'][0]['window'], saved['focus'])
-            self.assertEqual(base64.b64decode(saved['native_input'][0]['input'], validate=True),
+            self.assertEqual(pending['window'], saved['focus'])
+            self.assertEqual(base64.b64decode(pending['input'], validate=True),
                              b'-queued-before-ready\r')
             pane.submit(':qa')
             pane.wait('resume this workspace', join_wrapped=True)
@@ -1805,10 +1806,13 @@ class NativePaneTests(unittest.TestCase):
             os.kill(self.owner.owner, signal.SIGCONT)
         self.owner.status('detached')
         resumed = self.resume_pane(snapshot)
-        resumed.wait('Retained frontend input')
+        # Attachment feedback can replace the save notice before tmux captures it.
+        resumed.wait('Retained frontend input; :recover  Attached  i: edit prompt')
         resumed.submit(':w')
         resumed.wait('Workspace saved')
         resumed.wait('Retained frontend input')
+        saved = json.loads(snapshot.read_text())['state']
+        self.assertEqual(saved['native_input'], [pending])
         time.sleep(.15)
         self.assertEqual(self.owner.provider.requests, [])
         resumed.submit(':recover')
