@@ -1668,7 +1668,7 @@ stale:
 
 static int
 view_turn_input(void *opaque, enum snag_term_action action, uint64_t generation,
-    const char *id, const char *turn_id, const char *text)
+    const json_t *request)
 {
     struct snag_ui_display *display = opaque;
     struct snag_ui_runtime *runtime = display->runtime;
@@ -1677,19 +1677,25 @@ view_turn_input(void *opaque, enum snag_term_action action, uint64_t generation,
         return snag_errno(ESTALE);
     struct ui_action *item = calloc(1u, sizeof(*item));
     if (!item) return -1;
+    const char *text = snag_json_string(request, "text");
     item->text = action == SNAG_TERM_STEER_TURN ? strdup(text) : NULL;
     if (action == SNAG_TERM_STEER_TURN && !item->text) {
         free(item);
         return -1;
     }
+    const char *id = snag_json_string(request, "id");
+    const char *turn_id = snag_json_string(request, "turn_id");
     memcpy(item->view_request, id, sizeof(item->view_request));
-    memcpy(item->turn_id, turn_id, sizeof(item->turn_id));
+    if (turn_id) memcpy(item->turn_id, turn_id, sizeof(item->turn_id));
+    if (action == SNAG_TERM_PAUSE_ACTIVE_GOALS)
+        item->frontend_message = json_incref((json_t *)request);
     item->received_ms = snag_time_ms();
     item->attachment = generation;
     item->action = action;
     item->interface_input = true;
     take_snapshot(display, &item->snapshot, NULL);
     if (queue_push(&runtime->actions, item)) return 0;
+    json_decref(item->frontend_message);
     free(item->text);
     free(item);
     return snag_errno(EAGAIN);
@@ -1916,7 +1922,7 @@ apply_session(struct snag_ui_display *display, const struct snag_ui_command *com
     }
     if (!display->native && !display->direct) return snag_errno(ENOTSUP);
     if (command->kind == SNAG_UI_SESSION_LISTEN) {
-        const struct snag_session *session = command->data.session;
+        const struct snag_session *session = command->data.listen.session;
         if (!session) {
             snag_presentation_writer_close(display->presentation);
             display->presentation = NULL;
@@ -1963,6 +1969,8 @@ apply_session(struct snag_ui_display *display, const struct snag_ui_command *com
             if (display->native) snag_session_listener_close(&display->listener);
             return -1;
         }
+        memcpy(command->data.listen.instance, snag_view_server_instance(display->view),
+            SNAG_ID_HEX_LEN + 1u);
 #endif /* SNAJPAGENT_VM */
         return 0;
     }
@@ -2458,6 +2466,8 @@ apply_message(struct snag_ui_display *display, struct snag_ui_command *command, 
             rc = session_control_generation(display, SNAG_SESSION_DETACH, NULL, 0u, generation);
         return rc;
     }
+    case SNAG_UI_GOAL_PAUSE_RESULT:
+        return snag_view_server_goal_pause_result(display->view, command->data.voice);
     case SNAG_UI_VIEW_RESULT: {
         const json_t *r = command->data.voice;
         uint64_t seq;
@@ -3627,12 +3637,15 @@ snag_ui_session_direct(struct snag_ui *ui, struct snag_view_channel *channel)
 int
 snag_ui_session_listen(struct snag_ui *ui, const struct snag_session *session)
 {
-    int rc = snag_ui_send(
-        ui, (struct snag_ui_command){.kind = SNAG_UI_SESSION_LISTEN, .data.session = session});
+    int rc = snag_ui_send(ui, (struct snag_ui_command){.kind = SNAG_UI_SESSION_LISTEN,
+        .data.listen = {session, ui->view_instance}});
     if (!rc) {
         ui->view_listening = SNAJPAGENT_VM && session != NULL;
         ui->view_state_seq = UINT64_MAX;
-        if (session) rc = snag_ui_view_state(ui, session);
+        if (session) {
+            ui->goal_set_revision = session->next_seq - 1u;
+            rc = snag_ui_view_state(ui, session);
+        }
     }
     return rc;
 }
@@ -3737,6 +3750,19 @@ view_conversations(const struct snag_session *session, enum snag_irc_conversatio
 }
 #endif /* SNAJPAGENT_VM */
 
+size_t
+snag_ui_active_goal_count(const struct snag_session *session)
+{
+    const char *id;
+    const json_t *goal;
+    size_t count = 0u;
+    json_object_foreach(session->goals, id, goal) {
+        (void)id;
+        if (json_integer_value(json_object_get(goal, "status")) == SNAG_GOAL_ACTIVE) ++count;
+    }
+    return count;
+}
+
 int
 snag_ui_view_state(struct snag_ui *ui, const struct snag_session *session)
 {
@@ -3751,7 +3777,12 @@ snag_ui_view_state(struct snag_ui *ui, const struct snag_session *session)
         session->service_tier ? session->service_tier : "", "name",
         session->name ? session->name : "");
     if (!state || json_object_set_new(state, "active_turn_id", session->active_turn ?
-            json_string(session->active_turn_id) : json_null()) < 0) {
+            json_string(session->active_turn_id) : json_null()) < 0 ||
+        (ui->view_listening &&
+            (json_object_set_new(state, "active_goal_count",
+                json_integer((json_int_t)snag_ui_active_goal_count(session))) < 0 ||
+                json_object_set_new(state, "goal_set_revision",
+                    json_integer((json_int_t)ui->goal_set_revision)) < 0))) {
         json_decref(state);
         return -1;
     }
@@ -3830,6 +3861,15 @@ void
 snag_ui_view_admission_release(struct snag_ui *ui)
 {
     (void)pthread_mutex_unlock(&ui->runtime->view_admission);
+}
+
+int
+snag_ui_goal_pause_result(struct snag_ui *ui, const json_t *result)
+{
+    int rc = snag_ui_send(ui,
+        (struct snag_ui_command){.kind = SNAG_UI_GOAL_PAUSE_RESULT, .data.voice = result});
+    ui->view_request[0] = '\0';
+    return rc;
 }
 
 int

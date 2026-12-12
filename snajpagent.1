@@ -2226,6 +2226,9 @@ controller lease can address steering or cancellation to that exact ID. The
 owner refuses a stale target. A cancellation receipt records the intent;
 the turn interruption is reported separately. An active goal can prevent
 exact-turn cancellation when native interruption would pause that goal.
+A client with the goal pause capability can pause active goals at an observed
+goal-set revision. Blocked goals keep their waits. To interrupt the turn as well,
+the client requests cancellation of that same turn and observes its outcome.
 .PP
 On POSIX hosts, an attached session runs the ordinary terminal frontend in a
 pseudoterminal sized to its pane. The frontend renders its configured prompt,

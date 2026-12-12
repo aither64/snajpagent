@@ -1330,15 +1330,16 @@ test_exact_turn_admission_retains_attachment_until_commit(void)
     const char *turn = "22222222222222222222222222222222";
     enum snag_term_action action;
     char *text;
-    assert(view_bound(&display, 7u) == 0);
-    assert(view_turn_input(&display, SNAG_TERM_STEER_TURN, 7u, request, turn, "first") == 0);
+    json_t *input = json_pack("{s:s,s:s,s:s}", "id", request, "turn_id", turn, "text", "first");
+    assert(input && view_bound(&display, 7u) == 0);
+    assert(view_turn_input(&display, SNAG_TERM_STEER_TURN, 7u, input) == 0);
     /* The presentation owner accepted this action, but the controller released
      * its generation before the engine consumed the mailbox. */
     assert(view_bound(&display, 0u) == 0);
     assert(view_bound(&display, 8u) == 0);
     assert(snag_ui_poll(&ui, 0, &action, &text) == 0);
     assert(action == SNAG_TERM_NONE && !text && !ui.view_request[0]);
-    assert(view_turn_input(&display, SNAG_TERM_CANCEL_TURN, 8u, request, turn, "") == 0);
+    assert(view_turn_input(&display, SNAG_TERM_CANCEL_TURN, 8u, input) == 0);
     assert(snag_ui_poll(&ui, 0, &action, &text) == 1);
     assert(action == SNAG_TERM_CANCEL_TURN && !text);
     assert(ui.input_attachment == 8u && !strcmp(ui.input_turn_id, turn));
@@ -1348,6 +1349,15 @@ test_exact_turn_admission_retains_attachment_until_commit(void)
     assert(view_bound(&display, 9u) == 0);
     assert(snag_ui_view_admission_acquire(&ui, 9u) == 0);
     snag_ui_view_admission_release(&ui);
+    assert(view_turn_input(&display, SNAG_TERM_PAUSE_ACTIVE_GOALS, 9u, input) == 0);
+    assert(snag_ui_poll(&ui, 0, &action, &text) == 1);
+    assert(action == SNAG_TERM_PAUSE_ACTIVE_GOALS && !text && ui.frontend_message == input);
+    assert(snag_ui_view_admission_acquire(&ui, ui.input_attachment) == 0);
+    snag_ui_view_admission_release(&ui);
+    /* A fresh append of the same batch would use the old lease. */
+    assert(view_bound(&display, 0u) == 0 && view_bound(&display, 10u) == 0);
+    assert(snag_ui_view_admission_acquire(&ui, ui.input_attachment) < 0 && errno == ESTALE);
+    json_decref(input);
     snag_term_close(&display.term);
     snag_ui_free(&ui);
 #endif
