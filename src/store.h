@@ -26,12 +26,11 @@
 #define SNAG_MAX_GOAL_BLOCKER (64u * 1024u)
 #define SNAG_GOAL_POLICY_WAIT "external: provider policy stop"
 #define SNAG_GOAL_CONTINUATION_TEXT "Continue the active goal from its durable state."
+#define SNAG_HOST_CONTINUATION_PREFIX "[snajpagent host continuation — not a new user message]\n"
 #define SNAG_HOST_CONTEXT_BEGIN                                                                    \
-    "[snajpagent host continuation — not a new user message]\n"                                    \
+    SNAG_HOST_CONTINUATION_PREFIX                                                                  \
     "Host state snapshot: the following facts replace earlier snapshots."
-#define SNAG_HOST_CONTEXT_END                                                                      \
-    "[snajpagent host continuation — not a new user message]\n"                                    \
-    "End host state snapshot."
+#define SNAG_HOST_CONTEXT_END SNAG_HOST_CONTINUATION_PREFIX "End host state snapshot."
 
 enum snag_policy_stop {
     SNAG_POLICY_STOP_NONE,
@@ -454,7 +453,7 @@ int snag_session_commit_input_at(struct snag_session *session, json_t *data,
  * private projection. Returns 1 when that slot is unavailable or over budget. */
 int snag_session_append_public_projection(struct snag_session *, uint64_t terminal_seq,
     const char *instance, const char *response, const json_t *rows,
-    const char *turn, const json_t *input);
+    const char *turn, const json_t *input, bool second);
 /* Receipt-pinned native image, or one indexed checkpoint record in the legacy log. */
 int snag_session_checkpoint(struct snag_session *, char *error, size_t error_size);
 /* Capture the existing voice import operation's current durable destination
