@@ -13,6 +13,7 @@
 #include "session_client.h"
 #include "snajpagent.h"
 #include "skills.h"
+#include "stop_evidence.h"
 #include "store_convert.h"
 #include "store_optimize.h"
 #include "top.h"
@@ -34,6 +35,10 @@ run(int argc, char **argv)
     int rc;
 
     snag_ignore_sigpipe();
+#ifndef _WIN32
+    if (argc > 1 && !strcmp(argv[1], "--internal-stop-evidence-v1"))
+        return snag_stop_evidence_main(argc - 2, argv + 2);
+#endif
 #ifdef __linux__
     if (argc > 1 && !strcmp(argv[1], "--internal-codex-enrollment-v1"))
         return snag_auth_enrollment_main(argc);
