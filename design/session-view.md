@@ -593,10 +593,16 @@ launch a fresh named owner with this private, ordered argument vector:
 D, F and A are existing canonical absolute paths. The caller supplies one
 working directory as both cwd and HOME, a foreground terminal and a connected
 same-user Unix stream on FD 3. H is the lowercase SHA-256 of the bounded private
-INI bytes used by the parser. The startup configuration selects the API-key
-gateway with exact token counting off, fallback off, IRC disabled and an empty
-MCP server list. Reload requires the same byte digest. This entry creates a new
-named session.
+INI bytes used by the parser. The configuration explicitly selects one named
+API-key provider and a concrete model. Exact token counting, fallback,
+Daybreak and IRC must be off, with an empty MCP server list. The launcher
+chooses the profile it authorizes. This entry creates a new named session.
+
+The configuration editor is held in this mode. An attached terminal can ask
+to reload with `/configure`. Reload requires the same INI byte digest and can
+refresh retained sources from those settings. A reload attempt invalidates
+eligibility for a second protected pair. Earlier proved history remains readable
+at its original bound.
 
 The real terminal frontend stays attached while the child reports through
 FD 3. After establishing the owner, writer and view listeners, the child sends

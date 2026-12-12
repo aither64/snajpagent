@@ -617,17 +617,26 @@ base_url = https://chatgpt.com/backend-api/codex
         self.managed_second_scenario("submit")
 
     @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
+    def test_managed_renamed_provider_protects_second_direct_turn(self):
+        self.managed_second_scenario("terminal", profile="local-proxy")
+
+    @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
+    def test_managed_renamed_provider_holds_changed_reload(self):
+        self.managed_second_scenario("changed-config", profile="local-proxy")
+
+    @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
     def test_managed_second_direct_turn_holds_uncovered_input(self):
         for mode in ("reload", "worknote", "captured", "failed"):
             with self.subTest(mode=mode):
                 self.managed_second_scenario(mode)
 
-    def managed_second_scenario(self, mode):
+    def managed_second_scenario(self, mode, profile="codex-lb"):
         directory = tempfile.TemporaryDirectory(prefix="snag-managed-second-")
         self.addCleanup(directory.cleanup)
-        self.managed_new_scenario(Path(directory.name), second=mode)
+        self.managed_new_scenario(Path(directory.name), second=mode, profile=profile)
 
-    def managed_new_scenario(self, root, goals=False, substitute=False, goal_failure=0, second=None):
+    def managed_new_scenario(self, root, goals=False, substitute=False, goal_failure=0,
+                             second=None, profile="codex-lb"):
         secret = "synthetic-managed-first-key"
         other = secret + "-overlap" if second else "synthetic-managed-second-key"
         prompt = f"question {secret} then {other}"
@@ -740,24 +749,30 @@ base_url = https://chatgpt.com/backend-api/codex
         # Only the explicit frozen INI can select the looping test provider.
         configuration = root / "frozen.ini"
         base = f"http://127.0.0.1:{provider.port}/v1"
-        text = f"""[agent]
-provider = codex-lb
-model = host-model
-reasoning_effort = medium
-auto_update = false
-read_agents_md = false
-[provider codex-lb]
+        selected = f"""[provider {profile}]
 auth = api_key
 base_url = {base}
 api_key = {key}
 exact_token_count = false
 native_compaction = false
 auto_compact_input_tokens = 0
-[provider spare]
+"""
+        spare_profile = f"""[provider spare]
 auth = api_key
 base_url = {base}
 api_key = {spare}
-[ui]
+"""
+        if profile == "codex-lb":
+            profiles = selected + spare_profile
+        else:
+            profiles = spare_profile + "exact_token_count = false\n" + selected
+        text = f"""[agent]
+provider = {profile}
+model = host-model
+reasoning_effort = medium
+auto_update = false
+read_agents_md = false
+{profiles}[ui]
 color = never
 prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}}{{rollout-active: BUSY>}}
 """
@@ -775,11 +790,24 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         self.assertIsNone(self.managed_new_frontend(root, args, report=False))
         self.assertIsNone(self.managed_new_frontend(root, args, packet=True))
         self.assertFalse((dotdir / "sessions").exists())
-        unproved_policy = text.replace("exact_token_count = false", "exact_token_count = true")
+        unproved_policy = text.replace(selected,
+            selected.replace("exact_token_count = false", "exact_token_count = true"), 1)
         configuration.write_text(unproved_policy)
         policy_digest = hashlib.sha256(unproved_policy.encode()).hexdigest()
         self.assertIsNone(self.managed_new_frontend(root, args, digest=policy_digest))
         self.assertFalse((dotdir / "sessions").exists())
+        if profile != "codex-lb":
+            implicit = text.replace(f"provider = {profile}\n", "", 1)
+            configuration.write_text(implicit)
+            self.assertIsNone(self.managed_new_frontend(root, args,
+                digest=hashlib.sha256(implicit.encode()).hexdigest()))
+            configuration.write_text(text.replace(profile, "another-proxy"))
+            self.assertIsNone(self.managed_new_frontend(root, args, digest=digest))
+            configuration.write_text(text)
+            other_cwd = root / "other-work"
+            other_cwd.mkdir(mode=0o700)
+            self.assertIsNone(self.managed_new_frontend(root, args, cwd=other_cwd))
+            self.assertFalse((dotdir / "sessions").exists())
         configuration.write_text(text)
         sid, front, master = self.managed_new_frontend(root, args)
         journal = dotdir / "sessions" / sid / "journal.bin"
@@ -837,6 +865,8 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             return
         result = owner.result(owner.submit(prompt, request=request_id))
         self.assertEqual((result["status"], result["event"]), ("committed", "input_received"))
+        first_turn = self.wait_event(journal, "turn_started")
+        self.assertEqual(first_turn["data"]["config"]["provider"], profile)
         done = self.wait_event(journal, "turn_completed")
         completed = owner.until("state",
             lambda m: not m["state"]["active"] and m["state"]["seq"] >= done["seq"])
@@ -931,7 +961,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         replacement.chmod(0o600)
         replacement.replace(key)
         local = None
-        if mode in ("terminal", "reload"):
+        if mode in ("terminal", "reload", "changed-config"):
             owner.close()
             local = self.managed_attach(configuration, journal)
             local.until(b"READY>", 8)
@@ -939,6 +969,12 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
                 os.write(local.master, b"/configure\r")
                 local.until_after(b"configuration reloaded", b"READY>", 8)
                 provider.credential = changed_key
+            elif mode == "changed-config":
+                with configuration.open("a") as snapshot:
+                    snapshot.write("\n# changed after startup\n")
+                os.write(local.master, b"/configure\r")
+                local.until_after(b"managed configuration snapshot changed", b"READY>", 8)
+                self.assertEqual(len(provider.requests), 1)
             os.write(local.master, (prompt + "\r").encode())
             witness = {"source": "terminal"}
         else:
@@ -1107,7 +1143,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         os.write(terminal.master, b"/exit\r")
         terminal.wait(0)
 
-    def managed_new_frontend(self, root, args, digest=None, report=True, packet=False):
+    def managed_new_frontend(self, root, args, digest=None, report=True, packet=False, cwd=None):
         if digest is not None:
             args = [*args[:10], digest, *args[11:]]
         receiver, sender = socket.socketpair(type=socket.SOCK_DGRAM if packet else socket.SOCK_STREAM)
@@ -1126,13 +1162,13 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             command = [sys.executable, "-c", shim, str(sender.fileno()) if report else "-",
                        str(BINARY), *args]
             proc = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave,
-                pass_fds=(sender.fileno(),) if report else (), cwd=root,
+                pass_fds=(sender.fileno(),) if report else (), cwd=root if cwd is None else cwd,
                 env={"HOME": str(root), "LANG": "C.UTF-8", "TERM": "xterm-256color",
                      "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1",
                      "https_proxy": "http://127.0.0.1:1", "ALL_PROXY": "http://127.0.0.1:1"})
             self.addCleanup(self.close_new_frontend, proc)
             sender.close()
-            if digest is not None or not report or packet:
+            if digest is not None or not report or packet or cwd is not None:
                 self.assertNotEqual(proc.wait(timeout=8), 0)
                 if packet:
                     self.assertFalse(select.select([receiver], [], [], 0)[0])

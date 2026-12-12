@@ -1777,11 +1777,12 @@ field and requires the actual attached editor's Submit and matching native
 attachment at input commit.
 
 The wider proof arms only after a successful adjacent v2 append and matching
-turn close. Both requests use the same fixed `codex-lb` API-key profile,
+turn close. Both requests use the same API-key profile selected by the fixed INI,
 retained auth and configured source snapshots and complete checked
 transport captures. A changed key file leaves the original retained
-snapshot in effect. Reload invalidates the association even when the INI
-bytes match. The writer holds proof on retry, recovery, auxiliary context
+snapshot in effect. A reload attempt invalidates the association. Changed INI
+bytes are refused. A reload of the original bytes can reacquire source snapshots.
+The writer holds proof on retry, recovery, auxiliary context
 or output, opaque continuation, or uncertain admission. It carries input
 and turn identity across admission and erases each request's literal set at
 the normal response boundary. It commits v3 only for a complete second

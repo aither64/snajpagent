@@ -8994,8 +8994,9 @@ struct managed_new {
 static bool
 managed_gateway_config(const struct snag_config *config)
 {
-    const struct snag_provider_config *gateway = snag_config_provider(config, "codex-lb");
-    return !strcmp(config->provider, "codex-lb") && gateway &&
+    const struct snag_provider_config *gateway =
+        config->provider[0] ? snag_config_provider(config, config->provider) : NULL;
+    return gateway &&
         gateway->auth == SNAG_AUTH_API_KEY && gateway->api_key.kind != SNAG_SECRET_NONE &&
         gateway->exact_token_count == SNAG_TOKEN_COUNT_OFF && !gateway->fallback_daybreak &&
         config->model[0] && !snag_string_in(config->model, "none default") &&

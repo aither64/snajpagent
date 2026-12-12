@@ -229,15 +229,17 @@ hold and malformed-request replies.
 
 The caller supplies the authorized journal, verified watermark and original
 producer instance. Native verification authenticates membership in that
-prefix. Portal authorization and publication revocation remain caller duties.
+prefix. The caller controls access and can withdraw permission to publish.
 
 ### Protected direct page
 
-The writer checks the actual serving provider against the fixed configuration
-record. Static credential coverage depends on the retained source snapshots and
-the complete transport capture for each producing request. Provider profile
-names are configuration labels. The writer uses the projection's host framing
-to check the direct input and any prior pair in the actual request.
+Before extending the first pair to a second, the writer checks that the
+serving provider is the record selected by the fixed configuration. The first
+pair alone does not establish eligibility for a second. Static credential
+coverage depends on the retained source snapshots and the complete transport
+capture for each producing request. Provider profile names are configuration
+labels. The writer uses the projection's host framing to check the direct
+input and any prior pair in the actual request.
 
 Add the integer `"direct":2` to the closed first-page request to verify up to
 two direct pairs through that exact idle watermark. `protected_direct_page`
