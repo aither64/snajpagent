@@ -132,6 +132,7 @@ response lifecycle and wire digest without storing this observation.
 | `reserve` | `reserved` with a `generation`, or `error`. Uses the same exclusive reservation as the classic terminal. |
 | `commit` with `generation` | `bound` with that generation. The client may then submit input. Classic STATUS now reports attached. |
 | `submit` with `generation`, 32-character lowercase hexadecimal `id`, and `text` | `result` with that ID and `pending`, followed by `committed` or `rejected`. Input without `route` addresses the rollout, including when the previous terminal showed IRC. A query route addresses that exact operator conversation. Active work uses existing steering/queue admission. Slash commands use the separate `command` exchange; `/ro` retains the ordinary read-only prompt syntax. |
+| `submit_direct` with `generation`, `id`, `session`, `instance`, `watermark`, and `text` | With the optional `submit_direct` capability, accept one plain rollout input only if the named owner is idle at the specified journal boundary. |
 | `send` with `id` and `text` | Uses the same rollout input admission and receipts as `submit`, independently of the controlling attachment. Requires hello and the advertised capability; accepts no generation, route, command or draft revision. The existing controller and draft remain unchanged. |
 | `queue` with the same fields as `submit` | Retains the draft as a future rollout turn through ordinary queue admission. Only the rollout route is accepted. The capability is required; older owners retain `/queue TEXT`. Receipt identity includes queued versus immediate intent. |
 | `command` with `generation`, `id`, `text`, `route`, and optional `draft_revision` | `pending`, then `completed` with an immutable report or `terminal` before executing any effect. Uses the same mailbox, receipt and draft-revision rules as submission. |
@@ -215,6 +216,53 @@ mutating request. Continuation of the remainder requires a new authorized action
 To interrupt a turn after pausing, issue `cancel_turn` with a separate request ID
 and the original turn ID. Observe the terminal outcome and recheck continuation
 state independently. A pause receipt by itself only describes the goal operation.
+
+### Conditional direct submission
+
+Use `submit_direct` when a change since the last idle observation should
+prevent the send. The relay must advertise `submit_direct` and the controller
+must be bound. Engines enable this capability explicitly. Ordinary launches
+leave it off. Send exactly the fields in the request table, with a 32-character
+lowercase hexadecimal ID and the session and instance from hello. The
+`watermark` object has exactly `seq`, `end`, and `sha256` from the same
+observed idle state. Text is plain rollout input. The operation has no route,
+command, read-only, file, capture, or draft-revision fields.
+
+The owner must still be idle at the observed journal boundary, with no
+competing work, pending controls or recovery holds. If the owner has reserved
+the first input, only the original request can supply it. The controller lease
+covers the authoritative frontier check and the ordinary `input_received`
+append.
+Existing checkpoint upkeep may advance the frontier before staging the input.
+In that case the attempt is stale and the checkpoint alone remains committed.
+The operation preserves drafts and never falls through to steering or queueing.
+
+A protocol `error` before admission creates no scoped receipt for the
+incoming request. This includes an invalid request, an unsupported
+operation, a different owner, a stale controller or an occupied admission
+slot. A conflicting ID leaves any original receipt intact.
+
+A scoped `result` carries `operation: "submit_direct"` and `expected` with
+the original `session`, `instance`, `generation`, `watermark`, and
+`text_sha256`, the lowercase SHA-256 of the exact input text. When the UI
+accepts the admission callback, the original connection receives `pending`
+before engine settlement. A callback refusal returns a scoped `rejected`
+result immediately, without `pending`, and retains it for lookup. A settled
+result adds `seq`, `event`, and `draft_cleared: 0`. A committed result has
+`event: "input_received"` and `seq` exactly one greater than the requested
+`watermark.seq`. A checkpoint after the input can advance the journal further.
+The receipt always identifies the input. A `rejected` or `unknown` result has
+zero sequence and diagnostic event text.
+An uncertain journal operation holds further conditional admission.
+
+After a lost reply, query `receipt` on the same live owner. Exact duplicates
+return the retained result and conflicting ID reuse returns `error`. A
+lookup miss returns the ordinary unscoped `unknown`; it is not evidence that
+the owner accepted or refused the attempt. A stale refusal requires fresh
+authorization and a distinct ID to try a fresh frontier. Keep an uncertain
+attempt for reconciliation. Clients without the capability leave conditional
+submission unavailable. Ordinary input and existing journal formats are
+unchanged.
 
 ### Primary settings selection
 

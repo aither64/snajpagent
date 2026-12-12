@@ -6538,9 +6538,19 @@ snag_session_checkpoint(struct snag_session *session, char *error, size_t error_
     return snag_session_commit(session, "session_checkpoint", data, NULL, error, error_size);
 }
 
-int
-snag_session_commit(struct snag_session *session, const char *type, json_t *data,
-    uint64_t *written_seq, char *error, size_t error_size)
+static bool
+commit_cursor_changed(const struct snag_session *session,
+    const struct snag_journal_cursor *expected)
+{
+    return expected && (session->log_end != expected->offset ||
+        session->next_seq != expected->next_seq ||
+        strcmp(session->prev_sha256, expected->prev_sha256));
+}
+
+static int
+session_commit(struct snag_session *session, const char *type, json_t *data,
+    const struct snag_journal_cursor *expected, uint64_t *written_seq, char *error,
+    size_t error_size)
 {
     if (session->snapshot_read_only) {
         json_decref(data);
@@ -6555,6 +6565,14 @@ snag_session_commit(struct snag_session *session, const char *type, json_t *data
             snag_session_checkpoint(session, error, error_size) < 0) {
             json_decref(data);
             return -1;
+        }
+        if (expected && binary->candidate) {
+            json_decref(data);
+            return snag_fail(error, error_size, EBUSY, "native transaction awaits durability");
+        }
+        if (commit_cursor_changed(session, expected)) {
+            json_decref(data);
+            return 1;
         }
         int rc = commit_binary_session(session, type, data, written_seq, error, error_size);
         if (!rc && maintenance && session->next_seq - 1u - session->checkpoint_seq >= 128u) {
@@ -6597,6 +6615,10 @@ snag_session_commit(struct snag_session *session, const char *type, json_t *data
         json_decref(data);
         return -1;
     }
+    if (commit_cursor_changed(session, expected)) {
+        json_decref(data);
+        return 1;
+    }
     int64_t start = session->log_end;
     if (!data || clone_session_state(session, &staged) < 0) {
         (void)snag_fail(error, error_size, ENOMEM, "cannot stage %s event", type);
@@ -6635,6 +6657,22 @@ snag_session_commit(struct snag_session *session, const char *type, json_t *data
     }
     json_decref(data);
     return rc;
+}
+
+int
+snag_session_commit(struct snag_session *session, const char *type, json_t *data,
+    uint64_t *written_seq, char *error, size_t error_size)
+{
+    return session_commit(session, type, data, NULL, written_seq, error, error_size);
+}
+
+int
+snag_session_commit_input_at(struct snag_session *session, json_t *data,
+    const struct snag_journal_cursor *expected, uint64_t *written_seq, char *error,
+    size_t error_size)
+{
+    return session_commit(session, "input_received", data, expected, written_seq, error,
+        error_size);
 }
 
 struct voice_queue_lookup {
