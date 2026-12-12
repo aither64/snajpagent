@@ -1981,6 +1981,8 @@ apply_session(struct snag_ui_display *display, const struct snag_ui_command *com
             if (display->native) snag_session_listener_close(&display->listener);
             return -1;
         }
+        if (command->data.listen.goal_access)
+            snag_view_server_goals(display->view, session->goals, session->next_seq - 1u);
         memcpy(command->data.listen.instance, snag_view_server_instance(display->view),
             SNAG_ID_HEX_LEN + 1u);
 #endif /* SNAJPAGENT_VM */
@@ -2412,6 +2414,12 @@ apply_message(struct snag_ui_display *display, struct snag_ui_command *command, 
             command->data.presentation.journal);
     }
     case SNAG_UI_VIEW_STATE: {
+#if SNAJPAGENT_VM
+        uint64_t revision;
+        if (!display->frontend && command->goals &&
+            snag_json_integer_u64(command->data.voice, "goal_set_revision", &revision) == 0)
+            snag_view_server_goals(display->view, command->goals, revision);
+#endif
         if (display->frontend) {
             const json_t *audio = json_object_get(command->data.voice, "audio");
             if (json_is_object(audio)) {
@@ -3664,7 +3672,7 @@ int
 snag_ui_session_listen(struct snag_ui *ui, const struct snag_session *session)
 {
     int rc = snag_ui_send(ui, (struct snag_ui_command){.kind = SNAG_UI_SESSION_LISTEN,
-        .data.listen = {session, ui->view_instance, ui->submit_direct}});
+        .data.listen = {session, ui->view_instance, ui->submit_direct, ui->goal_access}});
     if (!rc) {
         ui->view_listening = SNAJPAGENT_VM && session != NULL;
         ui->view_state_seq = UINT64_MAX;
@@ -3889,8 +3897,9 @@ snag_ui_view_state(struct snag_ui *ui, const struct snag_session *session)
         return -1;
     }
 #endif
-    int rc =
-        snag_ui_send(ui, (struct snag_ui_command){.kind = SNAG_UI_VIEW_STATE, .data.voice = state});
+    const json_t *goals = session->goals ? session->goals : json_null();
+    int rc = snag_ui_send(ui, (struct snag_ui_command){.kind = SNAG_UI_VIEW_STATE,
+        .goals = ui->goal_access ? goals : NULL, .data.voice = state});
     json_decref(state);
     if (!rc) ui->view_state_seq = session->next_seq;
     return rc;

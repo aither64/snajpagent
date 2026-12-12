@@ -217,6 +217,31 @@ To interrupt a turn after pausing, issue `cancel_turn` with a separate request I
 and the original turn ID. Observe the terminal outcome and recheck continuation
 state independently. A pause receipt by itself only describes the goal operation.
 
+### Read native goals
+
+Ordinary native owners with `goal_read` expose the committed goal directory to
+authenticated observers. Send a `goal_read` message with `session`, `instance`,
+`goal_set_revision` and `after`. Start with `after: null`, then use each
+`goal_page.next` as `after` until it is null. A page contains up to 64 rows in
+the directory's order for that owner and revision. Each row has `id`, `status`,
+`revision` (wording revision), `locked`, `turns`, `parent` and `replaced_by`.
+The lineage IDs are null when absent. An empty directory has an empty
+`goals` array. The list includes cancelled, completed and replaced goals.
+
+Retrieve text with `goal_field`. Send the same `session`, `instance` and
+`goal_set_revision` with an exact `goal_id` and `field` set to `objective`,
+`blocker` or `wait_for`. The `goal_field` reply contains the requested ID,
+field and complete `value` when `status` is `ok`. An absent blocker or
+unspecified wait has a null value. A missing goal returns `missing`.
+Saved wording remains readable at its full length after the write limit changes.
+
+Both reply types carry the owner's `session`, `instance` and current
+`goal_set_revision`. A `conflict` requires a new observation and a restart
+from the first page. Invalid argument values give `invalid`. Owners without
+the feature give `unavailable`. These reads work during another terminal's
+attachment and leave the controller and journal untouched.
+Goal text is returned only in the field reply.
+
 ### Conditional direct submission
 
 Use `submit_direct` when a change since the last idle observation should

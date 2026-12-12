@@ -9302,6 +9302,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     }
     if (snag_ui_open(&app.ui, error, sizeof(error)) < 0) goto fail;
     app.ui.submit_direct = managed != NULL;
+    app.ui.goal_access = app.ui.native && !managed && !app.managed_config_sha256;
 #ifdef SNAJPAGENT_TEST_TRANSPORT_ENDPOINTS
     /* Exercise the same admission on a standalone relay in the transport fixture. */
     if (process && report_fd < 0) app.ui.submit_direct = true;
