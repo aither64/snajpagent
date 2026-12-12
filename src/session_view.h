@@ -64,8 +64,7 @@ struct snag_view_callbacks {
     int (*draft)(void *, const json_t *route, const char *text, size_t cursor);
     int (*input_control)(void *, enum snag_term_action, const json_t *capture);
     int (*presented)(void *, uint64_t audio_epoch);
-    int (*turn_input)(void *, enum snag_term_action, uint64_t generation, const char *id,
-        const char *turn_id, const char *text);
+    int (*turn_input)(void *, enum snag_term_action, uint64_t generation, const json_t *request);
 };
 
 #if SNAJPAGENT_VM
@@ -76,6 +75,7 @@ struct snag_view_server *snag_view_server_open(int dir_fd, const char *path, int
 struct snag_view_server *snag_view_server_direct(struct snag_view_channel *,
     const char *session, struct snag_view_callbacks);
 void snag_view_server_close(struct snag_view_server *);
+const char *snag_view_server_instance(const struct snag_view_server *);
 /* Stop admission before dropping the writer lock; publish exit after it closes. */
 void snag_view_server_stop(struct snag_view_server *);
 void snag_view_server_exit(struct snag_view_server *, unsigned int status);
@@ -87,6 +87,7 @@ void snag_view_server_step(struct snag_view_server *);
 void snag_view_server_state(struct snag_view_server *, const json_t *);
 int snag_view_server_result(struct snag_view_server *, const char *id,
     const char *status, uint64_t seq, const char *event);
+int snag_view_server_goal_pause_result(struct snag_view_server *, const json_t *);
 int snag_view_server_command_result(struct snag_view_server *, const json_t *);
 int snag_view_server_report(struct snag_view_server *, const json_t *, const char *error);
 bool snag_view_server_attached(const struct snag_view_server *);
@@ -125,6 +126,14 @@ snag_view_server_terminal(struct snag_view_server *server, const unsigned char *
     (void)server;
     (void)reference;
     return -1;
+}
+
+static inline int
+snag_view_server_goal_pause_result(struct snag_view_server *server, const json_t *result)
+{
+    (void)server;
+    (void)result;
+    return 0;
 }
 
 static inline int

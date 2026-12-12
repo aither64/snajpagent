@@ -23,6 +23,7 @@ from store_history import create_legacy, journal_paths, read_boundary, read_even
 
 import tmux_terminal as harness
 from test_remote_terminal import RemoteProcess
+from test_session_listing import append_event
 
 
 BINARY = (Path(sys.argv.pop(1)).resolve()
@@ -882,6 +883,213 @@ class SessionViewTests(unittest.TestCase):
                              for row in self.events()))
         peer.send(type='cancel_turn', generation=peer.generation, id=request, turn_id=turn)
         self.assertEqual(peer.result(request), receipt)
+
+    def pause_request(self, peer, state):
+        self.assertIn('pause_active_goals', peer.capabilities['features'])
+        return dict(type='pause_active_goals', id=uuid.uuid4().hex,
+                    session=self.sid, instance=peer.capabilities['instance'],
+                    turn_id=state['active_turn_id'], goal_set_revision=state['goal_set_revision'],
+                    generation=peer.generation)
+
+    def test_idle_goal_pause_noop_and_foreign_session_refusal(self):
+        self.detach()
+        observer = self.view()
+        state = observer.until('state')['state']
+        self.assertIsNone(state['active_turn_id'])
+        self.assertEqual(state['active_goal_count'], 0)
+        peer = self.view(bind=True)
+        action = self.pause_request(peer, state)
+        observer.send(**action)
+        self.assertEqual(observer.until('error')['id'], action['id'])
+        for changed in ({'session': uuid.uuid4().hex}, {'instance': uuid.uuid4().hex},
+                        {'generation': peer.generation + 1}):
+            peer.send(**dict(action, **changed))
+            self.assertEqual(peer.until('error')['id'], action['id'])
+        peer.send(type='receipt', id=action['id'])
+        self.assertEqual(peer.result(action['id'])['status'], 'unknown')
+        before = self.journal.read_bytes()
+        peer.send(**action)
+        noop = peer.result(action['id'])
+        self.assertEqual((noop['status'], noop['paused_count'], noop['active_goal_count']),
+                         ('noop', 0, 0))
+        self.assertEqual(noop['watermark'], {k: state[k] for k in ('seq', 'end', 'sha256')})
+        self.assertEqual(noop['goal_set_revision'], state['goal_set_revision'])
+        self.assertEqual(noop['expected'], {k: action[k] for k in
+                         ('session', 'instance', 'turn_id', 'goal_set_revision')})
+        self.assertEqual(self.journal.read_bytes(), before)
+        self.assertEqual(self.provider.requests, [])
+
+    def assert_goal_pause_after_cold_resume(self, peer, op, pauses):
+        peer.send(type='quit', generation=peer.generation)
+        peer.until('control')
+        self.assertEqual(peer.until('exit')['status'], 0)
+        self.status('stored')
+        resumed = self.start(['--resume', self.sid, '-m', 'none'])
+        resumed.until('›'.encode(), 10)
+        self.finish(resumed, b'/s d')
+        self.status('detached')
+        successor = self.view(bind=True)
+        self.assertNotEqual(successor.capabilities['instance'], op['instance'])
+        self.assertEqual(successor.until('state')['state']['active_goal_count'], 0)
+        successor.send(type='receipt', id=op['id'])
+        self.assertEqual(successor.result(op['id']),
+                         dict(type='result', id=op['id'], status='unknown'))
+        successor.send(**dict(op, generation=successor.generation))
+        self.assertEqual(successor.until('error')['id'], op['id'])
+        self.assertEqual([row for row in self.events() if row['type'] == 'goal_paused'], pauses)
+        successor.send(type='quit', generation=successor.generation)
+        successor.until('control')
+        self.assertEqual(successor.until('exit')['status'], 0)
+
+    def start_goal_pause_turn(self):
+        entered = threading.Event()
+        wording = ('alpha fixture', 'beta fixture', 'blocked fixture')
+
+        def reply(handler, request, sequence):
+            if sequence <= len(wording):
+                body = self.provider.function_body(sequence, f'goal_{sequence}', 'create_goal',
+                                                   {'objective': wording[sequence - 1]})
+            elif sequence == len(wording) + 1:
+                blocked = [row['data']['goal_id'] for row in self.events()
+                           if row['type'] == 'goal_started'][-1]
+                body = self.provider.function_body(sequence, 'goal_block', 'update_goal',
+                    {'id': blocked, 'action': 'block', 'text': 'fixture dependency',
+                     'wait_for': 'operator'})
+            else:
+                entered.set()
+                self.release.wait(15)
+                body = self.provider.response_body(sequence, 'held goal fixture')
+            try:
+                self.provider.reply(handler, body.encode(), close_header=True)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        self.provider.runtime_handler = reply
+        self.detach()
+        peer = self.view(bind=True)
+        admitted = peer.result(peer.submit('create three goals and block the last'))
+        self.assertEqual(admitted['status'], 'committed')
+        self.assertTrue(entered.wait(8))
+        starts = [row for row in self.events() if row['type'] == 'goal_started']
+        self.assertEqual(len(starts), 3)
+        alpha, beta, blocked = [row['data']['goal_id'] for row in starts]
+        held = self.wait_event('goal_blocked', starts[-1]['seq'])
+        self.assertEqual((held['data']['goal_id'], held['data']['wait_for']), (blocked, 'operator'))
+        state = peer.until('state', lambda row: row['state']['seq'] >= held['seq'] and
+                           row['state']['active_goal_count'] == 2)['state']
+        return peer, state, (alpha, beta, blocked)
+
+    def test_goal_pause_composes_with_exact_cancel_and_retains_receipt(self):
+        peer, state, (alpha, beta, blocked) = self.start_goal_pause_turn()
+        turn = state['active_turn_id']
+        initial_revision = state['goal_set_revision']
+        wrong_turn = self.pause_request(peer, dict(state, active_turn_id=None))
+        peer.send(**wrong_turn)
+        self.assertEqual(peer.result(wrong_turn['id'])['status'], 'rejected')
+        # Terminal commands use the same owner revision. Wording has no change.
+        paused = peer.result(peer.command('/goal pause ' + alpha))
+        self.assertEqual(paused['status'], 'completed')
+        resumed = peer.result(peer.command('/goal resume ' + alpha))
+        self.assertEqual(resumed['status'], 'completed')
+        state = peer.until('state', lambda row: row['state']['seq'] >= resumed['seq'] and
+                           row['state']['active_goal_count'] == 2)['state']
+        self.assertEqual(state['active_turn_id'], turn)
+        self.assertGreater(state['goal_set_revision'], initial_revision)
+        stale = self.pause_request(peer, dict(state, goal_set_revision=initial_revision))
+        peer.send(**stale)
+        self.assertEqual(peer.result(stale['id'])['status'], 'rejected')
+        old = self.wait_event('goal_paused')
+        self.assertEqual(old['data']['goal_id'], alpha)
+        self.assertFalse(any(row['type'] == 'goal_reworded' for row in self.events()))
+        draft = peer.draft()
+        kept_draft = peer.replace_draft(draft['revision'], 'unsent during Stop')['draft']
+        queued = uuid.uuid4().hex
+        peer.send(type='queue', generation=peer.generation, id=queued, text='existing queue')
+        queue_result = peer.result(queued)
+        self.assertEqual(queue_result['event'], 'future_turn_queued')
+        observer = self.view()
+        after_queue = observer.until('state', lambda row: row['state']['seq'] >=
+                                     queue_result['seq'])['state']
+        self.assertEqual(after_queue['goal_set_revision'], state['goal_set_revision'])
+        op = self.pause_request(peer, after_queue)
+        peer.send(**op)
+        # Drop the reply connection after durable admission, before consuming
+        # the completed response. Query without a second mutation request.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if sum(row['type'] == 'goal_paused' and row['seq'] > queue_result['seq']
+                   for row in self.events()) == 2:
+                break
+            time.sleep(.02)
+        else:
+            self.fail('both goal pause events did not commit')
+        peer.close()
+        observer.send(type='receipt', id=op['id'])
+        receipt = observer.result(op['id'])
+        self.assertEqual((receipt['status'], receipt['paused_count'], receipt['active_goal_count']),
+                         ('committed', 2, 0), receipt)
+        rows = [row for row in self.events() if row['type'] == 'goal_paused' and
+                row['seq'] > queue_result['seq']]
+        self.assertEqual([row['data'] for row in rows],
+                         [dict(goal_id=goal, reason='user') for goal in (alpha, beta)])
+        self.assertNotIn(blocked, [row['data']['goal_id'] for row in rows])
+        self.assertEqual(receipt['goal_set_revision'], rows[-1]['seq'])
+        self.assertEqual(receipt['watermark']['seq'], rows[-1]['seq'])
+        self.assertEqual(receipt['expected']['goal_set_revision'], op['goal_set_revision'])
+        self.assertEqual(receipt['draft_cleared'], 0)
+        judge = self.view(bind=True)
+        self.assertEqual(judge.draft(), kept_draft)
+        judge.send(**dict(op, generation=judge.generation))
+        self.assertEqual(judge.result(op['id']), receipt)
+        judge.send(**dict(op, generation=judge.generation,
+                          goal_set_revision=receipt['goal_set_revision']))
+        self.assertEqual(judge.until('error')['id'], op['id'])
+        judge.send(type='cancel_turn', generation=judge.generation, id=op['id'], turn_id=turn)
+        self.assertEqual(judge.until('error')['id'], op['id'])
+        self.assertTrue(any(row['type'] == 'future_turn_queued' and
+                            row['seq'] == queue_result['seq'] for row in self.events()))
+        # The pause receipt is separate from exact cancellation and completion.
+        self.assertFalse(any(row['type'] in ('turn_cancel_requested', 'turn_interrupted')
+                             for row in self.events()))
+        cancel = uuid.uuid4().hex
+        judge.send(type='cancel_turn', generation=judge.generation, id=cancel, turn_id=turn)
+        intent = judge.result(cancel)
+        self.assertEqual((intent['status'], intent['event'], intent['turn_id']),
+                         ('committed', 'turn_cancel_requested', turn))
+        interrupted = self.wait_event('turn_interrupted', intent['seq'])
+        self.assertEqual(interrupted['data']['turn_id'], turn)
+        self.assertLess(receipt['watermark']['seq'], intent['seq'])
+        settled = judge.until('state', lambda row: row['state']['seq'] >= interrupted['seq'] and
+                              row['state']['active_turn_id'] is None)['state']
+        self.assertEqual(settled['active_goal_count'], 0)
+        self.assertEqual(settled['goal_set_revision'], receipt['goal_set_revision'])
+        self.assertEqual([e['data']['goal_id'] for e in self.events() if e['type'] == 'goal_blocked'],
+                         [blocked])
+        pauses = [row for row in self.events() if row['type'] == 'goal_paused']
+        self.assertEqual(len(pauses), 3)
+        before = len(self.provider.requests)
+        self.assert_goal_pause_after_cold_resume(judge, op, pauses)
+        self.assertEqual(len(self.provider.requests), before)
+
+        copied = create_legacy(self.root / 'state', self.root, 'fake', 'host-model')
+        append_event(copied, 'goal_started', {'goal_id': alpha, 'prompt': 'copied alpha'})
+        append_event(copied, 'goal_started', {'goal_id': beta, 'prompt': 'copied beta'})
+        child = self.start(['--resume', copied.parent.name, '-m', 'none'])
+        child.until('›'.encode(), 10)
+        self.finish(child, b'/s d')
+        separate = View(copied.parent)
+        self.views.append(separate)
+        separate.bind()
+        separate.send(type='receipt', id=op['id'])
+        self.assertEqual(separate.result(op['id'])['status'], 'unknown')
+        separate.send(**dict(op, generation=separate.generation,
+                             instance=separate.capabilities['instance']))
+        self.assertEqual(separate.until('error')['id'], op['id'])
+        self.assertFalse(any(row['type'] == 'goal_paused' for row in read_events(copied)))
+        separate.send(type='quit', generation=separate.generation)
+        separate.until('control')
+        self.assertEqual(separate.until('exit')['status'], 0)
+        self.assertEqual(len(self.provider.requests), before)
 
     def test_enter_with_idle_capture_steers_the_current_turn(self):
         started = threading.Event()

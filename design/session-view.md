@@ -93,7 +93,7 @@ All message names below are the JSON `type` value. A new client sends
 The implemented features are `observe`, `control`, `submit`, `cancel`, `quit`,
 `detach`, `receipts`, `drafts`, `commands`, `queue`, `send`, `terminal_commands`, `reports`,
 `irc_queries`, `irc_channels`, `irc_connections`, `editor_feedback` and
-`fallback_daybreak`, `steer` and `cancel_turn`.
+`fallback_daybreak`, `steer`, `cancel_turn` and `pause_active_goals`.
 
 After hello, `state` messages contain a `state` object with committed `seq`,
 byte `end`, `sha256`, journal `schema`, `active`, and the next-turn `provider`,
@@ -142,6 +142,7 @@ response lifecycle and wire digest without storing this observation.
 | `cancel` with `generation` | `control` with `intent: cancel`; the existing owner interrupt path performs cancellation. |
 | `steer` with `generation`, `id`, `turn_id`, and `text` | With the `steer` capability, admit rollout steering on the exact current turn. A committed result identifies `steering_added`. A stale turn is rejected before mutation. |
 | `cancel_turn` with `generation`, `id`, and `turn_id` | With the `cancel_turn` capability, admit cancellation intent on the exact current turn. A committed result identifies `turn_cancel_requested`. Observe `turn_interrupted` separately. Active goals that native interruption would pause cause rejection before mutation. |
+| `pause_active_goals` with `generation`, `id`, `session`, `instance`, `turn_id` and `goal_set_revision` | With the `pause_active_goals` capability, pause the active goals of the named owner at the observed turn and goal-set revision. Use JSON `null` for `turn_id` at idle. A stale expectation or controller lease prevents admission. |
 | `detach` with `generation` | `detached`, then connection close. The owner continues. |
 | `quit` with `generation` | `control` with `intent: quit`; normal owner shutdown follows, then `exit` with its `status` and connection close. |
 
@@ -183,6 +184,36 @@ keeps the existing event payloads as durable evidence. An uncertain journal
 write yields a retained `unknown` result. An exact cancel receipt
 confirms intent only; completion of interruption and goal controls have separate
 contracts. These operations preserve compositor drafts and support rollout only.
+
+Owners with `pause_active_goals` publish `state.active_goal_count` and
+`state.goal_set_revision`. The count excludes paused and blocked goals. The
+revision starts at the restored journal sequence and advances on goal lifecycle
+changes. Scope it to the native session and live owner instance. Ordinary
+response traffic leaves the revision in place.
+
+The pause receipt has `operation: "pause_active_goals"` and an `expected` object
+with the original `session`, `instance`, `turn_id` and `goal_set_revision`.
+The receipt retains that expectation independently of the resulting state.
+An exact repeat returns the saved result before examining current owner state.
+Changing the expectation or operation for the same ID is refused. A fresh request
+requires a current bound generation. Each append holds that generation against
+release. Blocked goals, queued work and drafts retain their ordinary behavior.
+An open terminal confirmation can refuse the pause while keeping its prompt.
+
+`noop` confirms an empty active set. `committed` confirms every observed active
+goal was paused. Both carry `paused_count`, the resulting `active_goal_count`
+and `goal_set_revision`, and a `watermark` with `seq`, `end` and `sha256`.
+`partial` confirms the verified prefix after a refusal before the next append.
+It carries the prefix's `paused_count` and `watermark`. `unknown` can carry the
+same prefix fields when append acknowledgement was uncertain. A lookup miss
+on a replacement owner returns the ordinary `unknown` receipt without pause
+fields. `rejected` reports a refusal. A lost reply can be inspected on the same
+owner through `receipt`. Reconcile a partial or uncertain result before any new
+mutating request. Continuation of the remainder requires a new authorized action.
+
+To interrupt a turn after pausing, issue `cancel_turn` with a separate request ID
+and the original turn ID. Observe the terminal outcome and recheck continuation
+state independently. A pause receipt by itself only describes the goal operation.
 
 Submission refusals include the request ID when it is valid. A control error
 does not resolve a pending submission; clients query that submission's receipt
