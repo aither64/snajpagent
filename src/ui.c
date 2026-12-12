@@ -1694,13 +1694,15 @@ view_turn_input(void *opaque, enum snag_term_action action, uint64_t generation,
     const char *turn_id = snag_json_string(request, "turn_id");
     memcpy(item->view_request, id, sizeof(item->view_request));
     if (turn_id) memcpy(item->turn_id, turn_id, sizeof(item->turn_id));
-    if (action == SNAG_TERM_PAUSE_ACTIVE_GOALS || action == SNAG_TERM_SELECT_PRIMARY)
+    if (action == SNAG_TERM_PAUSE_ACTIVE_GOALS || action == SNAG_TERM_SELECT_PRIMARY ||
+        action == SNAG_TERM_SUBMIT_DIRECT)
         item->frontend_message = json_incref((json_t *)request);
     item->received_ms = snag_time_ms();
     item->attachment = generation;
     item->action = action;
     item->interface_input = true;
     take_snapshot(display, &item->snapshot, NULL);
+    if (action == SNAG_TERM_SUBMIT_DIRECT) item->snapshot.view = SNAG_RENDER_ROLLOUT;
     if (queue_push(&runtime->actions, item)) return 0;
     json_decref(item->frontend_message);
     free(item->text);
@@ -1969,7 +1971,8 @@ apply_session(struct snag_ui_display *display, const struct snag_ui_command *com
 #if SNAJPAGENT_VM
         struct snag_view_callbacks callbacks = {
             view_bound, view_submit, view_control, display, view_feedback, view_draft,
-            view_input_control, view_presented, view_turn_input};
+            view_input_control, view_presented, view_turn_input,
+            command->data.listen.submit_direct};
         display->view =
             display->direct
                 ? snag_view_server_direct(display->direct_channel, session->id, callbacks)
@@ -3654,7 +3657,7 @@ int
 snag_ui_session_listen(struct snag_ui *ui, const struct snag_session *session)
 {
     int rc = snag_ui_send(ui, (struct snag_ui_command){.kind = SNAG_UI_SESSION_LISTEN,
-        .data.listen = {session, ui->view_instance}});
+        .data.listen = {session, ui->view_instance, ui->submit_direct}});
     if (!rc) {
         ui->view_listening = SNAJPAGENT_VM && session != NULL;
         ui->view_state_seq = UINT64_MAX;
@@ -4505,8 +4508,10 @@ poll_action(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, c
             return -1;
         }
     }
-    /* Nested prompts and transfer pumps have no idle selection boundary. */
-    if (item->action == SNAG_TERM_SELECT_PRIMARY && !owner_loop) {
+    /* Nested pumps have no idle admission boundary. */
+    bool idle_only = item->action == SNAG_TERM_SELECT_PRIMARY ||
+        item->action == SNAG_TERM_SUBMIT_DIRECT;
+    if (idle_only && !owner_loop) {
         int rc = snag_ui_view_result(ui, item->view_request, "rejected", 0u,
             "owner is busy with foreground work");
         json_decref(item->frontend_message);
@@ -4517,14 +4522,13 @@ poll_action(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, c
     if (item->interface_input && (item->attachment || !item->view_request[0]) &&
         (item->attachment != atomic_load(&runtime->session_attachment) ||
             (ui->native && !item->attachment))) {
-        bool selection = item->action == SNAG_TERM_SELECT_PRIMARY;
         if (item->steering) atomic_fetch_sub(&runtime->steering_pending, 1u);
         int rc = snag_ui_view_result(
             ui, item->view_request, "rejected", 0u, "originating controller detached");
         json_decref(item->frontend_message);
         free(item->text);
         free(item);
-        if (selection) return rc;
+        if (idle_only) return rc;
         return snag_ui_text(
             ui, SNAG_UI_WARNING, "UI input discarded: its originating attachment ended.");
     }

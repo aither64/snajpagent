@@ -30,6 +30,7 @@ from test_session_listing import append_event
 BINARY = (Path(sys.argv.pop(1)).resolve()
           if len(sys.argv) > 1 and not sys.argv[1].startswith('-')
           else Path(__file__).resolve().parents[1] / 'snajpagent')
+TRANSPORT = Path(__file__).resolve().with_name('snajpagent-transport')
 OMITTED = '--without-vm' in sys.argv
 if OMITTED:
     sys.argv.remove('--without-vm')
@@ -119,6 +120,15 @@ class View:
         self.send(type='submit', generation=self.generation, id=request, text=text, **options)
         return request
 
+    def direct_request(self, text, watermark, **options):
+        return dict(dict(type='submit_direct', generation=self.generation, id=uuid.uuid4().hex,
+                         session=self.capabilities['session'], instance=self.capabilities['instance'],
+                         watermark=watermark, text=text), **options)
+
+    def receipt(self, request):
+        self.send(type='receipt', id=request)
+        return self.until('result', lambda result: result['id'] == request)
+
     def command(self, text, request=None, **options):
         request = request or uuid.uuid4().hex
         self.send(type='command', generation=self.generation, id=request, text=text,
@@ -161,7 +171,9 @@ class SessionViewTests(unittest.TestCase):
                      '[model-limit gateway/configured-model]\nreasoning_efforts = ["high", "xhigh"]\n'
                      '[model-limit gateway/unlisted-*]\nreasoning_efforts = ["low"]\n')
             self.config.write_text(text)
-        self.prefix = [str(BINARY), '--config', str(self.config), '--dotdir',
+        binary = (TRANSPORT if self._testMethodName == 'test_submit_direct_on_supporting_standalone_owner'
+                  else BINARY)
+        self.prefix = [str(binary), '--config', str(self.config), '--dotdir',
                        str(self.root / 'state')]
         self.owner_options = []
         if self._testMethodName.startswith('test_select_primary_'):
@@ -710,6 +722,78 @@ class SessionViewTests(unittest.TestCase):
         self.assertEqual(self.identity(), self.owner_identity)
         self.view(bind=True)
         self.status('attached')
+
+    def test_submit_direct_is_held_on_unmanaged_owner(self):
+        self.detach()
+        peer = self.view(bind=True)
+        self.assertNotIn('submit_direct', peer.capabilities['features'])
+        before = self.journal.read_bytes()
+        request = peer.direct_request('must not become ordinary input', read_boundary(self.journal))
+        peer.send(**request)
+        self.assertEqual(peer.until('error')['id'], request['id'])
+        self.assertEqual(peer.receipt(request['id'])['status'], 'unknown')
+        self.assertEqual(self.journal.read_bytes(), before)
+        ordinary = peer.submit('ordinary input still works')
+        self.assertEqual(peer.result(ordinary)['status'], 'committed')
+        self.wait_event('turn_completed')
+
+    @unittest.skipUnless(TRANSPORT.is_file(), 'standalone engine transport fixture required')
+    def test_submit_direct_on_supporting_standalone_owner(self):
+        self.detach()
+        peer = self.view(bind=True)
+        self.assertIn('submit_direct', peer.capabilities['features'])
+        observer = self.view()
+        state = observer.until('state')['state']
+        self.assertFalse(state['active'])
+        self.assertNotIn('managed_new_off_v1', state)
+        self.assertFalse(any(row['type'] == 'turn_started' for row in self.events()))
+        frontier = {key: state[key] for key in ('seq', 'end', 'sha256')}
+        self.assertEqual(frontier, read_boundary(self.journal))
+        draft = peer.draft()
+        draft = peer.replace_draft(draft['revision'], 'unsent standalone draft')['draft']
+        request = peer.direct_request('conditional first native input', frontier)
+        peer.send(**request)
+        pending = peer.until('result', lambda result: result['id'] == request['id'])
+        self.assertEqual(pending, {
+            'type': 'result', 'id': request['id'], 'status': 'pending', 'operation': 'submit_direct',
+            'expected': {**{key: request[key] for key in ('session', 'instance', 'generation', 'watermark')},
+                         'text_sha256': hashlib.sha256(request['text'].encode()).hexdigest()},
+        })
+        receipt = peer.result(request['id'])
+        committed = self.wait_event('input_received', frontier['seq'])
+        self.assertEqual((committed['seq'], committed['data']['text']),
+                         (frontier['seq'] + 1, request['text']))
+        self.assertEqual(receipt, dict(pending, status='committed', seq=committed['seq'],
+                                      event='input_received', draft_cleared=0))
+        self.wait_event('turn_completed', committed['seq'])
+        self.assertEqual(peer.draft(), draft)
+        peer.send(type='detach', generation=peer.generation)
+        peer.until('detached')
+        peer = self.view(bind=True)
+        self.assertNotEqual(peer.generation, request['generation'])
+        self.assertEqual(peer.capabilities['instance'], request['instance'])
+        self.assertEqual(observer.receipt(request['id']), receipt)
+        before = self.journal.read_bytes()
+        stale = peer.direct_request('stale standalone input', frontier)
+        peer.send(**stale)
+        held = peer.result(stale['id'])
+        self.assertEqual((held['operation'], held['status'], held['seq'], held['event']),
+                         ('submit_direct', 'rejected', 0, 'stale direct input frontier'))
+        self.assertEqual(peer.draft(), draft)
+        self.assertEqual(self.journal.read_bytes(), before)
+        self.assertEqual(len(self.provider.requests), 1)
+
+        ordinary = peer.result(peer.submit('ordinary standalone input'))
+        self.assertEqual((ordinary['status'], ordinary['event']), ('committed', 'input_received'))
+        self.wait_event('turn_completed', ordinary['seq'])
+        queued = uuid.uuid4().hex
+        peer.send(type='queue', generation=peer.generation, id=queued, text='paused standalone queue')
+        result = peer.result(queued)
+        self.assertEqual((result['status'], result['event']), ('committed', 'future_turn_queued'))
+        self.assertFalse(self.wait_event('future_turn_queued', ordinary['seq'])['data']['armed'])
+        self.assertEqual(len(self.provider.requests), 2)
+        self.assertEqual(peer.draft(), draft)
+        self.assertEqual(self.identity(), self.owner_identity)
 
     def test_lost_acknowledgement_is_queried_without_resubmission(self):
         self.detach()

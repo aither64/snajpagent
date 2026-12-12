@@ -296,7 +296,7 @@ test_admission_edit_order(void)
     assert(snag_session_relay_init(&relay, pipe_fd[0], -1) == 0);
     struct engine engine = {0};
     struct snag_view_callbacks callbacks = {bound, engine_submit, control, &engine, NULL, NULL,
-        NULL, NULL, NULL};
+        NULL, NULL, NULL, false};
     struct snag_view_server *server = snag_view_server_open(dir, root, lock,
         "0123456789abcdef0123456789abcdef", &relay, callbacks);
     assert(server);

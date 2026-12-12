@@ -92,6 +92,7 @@ static atomic_int pending_shutdown_signal;
 static _Atomic(struct snag_ui *) shutdown_ui;
 static void write_resume_command(struct app_state *, const char *, const char *);
 static int submit_idle(struct app_state *, const char *, enum snag_render_view, bool, bool *);
+static const char *direct_input_refusal(const struct app_state *);
 static int refresh_metrics(struct app_state *, bool);
 
 static int
@@ -635,6 +636,8 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     char *error, size_t error_size)
 {
     uint64_t seq;
+    bool direct = admission && generation && request && !strcmp(type, "input_received") &&
+        snag_string_in(snag_json_string(app->ui.frontend_message, "type"), "submit_direct");
     bool managed_first = app->managed_initial_sha256 && !strcmp(type, "input_received");
     bool arms_goal = app->managed_config_sha256 &&
         snag_string_in(type, "goal_started goal_resumed");
@@ -677,7 +680,7 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     bool private_chat = !strcmp(type, "irc_event_v2") && conversation &&
                         !strcmp(conversation, "query") && kind &&
                         snag_string_in(kind, "message notice");
-    if ((private_chat ||
+    if (!direct && (private_chat ||
             snag_string_in(type, "goal_started control_requested future_turn_queued input_received "
                                  "irc_admitted voice_event")) &&
         persist_session(app, error, error_size) < 0) {
@@ -703,13 +706,15 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
         app->session.turn_count == 1u && !json_is_true(json_object_get(data, "read_only")) &&
         !json_object_get(data, "origin") && !json_object_get(data, "content");
     uint64_t classic = app->direct_history.terminal_attachment;
-    uint64_t controller = app->direct_history.controller_attachment;
+    uint64_t controller = direct ? generation : app->direct_history.controller_attachment;
     bool terminal_proof = second && classic && !controller && !view_request[0] &&
         classic == snag_ui_session_attachment(&app->ui);
-    bool submit_proof = second && controller && !classic && !generation &&
+    bool submit_origin = second && controller && !classic &&
         snag_hex_is_lower(view_request, SNAG_ID_HEX_LEN) &&
-        strcmp(view_request, app->initial_input.request) &&
+        strcmp(view_request, app->initial_input.request);
+    bool submit_lease = submit_origin && !generation &&
         snag_ui_view_admission_acquire(&app->ui, controller) == 0;
+    bool submit_proof = submit_lease;
     if (app->managed_config_sha256 &&
         !snag_string_in(type, "input_received turn_started input_admitted response_started "
                              "response_output response_completed turn_completed") &&
@@ -720,13 +725,38 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     json_t *voice_event = app->voice ? json_incref(data) : NULL;
     json_t *accounting =
         snag_string_in(type, "response_started response_completed") ? json_incref(data) : NULL;
+    const char *refusal = NULL;
     int committed;
     if (generation && snag_ui_view_admission_acquire(&app->ui, generation) < 0) {
         json_decref(data);
         committed = snag_errorf(error, error_size, "originating controller detached");
     } else {
-        if (admission) admission->attempted = true;
-        committed = snag_session_commit(&app->session, type, data, &seq, error, error_size);
+        /* The engine owns the cursor. Keep the controller lease from the
+         * final comparison through the append that supplies v3 provenance. */
+        if (direct) refusal = direct_input_refusal(app);
+        if (refusal) {
+            json_decref(data);
+            committed = snag_errorf(error, error_size, "%s", refusal);
+        } else if (direct) {
+            const struct snag_session *session = &app->session;
+            struct snag_journal_cursor expected = {
+                .offset = session->log_end, .next_seq = session->next_seq,
+            };
+            memcpy(expected.prev_sha256, session->prev_sha256, sizeof(expected.prev_sha256));
+            committed = snag_session_commit_input_at(&app->session, data, &expected, &seq,
+                error, error_size);
+            if (committed > 0) {
+                committed = snag_errorf(error, error_size, "stale direct input frontier");
+            } else {
+                admission->attempted = true;
+#if SNAJPAGENT_VM
+                submit_proof = submit_origin;
+#endif
+            }
+        } else {
+            if (admission) admission->attempted = true;
+            committed = snag_session_commit(&app->session, type, data, &seq, error, error_size);
+        }
         if (!committed && managed_first) {
             app->managed_initial_sha256 = NULL;
             snag_ui_managed_initial_pending(&app->ui, false);
@@ -736,8 +766,9 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
         if (generation) snag_ui_view_admission_release(&app->ui);
     }
 #if SNAJPAGENT_VM
-    if (submit_proof) snag_ui_view_admission_release(&app->ui);
-    if (committed < 0) app->direct_history.ineligible = true;
+    if (submit_lease) snag_ui_view_admission_release(&app->ui);
+    if (committed < 0 && (!direct || (admission && admission->attempted)))
+        app->direct_history.ineligible = true;
     if (!committed) {
         const struct snag_session *session = &app->session;
         if (!strcmp(type, "input_received")) {
@@ -792,6 +823,7 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
         /* Receipt publication follows fsync/reducer admission. A disconnected
          * frontend never changes a successfully committed input into failure. */
         (void)snag_ui_view_result(&app->ui, view_request, "committed", seq, type);
+        if (direct) app->ui.view_request[0] = '\0';
     }
     /* Present committed goal state before any notice can redraw the composer. */
     if (previous_goal_status != snag_goals_status(&app->session) && app->ui.opened &&
@@ -5187,7 +5219,7 @@ poll_input(struct app_state *app, int timeout_ms, enum snag_term_action *action,
     int rc = idle_loop ? snag_ui_poll_owner(&app->ui, timeout_ms, action, line) :
         snag_ui_poll(&app->ui, timeout_ms, action, line);
     char error[256] = {0};
-    if (rc >= 0 && !app->managed_initial_sha256 &&
+    if (rc >= 0 && *action != SNAG_TERM_SUBMIT_DIRECT && !app->managed_initial_sha256 &&
         snag_app_save_resume_options(app, error, sizeof(error)) < 0) {
         (void)app_error(app, error);
     }
@@ -8529,6 +8561,60 @@ primary_selection_idle(const struct app_state *app)
         !(app->irc_background.len && goal != SNAG_GOAL_PAUSED && goal != SNAG_GOAL_BLOCKED);
 }
 
+static const char *
+direct_input_refusal(const struct app_state *app)
+{
+    const struct snag_ui *ui = &app->ui;
+    const struct snag_session *session = &app->session;
+    const json_t *request = ui->frontend_message;
+    const json_t *bound = json_object_get(request, "watermark");
+    const char *hash = snag_json_string(bound, "sha256");
+    if (!ui->submit_direct || app->managed_initial_sha256 || !snag_app_model_enabled(app))
+        return "direct submission unavailable";
+    if (!primary_selection_idle(app) || app->interrupt_requested || app->recovery_wait ||
+        session->last_turn_failed || session->policy_stopped || session->response_open ||
+        session->pending_queue_count || session->pending_steering_count ||
+        session->pending_call_count || session->process_count || session->timer_id[0] ||
+        app->queue_edit_id[0] || app->draft_content || snag_ui_active_goal_count(session))
+        return "owner is busy";
+    if (strcmp(snag_json_string(request, "session"), session->id) ||
+        strcmp(snag_json_string(request, "instance"), ui->view_instance) ||
+        (uint64_t)json_integer_value(json_object_get(request, "generation")) !=
+            ui->input_attachment ||
+        (uint64_t)json_integer_value(json_object_get(bound, "seq")) != session->next_seq - 1u ||
+        json_integer_value(json_object_get(bound, "end")) != session->log_end ||
+        !hash || strcmp(hash, session->prev_sha256))
+        return "stale direct input frontier";
+    return NULL;
+}
+
+static int
+admit_direct_input(struct app_state *app)
+{
+    struct snag_ui *ui = &app->ui;
+    const char *text = snag_json_string(ui->frontend_message, "text");
+    json_t *data = snag_app_input_received_data(app, text, false, false);
+    if (!data) return snag_ui_view_result(ui, ui->view_request, "rejected", 0u,
+        "direct input could not be staged") < 0 ? 6 : 0;
+    char error[256] = {0};
+    struct snag_app_admission admission = {0};
+    int rc = commit_event_with_request(app, "input_received", data, ui->view_request,
+        ui->input_attachment, &admission, error, sizeof(error));
+    if (!admission.committed) {
+        if (admission.attempted) snag_app_hold_work(app);
+        return snag_ui_view_result(ui, ui->view_request,
+            admission.attempted ? "unknown" : "rejected", 0u,
+            admission.attempted ? "direct input admission uncertain" :
+            error[0] ? error : "direct input could not be staged") < 0 ? 6 : 0;
+    }
+    if (rc < 0) return 3;
+    app->compaction_failures = 0u;
+    app->compaction_bounded = false;
+    /* The ordinary engine consumes the pending input already accepted here. */
+    return run_tracked_turn(app, snag_json_string(app->session.pending_input, "text"),
+        NULL, false, false, NULL, false);
+}
+
 static json_t *
 primary_selection_proof(const struct snag_ui *ui, const struct snag_session *session,
     uint64_t seq)
@@ -8805,6 +8891,12 @@ interactive_loop(struct app_state *app, const char *initial)
                 rc = select_primary(app);
                 app->ui.input_received_ms = 0u;
                 if (rc < 0) goto ui_failed;
+                continue;
+            }
+            if (action == SNAG_TERM_SUBMIT_DIRECT) {
+                rc = admit_direct_input(app);
+                app->input_received_ms = app->ui.input_received_ms = 0u;
+                if (rc == 3 || rc == 6) goto operation_failed;
                 continue;
             }
             if (action == SNAG_TERM_PAUSE_ACTIVE_GOALS) {
@@ -9346,6 +9438,11 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         goto out;
     }
     if (snag_ui_open(&app.ui, error, sizeof(error)) < 0) goto fail;
+    app.ui.submit_direct = managed != NULL;
+#ifdef SNAJPAGENT_TEST_TRANSPORT_ENDPOINTS
+    /* Exercise the same admission on a standalone relay in the transport fixture. */
+    if (process && report_fd < 0) app.ui.submit_direct = true;
+#endif
     if ((app.ui.native || app.ui.direct) &&
         (persist_session(&app, error, sizeof(error)) < 0 ||
             snag_ui_session_listen(&app.ui, &app.session) < 0)) {

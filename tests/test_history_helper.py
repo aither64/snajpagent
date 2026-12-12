@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import pty
+import resource
 import select
 import signal
 import shutil
@@ -625,6 +626,10 @@ base_url = https://chatgpt.com/backend-api/codex
         self.managed_second_scenario("changed-config", profile="local-proxy")
 
     @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
+    def test_managed_conditional_submit_direct(self):
+        self.managed_second_scenario("direct")
+
+    @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
     def test_managed_second_direct_turn_holds_uncovered_input(self):
         for mode in ("reload", "worknote", "captured", "failed"):
             with self.subTest(mode=mode):
@@ -721,6 +726,13 @@ base_url = https://chatgpt.com/backend-api/codex
                         provider.reply(handler, b'{"error":{"code":"invalid_request_error"}}',
                                        "application/json", 400, close_header=True)
                         return
+                if second == "direct" and provider.latest_user(request) == "arm fixture timer":
+                    if not any(item.get("call_id") == "fixture-timer" for item in request["input"]):
+                        body = provider.function_body(sequence, "fixture-timer", "timer", {
+                            "action": "schedule", "delay_ms": 1800, "text": "fixture timer input",
+                        })
+                        provider.reply(handler, body.encode(), close_header=True)
+                        return
                 provider.reply(handler, self.split_history_response(sequence, secret, other),
                                close_header=True)
             else:
@@ -809,7 +821,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             self.assertIsNone(self.managed_new_frontend(root, args, cwd=other_cwd))
             self.assertFalse((dotdir / "sessions").exists())
         configuration.write_text(text)
-        sid, front, master = self.managed_new_frontend(root, args)
+        sid, front, master = self.managed_new_frontend(root, args, write_fault=second == "direct")
         journal = dotdir / "sessions" / sid / "journal.bin"
         observer = self.managed_new_observer(journal.parent, front)
         seen = observer.until("state")["state"]
@@ -832,6 +844,11 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         baseline = owner.states[-1] if owner.states else owner.until("state")["state"]
         self.assertEqual(baseline["managed_new_off_v1"], 1)
         generation = owner.generation
+        if second == "direct":
+            self.assertIn("submit_direct", owner.capabilities["features"])
+            held = owner.direct_request("hold before managed first input", read_boundary(journal))
+            owner.send(**held)
+            self.assertEqual(owner.result(held["id"])["status"], "rejected")
         capture = dict(received=int(time.time() * 1000), label="idle > ", view=1,
                        active=False, view_applied=False, turn=0, verbosity=0,
                        selection=[0, 0], targets=[], scopes=[], conversation=None, address=None)
@@ -988,7 +1005,21 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
                     "selection": [0, 0], "targets": [], "scopes": [],
                     "conversation": None, "address": None,
                 }}
-            request = owner.submit(prompt, **options)
+            if mode == "direct":
+                direct = owner.direct_request(prompt, starting)
+                self.direct_admission_controls(owner, journal, direct)
+                owner.send(**direct)
+                request = direct["id"]
+                pending = owner.until("result", lambda msg: msg["id"] == request)
+                self.assertEqual(pending, {
+                    "type": "result", "id": request, "status": "pending", "operation": "submit_direct",
+                    "expected": {
+                        "session": sid, "instance": first["instance"], "generation": owner.generation,
+                        "watermark": starting, "text_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+                    },
+                })
+            else:
+                request = owner.submit(prompt, **options)
             receipt = owner.result(request)
             self.assertEqual((receipt["status"], receipt["event"]), ("committed", "input_received"))
             witness = {"source": "submit", "request": request}
@@ -996,6 +1027,16 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         received = self.wait_event(journal, "input_received", starting["seq"])
         witness["seq"] = received["seq"]
         self.assertTrue(received["data"]["text"] == prompt, "durable prompt differs")
+        if mode == "direct":
+            self.assertEqual(receipt["seq"], received["seq"])
+            self.assertEqual(receipt["expected"], pending["expected"])
+            self.assertEqual(receipt["draft_cleared"], 0)
+            active = owner.direct_request("active request must not steer", read_boundary(journal))
+            owner.send(**active)
+            self.assertEqual(owner.result(active["id"])["status"], "rejected")
+            owner.send(**direct)
+            self.assertEqual(owner.result(request), receipt)
+            self.assertEqual(len(provider.requests), 2)
         held(read_boundary(journal))
         release.set()
         if mode == "failed":
@@ -1004,7 +1045,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         else:
             self.wait_event(journal, "turn_completed", starting["seq"])
         second_bound = read_boundary(journal)
-        if mode in ("terminal", "submit"):
+        if mode in ("terminal", "submit", "direct"):
             fresh = self.open_protected(root, dotdir, sid, values)
             second = read(second_bound, fresh)
             self.assertEqual(second["type"], "protected_direct_page")
@@ -1034,12 +1075,267 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             held(read_boundary(journal))
             self.assertEqual(read(second_bound), second)
             self.assertEqual(len(provider.requests), 3)
+        if mode == "direct":
+            owner = self.direct_contention(configuration, journal, owner, provider,
+                                           second_bound, direct, receipt)
+            held(read_boundary(journal))
+            self.assertEqual(read(second_bound), second)
+            self.direct_checkpoint_refusal(journal, owner, provider)
+            self.direct_checkpoint_after_input(journal, owner, provider)
+            self.direct_uncertain_append(journal, owner, provider)
         if local:
             local.close()
             owner = View(journal.parent)
             self.addCleanup(owner.close)
             owner.bind()
         self.stop_managed(owner)
+
+    def direct_admission_controls(self, owner, journal, direct):
+        before = journal.read_bytes()
+        self.assertEqual(owner.receipt(direct["id"]), {
+            "type": "result", "id": direct["id"], "status": "unknown",
+        })
+        draft = owner.draft()
+        owner.send(type="draft", generation=owner.generation, route="rollout",
+                   revision=draft["revision"], edit=1, text="keep native draft", cursor=17)
+        self.assertEqual(owner.until("draft", lambda msg: msg.get("edit") == 1)["status"], "accepted")
+        stale = dict(direct["watermark"], end=direct["watermark"]["end"] + 1)
+        bad = [
+            {"text": "   "}, {"text": " /ro rejected"}, {"text": "/help\nno command"},
+            {"route": "rollout"}, {"capture": {}}, {"draft_revision": 1},
+            {"generation": owner.generation + 1}, {"instance": "f" * 32},
+            {"watermark": dict(stale, seq=True)}, {"watermark": dict(stale, extra=0)},
+        ]
+        for override in bad:
+            request = dict(direct, **override)
+            owner.send(**request)
+            self.assertEqual(owner.until("error")["id"], request["id"])
+        for watermark in (stale, dict(direct["watermark"], sha256="e" * 64)):
+            request = owner.direct_request("contradictory current observation", watermark)
+            owner.send(**request)
+            self.assertEqual(owner.result(request["id"])["status"], "rejected")
+        self.assertEqual(journal.read_bytes(), before)
+        self.assertEqual(owner.draft()["text"], "keep native draft")
+
+    def direct_contention(self, configuration, journal, owner, provider, second, direct, receipt):
+        def rebind():
+            peer = View(journal.parent)
+            self.addCleanup(peer.close)
+            peer.bind()
+            return peer
+
+        def refuse(peer, watermark):
+            before = journal.read_bytes()
+            count = len(provider.requests)
+            draft = peer.draft()
+            stale = peer.direct_request("stale send must not create work", watermark)
+            peer.send(**stale)
+            self.assertEqual(peer.result(stale["id"])["status"], "rejected")
+            self.assertEqual(journal.read_bytes(), before)
+            self.assertEqual(len(provider.requests), count)
+            self.assertEqual(peer.draft(), draft)
+
+        for changed in ({"text": "different text"}, {"watermark": second},
+                        {"generation": owner.generation + 1}):
+            owner.send(**dict(direct, **changed))
+            self.assertEqual(owner.until("error")["id"], direct["id"])
+        owner.send(type="submit", id=direct["id"], generation=owner.generation, text=direct["text"])
+        self.assertEqual(owner.until("error")["id"], direct["id"])
+        self.assertEqual(owner.receipt(direct["id"]), receipt)
+        self.assertEqual(owner.draft()["text"], "keep native draft")
+
+        # A fresh third admission has no history-projection quota. Recover
+        # its receipt from a different peer without reading the first reply.
+        third = owner.direct_request("third conditional input", second)
+        owner.send(**third)
+        event = self.wait_event(journal, "input_received", second["seq"])
+        owner.close()
+        passive = View(journal.parent)
+        self.addCleanup(passive.close)
+        outcome = passive.receipt(third["id"])
+        deadline = time.monotonic() + 5
+        while outcome["status"] == "pending" and time.monotonic() < deadline:
+            time.sleep(.02)
+            outcome = passive.receipt(third["id"])
+        self.assertEqual((outcome["status"], outcome["seq"], outcome["event"]),
+                         ("committed", event["seq"], "input_received"))
+        self.assertEqual(event["data"]["text"], third["text"])
+        self.wait_event(journal, "turn_completed", event["seq"])
+        self.assertEqual(len(provider.requests), 3)
+        after_third = read_boundary(journal)
+
+        terminal = self.managed_attach(configuration, journal)
+        try:
+            terminal.until(b"READY>", 8)
+            os.write(terminal.master, b"\x15classic input wins\r")
+            event = self.wait_event(journal, "input_received", after_third["seq"])
+            self.assertEqual(event["data"]["text"], "classic input wins")
+            self.wait_event(journal, "turn_completed", event["seq"])
+        finally:
+            terminal.close()
+        owner = rebind()
+        old = owner.direct_request("old controller must not send", read_boundary(journal),
+                                   generation=third["generation"])
+        owner.send(**old)
+        self.assertEqual(owner.until("error")["id"], old["id"])
+        self.assertEqual(owner.receipt(old["id"])["status"], "unknown")
+        refuse(owner, after_third)
+
+        after_cli = read_boundary(journal)
+        request = uuid.uuid4().hex
+        passive.send(type="send", id=request, text="independent input wins")
+        self.assertEqual(passive.result(request)["status"], "committed")
+        self.wait_event(journal, "turn_completed", after_cli["seq"])
+        refuse(owner, after_cli)
+
+        trial = read_boundary(journal)
+        self.assertEqual(owner.result(owner.submit("arm fixture timer"))["status"], "committed")
+        scheduled = self.wait_event(journal, "timer_scheduled", trial["seq"])
+        completed = self.wait_event(journal, "turn_completed", scheduled["seq"])
+        idle = owner.until("state",
+            lambda msg: msg["state"]["seq"] >= completed["seq"] and not msg["state"]["active"])
+        timer_frontier = {key: idle["state"][key] for key in ("seq", "end", "sha256")}
+        timer = self.wait_event(journal, "input_received", completed["seq"])
+        self.assertLess(timer_frontier["seq"], timer["seq"])
+        self.assertEqual(timer["data"]["origin"], "timer")
+        self.wait_event(journal, "turn_completed", timer["seq"])
+        refuse(owner, timer_frontier)
+        self.assertEqual(len(provider.requests), 8)
+        self.assertEqual(provider.catalog_requests, [])
+        return owner
+
+    @staticmethod
+    def checkpoint_sequence(journal):
+        records = subprocess.check_output([str(READER), "--storage-records", str(journal)],
+                                          timeout=5)
+        latest = 0
+        offset = 0
+        while offset < len(records):
+            size, seq, _, kind, _, _ = struct.unpack_from("<QQQHHI", records, offset)
+            if kind == 0x8001:
+                latest = seq
+            offset += size
+        return latest
+
+    def direct_checkpoint_refusal(self, journal, owner, provider):
+        # Measure a plain turn, then position the next turn so its final
+        # closure reaches the maintenance threshold without running upkeep.
+        starting = read_boundary(journal)
+        self.assertEqual(owner.result(owner.submit("measure a plain turn"))["status"], "committed")
+        completed = self.wait_event(journal, "turn_completed", starting["seq"])
+        span = completed["seq"] - starting["seq"]
+        checkpoint = self.checkpoint_sequence(journal)
+        threshold = checkpoint + 128
+        self.assertLess(completed["seq"], threshold - span)
+        for seq in range(completed["seq"], threshold - span):
+            result = owner.result(owner.command(f"/session name Fixture {seq}"))
+            self.assertEqual((result["status"], result["outcome"]), ("completed", "ok"))
+        self.assertEqual(read_boundary(journal)["seq"], threshold - span)
+        self.assertEqual(owner.result(owner.submit("close at the checkpoint threshold"))["status"],
+                         "committed")
+        self.wait_event(journal, "turn_completed", threshold - span)
+        before = read_boundary(journal)
+        self.assertEqual(before["seq"], threshold)
+        self.assertEqual(self.checkpoint_sequence(journal), checkpoint)
+
+        draft = owner.draft()
+        count = len(provider.requests)
+        events = read_events(journal)
+        request = owner.direct_request("input held by checkpoint", before)
+        owner.send(**request)
+        rejected = owner.result(request["id"])
+        self.assertEqual((rejected["status"], rejected["seq"], rejected["draft_cleared"]),
+                         ("rejected", 0, 0))
+        after = read_boundary(journal)
+        self.assertEqual(after["seq"], before["seq"] + 1)
+        self.assertEqual(self.checkpoint_sequence(journal), after["seq"])
+        self.assertEqual(read_events(journal), events)
+        self.assertEqual(owner.draft(), draft)
+        self.assertEqual(len(provider.requests), count)
+        passive = View(journal.parent)
+        self.addCleanup(passive.close)
+        self.assertEqual(passive.receipt(request["id"]), rejected)
+        owner.send(**request)
+        self.assertEqual(owner.result(request["id"]), rejected)
+        self.assertEqual(read_boundary(journal), after)
+
+        idle = next((state for state in reversed(owner.states) if state["seq"] == after["seq"]),
+                    None)
+        if idle is None:
+            idle = owner.until("state", lambda msg: msg["state"]["seq"] == after["seq"])["state"]
+        self.assertFalse(idle["active"])
+        observed = {key: idle[key] for key in ("seq", "end", "sha256")}
+        self.assertEqual(observed, after)
+        fresh = owner.direct_request("fresh authorized input after upkeep", observed)
+        owner.send(**fresh)
+        committed = owner.result(fresh["id"])
+        self.assertEqual((committed["status"], committed["seq"], committed["event"]),
+                         ("committed", after["seq"] + 1, "input_received"))
+        self.assertEqual(self.wait_event(journal, "input_received", after["seq"])["data"]["text"],
+                         fresh["text"])
+        self.wait_event(journal, "turn_completed", committed["seq"])
+        self.assertEqual(len(provider.requests), count + 1)
+        self.assertEqual(owner.draft(), draft)
+
+    def direct_checkpoint_after_input(self, journal, owner, provider):
+        checkpoint = self.checkpoint_sequence(journal)
+        one_short = checkpoint + 127
+        start = read_boundary(journal)["seq"]
+        self.assertLess(start, one_short)
+        for seq in range(start, one_short):
+            result = owner.result(owner.command(f"/session name Fixture {seq}"))
+            self.assertEqual((result["status"], result["outcome"]), ("completed", "ok"))
+        before = read_boundary(journal)
+        self.assertEqual(before["seq"], one_short)
+        self.assertEqual(self.checkpoint_sequence(journal), checkpoint)
+
+        draft = owner.draft()
+        count = len(provider.requests)
+        request = owner.direct_request("input at the checkpoint threshold", before)
+        owner.send(**request)
+        committed = owner.result(request["id"])
+        event = self.wait_event(journal, "input_received", one_short)
+        self.assertEqual((event["seq"], event["data"]["text"]), (one_short + 1, request["text"]))
+        self.assertEqual((committed["status"], committed["seq"], committed["event"]),
+                         ("committed", event["seq"], "input_received"))
+        self.assertEqual(self.checkpoint_sequence(journal), event["seq"] + 1)
+        self.assertEqual(owner.receipt(request["id"]), committed)
+        observer = View(journal.parent)
+        self.addCleanup(observer.close)
+        self.assertEqual(observer.capabilities["instance"], request["instance"])
+        self.assertEqual(observer.receipt(request["id"]), committed)
+        self.wait_event(journal, "turn_completed", event["seq"])
+        self.assertEqual(len(provider.requests), count + 1)
+        self.assertEqual(owner.draft(), draft)
+
+    def direct_uncertain_append(self, journal, owner, provider):
+        before = read_boundary(journal)
+        count = len(provider.requests)
+        draft = owner.draft()
+        pid, uid, _ = struct.unpack("3i", owner.peer.getsockopt(socket.SOL_SOCKET,
+                                                               socket.SO_PEERCRED, 12))
+        self.assertEqual(uid, os.geteuid())
+        limits = resource.prlimit(pid, resource.RLIMIT_FSIZE)
+        resource.prlimit(pid, resource.RLIMIT_FSIZE, (before["end"], limits[1]))
+        request = owner.direct_request("write fault must stay uncertain", before)
+        try:
+            owner.send(**request)
+            uncertain = owner.result(request["id"])
+        finally:
+            resource.prlimit(pid, resource.RLIMIT_FSIZE, limits)
+        self.assertEqual((uncertain["operation"], uncertain["status"], uncertain["seq"]),
+                         ("submit_direct", "unknown", 0))
+        passive = View(journal.parent)
+        self.addCleanup(passive.close)
+        self.assertEqual(passive.receipt(request["id"]), uncertain)
+        owner.send(**request)
+        self.assertEqual(owner.result(request["id"]), uncertain)
+        fresh = owner.direct_request("fresh input remains held after write fault", before)
+        owner.send(**fresh)
+        self.assertEqual(owner.result(fresh["id"])["status"], "rejected")
+        self.assertEqual(read_boundary(journal), before)
+        self.assertEqual(owner.draft(), draft)
+        self.assertEqual(len(provider.requests), count)
 
     def managed_attach(self, configuration, journal):
         terminal = RemoteProcess(configuration.parent,
@@ -1143,7 +1439,8 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         os.write(terminal.master, b"/exit\r")
         terminal.wait(0)
 
-    def managed_new_frontend(self, root, args, digest=None, report=True, packet=False, cwd=None):
+    def managed_new_frontend(self, root, args, digest=None, report=True, packet=False,
+                             cwd=None, write_fault=False):
         if digest is not None:
             args = [*args[:10], digest, *args[11:]]
         receiver, sender = socket.socketpair(type=socket.SOCK_DGRAM if packet else socket.SOCK_STREAM)
@@ -1159,6 +1456,8 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
                     " fd = int(sys.argv[1]); os.dup2(fd, 3)\n"
                     " if fd != 3: os.close(fd)\n"
                     "os.execv(sys.argv[2], sys.argv[2:])")
+            if write_fault:
+                shim = "import signal\nsignal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n" + shim
             command = [sys.executable, "-c", shim, str(sender.fileno()) if report else "-",
                        str(BINARY), *args]
             proc = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave,
