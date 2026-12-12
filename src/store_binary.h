@@ -230,6 +230,12 @@ int snag_binary_batch_decode(const void *data, size_t size,
 int snag_binary_batch_read(int fd, uint64_t boundary,
     const struct snag_binary_anchor *anchor, struct snag_buf *scratch,
     struct snag_binary_batch *batch, struct snag_binary_anchor *next);
+/* Strict committed-prefix read. A checked header exceeding the remaining
+ * physical or decoded budget returns 2 before reading the batch body. Only
+ * a verified batch charges the budget. A short frame is an error. */
+int snag_binary_batch_read_budgeted(int fd, uint64_t boundary,
+    const struct snag_binary_anchor *anchor, struct snag_buf *scratch,
+    struct snag_binary_batch *batch, struct snag_binary_anchor *next, size_t *remaining);
 
 /* Discover the physical committed end from this descriptor's captured EOF, never
  * from an index/checkpoint hint. Caller owns identity checks, an immutable prefix
