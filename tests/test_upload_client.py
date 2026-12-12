@@ -26,6 +26,7 @@ import threading
 import time
 import unittest
 import zlib
+from contextlib import ExitStack
 from pathlib import Path
 
 from store_history import journal_paths, read_events
@@ -118,8 +119,8 @@ class FixtureChildren:
         try:
             fd = os.pidfd_open(pid)
         except OSError as error:
-            # A task can cease to be a process leader while we enumerate it.
-            if error.errno in (errno.ESRCH, errno.EINVAL):
+            # A TID may be gone or may have no process-leader pidfd.
+            if error.errno in (errno.ESRCH, errno.EINVAL, errno.ENOENT):
                 return
             raise
         try:
@@ -340,31 +341,30 @@ class ProductSession(Session):
 class UploadClientTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin", "macOS process identities")
     def test_mac_fixture_cleanup_after_frontend_loss(self):
-        with tempfile.TemporaryDirectory(prefix="snag-owner-cleanup-") as tmp:
+        with ExitStack() as cleanup:
+            tmp = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="snag-owner-cleanup-"))
             session = ProductSession(Path(tmp))
-            sibling = subprocess.Popen(["/bin/sleep", "30"])
-            try:
-                rejected = FixtureChildren(sibling.pid, parent=os.getpid() + 1)
-                self.assertFalse(rejected.mac_ids)
-                rejected.close()
-                session.children.remember()
-                owners = {pid: identity for pid, identity in session.children.mac_ids.items()
-                          if pid != session.process.pid}
-                self.assertTrue(owners, "native engine was not tracked")
-                session.process.terminate()
-                session.process.wait(timeout=3)
-                rows = FixtureChildren.mac_processes()
-                self.assertTrue(any(rows.get(pid, (None, None))[1] == identity
-                                    for pid, identity in owners.items()))
-                session.close()
-                rows = FixtureChildren.mac_processes()
-                self.assertFalse(any(rows.get(pid, (None, None))[1] == identity
-                                     for pid, identity in owners.items()))
-                self.assertIsNone(sibling.poll(), "cleanup touched a sibling fixture")
-            finally:
-                session.close()
-                sibling.terminate()
-                sibling.wait(timeout=3)
+            cleanup.callback(session.close)
+            sibling = subprocess.Popen(["sleep", "30"])
+            cleanup.callback(sibling.wait, timeout=3)
+            cleanup.callback(sibling.terminate)
+            rejected = FixtureChildren(sibling.pid, parent=os.getpid() + 1)
+            self.assertFalse(rejected.mac_ids)
+            rejected.close()
+            session.children.remember()
+            owners = {pid: identity for pid, identity in session.children.mac_ids.items()
+                      if pid != session.process.pid}
+            self.assertTrue(owners, "native engine was not tracked")
+            session.process.terminate()
+            session.process.wait(timeout=3)
+            rows = FixtureChildren.mac_processes()
+            self.assertTrue(any(rows.get(pid, (None, None))[1] == identity
+                                for pid, identity in owners.items()))
+            session.close()
+            rows = FixtureChildren.mac_processes()
+            self.assertFalse(any(rows.get(pid, (None, None))[1] == identity
+                                 for pid, identity in owners.items()))
+            self.assertIsNone(sibling.poll(), "cleanup touched a sibling fixture")
 
     @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux pidfds")
     def test_cleanup_ignores_nonleader_task(self):
@@ -524,30 +524,30 @@ class UploadProductTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(os, "pidfd_open"), "native owner cleanup needs Linux pidfds")
     def test_native_fixture_cleanup_after_frontend_loss(self):
-        with tempfile.TemporaryDirectory(prefix="snag-owner-cleanup-") as tmp:
+        with ExitStack() as cleanup:
+            tmp = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="snag-owner-cleanup-"))
             session = ProductSession(Path(tmp))
-            sibling = subprocess.Popen(["/bin/sleep", "30"])
+            cleanup.callback(session.close)
+            sibling = subprocess.Popen(["sleep", "30"])
+            cleanup.callback(sibling.wait, timeout=3)
+            cleanup.callback(sibling.terminate)
+            rejected = FixtureChildren(sibling.pid, parent=os.getpid() + 1)
+            self.assertFalse(rejected.handles)
+            rejected.close()
+            session.children.remember()
             pinned = []
-            try:
-                rejected = FixtureChildren(sibling.pid, parent=os.getpid() + 1)
-                self.assertFalse(rejected.handles)
-                rejected.close()
-                session.children.remember()
-                pinned = [os.dup(fd) for pid, fd in session.children.handles.items()
-                          if pid != session.process.pid]
-                self.assertTrue(pinned, "native engine was not pinned")
-                session.process.terminate()
-                session.process.wait(timeout=3)
-                self.assertLess(len(select.select(pinned, [], [], 0)[0]), len(pinned))
-                session.close()
-                self.assertEqual(set(select.select(pinned, [], [], 0)[0]), set(pinned))
-                self.assertIsNone(sibling.poll(), "cleanup touched a sibling fixture")
-            finally:
-                session.close()
-                for fd in pinned:
-                    os.close(fd)
-                sibling.terminate()
-                sibling.wait(timeout=3)
+            for pid, fd in session.children.handles.items():
+                if pid != session.process.pid:
+                    duplicate = os.dup(fd)
+                    cleanup.callback(os.close, duplicate)
+                    pinned.append(duplicate)
+            self.assertTrue(pinned, "native engine was not pinned")
+            session.process.terminate()
+            session.process.wait(timeout=3)
+            self.assertLess(len(select.select(pinned, [], [], 0)[0]), len(pinned))
+            session.close()
+            self.assertEqual(set(select.select(pinned, [], [], 0)[0]), set(pinned))
+            self.assertIsNone(sibling.poll(), "cleanup touched a sibling fixture")
 
     def start_synthetic(self, session, launch=b"/receive\r"):
         session.write(launch)
