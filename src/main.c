@@ -40,6 +40,8 @@ run(int argc, char **argv)
         return snag_stop_evidence_main(argc - 2, argv + 2);
 #endif
 #ifdef __linux__
+    if (argc > 1 && !strcmp(argv[1], "--internal-managed-new-v1"))
+        return snag_app_managed_new_main(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "--internal-codex-enrollment-v1"))
         return snag_auth_enrollment_main(argc);
     if (argc > 1 && !strcmp(argv[1], "--internal-session-attach-fd")) {
