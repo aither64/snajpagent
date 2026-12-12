@@ -724,10 +724,11 @@ struct protected_initial {
     uint64_t seq, next;
     const char *request;
     struct protected_file directory, journal;
-    json_t *input, *fragment;
+    json_t *input, *first_input, *fragment;
     struct snag_buf streamed;
     char turn[SNAG_ID_HEX_LEN + 1u], response[SNAG_ID_HEX_LEN + 1u];
     char item[SNAG_ID_HEX_LEN + 1u];
+    unsigned int turn_number;
     bool named, options, admitted, closed;
 };
 
@@ -737,8 +738,9 @@ struct protected_read {
     struct snag_binary_identity identity;
     struct snag_binary_anchor tail;
     uint64_t last, deadline;
-    json_t *proof, *rows;
+    json_t *proof, *proofs, *rows;
     struct protected_initial *initial;
+    bool direct;
 };
 
 static bool
@@ -809,10 +811,20 @@ protected_user_row(const struct protected_initial *initial, const json_t *record
     const json_t *input = json_object_get(record, "input");
     const char *request = protected_id(input, "request");
     const json_t *text = json_object_get(input, "text");
+    bool valid_source;
+    if (initial->turn_number == 1u) {
+        valid_source = snag_json_exact_keys(input, "seq request id begin end text") &&
+            request && !strcmp(request, initial->request);
+    } else if (string_is(input, "source", "submit")) {
+        valid_source = snag_json_exact_keys(input, "seq source request id begin end text") &&
+            request && strcmp(request, initial->request);
+    } else {
+        valid_source = snag_json_exact_keys(input, "seq source id begin end text") &&
+            string_is(input, "source", "terminal");
+    }
     char id[64];
     snprintf(id, sizeof(id), "event/%" PRIu64 "/input_received", initial->seq);
-    if (!snag_json_exact_keys(input, "seq request id begin end text") || !request ||
-        strcmp(request, initial->request) || !string_is(record, "turn", initial->turn) ||
+    if (!valid_source || !string_is(record, "turn", initial->turn) ||
         !string_is(input, "id", id) || !number_is(input, "seq", initial->seq) ||
         !number_is(input, "begin", 0u) ||
         !number_is(input, "end", json_string_length(json_object_get(initial->input, "text"))) ||
@@ -826,9 +838,11 @@ verify_projection(struct protected_read *read, const struct snag_binary_record *
     const struct snag_binary_anchor *terminal, const struct snag_binary_anchor *receipt,
     const json_t *response)
 {
-    bool composite = record->version == SNAG_BINARY_INITIAL_PROJECTION_VERSION;
-    if ((!composite && record->version != SNAG_BINARY_PUBLIC_PROJECTION_VERSION) ||
-        (read->initial && !composite))
+    bool second = read->direct && read->initial->turn_number == 2u;
+    bool composite = record->version == SNAG_BINARY_INITIAL_PROJECTION_VERSION ||
+        (second && record->version == SNAG_BINARY_DIRECT_PROJECTION_VERSION);
+    if ((second && record->version != SNAG_BINARY_DIRECT_PROJECTION_VERSION) ||
+        (!composite && (read->initial || record->version != SNAG_BINARY_PUBLIC_PROJECTION_VERSION)))
         return snag_errno(ENOTSUP);
     if (record->flags != SNAG_BINARY_RECORD_OPTIONAL ||
         record->size > SNAG_BINARY_PUBLIC_PROJECTION_BYTES)
@@ -859,7 +873,7 @@ verify_projection(struct protected_read *read, const struct snag_binary_record *
         !json_is_array(rows) || !json_array_size(ranges) ||
         json_array_size(rows) != json_array_size(ranges))
         goto done;
-    read->rows = json_array();
+    if (!read->rows) read->rows = json_array();
     if (!read->rows) goto done;
     if (read->initial) {
         json_t *user = protected_user_row(read->initial, record_data);
@@ -889,6 +903,19 @@ verify_projection(struct protected_read *read, const struct snag_binary_record *
             (json_object_set_new(read->proof, "turn", json_string(read->initial->turn)) < 0 ||
                 json_object_set_new(read->proof, "response", json_string(id)) < 0)))
         goto done;
+    if (read->direct) {
+        const json_t *input = json_object_get(record_data, "input");
+        const char *request = protected_id(input, "request");
+        const char *source = second ? snag_json_string(input, "source") : "submit";
+        json_t *witness = json_pack("{s:I,s:s}", "seq", (json_int_t)read->initial->seq,
+            "source", source);
+        if (!witness) goto done;
+        if (request && json_object_set_new(witness, "request", json_string(request)) < 0) {
+            json_decref(witness);
+            goto done;
+        }
+        if (json_object_set_new(read->proof, "input", witness) < 0) goto done;
+    }
     rc = 0;
 done:
     json_decref(ranges);
@@ -961,7 +988,7 @@ initial_turn_matches(const struct protected_initial *initial, const json_t *data
 {
     const json_t *input = initial->input;
     const json_t *config = json_object_get(data, "config");
-    return input && number_is(data, "turn_number", 1u) &&
+    return input && number_is(data, "turn_number", initial->turn_number) &&
         string_is(data, "input_kind", "direct") && !json_object_get(data, "content") &&
         json_equal(json_object_get(input, "text"), json_object_get(data, "text")) &&
         json_equal(json_object_get(input, "model"), json_object_get(config, "model")) &&
@@ -1038,26 +1065,52 @@ protected_initial_event(void *opaque, const struct snag_session *state, uint64_t
     ++initial->next;
     if (seq == 1u) return !strcmp(type, "session_created") ? 0 : snag_errno(ENOTSUP);
     if (!strcmp(type, "session_checkpoint")) return 0;
-    if (!initial->input && !initial->named && !initial->options &&
+    if (initial->turn_number == 1u && !initial->input && !initial->named && !initial->options &&
         !strcmp(type, "session_named")) {
         initial->named = true;
         return 0;
     }
-    if (!initial->input && !initial->options && !strcmp(type, "session_options")) {
+    if (initial->turn_number == 1u && !initial->input && !initial->options &&
+        !strcmp(type, "session_options")) {
         initial->options = true;
         return 0;
+    }
+    if (!strcmp(type, "input_received") && read->direct && initial->closed &&
+        initial->turn_number == 1u) {
+        initial->turn_number = 2u;
+        initial->seq = seq;
+        initial->closed = initial->admitted = false;
+        initial->turn[0] = initial->response[0] = initial->item[0] = '\0';
+        initial->first_input = initial->input;
+        json_decref(initial->fragment);
+        initial->input = initial->fragment = NULL;
+        snag_buf_free(&initial->streamed);
+        initial->streamed.max = SNAG_MAX_PUBLIC_ITEM;
+        json_decref(read->proof);
+        read->proof = NULL;
     }
     if (!strcmp(type, "input_received") && !initial->input) {
         const json_t *text = json_object_get(data, "text");
         if (seq != initial->seq) return snag_errno(EBADMSG);
         if (!json_string_length(text) || !json_is_string(text) ||
             json_object_get(data, "origin") || json_object_get(data, "content") ||
-            json_array_size(json_object_get(data, "instructions")))
+            json_array_size(json_object_get(data, "instructions")) ||
+            (initial->first_input &&
+                (!json_is_false(json_object_get(data, "read_only")) ||
+                    !json_equal(json_object_get(initial->first_input, "provider"),
+                        json_object_get(data, "provider")) ||
+                    !json_equal(json_object_get(initial->first_input, "model"),
+                        json_object_get(data, "model")) ||
+                    !json_equal(json_object_get(initial->first_input, "effort"),
+                        json_object_get(data, "effort")))))
             return snag_errno(ENOTSUP);
         initial->input = json_incref((json_t *)data);
     } else if (!strcmp(type, "turn_started") && !initial->turn[0]) {
         const char *id = protected_id(data, "turn_id");
-        if (!id || !initial_turn_matches(initial, data)) return snag_errno(ENOTSUP);
+        if (!id || !initial_turn_matches(initial, data) ||
+            (initial->turn_number == 2u &&
+                string_is(json_array_get(read->proofs, 0u), "turn", id)))
+            return snag_errno(ENOTSUP);
         memcpy(initial->turn, id, sizeof(initial->turn));
     } else if (!strcmp(type, "input_admitted") && !initial->admitted &&
         initial->turn[0] && !initial->response[0] &&
@@ -1069,7 +1122,9 @@ protected_initial_event(void *opaque, const struct snag_session *state, uint64_t
         const char *id = protected_id(data, "response_id");
         if (!id || !number_is(data, "cycle", 1u) || !string_is(data, "turn_id", initial->turn) ||
             !number_is(data, "irc_seq", 0u) ||
-            json_array_size(json_object_get(data, "steering_ids")))
+            json_array_size(json_object_get(data, "steering_ids")) ||
+            (initial->turn_number == 2u &&
+                string_is(json_array_get(read->proofs, 0u), "response", id)))
             return snag_errno(ENOTSUP);
         memcpy(initial->response, id, sizeof(initial->response));
     } else if (!strcmp(type, "response_output") && !read->proof &&
@@ -1078,7 +1133,9 @@ protected_initial_event(void *opaque, const struct snag_session *state, uint64_t
     } else if (!strcmp(type, "response_completed") && !read->proof &&
         initial_response_matches(initial, data)) {
         const char *id = initial_final_item(initial, data);
-        if (!id || read->last <= seq + 1u) return snag_errno(ENOTSUP);
+        if (!id || read->last <= seq + 1u ||
+            (initial->turn_number == 2u && json_array_size(json_object_get(data, "continuation"))))
+            return snag_errno(ENOTSUP);
         if (read_projection(read, seq, data) < 0) return -1;
         memcpy(initial->item, id, sizeof(initial->item));
         /* The physically adjacent optional record is omitted by semantic replay. */
@@ -1088,6 +1145,7 @@ protected_initial_event(void *opaque, const struct snag_session *state, uint64_t
         string_is(data, "final_response_id", initial->response) &&
         string_is(data, "final_item_id", initial->item)) {
         initial->closed = true;
+        if (read->direct && json_array_append(read->proofs, read->proof) < 0) return -1;
     } else {
         return snag_errno(ENOTSUP);
     }
@@ -1146,7 +1204,9 @@ verify_protected_range(struct snag_store *store, const char *id, struct protecte
         return -1;
     if (cursor.next_seq <= read->last) return snag_errno(E2BIG);
     if (!read->proof || (read->initial &&
-            (!read->initial->closed || read->initial->next != watermark->next_seq)))
+            (!read->initial->closed || read->initial->next != watermark->next_seq)) ||
+        (read->direct && (json_array_size(read->proofs) != read->initial->turn_number ||
+            json_array_size(read->rows) != 2u * read->initial->turn_number)))
         return snag_errno(ENOTSUP);
     if (protection_timed_out(read)) return snag_errno(ETIMEDOUT);
     if (snag_session_history_refresh(view, watermark, error, sizeof(error)) < 0) return -1;
@@ -1189,8 +1249,11 @@ read_protected(struct snag_store *store, const char *id, const json_t *request)
     const json_t *input = json_object_get(request, "initial");
     const json_t *directory = json_object_get(request, "directory");
     const json_t *journal = json_object_get(request, "journal");
-    bool composite = snag_json_exact_keys(request, "watermark instance first last "
-        "initial directory journal");
+    bool direct = snag_json_exact_keys(request,
+        "watermark instance first last initial directory journal direct") &&
+        number_is(request, "direct", 2u);
+    bool composite = direct || snag_json_exact_keys(request,
+        "watermark instance first last initial directory journal");
     struct snag_journal_cursor watermark;
     uint64_t first, last;
     if ((!composite && !snag_json_exact_keys(request, "watermark instance first last")) ||
@@ -1201,7 +1264,8 @@ read_protected(struct snag_store *store, const char *id, const json_t *request)
         snag_json_integer_u64(request, "last", &last) < 0 || !first || last < first)
         return send_error("invalid");
 
-    struct protected_initial initial = {.next = 1u, .streamed = {.max = SNAG_MAX_PUBLIC_ITEM}};
+    struct protected_initial initial = {
+        .next = 1u, .streamed = {.max = SNAG_MAX_PUBLIC_ITEM}, .turn_number = 1u};
     if (composite &&
         (first != 1u || last != watermark.next_seq - 1u || watermark.offset <= 0 ||
             !snag_json_exact_keys(input, "seq id") ||
@@ -1215,12 +1279,15 @@ read_protected(struct snag_store *store, const char *id, const json_t *request)
     snag_session_init(&view);
     struct protected_read read = {.view = &view, .instance = instance, .last = last,
         .deadline = snag_monotonic_ms() + SNAG_FORWARD_TIMEOUT_MS,
-        .initial = composite ? &initial : NULL};
+        .initial = composite ? &initial : NULL, .direct = direct,
+        .proofs = direct ? json_array() : NULL};
     const char *hold = NULL;
     if (watermark.offset < (int64_t)SNAG_BINARY_HEADER_SIZE || last >= watermark.next_seq) {
         hold = "contradiction";
     } else if (watermark.offset > SNAG_BINARY_SUFFIX_TARGET ||
         (composite && watermark.offset > SNAG_JOURNAL_PAGE_BYTES)) {
+        hold = "limit";
+    } else if (direct && !read.proofs) {
         hold = "limit";
     } else if (verify_protected_range(store, id, &read, &watermark, first) < 0) {
         hold = errno == ENOTSUP ? "unsupported" :
@@ -1229,10 +1296,12 @@ read_protected(struct snag_store *store, const char *id, const json_t *request)
     }
     struct snag_buf reply = {.max = SNAG_HISTORY_PAGE_BYTES};
     json_t *result = hold ? NULL : json_pack("{s:s,s:s,s:O,s:I,s:I,s:O,s:O}", "type",
-        composite ? "protected_initial_page" : "protected_page", "session", id,
-        "watermark", bound, "first", (json_int_t)first, "last", (json_int_t)last,
-        "proof", read.proof, "rows", read.rows);
-    if (!hold && (!result || (composite &&
+        direct ? "protected_direct_page" : composite ? "protected_initial_page" : "protected_page",
+        "session", id, "watermark", bound, "first", (json_int_t)first, "last", (json_int_t)last,
+        direct ? "proofs" : "proof", direct ? read.proofs : read.proof, "rows", read.rows);
+    if (!hold && (!result ||
+            (direct && json_object_set_new(result, "direct", json_integer(2)) < 0) ||
+            (composite &&
             (json_object_set(result, "initial", (json_t *)input) < 0 ||
                 json_object_set(result, "directory", (json_t *)directory) < 0 ||
                 json_object_set(result, "journal", (json_t *)journal) < 0)) ||
@@ -1245,7 +1314,9 @@ read_protected(struct snag_store *store, const char *id, const json_t *request)
     json_decref(result);
     json_decref(read.rows);
     json_decref(read.proof);
+    json_decref(read.proofs);
     json_decref(initial.input);
+    json_decref(initial.first_input);
     json_decref(initial.fragment);
     snag_buf_free(&initial.streamed);
     int rc;

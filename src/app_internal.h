@@ -73,6 +73,11 @@ struct app_state {
         char request[SNAG_ID_HEX_LEN + 1u], session[SNAG_ID_HEX_LEN + 1u];
         char turn[SNAG_ID_HEX_LEN + 1u];
     } initial_input;
+    struct {
+        uint64_t terminal_attachment, controller_attachment, sequence;
+        char request[SNAG_ID_HEX_LEN + 1u], turn[SNAG_ID_HEX_LEN + 1u];
+        bool ineligible, armed, terminal_input;
+    } direct_history;
     struct snag_buf view_control_reports[7];
     unsigned int view_controls, view_control_errors;
     struct app_view_command *view_command;

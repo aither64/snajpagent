@@ -1769,6 +1769,25 @@ replay skips both optional versions. The current helper can read the
 assistant group from either, and a composite page requires version 2 plus a
 later committed `turn_completed` for the same final item.
 
+Version 3 is the optional receipt for the second direct pair on the same
+fresh managed New owner. The outer record, terminal anchor and row IDs
+follow version 2. The input adds a `source` tag. The `submit` source keeps
+the exact admitted request ID. The `terminal` source omits the request
+field and requires the actual attached editor's Submit and matching native
+attachment at input commit.
+
+The wider proof arms only after a successful adjacent v2 append and matching
+turn close. Both requests use the same fixed `codex-lb` API-key profile,
+retained auth and configured source snapshots and complete checked
+transport captures. A changed key file leaves the original retained
+snapshot in effect. Reload invalidates the association even when the INI
+bytes match. The writer holds proof on retry, recovery, auxiliary context
+or output, opaque continuation, or uncertain admission. It carries input
+and turn identity across admission and erases each request's literal set at
+the normal response boundary. It commits v3 only for a complete second
+pair. Older semantic replay skips the optional record with no migration
+or backfill, and the original v2 bound retains its existing read contract.
+
 The first producer covers the first completed response to a fresh direct
 plain-text request from a private managed native launch with an explicit
 auth directory. It requires complete config inputs, zero IRC context and
