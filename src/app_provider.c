@@ -333,11 +333,12 @@ snag_app_provider_compact(struct app_state *app, const json_t *compact_request,
 int
 snag_app_provider_run(struct app_state *app, const char *prompt, const json_t *steering,
     unsigned int cycle, const json_t *create_request, const struct snag_credential *credential,
-    struct snag_response_graph *graph, struct snag_provider_failure *failure, char *error,
-    size_t error_size, unsigned int *retry_count)
+    struct snag_response_graph *graph, struct snag_provider_failure *failure,
+    struct snag_secret_set *protection, char *error, size_t error_size, unsigned int *retry_count)
 {
 #ifdef SNAJPAGENT_TEST_FIXTURE
     (void)credential;
+    (void)protection;
     if (failure) memset(failure, 0, sizeof(*failure));
     if (retry_count) *retry_count = 0u;
     if (((snag_string_in(prompt, "capacity_recovery capacity_recovery_steer")) &&
@@ -412,7 +413,7 @@ snag_app_provider_run(struct app_state *app, const char *prompt, const json_t *s
                                               .progress = snag_app_context_progress,
                                               .transport = &app->provider_transport},
         create_request, snag_app_stream_public, app, hosted_search_activity, app,
-        graph, failure, NULL, error, error_size, retry_count);
+        graph, failure, protection, error, error_size, retry_count);
 #endif
 }
 

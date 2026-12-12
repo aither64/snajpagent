@@ -637,11 +637,13 @@ begin_attempt(struct provider_ctx *ctx)
         void *record_opaque = ctx->sse.opaque;
         void *opaque = ctx->stream.opaque;
         void *hosted_opaque = ctx->stream.hosted_opaque;
+        bool observed_auxiliary_output = ctx->stream.observed_auxiliary_output;
         snag_sse_free(&ctx->sse);
         snag_responses_stream_free(&ctx->stream);
         json_decref(ctx->compact_window);
         ctx->compact_window = NULL;
         snag_responses_stream_init(&ctx->stream, emit, opaque);
+        ctx->stream.observed_auxiliary_output = observed_auxiliary_output;
         snag_responses_stream_set_hosted(&ctx->stream, hosted, hosted_opaque);
         snag_sse_init(&ctx->sse, record, record_opaque);
     }

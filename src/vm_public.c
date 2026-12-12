@@ -11,6 +11,12 @@
 
 static const char secret_marker[] = "<redacted:secret>";
 
+static void
+public_key(char key[SNAG_ID_HEX_LEN + 24u], const char *response, uint64_t ordinal)
+{
+    (void)snprintf(key, SNAG_ID_HEX_LEN + 24u, "%s/%llu", response, (unsigned long long)ordinal);
+}
+
 struct public_item {
     struct snag_buf text;
     char key[SNAG_ID_HEX_LEN + 24u];
@@ -33,7 +39,7 @@ find_item(struct projection *projection, const char *response, uint64_t ordinal,
         errno = EINVAL;
         return NULL;
     }
-    (void)snprintf(key, sizeof(key), "%s/%llu", response, (unsigned long long)ordinal);
+    public_key(key, response, ordinal);
     json_t *found = json_object_get(projection->by_key, key);
     if (found) return projection->items + (size_t)json_integer_value(found);
     if (projection->count == projection->capacity) {
@@ -383,6 +389,89 @@ snag_vm_plain_preview(struct snag_buf *text, const char *input, size_t length, b
         i += (size_t)bytes;
     }
     return 0;
+}
+
+int
+snag_vm_terminal_preview(struct snag_buf *preview, const char *text, size_t length,
+    const struct snag_wire_secrets *literals, uint64_t deadline)
+{
+    bool clipped = false;
+    for (size_t at = 0u; at < length;) {
+        if (snag_monotonic_ms() >= deadline) return snag_errno(ETIMEDOUT);
+        const unsigned char *source = (const unsigned char *)text + at;
+        size_t matched = snag_wire_secret_match(source, length - at, literals);
+        if (matched) {
+            if (snag_vm_plain_preview(preview, secret_marker, sizeof(secret_marker) - 1u,
+                    &clipped) < 0)
+                return -1;
+            at += matched;
+        } else {
+            uint32_t scalar;
+            int bytes = clipped ? 0 : preview_scalar(preview, source, length - at, &clipped);
+            if (!bytes && clipped) bytes = (int)snag_utf8_decode(source, length - at, &scalar);
+            if (bytes <= 0) return snag_errno(EINVAL);
+            at += (size_t)bytes;
+        }
+    }
+    /* Reject a literal recreated by control replacement, clipping or the marker. */
+    for (size_t i = 0; i < preview->len; ++i) {
+        if (snag_monotonic_ms() >= deadline) return snag_errno(ETIMEDOUT);
+        if (snag_wire_secret_match(preview->data + i, preview->len - i, literals))
+            return snag_errno(EINVAL);
+    }
+    if (snag_monotonic_ms() >= deadline) return snag_errno(ETIMEDOUT);
+    return 0;
+}
+
+json_t *
+snag_vm_terminal_rows(const json_t *response, const struct snag_wire_secrets *literals,
+    uint64_t deadline)
+{
+    const char *id = snag_json_bounded_string(json_object_get(response, "response_id"),
+        SNAG_ID_HEX_LEN);
+    const json_t *items = json_object_get(response, "items");
+    if (!id || strlen(id) != SNAG_ID_HEX_LEN || !snag_hex_is_lower(id, SNAG_ID_HEX_LEN) ||
+        !json_is_array(items))
+        return NULL;
+    json_t *rows = json_array();
+    if (!rows) return NULL;
+    size_t i;
+    json_t *item;
+    json_array_foreach((json_t *)items, i, item) {
+        if (snag_monotonic_ms() >= deadline) goto failed;
+        if (!is_public(item)) continue;
+        size_t ordinal = json_array_size(rows);
+        const json_t *value = json_object_get(item, "text");
+        const char *text = json_string_value(value);
+        size_t length = json_string_length(value);
+        if (ordinal >= SNAG_VM_TERMINAL_ROWS || !text || length > SNAG_MAX_PUBLIC_ITEM ||
+            strlen(text) != length)
+            goto failed;
+        char key[SNAG_ID_HEX_LEN + 24u];
+        public_key(key, id, ordinal);
+        json_t *row = json_pack("{s:s,s:I,s:I,s:I}", "id", key, "ordinal", (json_int_t)ordinal,
+            "begin", (json_int_t)0, "end", (json_int_t)length);
+        if (!row) goto failed;
+        if (literals) {
+            struct snag_buf preview = {.max = SNAG_VM_PREVIEW_BYTES};
+            int rc = snag_vm_terminal_preview(&preview, text, length, literals, deadline);
+            if (!rc) {
+                rc = json_object_set_new(row, "text",
+                    json_stringn(preview.data ? (const char *)preview.data : "", preview.len));
+            }
+            snag_buf_free(&preview);
+            if (rc < 0) {
+                json_decref(row);
+                goto failed;
+            }
+        }
+        if (json_array_append_new(rows, row) < 0) goto failed;
+    }
+    if (snag_monotonic_ms() >= deadline) goto failed;
+    return rows;
+failed:
+    json_decref(rows);
+    return NULL;
 }
 
 static bool

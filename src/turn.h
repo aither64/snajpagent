@@ -102,6 +102,7 @@ struct snag_response_graph {
     size_t encoded_bytes;
     struct snag_response_usage usage;
     char service_tier[SNAG_SERVICE_TIER_MAX + 1u]; /* Reported by the completion. */
+    bool observed_auxiliary_output; /* In-memory stream evidence for protection eligibility. */
 };
 
 enum snag_graph_outcome {

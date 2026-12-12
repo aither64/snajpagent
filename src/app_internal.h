@@ -59,11 +59,17 @@ struct app_state {
     struct snag_provider_transport provider_transport;
     struct snag_mcp *mcp;
     bool retry_skill_binding;
+    bool managed_owner;
     json_t *pinned_errors;
     /* Informational output from one command is shown in one pager invocation. */
     struct snag_buf *command_report;
     struct app_view_terminal *view_terminal;
 #if SNAJPAGENT_VM
+    struct {
+        uint64_t sequence;
+        char request[SNAG_ID_HEX_LEN + 1u], session[SNAG_ID_HEX_LEN + 1u];
+        char turn[SNAG_ID_HEX_LEN + 1u];
+    } initial_input;
     struct snag_buf view_control_reports[7];
     unsigned int view_controls, view_control_errors;
     struct app_view_command *view_command;
@@ -181,6 +187,7 @@ struct app_state {
     bool recovery_wait;
     bool automatic_work_held;
     bool provider_active;
+    bool provider_request_ready;
     bool turn_prompt_seen; /* This turn has displayed an active composer. */
     enum snag_policy_stop turn_policy_stopped;
     uint64_t input_received_ms;
@@ -381,6 +388,7 @@ int snag_app_timer_tool(struct app_state *app, const struct snag_response_item *
 int snag_app_goal_pause(struct app_state *app, const char *reason, char *error, size_t error_size);
 struct snag_app_admission {
     bool attempted, committed;
+    uint64_t sequence;
 };
 int snag_app_commit_goal_pause(struct app_state *, json_t *, uint64_t generation,
     struct snag_app_admission *, char *error, size_t error_size);
@@ -538,10 +546,11 @@ int snag_app_provider_models(struct app_state *app, const struct snag_provider_c
 int snag_app_provider_compact(struct app_state *app, const json_t *compact_request,
     const struct snag_credential *credential, struct snag_json_document *output, char *error,
     size_t error_size);
+struct snag_secret_set;
 int snag_app_provider_run(struct app_state *app, const char *prompt, const json_t *steering,
     unsigned int cycle, const json_t *create_request, const struct snag_credential *credential,
-    struct snag_response_graph *graph, struct snag_provider_failure *failure, char *error,
-    size_t error_size, unsigned int *retry_count);
+    struct snag_response_graph *graph, struct snag_provider_failure *failure,
+    struct snag_secret_set *protection, char *error, size_t error_size, unsigned int *retry_count);
 int snag_app_tool_run(struct app_state *app, const struct snag_response_item *call,
     const struct snag_credential *credential, json_t **result, char *error, size_t error_size);
 
