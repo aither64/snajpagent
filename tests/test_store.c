@@ -2928,6 +2928,107 @@ cancel_media(void *opaque, unsigned int timeout_ms)
     return ++*calls == 2u;
 }
 
+#ifndef _WIN32
+static void
+test_office_font_cache(void)
+{
+    char error[256];
+    char *root = snag_path_join(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp",
+        "snajpagent-office-cache-XXXXXX");
+    assert(root && mkdtemp(root));
+    int scratch = snag_open_read(root, true);
+    assert(scratch >= 0);
+    int work = snag_media_work_open(scratch, error, sizeof(error));
+    assert(work >= 0);
+    char *dir = snag_path_join(root, SNAG_MEDIA_WORK_NAME);
+    char *cache_path = snag_path_join(dir, ".cache");
+    char *fonts_path = snag_path_join(cache_path, "fontconfig");
+    char *leaf = snag_path_join(fonts_path, "font.cache");
+    char *pdf = snag_path_join(dir, "probe.pdf");
+    char *outside = snag_path_join(root, "font-cache-target");
+    assert(dir && cache_path && fonts_path && leaf && pdf && outside);
+
+    int fd = snag_create_private_at(scratch, "font-cache-target", true);
+    assert(fd >= 0 && snag_write_full(fd, "outside", 7u) == 0);
+    close(fd);
+    assert(symlink(root, cache_path) == 0);
+    assert(snag_media_work_check_command(work) < 0 && errno == EINVAL);
+    assert(snag_unlink_at(work, ".cache", false) == 0);
+    assert(snag_mkdir_private_at(work, ".cache") == 0);
+    int cache = snag_open_read_at(work, ".cache", true);
+    assert(cache >= 0 && symlink(root, fonts_path) == 0);
+    assert(snag_media_work_check_command(work) < 0 && errno == EINVAL);
+    assert(snag_unlink_at(cache, "fontconfig", false) == 0);
+    assert(snag_mkdir_private_at(cache, "fontconfig") == 0);
+    int fonts = snag_open_read_at(cache, "fontconfig", true);
+    assert(fonts >= 0 && symlink(outside, leaf) == 0);
+
+    assert(snag_media_work_check(work) < 0 && errno == EINVAL);
+    assert(snag_media_work_check_command(work) == 0);
+    snag_file_info info;
+    assert(snag_lstat_at(fonts, "font.cache", &info) < 0 && errno == ENOENT);
+    fd = snag_open_read_at(scratch, "font-cache-target", false);
+    char contents[7];
+    assert(fd >= 0 && read(fd, contents, sizeof(contents)) == (ssize_t)sizeof(contents));
+    assert(memcmp(contents, "outside", sizeof(contents)) == 0);
+    close(fd);
+
+    assert(symlink(outside, pdf) == 0);
+    assert(snag_media_work_check_command(work) < 0 && errno == EINVAL);
+    assert(snag_unlink_at(work, "probe.pdf", false) == 0);
+    assert(snag_mkdir_private_at(fonts, "nested") == 0);
+    char *nested = snag_path_join(fonts_path, "nested/font.cache");
+    assert(nested && symlink(outside, nested) == 0);
+    assert(snag_media_work_check_command(work) < 0 && errno == EINVAL);
+    assert(unlink(nested) == 0 && snag_unlink_at(fonts, "nested", true) == 0);
+    free(nested);
+
+    assert(symlink(outside, leaf) == 0);
+    assert(snag_lstat_at(fonts, "font.cache", &info) == 0 && info.st_size > 0);
+    uint64_t link_bytes = (uint64_t)info.st_size;
+    fd = snag_create_private_at(work, "probe.pdf", true);
+    assert(fd >= 0 && snag_truncate(fd, SNAG_MEDIA_WORK_MAX - link_bytes) == 0);
+    assert(snag_media_work_check_command(work) == 0);
+    assert(symlink(outside, leaf) == 0);
+    assert(snag_truncate(fd, SNAG_MEDIA_WORK_MAX - link_bytes + 1u) == 0);
+    assert(snag_media_work_check_command(work) < 0 && errno == EFBIG);
+    assert(snag_unlink_at(fonts, "font.cache", false) == 0 || errno == ENOENT);
+    assert(snag_truncate(fd, 0) == 0);
+    close(fd);
+
+    /* Two directories, the PDF, and 4092 cache files leave one entry. */
+    for (unsigned int i = 0; i < 4092u; ++i) {
+        char name[16];
+        snprintf(name, sizeof(name), "%u.cache", i);
+        fd = snag_create_private_at(fonts, name, true);
+        assert(fd >= 0);
+        close(fd);
+    }
+    assert(symlink(outside, leaf) == 0);
+    assert(snag_media_work_check_command(work) == 0);
+    assert(symlink(outside, leaf) == 0);
+    char *extra = snag_path_join(fonts_path, "extra.cache");
+    assert(extra && symlink(outside, extra) == 0);
+    assert(snag_media_work_check_command(work) < 0 && errno == EFBIG);
+    free(extra);
+
+    close(fonts);
+    close(cache);
+    close(work);
+    assert(snag_media_work_remove(scratch, error, sizeof(error)) == 0);
+    assert(snag_unlink_at(scratch, "font-cache-target", false) == 0);
+    free(outside);
+    free(pdf);
+    free(leaf);
+    free(fonts_path);
+    free(cache_path);
+    free(dir);
+    close(scratch);
+    assert(rmdir(root) == 0);
+    free(root);
+}
+#endif /* !_WIN32 */
+
 static void
 test_media(const struct snag_session *session)
 {
@@ -3526,6 +3627,9 @@ main(int argc, char **argv)
     if (argc == 4 && snag_string_in(argv[1], "--seed-history-helper --append-history-helper"))
         return seed_history_helper(argv[2], argv[3], !strcmp(argv[1], "--append-history-helper"));
     assert(argc == 1);
+#ifndef _WIN32
+    test_office_font_cache();
+#endif
     test_store_binary();
     test_store_optimize();
     test_store_binary_receipt();
