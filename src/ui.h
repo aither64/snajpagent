@@ -28,7 +28,7 @@ struct snag_ui {
     char view_request[SNAG_ID_HEX_LEN + 1u];
     char input_turn_id[SNAG_ID_HEX_LEN + 1u];
     uint64_t input_attachment;
-    uint64_t view_state_seq, goal_set_revision;
+    uint64_t view_state_seq, goal_set_revision, settings_generation;
     char view_instance[SNAG_ID_HEX_LEN + 1u];
     struct {
         const char *status, *program; /* Static Daybreak observation spellings. */
@@ -67,7 +67,7 @@ enum snag_ui_operation {
     SNAG_UI_SESSION_REFUSE, SNAG_UI_SESSION_RELEASED, SNAG_UI_SESSION_BOUND,
     SNAG_UI_SESSION_READY,
     SNAG_UI_INPUT, SNAG_UI_VOICE_EVENT, SNAG_UI_VIEW_STATE, SNAG_UI_VIEW_RESULT,
-    SNAG_UI_GOAL_PAUSE_RESULT,
+    SNAG_UI_VIEW_CONTROL_RESULT,
     SNAG_UI_COMMAND_RESULT, SNAG_UI_COMMAND_REPORT, SNAG_UI_STOP, SNAG_UI_NOTICE,
     SNAG_UI_PRESENTATION_REPLAY, SNAG_UI_EDITORS, SNAG_UI_FRONTEND, SNAG_UI_FRONTEND_VISIBLE
 };
@@ -134,6 +134,10 @@ int snag_ui_session_direct(struct snag_ui *, struct snag_view_channel *);
 #endif
 int snag_ui_session_listen(struct snag_ui *, const struct snag_session *);
 int snag_ui_view_state(struct snag_ui *, const struct snag_session *);
+void snag_ui_settings_revision(const struct snag_ui *, const struct snag_session *,
+    char out[SNAG_SHA256_HEX_LEN + 1u]);
+int snag_ui_settings_adopted(struct snag_ui *, const struct snag_session *);
+int snag_ui_view_control_result(struct snag_ui *, const json_t *);
 size_t snag_ui_active_goal_count(const struct snag_session *);
 int snag_ui_goal_pause_result(struct snag_ui *, const json_t *);
 /* Serialize the exact-turn journal commit with semantic controller release.
@@ -199,6 +203,7 @@ int snag_ui_input(struct snag_ui *, const char *, uint64_t attachment);
 #endif
 int snag_ui_poll(struct snag_ui *ui, int timeout_ms,
                  enum snag_term_action *action, char **text);
+int snag_ui_poll_owner(struct snag_ui *, int timeout_ms, enum snag_term_action *, char **text);
 int snag_ui_submitted(struct snag_ui *ui, const char *label, const char *text,
                        bool input);
 int snag_ui_public(struct snag_ui *ui, const char *text, size_t len,

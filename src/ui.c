@@ -1686,7 +1686,7 @@ view_turn_input(void *opaque, enum snag_term_action action, uint64_t generation,
     const char *turn_id = snag_json_string(request, "turn_id");
     memcpy(item->view_request, id, sizeof(item->view_request));
     if (turn_id) memcpy(item->turn_id, turn_id, sizeof(item->turn_id));
-    if (action == SNAG_TERM_PAUSE_ACTIVE_GOALS)
+    if (action == SNAG_TERM_PAUSE_ACTIVE_GOALS || action == SNAG_TERM_SELECT_PRIMARY)
         item->frontend_message = json_incref((json_t *)request);
     item->received_ms = snag_time_ms();
     item->attachment = generation;
@@ -2467,8 +2467,8 @@ apply_message(struct snag_ui_display *display, struct snag_ui_command *command, 
             rc = session_control_generation(display, SNAG_SESSION_DETACH, NULL, 0u, generation);
         return rc;
     }
-    case SNAG_UI_GOAL_PAUSE_RESULT:
-        return snag_view_server_goal_pause_result(display->view, command->data.voice);
+    case SNAG_UI_VIEW_CONTROL_RESULT:
+        return snag_view_server_control_result(display->view, command->data.voice);
     case SNAG_UI_VIEW_RESULT: {
         const json_t *r = command->data.voice;
         uint64_t seq;
@@ -3770,6 +3770,25 @@ snag_ui_active_goal_count(const struct snag_session *session)
     return count;
 }
 
+void
+snag_ui_settings_revision(const struct snag_ui *ui, const struct snag_session *session,
+    char out[SNAG_SHA256_HEX_LEN + 1u])
+{
+    char input[2u * SNAG_ID_HEX_LEN + 48u];
+    (void)snprintf(input, sizeof(input), "%s/%s/%llu/%llu", session->id, ui->view_instance,
+        (unsigned long long)(session->next_seq - 1u), (unsigned long long)ui->settings_generation);
+    snag_sha256_hex(input, strlen(input), out);
+}
+
+int
+snag_ui_settings_adopted(struct snag_ui *ui, const struct snag_session *session)
+{
+    ++ui->settings_generation;
+    if (!ui->view_listening) return 0;
+    ui->view_state_seq = UINT64_MAX;
+    return snag_ui_view_state(ui, session);
+}
+
 int
 snag_ui_view_state(struct snag_ui *ui, const struct snag_session *session)
 {
@@ -3792,6 +3811,14 @@ snag_ui_view_state(struct snag_ui *ui, const struct snag_session *session)
                     json_integer((json_int_t)ui->goal_set_revision)) < 0))) {
         json_decref(state);
         return -1;
+    }
+    if (ui->view_listening) {
+        char revision[SNAG_SHA256_HEX_LEN + 1u];
+        snag_ui_settings_revision(ui, session, revision);
+        if (json_object_set_new(state, "settings_revision", json_string(revision)) < 0) {
+            json_decref(state);
+            return -1;
+        }
     }
     if (ui->fallback_daybreak.status &&
         snag_json_set_new(state, "fallback_daybreak", json_pack("{s:s,s:s?,s:s,s:s?}", "turn_id",
@@ -3871,12 +3898,18 @@ snag_ui_view_admission_release(struct snag_ui *ui)
 }
 
 int
-snag_ui_goal_pause_result(struct snag_ui *ui, const json_t *result)
+snag_ui_view_control_result(struct snag_ui *ui, const json_t *result)
 {
     int rc = snag_ui_send(ui,
-        (struct snag_ui_command){.kind = SNAG_UI_GOAL_PAUSE_RESULT, .data.voice = result});
+        (struct snag_ui_command){.kind = SNAG_UI_VIEW_CONTROL_RESULT, .data.voice = result});
     ui->view_request[0] = '\0';
     return rc;
+}
+
+int
+snag_ui_goal_pause_result(struct snag_ui *ui, const json_t *result)
+{
+    return snag_ui_view_control_result(ui, result);
 }
 
 int
@@ -4368,8 +4401,9 @@ snag_ui_interrupt_pending(const struct snag_ui *ui)
     return pending && (pending == ui->turn_generation || pending == UINT64_MAX);
 }
 
-int
-snag_ui_poll(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, char **text)
+static int
+poll_action(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, char **text,
+    bool owner_loop)
 {
     struct snag_ui_runtime *runtime = ui->runtime;
     struct ui_action *item;
@@ -4439,16 +4473,26 @@ snag_ui_poll(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, 
             return -1;
         }
     }
+    /* Nested prompts and transfer pumps have no idle selection boundary. */
+    if (item->action == SNAG_TERM_SELECT_PRIMARY && !owner_loop) {
+        int rc = snag_ui_view_result(ui, item->view_request, "rejected", 0u,
+            "owner is busy with foreground work");
+        json_decref(item->frontend_message);
+        free(item);
+        return rc;
+    }
     /* Independent semantic send has a receipt ID and no controller generation. */
     if (item->interface_input && (item->attachment || !item->view_request[0]) &&
         (item->attachment != atomic_load(&runtime->session_attachment) ||
             (ui->native && !item->attachment))) {
+        bool selection = item->action == SNAG_TERM_SELECT_PRIMARY;
         if (item->steering) atomic_fetch_sub(&runtime->steering_pending, 1u);
-        (void)snag_ui_view_result(
+        int rc = snag_ui_view_result(
             ui, item->view_request, "rejected", 0u, "originating controller detached");
         json_decref(item->frontend_message);
         free(item->text);
         free(item);
+        if (selection) return rc;
         return snag_ui_text(
             ui, SNAG_UI_WARNING, "UI input discarded: its originating attachment ended.");
     }
@@ -4502,6 +4546,18 @@ snag_ui_poll(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, 
         }
     }
     return *action != SNAG_TERM_NONE;
+}
+
+int
+snag_ui_poll(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, char **text)
+{
+    return poll_action(ui, timeout_ms, action, text, false);
+}
+
+int
+snag_ui_poll_owner(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, char **text)
+{
+    return poll_action(ui, timeout_ms, action, text, true);
 }
 
 snag_wake_fd

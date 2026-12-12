@@ -93,7 +93,7 @@ All message names below are the JSON `type` value. A new client sends
 The implemented features are `observe`, `control`, `submit`, `cancel`, `quit`,
 `detach`, `receipts`, `drafts`, `commands`, `queue`, `send`, `terminal_commands`, `reports`,
 `irc_queries`, `irc_channels`, `irc_connections`, `editor_feedback` and
-`fallback_daybreak`, `steer`, `cancel_turn` and `pause_active_goals`.
+`fallback_daybreak`, `steer`, `cancel_turn`, `pause_active_goals` and `select_primary`.
 
 After hello, `state` messages contain a `state` object with committed `seq`,
 byte `end`, `sha256`, journal `schema`, `active`, and the next-turn `provider`,
@@ -143,6 +143,7 @@ response lifecycle and wire digest without storing this observation.
 | `steer` with `generation`, `id`, `turn_id`, and `text` | With the `steer` capability, admit rollout steering on the exact current turn. A committed result identifies `steering_added`. A stale turn is rejected before mutation. |
 | `cancel_turn` with `generation`, `id`, and `turn_id` | With the `cancel_turn` capability, admit cancellation intent on the exact current turn. A committed result identifies `turn_cancel_requested`. Observe `turn_interrupted` separately. Active goals that native interruption would pause cause rejection before mutation. |
 | `pause_active_goals` with `generation`, `id`, `session`, `instance`, `turn_id` and `goal_set_revision` | With the `pause_active_goals` capability, pause the active goals of the named owner at the observed turn and goal-set revision. Use JSON `null` for `turn_id` at idle. A stale expectation or controller lease prevents admission. |
+| `select_primary` with `generation`, `id`, `session`, `instance`, `expected_settings_revision`, `provider`, `model` and `effort` | With the `select_primary` capability, compare the live owner's settings revision at idle and select the literal next-turn tuple. |
 | `detach` with `generation` | `detached`, then connection close. The owner continues. |
 | `quit` with `generation` | `control` with `intent: quit`; normal owner shutdown follows, then `exit` with its `status` and connection close. |
 
@@ -214,6 +215,45 @@ mutating request. Continuation of the remainder requires a new authorized action
 To interrupt a turn after pausing, issue `cancel_turn` with a separate request ID
 and the original turn ID. Observe the terminal outcome and recheck continuation
 state independently. A pause receipt by itself only describes the goal operation.
+
+### Primary settings selection
+
+Supporting owners add an opaque 64-character lowercase hex `settings_revision`
+to passive state. Read it with the primary `provider`, `model` and `effort`
+from the same state. The revision is scoped to the native session and live
+instance. It changes with the committed sequence or adoption of configuration
+or a model catalog, including adoption at an unchanged journal position.
+
+The exact request takes a bound controller generation, a 32-character
+lowercase hex request ID, the session and instance from hello, the observed
+revision and three literal strings. The owner checks the lease, revision,
+idle work and the target's current context choice before applying the selection.
+An exact configured tuple, or a model in the loaded catalog matching provider,
+base URL and protocol, supplies model and effort evidence. Applicable configured
+effort rules also constrain catalog selections. The operation reads local inputs,
+preserves drafts and paused work, and changes only the next-turn journal defaults.
+It makes no provider request.
+
+Catalog lookup resolves an alias using the selected provider's exact mapping.
+Settings and receipts keep the requested model name. Selecting primary
+settings grants no access program.
+
+The receipt carries `operation: "select_primary"` and `expected` with the
+original `session`, `instance`, `settings_revision`, `provider`, `model` and
+`effort`. Pending and rejected receipts describe admission and refusal.
+A committed receipt adds `applied: {provider, model, effort}`, the resulting
+`settings_revision`, and the verified `boundary: {seq, end, sha256}`.
+With `changed: true`, `event` is `model_selection_changed` and the top-level
+`seq` identifies that append. The boundary can also include a later checkpoint.
+With `changed: false`, `seq` is zero and `event` is empty. The boundary reports
+where the verified no-op took place.
+
+An exact repeat returns its original receipt, including after later settings
+changes. A reused ID with a different operation, expectation or target is
+refused. An uncertain append reports `unknown` and holds fresh selections on
+that owner. After a lost reply, query `receipt` on the same live owner. A replacement owner keeps the journal
+selection and reports an unattributed `unknown` on lookup. Hold that attempt
+for reconciliation and leave the old request addressed to its original owner.
 
 Submission refusals include the request ID when it is valid. A control error
 does not resolve a pending submission; clients query that submission's receipt

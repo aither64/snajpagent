@@ -125,6 +125,7 @@ struct app_state {
     bool irc_sleep_released;
     struct snag_instruction_set turn_instructions;
     struct snag_model_cache model_cache;
+    bool settings_catalog_current, settings_write_uncertain;
     struct snag_model_capacity turn_capacity;
     /* Display estimates never enter durable input accounting or budget guards. */
     struct snag_input_observation prompt_context;
