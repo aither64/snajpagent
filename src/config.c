@@ -1662,9 +1662,9 @@ validate_config(struct snag_config *config, bool private_file, char *error, size
     return 0;
 }
 
-int
-snag_config_load(struct snag_config *config, const char *explicit_path, const char *dotdir,
-    char *error, size_t error_size)
+static int
+load_config_file(struct snag_config *config, const char *explicit_path, const char *dotdir,
+    const char *sha256, char *error, size_t error_size)
 {
     char *owned_path = NULL;
     const char *path = explicit_path;
@@ -1683,6 +1683,14 @@ snag_config_load(struct snag_config *config, const char *explicit_path, const ch
     read_rc = read_config(
         path, explicit_path != NULL, &text, &file_stat, &private_file, NULL, error, error_size);
     if (read_rc < 0) goto out;
+    if (sha256) {
+        char actual[SNAG_SHA256_HEX_LEN + 1u];
+        snag_sha256_hex(text.data, text.len, actual);
+        if (read_rc || !private_file || strcmp(actual, sha256)) {
+            (void)snag_fail(error, error_size, ESTALE, "managed configuration snapshot changed");
+            goto out;
+        }
+    }
     if (read_rc == 0 && parse_file(config, (char *)text.data, error, error_size) < 0) goto out;
     rc = validate_config(config, read_rc != 0 || private_file, error, error_size);
     if (rc == 0 && dotdir) {
@@ -1702,6 +1710,20 @@ out:
     snag_secret_clear(text.data, text.len);
     snag_buf_free(&text);
     return rc;
+}
+
+int
+snag_config_load(struct snag_config *config, const char *path, const char *dotdir,
+    char *error, size_t error_size)
+{
+    return load_config_file(config, path, dotdir, NULL, error, error_size);
+}
+
+int
+snag_config_load_snapshot(struct snag_config *config, const char *path, const char *dotdir,
+    const char *sha256, char *error, size_t error_size)
+{
+    return load_config_file(config, path, dotdir, sha256, error, error_size);
 }
 
 static bool

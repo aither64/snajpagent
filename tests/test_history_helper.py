@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import pty
+import select
+import signal
 import shutil
 import socket
 import struct
@@ -16,6 +18,7 @@ import termios
 import threading
 import time
 import unittest
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -487,6 +490,426 @@ class ProtectedHistoryTests(unittest.TestCase):
             self.assertEqual(reply, hold)
             self.assertEqual(composite, hold)
         self.assertTrue(journal.read_bytes() == prefix, "passive helper changed the journal")
+
+    @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
+    def test_managed_new_commits_only_the_original_submit(self):
+        directory = tempfile.TemporaryDirectory(prefix="snag-managed-new-")
+        self.addCleanup(directory.cleanup)
+        self.managed_new_scenario(Path(directory.name))
+
+    @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
+    def test_managed_new_holds_model_goal_maintenance(self):
+        directory = tempfile.TemporaryDirectory(prefix="snag-managed-goals-")
+        self.addCleanup(directory.cleanup)
+        self.managed_new_scenario(Path(directory.name), goals=True)
+
+    @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
+    def test_managed_new_rejects_substituted_wire(self):
+        directory = tempfile.TemporaryDirectory(prefix="snag-managed-wire-")
+        self.addCleanup(directory.cleanup)
+        self.managed_new_scenario(Path(directory.name), substitute=True)
+
+    @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
+    def test_managed_goal_holds_retry_after_detach(self):
+        self.managed_goal_failure(503)
+
+    @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
+    def test_managed_goal_holds_compaction_after_detach(self):
+        self.managed_goal_failure(400)
+
+    def managed_goal_failure(self, status):
+        directory = tempfile.TemporaryDirectory(prefix="snag-managed-goals-detach-")
+        self.addCleanup(directory.cleanup)
+        self.managed_new_scenario(Path(directory.name), goal_failure=status)
+
+    def managed_new_scenario(self, root, goals=False, substitute=False, goal_failure=0):
+        secret = "synthetic-managed-first-key"
+        other = "synthetic-managed-second-key"
+        prompt = f"question {secret} then {other}"
+        request_id = uuid.uuid4().hex
+        wire = hashlib.sha256(prompt.encode()).hexdigest()
+        commitment = hashlib.sha256((request_id + wire).encode()).hexdigest()
+        provider = FakeResponses(credential=secret)
+        self.addCleanup(provider.close)
+        entered, release, replied = threading.Event(), threading.Event(), threading.Event()
+        resumed = threading.Event()
+
+        def respond(handler, request, sequence):
+            if sequence == 1:
+                assert provider.latest_user(request) == prompt
+            if goal_failure and sequence > 1:
+                if sequence == 2:
+                    entered.set()
+                    assert release.wait(10), "fixture did not release the first goal request"
+                    error = ({"code": "server_error", "message": "synthetic retry"}
+                             if goal_failure == 503 else {"code": "context_length_exceeded",
+                                                          "type": "invalid_request_error",
+                                                          "message": "synthetic capacity limit"})
+                    try:
+                        provider.reply(handler, json.dumps({"error": error}).encode(),
+                                       "application/json", goal_failure, close_header=True)
+                    finally:
+                        replied.set()
+                    return
+                if sequence == 3 and resumed.is_set():
+                    provider.reply(handler, b'{"error":{"code":"server_error"}}',
+                                   "application/json", 503, close_header=True)
+                    return
+                if request.get("tools") == []:
+                    body = provider.response_body(sequence, "synthetic summary")
+                elif any(item.get("call_id") == "finish-manual" and
+                         item.get("type") == "function_call_output" for item in request["input"]):
+                    body = provider.response_body(sequence, "manual goal finished")
+                else:
+                    body = provider.function_body(sequence, "finish-manual", "update_goal",
+                                                  {"action": "complete"})
+                provider.reply(handler, body.encode(), close_header=True)
+                return
+            if goals:
+                actions = {
+                    1: ("create_goal", {"objective": "unproved model goal"}),
+                    2: ("update_goal", {"action": "rewrite", "text": "unproved rewrite"}),
+                    3: ("update_goal", {"action": "resume"}),
+                }
+                if sequence in actions:
+                    name, arguments = actions[sequence]
+                    body = provider.function_body(sequence, f"managed-{sequence}", name, arguments)
+                elif sequence in (4, 6, 8):
+                    if sequence == 4:
+                        assert "Automatic goal maintenance is off." in json.dumps(request["input"])
+                    body = provider.response_body(sequence, f"managed phase {sequence}")
+                elif sequence in (5, 7):
+                    action = ({"action": "block", "text": "waiting", "wait_for": "operator"}
+                              if sequence == 5 else {"action": "complete"})
+                    body = provider.function_body(sequence, f"manual-{sequence}", "update_goal",
+                                                  action)
+                else:
+                    raise AssertionError("an unproved goal continued")
+                provider.reply(handler, body.encode(), close_header=True)
+            else:
+                assert sequence == 1
+                provider.reply(handler,
+                    self.snapshot_response(sequence, f"answer {secret} then {other}", "plain"),
+                    close_header=True)
+
+        provider.runtime_handler = respond
+        dotdir = root / "state"
+        dotdir.mkdir(mode=0o700)
+        authdir = root / "auth"
+        authdir.mkdir(mode=0o700)
+        key = root / "key"
+        spare = root / "spare"
+        for path, value in ((key, secret), (spare, other)):
+            path.write_text(value + "\n")
+            path.chmod(0o600)
+        # Only the explicit frozen INI can select the looping test provider.
+        configuration = root / "frozen.ini"
+        base = f"http://127.0.0.1:{provider.port}/v1"
+        text = f"""[agent]
+provider = codex-lb
+model = host-model
+reasoning_effort = medium
+auto_update = false
+read_agents_md = false
+[provider codex-lb]
+auth = api_key
+base_url = {base}
+api_key = {key}
+exact_token_count = false
+native_compaction = false
+auto_compact_input_tokens = 0
+[provider spare]
+auth = api_key
+base_url = {base}
+api_key = {spare}
+[ui]
+color = never
+prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}}{{rollout-active: BUSY>}}
+"""
+        configuration.write_text(text)
+        configuration.chmod(0o600)
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        args = ["--internal-managed-new-v1", "--dotdir", str(dotdir), "--config",
+                str(configuration), "--auth-dir", str(authdir), "--name", "Synthetic New",
+                "--config-sha256", digest, "--initial-sha256", commitment]
+
+        self.assertIsNone(self.managed_new_frontend(root, args, digest="0" * 64))
+        self.assertFalse((dotdir / "sessions").exists())
+        self.assertIsNone(self.managed_new_frontend(root, args, report=False))
+        self.assertIsNone(self.managed_new_frontend(root, args, packet=True))
+        self.assertFalse((dotdir / "sessions").exists())
+        unproved_policy = text.replace("exact_token_count = false", "exact_token_count = true")
+        configuration.write_text(unproved_policy)
+        policy_digest = hashlib.sha256(unproved_policy.encode()).hexdigest()
+        self.assertIsNone(self.managed_new_frontend(root, args, digest=policy_digest))
+        self.assertFalse((dotdir / "sessions").exists())
+        configuration.write_text(text)
+        sid, front, master = self.managed_new_frontend(root, args)
+        journal = dotdir / "sessions" / sid / "journal.bin"
+        observer = View(journal.parent)
+        self.addCleanup(observer.close)
+        pid, uid, _ = struct.unpack("3i", observer.peer.getsockopt(socket.SOL_SOCKET,
+                                                                  socket.SO_PEERCRED, 12))
+        self.assertEqual(uid, os.geteuid())
+        stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        self.assertEqual(int(stat[1]), front.pid)
+        pidfd = os.pidfd_open(pid)
+        self.addCleanup(os.close, pidfd)
+        self.addCleanup(self.terminate_fixture_owner, pidfd)
+        seen = observer.until("state")["state"]
+        self.assertEqual(seen["managed_new_off_v1"], 1)
+        self.assertEqual(seen["active_goal_count"], 0)
+        self.assertEqual(seen["name"], "Synthetic New")
+        self.wait_terminal(master.fileno(), b"READY>")
+        before = journal.read_bytes()
+        os.write(master.fileno(), b"unauthorized terminal input\r")
+        self.wait_terminal(master.fileno(), b"READY>")
+        self.assertTrue(journal.read_bytes() == before)
+        master.close()
+        front.wait(timeout=8)
+
+        owner = View(journal.parent)
+        self.addCleanup(owner.close)
+        self.assertEqual(owner.capabilities["instance"], observer.capabilities["instance"])
+        owner.bind()
+        baseline = owner.states[-1] if owner.states else owner.until("state")["state"]
+        self.assertEqual(baseline["managed_new_off_v1"], 1)
+        generation = owner.generation
+        capture = dict(received=int(time.time() * 1000), label="idle > ", view=1,
+                       active=False, view_applied=False, turn=0, verbosity=0,
+                       selection=[0, 0], targets=[], scopes=[], conversation=None, address=None)
+        for kind, body in (
+            ("send", {"id": uuid.uuid4().hex, "text": prompt}),
+            ("queue", {"id": uuid.uuid4().hex, "text": prompt, "generation": generation}),
+            ("command", {"id": uuid.uuid4().hex, "text": "/goal unauthorized",
+                         "generation": generation, "route": "rollout"}),
+            ("submit", {"id": uuid.uuid4().hex, "text": prompt, "generation": generation}),
+            ("submit", {"id": uuid.uuid4().hex, "text": prompt, "generation": generation,
+                        "route": "rollout", "capture": capture}),
+            ("steer", {"id": uuid.uuid4().hex, "text": prompt, "generation": generation,
+                       "turn_id": uuid.uuid4().hex}),
+            ("select_primary", {"id": uuid.uuid4().hex, "generation": generation,
+                                "session": sid, "instance": owner.capabilities["instance"],
+                                "expected_settings_revision": baseline["settings_revision"],
+                                "provider": "spare", "model": "host-model", "effort": "medium"}),
+        ):
+            owner.send(type=kind, **body)
+            self.assertEqual(owner.result(body["id"])["status"], "rejected")
+        owner.send(type="submit", id=request_id, text=prompt, generation=generation + 1)
+        stale = owner.until("error", lambda msg: msg.get("id") == request_id)
+        self.assertEqual(stale["message"], "stale controller generation")
+        self.assertTrue(journal.read_bytes() == before)
+        self.assertEqual(len(provider.requests), 0)
+        if substitute:
+            result = owner.result(owner.submit("substituted text", request=request_id))
+            self.assertEqual(result["status"], "rejected")
+            self.assertTrue(journal.read_bytes() == before)
+            self.assertEqual(len(provider.requests), 0)
+            return
+        result = owner.result(owner.submit(prompt, request=request_id))
+        self.assertEqual((result["status"], result["event"]), ("committed", "input_received"))
+        done = self.wait_event(journal, "turn_completed")
+        completed = owner.until("state",
+            lambda m: not m["state"]["active"] and m["state"]["seq"] >= done["seq"])
+        self.assertEqual(completed["state"]["managed_new_off_v1"], 1)
+        if goals:
+            self.managed_goal_controls(configuration, journal, owner, observer, provider)
+            return
+        if goal_failure:
+            self.managed_goal_detach(configuration, journal, owner, observer, provider,
+                                     entered, release, replied, resumed,
+                                     replace=goal_failure == 400)
+            return
+        terminal = self.wait_event(journal, "response_completed")
+        self.assertEqual(len(provider.requests), 1)
+        self.assertEqual(provider.catalog_requests, [])
+        self.stop_managed(owner)
+        key.unlink()
+        spare.unlink()
+        bound = read_boundary(journal)
+        raw = journal.read_bytes()
+        peer = self.open_protected(root, dotdir, sid, [secret, other])
+        request = {"watermark": bound, "first": 1, "last": bound["seq"],
+                   "instance": observer.capabilities["instance"],
+                   "initial": {"seq": result["seq"], "id": request_id},
+                   "directory": self.file_identity(journal.parent),
+                   "journal": self.file_identity(journal)}
+        page = self.protected_reply(peer, [secret, other], request)
+        self.assertEqual(page["type"], "protected_initial_page")
+        self.assertEqual(page["rows"], [
+            {"id": f"event/{result['seq']}/input_received", "role": "user",
+             "text": "question <redacted:secret> then <redacted:secret>"},
+            {"id": terminal["data"]["response_id"] + "/0", "role": "assistant",
+             "text": "answer <redacted:secret> then <redacted:secret>"},
+        ])
+        self.assertTrue(journal.read_bytes() == raw)
+
+    def managed_attach(self, configuration, journal):
+        terminal = RemoteProcess(configuration.parent,
+                                 [str(BINARY), "--dotdir", str(journal.parents[2]),
+                                  "--attach", journal.parent.name], wrapped=None,
+                                 winsize=(30, 120))
+        self.addCleanup(terminal.close)
+        return terminal
+
+    def managed_goal_detach(self, configuration, journal, owner, observer, provider,
+                            entered, release, replied, resumed, *, replace):
+        owner.close()
+        terminal = self.managed_attach(configuration, journal)
+        terminal.until(b"READY>", 8)
+        os.write(terminal.master, b"/goal detachable fixture goal\r")
+        replacement = None
+        try:
+            self.assertTrue(entered.wait(8), "manual goal request did not reach provider")
+            start = self.wait_event(journal, "goal_started")
+            turn = self.wait_event(journal, "turn_started", start["seq"])
+            os.close(terminal.master)
+            terminal.master = None
+            terminal.process.wait(timeout=8)
+            if replace:
+                replacement = self.managed_attach(configuration, journal)
+                replacement.until(f"Attached session {journal.parent.name}".encode(), 8)
+            else:
+                # Reservation confirms native release without binding a new controller.
+                detached = View(journal.parent)
+                try:
+                    detached.reserve()
+                finally:
+                    detached.close()
+        finally:
+            release.set()
+        self.assertTrue(replied.wait(8), "fixture did not send the detached goal failure")
+        try:
+            observer.until("state", lambda msg: msg["state"]["seq"] > turn["seq"] and
+                           (not msg["state"]["active"] or len(provider.requests) > 2))
+        except TimeoutError:
+            if len(provider.requests) == 2:
+                raise
+        effects = ["summary" if row["body"].get("tools") == [] else "response"
+                   for row in provider.requests]
+        self.assertEqual(effects, ["response", "response"],
+                         "detached goal issued another HTTP request")
+        rows = [row for row in read_events(journal) if row["seq"] > turn["seq"]]
+        self.assertEqual([row["data"]["turn_id"] for row in rows
+                          if row["type"] == "turn_interrupted"], [turn["data"]["turn_id"]])
+        self.assertEqual(sum(row["type"] == "response_started" for row in rows), 1)
+        self.assertFalse(any(row["type"] in ("compaction_started", "turn_started") for row in rows))
+        if replacement is None:
+            replacement = self.managed_attach(configuration, journal)
+        replacement.until(b"READY>", 8)
+        self.assertEqual(len(provider.requests), 2)
+        resumed.set()
+        os.write(replacement.master, b"/goal resume\r")
+        completed = self.wait_event(journal, "goal_completed", turn["seq"])
+        finished = self.wait_event(journal, "turn_completed", completed["seq"])
+        observer.until("state", lambda msg: not msg["state"]["active"] and
+                       msg["state"]["seq"] >= finished["seq"])
+        self.assertEqual(len(provider.requests), 5)
+        self.assertEqual(provider.requests[2]["body"], provider.requests[3]["body"])
+        self.assertIsNone(provider.failure)
+        os.write(replacement.master, b"/exit\r")
+        replacement.wait(0)
+
+    def managed_goal_controls(self, configuration, journal, owner, observer, provider):
+        events = read_events(journal)
+        self.assertEqual(sum(row["type"] == "turn_started" for row in events), 1)
+        self.assertFalse(any(row["type"].startswith("goal_") for row in events))
+        self.assertEqual(len(provider.requests), 4)
+        denied = owner.result(owner.command("/goal portal mutation"))
+        self.assertNotEqual(denied["status"], "committed")
+        self.assertFalse(any(row["type"].startswith("goal_") for row in read_events(journal)))
+        owner.close()
+        terminal = self.managed_attach(configuration, journal)
+        terminal.until(b"READY>", 8)
+        with configuration.open("a") as snapshot:
+            snapshot.write("\n# changed after startup\n")
+        os.write(terminal.master, b"/configure\r")
+        terminal.until_after(b"managed configuration snapshot changed", b"READY>", 8)
+        os.write(terminal.master, b"/session attach alternate\r")
+        terminal.until_after(b"You can't switch sessions from this managed terminal.",
+                             b"READY>", 8)
+        self.assertEqual(len(provider.requests), 4)
+        os.write(terminal.master, b"/state goal add explicit fixture goal\r")
+        blocked = self.wait_event(journal, "goal_blocked")
+        self.wait_event(journal, "turn_completed", blocked["seq"])
+        terminal.until_after(b"idle: goal blocked", b"READY>", 8)
+        self.assertEqual(len(provider.requests), 6)
+        os.write(terminal.master, b"/goal resume\r")
+        complete = self.wait_event(journal, "goal_completed")
+        finished = self.wait_event(journal, "turn_completed", complete["seq"])
+        observer.until("state", lambda msg: not msg["state"]["active"] and
+                       msg["state"]["seq"] >= finished["seq"])
+        self.assertEqual(len(provider.requests), 8)
+        turns = [row["data"]["input_kind"] for row in read_events(journal)
+                 if row["type"] == "turn_started"]
+        self.assertEqual(turns, ["direct", "goal", "goal"])
+        os.write(terminal.master, b"/exit\r")
+        terminal.wait(0)
+
+    def managed_new_frontend(self, root, args, digest=None, report=True, packet=False):
+        if digest is not None:
+            args = [*args[:10], digest, *args[11:]]
+        receiver, sender = socket.socketpair(type=socket.SOCK_DGRAM if packet else socket.SOCK_STREAM)
+        master, slave = pty.openpty()
+        master_file = os.fdopen(master, "rb", buffering=0)
+        self.addCleanup(master_file.close)
+        try:
+            receiver.settimeout(8)
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
+            shim = ("import fcntl, os, sys, termios\n"
+                    "os.setsid(); fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
+                    "if sys.argv[1] != '-':\n"
+                    " fd = int(sys.argv[1]); os.dup2(fd, 3)\n"
+                    " if fd != 3: os.close(fd)\n"
+                    "os.execv(sys.argv[2], sys.argv[2:])")
+            command = [sys.executable, "-c", shim, str(sender.fileno()) if report else "-",
+                       str(BINARY), *args]
+            proc = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave,
+                pass_fds=(sender.fileno(),) if report else (), cwd=root,
+                env={"HOME": str(root), "LANG": "C.UTF-8", "TERM": "xterm-256color",
+                     "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1",
+                     "https_proxy": "http://127.0.0.1:1", "ALL_PROXY": "http://127.0.0.1:1"})
+            self.addCleanup(self.close_new_frontend, proc)
+            sender.close()
+            if digest is not None or not report or packet:
+                self.assertNotEqual(proc.wait(timeout=8), 0)
+                if packet:
+                    self.assertFalse(select.select([receiver], [], [], 0)[0])
+                else:
+                    self.assertEqual(receiver.recv(1), b"")
+                return None
+            self.assertEqual(exact(receiver, 8), b"SA\x05\x02 \x00\x00\x00")
+            sid = exact(receiver, 32).decode()
+            self.assertRegex(sid, "^[a-f0-9]{32}$")
+            self.assertEqual(receiver.recv(1), b"")
+            self.assertIsNone(proc.poll())
+            return sid, proc, master_file
+        finally:
+            os.close(slave)
+            receiver.close()
+            sender.close()
+
+    @staticmethod
+    def close_new_frontend(proc):
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+    @staticmethod
+    def terminate_fixture_owner(pidfd):
+        try:
+            signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        assert select.select([pidfd], [], [], 5)[0], "managed fixture owner did not exit"
+
+    def wait_terminal(self, master, marker):
+        output = bytearray()
+        deadline = time.monotonic() + 8
+        while marker not in output and time.monotonic() < deadline:
+            if select.select([master], [], [], 0.1)[0]:
+                output.extend(os.read(master, 16384))
+        self.assertTrue(marker in output, "managed fixture terminal did not settle")
 
     def test_completed_projection_after_access_token_rotation(self):
         directory = tempfile.TemporaryDirectory(prefix="snag-protected-")

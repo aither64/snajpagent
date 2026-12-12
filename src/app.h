@@ -10,6 +10,9 @@ char *snag_app_resume_command(const char *program, const char *dotdir, const cha
 
 int snag_app_run(const struct snag_cli *cli, const char *program);
 int snag_app_owner_main(int argc, char **argv);
+#ifdef __linux__
+int snag_app_managed_new_main(int argc, char **argv);
+#endif
 
 struct snag_app_direct;
 #if SNAJPAGENT_VM

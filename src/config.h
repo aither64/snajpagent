@@ -267,6 +267,9 @@ void snag_config_free(struct snag_config *config);
 bool snag_config_efforts_valid(const json_t *efforts);
 int snag_config_load(struct snag_config *config, const char *explicit_path, const char *dotdir,
     char *error, size_t error_size);
+/* Parse only the exact bytes from one bounded private INI read. */
+int snag_config_load_snapshot(struct snag_config *, const char *path, const char *dotdir,
+    const char *sha256, char *, size_t);
 int snag_config_shell_validate(const char *shell, char *error, size_t error_size);
 char *snag_config_path(
     const char *explicit_path, const char *dotdir, char *error, size_t error_size);
