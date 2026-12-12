@@ -81,11 +81,20 @@ private_directory(int session_fd)
     return fd;
 }
 
-/* Only the named private Office scratch tree is traversed. Never follow links.
- * During import, files may disappear between enumeration and stat/open. */
+enum work_tree_action {
+    WORK_CHECK,
+    WORK_REMOVE,
+    WORK_COMMAND_ROOT,
+    WORK_COMMAND_CACHE,
+    WORK_COMMAND_FONTCONFIG,
+};
+
+/* During import, files may disappear between enumeration and stat/open. */
 static int
-work_tree(int fd, unsigned int depth, unsigned int *entries, uint64_t *bytes, bool remove)
+work_tree(int fd, unsigned int depth, unsigned int *entries, uint64_t *bytes,
+    enum work_tree_action action)
 {
+    bool remove = action == WORK_REMOVE;
     if (depth > 32u) {
         errno = EFBIG;
         return -1;
@@ -122,11 +131,18 @@ work_tree(int fd, unsigned int depth, unsigned int *entries, uint64_t *bytes, bo
                 if (errno == ENOENT) continue;
                 break;
             }
-            int nested = work_tree(child, depth + 1u, entries, bytes, remove);
+            enum work_tree_action next = remove ? WORK_REMOVE : WORK_CHECK;
+            if (action == WORK_COMMAND_ROOT && !strcmp(name, ".cache")) {
+                next = WORK_COMMAND_CACHE;
+            } else if (action == WORK_COMMAND_CACHE && !strcmp(name, "fontconfig")) {
+                next = WORK_COMMAND_FONTCONFIG;
+            }
+            int nested = work_tree(child, depth + 1u, entries, bytes, next);
             close(child);
             if (nested) break;
         } else if (!remove) {
-            if (!S_ISREG(st.st_mode) || st.st_nlink != 1u || st.st_size < 0) {
+            bool cache_link = action == WORK_COMMAND_FONTCONFIG && S_ISLNK(st.st_mode);
+            if ((!S_ISREG(st.st_mode) && !cache_link) || st.st_nlink != 1u || st.st_size < 0) {
                 errno = EINVAL;
                 break;
             }
@@ -135,6 +151,8 @@ work_tree(int fd, unsigned int depth, unsigned int *entries, uint64_t *bytes, bo
                 break;
             }
             *bytes += (uint64_t)st.st_size;
+            /* Fontconfig may link old cache versions. Discard only the link. */
+            if (cache_link && snag_unlink_at(fd, name, false) < 0) break;
         }
         if (remove && snag_unlink_at(fd, name, directory) < 0 && errno != ENOENT) break;
     }
@@ -149,7 +167,26 @@ snag_media_work_check(int fd)
 {
     unsigned int entries = 0;
     uint64_t bytes = 0;
-    return work_tree(fd, 0u, &entries, &bytes, false);
+    return work_tree(fd, 0u, &entries, &bytes, WORK_CHECK);
+}
+
+int
+snag_media_work_check_command(int fd)
+{
+#ifdef _WIN32
+    return snag_media_work_check(fd);
+#else
+    struct snag_file_privacy privacy;
+    if (snag_fd_privacy(fd, &privacy) < 0) return -1;
+    if (!privacy.effective_owner || !privacy.private_access) {
+        errno = EACCES;
+        return -1;
+    }
+
+    unsigned int entries = 0;
+    uint64_t bytes = 0;
+    return work_tree(fd, 0u, &entries, &bytes, WORK_COMMAND_ROOT);
+#endif /* _WIN32 */
 }
 
 int
@@ -172,7 +209,7 @@ snag_media_work_remove(int session_fd, char *error, size_t size)
     }
     unsigned int entries = 0;
     uint64_t bytes = 0;
-    rc = work_tree(fd, 0u, &entries, &bytes, true);
+    rc = work_tree(fd, 0u, &entries, &bytes, WORK_REMOVE);
     if (!rc) rc = snag_unlink_at(session_fd, SNAG_MEDIA_WORK_NAME, true);
     if (snag_directory_lock_release(&lock) < 0 && !rc) rc = -1;
 closed:

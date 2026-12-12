@@ -10,6 +10,9 @@
 - Resume sessions from deeply nested directories. Hosted IRC rooms shorten
   long working-directory topics without changing the working directory.
 
+- Fix Office document conversion on POSIX systems when LibreOffice creates
+  symbolic links in its private font cache.
+
 - Select the next-turn provider, model and effort at an exact idle SV/1
   revision. The live owner retains an applied receipt for changes and
   verified no-ops.
