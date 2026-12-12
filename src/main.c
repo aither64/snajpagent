@@ -9,6 +9,7 @@
 #include "render.h"
 #include "remote.h"
 #include "send.h"
+#include "session_client.h"
 #include "snajpagent.h"
 #include "skills.h"
 #include "store_convert.h"
@@ -32,6 +33,11 @@ run(int argc, char **argv)
     int rc;
 
     snag_ignore_sigpipe();
+#ifdef __linux__
+    if (argc > 1 && !strcmp(argv[1], "--internal-session-attach-fd")) {
+        return snag_session_client_inherited_main(argc);
+    }
+#endif
 #if SNAJPAGENT_VM
     if (argc > 1 && !strcmp(argv[1], "--internal-history-v1"))
         return snag_history_helper_main(argc - 2, argv + 2);
