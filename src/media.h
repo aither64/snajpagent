@@ -13,6 +13,8 @@
 #define SNAG_MEDIA_WORK_MAX (256u * 1024u * 1024u)
 int snag_media_work_open(int session_fd, char *, size_t);
 int snag_media_work_check(int work_fd);
+/* After a successful Office command on POSIX, discard private font cache symlinks. */
+int snag_media_work_check_command(int work_fd);
 /* 0 removed/absent, 1 still owned by a worker, -1 unsafe or failed cleanup. */
 int snag_media_work_remove(int session_fd, char *, size_t);
 

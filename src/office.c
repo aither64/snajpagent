@@ -635,7 +635,7 @@ snag_office_export(struct snag_session *session, const char *path, const char *m
     }
     if (snag_office_profile(profile, error, size) != 0) goto out;
     if (snag_convert_internal(args, dir, &trace, pump, opaque, wake, error, size) != 0) goto out;
-    if (snag_media_work_check(work) < 0) {
+    if (snag_media_work_check_command(work) < 0) {
         snag_errorf(error, size,
             "Office temporary files exceeded 256 MiB / 4096 entries / depth 32, or became unsafe");
         goto out;
