@@ -13,6 +13,7 @@
 #include <assert.h>
 #include <ctype.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -3828,6 +3829,16 @@ snag_ui_view_state(struct snag_ui *ui, const struct snag_session *session)
         if (json_object_set_new(state, "settings_revision", json_string(revision)) < 0) {
             json_decref(state);
             return -1;
+        }
+        if (ui->managed_auth_ino) {
+            char dev[21], ino[21];
+            (void)snprintf(dev, sizeof(dev), "%" PRIu64, ui->managed_auth_dev);
+            (void)snprintf(ino, sizeof(ino), "%" PRIu64, ui->managed_auth_ino);
+            if (json_object_set_new(state, "managed_auth_directory_v1",
+                    json_pack("{s:s,s:s}", "dev", dev, "ino", ino)) < 0) {
+                json_decref(state);
+                return -1;
+            }
         }
     }
     if (ui->fallback_daybreak.status &&
