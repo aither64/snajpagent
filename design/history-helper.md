@@ -233,6 +233,12 @@ prefix. Portal authorization and publication revocation remain caller duties.
 
 ### Protected direct page
 
+The writer checks the actual serving provider against the fixed configuration
+record. Static credential coverage depends on the retained source snapshots and
+the complete transport capture for each producing request. Provider profile
+names are configuration labels. The writer uses the projection's host framing
+to check the direct input and any prior pair in the actual request.
+
 Add the integer `"direct":2` to the closed first-page request to verify up to
 two direct pairs through that exact idle watermark. `protected_direct_page`
 echoes the original first-page fields and `direct`. An ordered `proofs`

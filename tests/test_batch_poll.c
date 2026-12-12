@@ -71,6 +71,53 @@ cancelled_request_build(struct app_state *app, const json_t *steering, unsigned 
 #include "../src/app.c"
 #undef snag_app_request_build
 
+#if SNAJPAGENT_VM
+static void
+test_direct_protection_sources(void)
+{
+    struct snag_config config;
+    struct app_state app = {.config = &config, .managed_config_sha256 = "fixture"};
+    char error[256] = "";
+    snag_config_init(&config);
+    assert(config.provider_count == 1u);
+    struct snag_provider_config *provider = &config.providers[0];
+    struct snag_provider_config *other = &config.providers[1];
+    snag_secret_source_free(&provider->api_key);
+    snag_config_provider_init(provider, "local-proxy");
+    snag_config_provider_init(other, "codex-lb");
+    config.provider_count = 2u;
+    provider->exact_token_count = SNAG_TOKEN_COUNT_OFF;
+    other->exact_token_count = SNAG_TOKEN_COUNT_OFF;
+    assert(snag_strcpy(config.provider, sizeof(config.provider), provider->name));
+    assert(!snag_secret_source_parse(&provider->api_key, "\"local-fixture-key\"", NULL,
+        error, sizeof(error)));
+    assert(!snag_secret_source_parse(&other->api_key, "\"other-fixture-key\"", NULL,
+        error, sizeof(error)));
+    assert(!snag_auth_config_open(-1, NULL, &config, error, sizeof(error)));
+    assert(!snag_auth_config_check(provider, error, sizeof(error)));
+    assert(!snag_auth_config_check(other, error, sizeof(error)));
+    app.turn_provider = provider;
+    assert(direct_protection_sources(&app));
+    app.turn_provider = other;
+    assert(!direct_protection_sources(&app));
+
+    assert(snag_strcpy(config.provider, sizeof(config.provider), other->name));
+    assert(direct_protection_sources(&app));
+    char *snapshot = other->api_key.snapshot;
+    other->api_key.snapshot = NULL;
+    assert(!direct_protection_sources(&app));
+    other->api_key.snapshot = snapshot;
+    provider->api_key.retained = false;
+    assert(!direct_protection_sources(&app));
+    provider->api_key.retained = true;
+    app.direct_history.ineligible = true;
+    assert(!direct_protection_sources(&app));
+
+    snag_auth_config_close(&config);
+    snag_config_free(&config);
+}
+#endif
+
 struct shutdown_probe {
     unsigned int failed, recovered, interrupted;
 };
@@ -216,6 +263,9 @@ main(void)
 #ifndef _WIN32
     test_process_poll_and_projection_shutdown(false);
     test_process_poll_and_projection_shutdown(true);
+#if SNAJPAGENT_VM
+    test_direct_protection_sources();
+#endif
     puts("test_batch_poll: ok");
 #else
     puts("test_batch_poll: page-read oracle unavailable; skipped");

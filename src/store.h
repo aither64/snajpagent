@@ -25,12 +25,11 @@
 #define SNAG_BANNER_MAX (4u * 1024u)
 #define SNAG_MAX_GOAL_BLOCKER (64u * 1024u)
 #define SNAG_GOAL_CONTINUATION_TEXT "Continue the active goal from its durable state."
+#define SNAG_HOST_CONTINUATION_PREFIX "[snajpagent host continuation — not a new user message]\n"
 #define SNAG_HOST_CONTEXT_BEGIN                                                                    \
-    "[snajpagent host continuation — not a new user message]\n"                                    \
+    SNAG_HOST_CONTINUATION_PREFIX                                                                  \
     "Host state snapshot: the following facts replace earlier snapshots."
-#define SNAG_HOST_CONTEXT_END                                                                      \
-    "[snajpagent host continuation — not a new user message]\n"                                    \
-    "End host state snapshot."
+#define SNAG_HOST_CONTEXT_END SNAG_HOST_CONTINUATION_PREFIX "End host state snapshot."
 
 enum snag_policy_stop {
     SNAG_POLICY_STOP_NONE,

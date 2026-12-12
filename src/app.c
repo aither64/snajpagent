@@ -6344,15 +6344,16 @@ direct_public_response(const struct app_state *app,
         app->turn_provider->exact_token_count == SNAG_TOKEN_COUNT_OFF;
 }
 
-/* Auth setup owns both snapshots. Transport reacquires this static key from
- * auth_state and enumerates these same retained sources for each request. */
+/* Use the serving provider record from the fixed configuration. Auth setup
+ * owns the snapshots that transport reacquires and enumerates on each request. */
 static bool
 direct_protection_sources(const struct app_state *app)
 {
     const struct snag_provider_config *provider = app->turn_provider;
     const struct snag_config *config = app->config;
     if (!app->managed_config_sha256 || app->direct_history.ineligible ||
-        strcmp(provider->name, "codex-lb") || provider->auth != SNAG_AUTH_API_KEY ||
+        !provider || provider != snag_config_provider(config, config->provider) ||
+        provider->auth != SNAG_AUTH_API_KEY ||
         !provider->auth_state || !provider->api_key.retained || !provider->api_key.snapshot ||
         json_array_size(config->mcp_credentials))
         return false;
@@ -6371,8 +6372,8 @@ direct_protection_sources(const struct app_state *app)
 static bool
 direct_protection_request(const json_t *request, const char *prompt, size_t turns)
 {
-    static const char metadata[] = "[snajpagent input metadata — host-generated, not user text]\n";
-    static const char host[] = "[snajpagent host continuation — not a new user message]\n";
+    static const char metadata[] = SNAG_INPUT_METADATA_PREFIX;
+    static const char host[] = SNAG_HOST_CONTINUATION_PREFIX;
     const json_t *input = json_object_get(request, "input");
     size_t users = 0u, assistants = 0u;
     bool pending = false;
