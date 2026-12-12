@@ -67,8 +67,7 @@ Each row contains `id`, `role` and `text`. Operator input and steering
 map to `user`. Assistant messages and refusals map to `assistant` from
 completed, failed or interrupted response snapshots. Each terminal item uses
 the native response ID and public item ordinal. The complete item supports
-redaction and stable overlap in the shared pager. Live fragments and correction
-previews belong to the separate live view. Tool starts and finishes map to
+redaction and stable overlap in the shared pager. The forward mode presents provisional fragments separately. Tool starts and finishes map to
 `tool` with a fixed label and native sequence-based ID. Arguments, results
 and process handles stay private.
 The history projection excludes raw journal records, reasoning, provider
@@ -94,3 +93,58 @@ verify appended batches. The helper keeps one verified prefix and one
 serialized page. Repeating that page checks source identity without
 reprojecting. A stopped admission keeps its initial verified prefix for the
 life of the helper. Advancement evicts the prior live prefix.
+
+## Live forward previews
+
+Invoke `--internal-history-v1 ABS_DOTDIR FULL_NATIVE_ID forward` with the
+same private setup frame. Ready is
+`{"type":"forward_ready","session":"FULL_NATIVE_ID"}`. Every request
+contains only a non-null `watermark` from the exact live owner's committed
+view. The helper uses native binary journals and verifies the requested
+prefix. The caller holds admission and the complete literal snapshot
+through publication.
+
+Each successful read returns a single object with these fields
+
+- `type: "preview"`, the fixed `session` and the certified `watermark`
+- `status: "ok"`, `"gap"` or `"limit"`
+- `durable_seq`, an invalidation boundary for the reverse page
+- `rows`, the complete current set of assistant or refusal previews in
+  public ordinal order
+
+A row contains `id`, `role: "assistant"`, `text` and `clipped`. Its ID is
+the native response ID, a slash and the decimal public item ordinal.
+The consumer replaces its whole provisional set on every valid reply,
+including an empty set. Terminal records clear provisional rows. The
+reverse page supplies committed terminal rows, including authoritative
+text and the same IDs for items it retains. Correction prompts, provider
+metadata, tool data and raw records stay inside the reader. Previews require
+an explicit zero IRC watermark on the response start and the caller's
+authorization for the whole response audience.
+
+The reader starts with a bounded lookback to a proved response start or
+a closed response or turn boundary. Subsequent reads verify the exact
+native suffix and continue from the last admitted bound. Identical bounds
+revalidate file identity and reuse the serialized reply. On a certified
+gap or limit the reply has an empty set and rebaselines `durable_seq` at
+the certified bound. The next proved start or terminal can reestablish
+the projection. Bootstrap also initializes `durable_seq` at the bound.
+Thereafter visible input, steering, tool labels and terminal observation
+advance it to the relevant event sequence. Pure fragments leave it intact.
+
+The reader requires contiguous offsets and matching response, turn, cycle,
+public ordinal, kind, phase and fragment IDs. A contradictory bound,
+changed source identity or malformed projection returns `error/reset`
+and closes the stream. Exhausting verification time before a certified
+bound returns `error/limit`. The caller replaces the helper after owner
+replacement, authorization loss or a change to the protection snapshot.
+
+Redaction scans only the suffix and retains unresolved literal prefixes
+privately. A snapshot masks any unresolved prefix, including the first
+half of a literal committed across two fragments. Matching occurs before
+control replacement and UTF-8-safe clipping. Preview text is capped at
+16 KiB per item, with at most 100 rows and 512 KiB per frame. Lookback
+and suffix projection each use one 100-event, 4 MiB scan step. Native
+verification can read additional bytes, including walking the prefix on
+cold open. The read uses the five-second cooperative deadline and the
+caller's enclosing process deadline.

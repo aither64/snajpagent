@@ -18,13 +18,23 @@ BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else "./snajpagent").resolve()
 
 class HelperTests(unittest.TestCase):
     def setUp(self):
+        self.seed()
+
+    def seed(self, forward=False):
         staging = tempfile.TemporaryDirectory(prefix="snag-history-helper-")
         self.addCleanup(staging.cleanup)
         self.root = Path(staging.name).resolve()
         self.dotdir = self.root / "state"
-        self.session = subprocess.check_output(
+        env = {"SNAG_TEST_FORWARD_HISTORY": "1"} if forward else {}
+        seed = subprocess.run(
             [str(READER), "--seed-history-helper", str(self.dotdir), str(self.root)],
-            text=True, timeout=15).strip()
+            env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(seed.returncode, 0, seed.stderr)
+        self.session = seed.stdout.strip()
+        self.cuts = {}
+        for line in seed.stderr.splitlines():
+            cut = json.loads(line)
+            self.cuts[cut.pop("name")] = cut
         self.directory = self.dotdir / "sessions" / self.session
         self.journal = self.directory / "journal.bin"
         self.bound = read_boundary(self.journal)
@@ -57,7 +67,8 @@ class HelperTests(unittest.TestCase):
                                  cwd=self.root, env={"HOME": str(self.root)})
         self.addCleanup(self.finish_helper, child)
         ready = self.rpc(child, {"redactions": ["credential-marker"]})
-        self.assertEqual(ready, {"type": "ready", "session": session or self.session})
+        ready_type = "forward_ready" if mode == "forward" else "ready"
+        self.assertEqual(ready, {"type": ready_type, "session": session or self.session})
         return child
 
     def page(self, child, bound, before=0):
@@ -171,6 +182,107 @@ class HelperTests(unittest.TestCase):
         incomplete = self.start_helper("stopped")
         self.assertEqual(self.page(incomplete, None), {"type": "error", "code": "reset"})
         self.assertEqual(self.journal.read_bytes(), header + b"torn")
+
+    def forward(self, helper, bound, status="ok"):
+        reply = self.rpc(helper, {"watermark": bound})
+        self.assertEqual(reply.get("type"), "preview", reply)
+        self.assertEqual(set(reply), {"type", "session", "watermark", "status",
+                                     "durable_seq", "rows"})
+        self.assertEqual(reply["session"], self.session)
+        self.assertEqual(reply["status"], status)
+        self.assertEqual(reply["watermark"], bound)
+        self.assertLessEqual(reply["durable_seq"], bound["seq"])
+        if status != "ok":
+            self.assertEqual(reply["rows"], [])
+        return reply
+
+    def test_forward_split_and_terminal_overlap(self):
+        self.seed(forward=True)
+        inventory = self.file_inventory()
+        helper = self.start_helper("forward")
+        cuts = self.cuts
+        first = self.forward(helper, cuts["first"])
+        self.assertEqual(first["durable_seq"], cuts["first"]["seq"])
+        self.assertEqual(first["rows"][0]["text"], "Fixture answer <redacted:secret>")
+        self.assertEqual(self.forward(helper, cuts["first"]), first)
+        split = self.forward(helper, cuts["split"])
+        row = split["rows"][0]
+        self.assertEqual(row, {"role": "assistant", "clipped": False,
+                               "id": first["rows"][0]["id"],
+                               "text": "Fixture answer <redacted:secret> ✓"})
+        self.assertEqual(split["durable_seq"], first["durable_seq"])
+        cold = self.start_helper("forward")
+        joined = self.forward(cold, cuts["split"])
+        self.assertEqual(joined["rows"], split["rows"])
+        two = self.forward(helper, cuts["two_rows"])
+        self.assertEqual(two["rows"], [row, {"role": "assistant", "clipped": False,
+                                           "id": row["id"].split("/")[0] + "/1",
+                                           "text": "Provisional refusal"}])
+
+        limit = self.forward(helper, cuts["long_gap"], "limit")
+        self.assertEqual(limit["durable_seq"], cuts["long_gap"]["seq"])
+        late = self.start_helper("forward")
+        self.forward(late, cuts["long_gap"], "gap")
+        for peer in (helper, late):
+            failed = self.forward(peer, cuts["failed"])
+            self.assertEqual(failed["rows"], [])
+            self.assertEqual(failed["durable_seq"], cuts["failed"]["seq"])
+        reverse = self.start_helper("live")
+        page = self.page(reverse, cuts["failed"])
+        terminal = [item for item in page["rows"] if item["role"] == "assistant"]
+        self.assertEqual(terminal, [{key: value for key, value in row.items()
+                                     if key != "clipped"}])
+
+        corrected = self.forward(helper, cuts["before_correction"])
+        self.assertEqual(corrected["rows"][0]["text"], "Before correction")
+        # This jump crosses a correction and a new response start.
+        interrupted = self.forward(helper, cuts["before_interruption"])
+        self.assertEqual(interrupted["durable_seq"], cuts["corrected"]["seq"])
+        self.assertEqual([x["text"] for x in interrupted["rows"]], ["Before interruption"])
+        self.assertEqual(self.forward(helper, cuts["interrupted"])["rows"], [])
+        pending = self.forward(helper, cuts["before_completion"])["rows"]
+        self.assertEqual([x["text"] for x in pending], ["Final answer"])
+        done = self.forward(helper, cuts["completed"])
+        self.assertEqual(done["rows"], [])
+        self.assertEqual(done["durable_seq"], cuts["completed"]["seq"])
+        last = self.page(reverse, cuts["completed"])
+        completed = next(x for x in last["rows"] if x["text"] == "Final answer")
+        self.assertEqual(completed["id"], pending[0]["id"])
+        self.assertNotIn("private-", json.dumps([first, split, two, done, last]))
+        self.assertEqual(self.rpc(helper, {"watermark": cuts["first"]}),
+                         {"type": "error", "code": "reset"})
+        self.assertEqual(self.file_inventory(), inventory)
+
+    def test_forward_header_only(self):
+        header = self.journal.read_bytes()[:96]
+        self.journal.write_bytes(header)
+        helper = self.start_helper("forward")
+        bound = {"seq": 0, "end": 0, "sha256": "0" * 64}
+        empty = self.forward(helper, bound)
+        self.assertEqual(empty["rows"], [])
+        self.assertEqual(self.forward(helper, bound), empty)
+
+    def test_forward_refuses_foreign_and_changed_bounds(self):
+        hold = self.start_helper("forward")
+        self.assertEqual(self.rpc(hold, {"watermark": None}),
+                         {"type": "error", "code": "invalid"})
+        self.assertEqual(self.page(hold, self.bound), {"type": "error", "code": "invalid"})
+        wrong = self.start_helper("forward", "0" * 32)
+        self.assertEqual(self.rpc(wrong, {"watermark": self.bound}),
+                         {"type": "error", "code": "reset"})
+        self.forward(hold, self.bound, "gap")
+        digest = self.bound["sha256"]
+        changed = {**self.bound, "sha256": ("1" if digest[0] == "0" else "0") + digest[1:]}
+        self.assertEqual(self.rpc(hold, {"watermark": changed}),
+                         {"type": "error", "code": "reset"})
+        held = self.start_helper("forward")
+        self.forward(held, self.bound, "gap")
+        replacement = self.directory / "replacement"
+        shutil.copyfile(self.journal, replacement)
+        replacement.chmod(0o600)
+        os.replace(replacement, self.journal)
+        self.assertEqual(self.rpc(held, {"watermark": self.bound}),
+                         {"type": "error", "code": "reset"})
 
 
 if __name__ == "__main__":
