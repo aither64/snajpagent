@@ -2558,10 +2558,14 @@ apply_message(struct snag_ui_display *display, struct snag_ui_command *command, 
     case SNAG_UI_CONVERSATION:
         return display_conversation_event(display, command->data.irc);
     case SNAG_UI_CONVERSATION_SELECT: {
-        if (command->route && command->data.value && term->draft.len) return 0;
         struct snag_irc_conversation_target target;
         if (command->route) {
+#if SNAJPAGENT_VM
+            if (command->data.value && term->draft.len) return 0;
             if (snag_irc_conversation_read(command->route, &target) < 0) return -1;
+#else
+            return snag_errno(ENOTSUP);
+#endif
         } else target = *command->data.conversation;
         for (struct ui_conversation_tab *tab = display->conversations; tab; tab = tab->next) {
             if (strcmp(tab->target.conversation, target.conversation))
