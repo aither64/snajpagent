@@ -100,5 +100,16 @@ if [ "$fails" -ne 0 ]; then
 	printf 'test_lean_build: %s of %s compiles failed\n' "$fails" "$((fails + ok))"
 	exit 1
 fi
+
+# The workspace-off UI should not depend on the JSON route decoder.
+if ! "${NM:-nm}" -P -u "$tmp/minimal/src/ui.o" >"$tmp/ui.undefined"; then
+	printf '%s\n' 'test_lean_build: FAIL workspace off: cannot inspect src/ui.o symbols'
+	exit 1
+fi
+if grep -Eq '^_?snag_irc_conversation_read[[:space:]]' "$tmp/ui.undefined"; then
+	printf '%s\n' 'test_lean_build: FAIL workspace off: src/ui.o requires the route decoder'
+	exit 1
+fi
+
 printf 'test_lean_build: ok (%s off-state compiles)\n' "$ok"
 exit 0
