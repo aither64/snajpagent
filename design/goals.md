@@ -123,6 +123,10 @@ all active goals represented in that turn. Native checkpoints retain every goal
 and its literal origins. Old single-goal records restore as a one-entry directory;
 saved wording is never checked against a later lower configured limit.
 
+On ordinary native owners, [SV/1 goal reads](session-view.md#read-native-goals)
+page through the saved directory by live owner and goal-set revision. Read
+each goal's complete wording, blocker and wait destination by ID.
+
 A skill activated with one unfinished goal binds to that ID. With several goals,
 it retains the IDs unfinished at activation and stays active while any of those
 IDs is unfinished. This lifetime survives restart and fork and cannot attach to

@@ -24,7 +24,7 @@ struct snag_ui {
     /* Engine-local capture for the duration of semantic command dispatch. */
     struct snag_buf *command_report;
     bool command_error, command_report_passthrough;
-    bool view_listening, submit_direct, managed_new_off;
+    bool view_listening, submit_direct, managed_new_off, goal_access;
     /* Fixed for this managed owner; a zero inode leaves the evidence absent. */
     uint64_t managed_auth_dev, managed_auth_ino;
     char view_request[SNAG_ID_HEX_LEN + 1u];
@@ -86,6 +86,8 @@ struct snag_ui_command {
     const json_t *route;
     /* Exact locally painted event identity, retained for replay acknowledgement. */
     const json_t *origin;
+    /* Engine-private goal directory accompanying SNAG_UI_VIEW_STATE. */
+    const json_t *goals;
     union {
         unsigned int value;
         struct { enum snag_render_view view; uint32_t destination;
@@ -94,7 +96,8 @@ struct snag_ui_command {
         struct snag_view_channel *view_channel;
         struct { uint64_t generation; unsigned char *bytes; bool *present;
             unsigned int mode; } session_voice;
-        struct { const struct snag_session *session; char *instance; bool submit_direct; } listen;
+        struct { const struct snag_session *session; char *instance;
+                 bool submit_direct, goal_access; } listen;
         struct snag_term_prompt prompt;
         struct { uint32_t typing_pause_ms, tool_spinner_off_delay_ms; } timing;
         struct { int fd; enum snag_presentation kind; } public;

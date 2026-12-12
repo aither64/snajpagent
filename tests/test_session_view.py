@@ -129,6 +129,18 @@ class View:
         self.send(type='receipt', id=request)
         return self.until('result', lambda result: result['id'] == request)
 
+    def goal_scope(self, state):
+        return {key: self.capabilities[key] for key in ('session', 'instance')} | {
+            'goal_set_revision': state['goal_set_revision']}
+
+    def goal_page(self, scope, after=None):
+        self.send(type='goal_read', after=after, **scope)
+        return self.until('goal_page')
+
+    def goal_field(self, scope, goal_id, field):
+        self.send(type='goal_field', goal_id=goal_id, field=field, **scope)
+        return self.until('goal_field')
+
     def command(self, text, request=None, **options):
         request = request or uuid.uuid4().hex
         self.send(type='command', generation=self.generation, id=request, text=text,
@@ -211,6 +223,10 @@ class SessionViewTests(unittest.TestCase):
         if self._testMethodName == 'test_legacy_observer_is_a_committed_prefix':
             journal = create_legacy(self.root / 'state', self.root, 'fake', 'host-model')
             resume = ['--resume', journal.parent.name]
+        elif self._testMethodName == 'test_goal_directory_pages_and_fields':
+            journal = create_legacy(self.root / 'state', self.root, 'fake', 'host-model')
+            self.seed_goal_directory(journal)
+            resume = ['--resume', journal.parent.name]
         child = self.start(resume)
         child.until('›'.encode(), 15)
         self.journal, = journal_paths(self.root / 'state')
@@ -224,6 +240,25 @@ class SessionViewTests(unittest.TestCase):
         self.assertIsNotNone(self.owner)
         self.owner_identity = self.identity()
         self.initial = child
+
+    def seed_goal_directory(self, journal):
+        self.goal_ids = [f'{n + 1:032x}' for n in range(68)]
+        for goal_id in self.goal_ids[:64]:
+            append_event(journal, 'goal_started', dict(goal_id=goal_id, prompt='finished fixture'))
+            append_event(journal, 'goal_cancelled', dict(goal_id=goal_id))
+        unknown, parent, child, large = self.goal_ids[64:]
+        append_event(journal, 'goal_started', dict(goal_id=unknown, prompt='legacy dependency'))
+        append_event(journal, 'goal_blocked', dict(goal_id=unknown, actor='model', reason='waiting'))
+        append_event(journal, 'goal_started', dict(goal_id=parent, prompt='old wording'))
+        self.goal_blocker = '"\\' * 32768
+        self.goal_wait = 'external: ' + '"\\' * 32763
+        append_event(journal, 'goal_blocked', dict(goal_id=parent, actor='model',
+                     reason=self.goal_blocker, wait_for=self.goal_wait))
+        append_event(journal, 'goal_replaced',
+                     dict(goal_id=parent, new_goal_id=child, actor='user', prompt='child wording'))
+        self.goal_objective = '"\\' * (512 * 1024)
+        append_event(journal, 'goal_started', dict(goal_id=large, prompt=self.goal_objective))
+        append_event(journal, 'goal_cancelled', dict(goal_id=large))
 
     def identity(self):
         return subprocess.run(['ps', '-ww', '-p', str(self.owner), '-o', 'lstart=', '-o', 'command='],
@@ -548,6 +583,62 @@ class SessionViewTests(unittest.TestCase):
 
     def test_legacy_observer_is_a_committed_prefix(self):
         self.test_observer_is_read_only_and_snapshot_is_a_committed_prefix()
+
+    def test_goal_directory_empty_and_foreign_owner(self):
+        observer = self.view()
+        self.assertIn('goal_read', observer.capabilities['features'])
+        scope = observer.goal_scope(observer.until('state')['state'])
+        empty = observer.goal_page(scope)
+        self.assertEqual((empty['status'], empty['goals'], empty['next']), ('ok', [], None))
+        self.assertEqual(observer.goal_field(scope, uuid.uuid4().hex, 'objective')['status'],
+                         'missing')
+        for field in ('session', 'instance'):
+            wrong = dict(scope, **{field: uuid.uuid4().hex})
+            refused = observer.goal_page(wrong)
+            self.assertEqual(refused['status'], 'conflict')
+            self.assertNotIn('goals', refused)
+        self.status('attached')
+
+    def test_goal_directory_pages_and_fields(self):
+        observer = self.view()
+        self.assertIn('goal_read', observer.capabilities['features'])
+        state = observer.until('state')['state']
+        scope = observer.goal_scope(state)
+        saved = self.journal.read_bytes()
+        first = observer.goal_page(scope)
+        self.assertEqual(first['status'], 'ok')
+        self.assertEqual(len(first['goals']), 64)
+        self.assertEqual(first['next'], first['goals'][-1]['id'])
+        second = observer.goal_page(scope, first['next'])
+        self.assertIsNone(second['next'])
+        goals = first['goals'] + second['goals']
+        self.assertEqual([goal['id'] for goal in goals], self.goal_ids)
+        for goal in goals:
+            self.assertEqual(set(goal), {'id', 'status', 'revision', 'locked', 'turns',
+                                         'parent', 'replaced_by'})
+        unknown, parent, child, large = self.goal_ids[64:]
+        rows = {goal['id']: goal for goal in goals}
+        self.assertEqual((rows[parent]['status'], rows[parent]['replaced_by']), ('replaced', child))
+        self.assertEqual((rows[child]['status'], rows[child]['parent']), ('blocked', parent))
+        self.assertEqual(observer.goal_field(scope, child, 'blocker')['value'], self.goal_blocker)
+        self.assertEqual(observer.goal_field(scope, child, 'wait_for')['value'], self.goal_wait)
+        self.assertIsNone(observer.goal_field(scope, unknown, 'wait_for')['value'])
+        self.assertEqual(observer.goal_field(scope, large, 'objective')['value'], self.goal_objective)
+        self.assertNotIn('goals', state)
+        self.assertEqual(self.journal.read_bytes(), saved)
+        self.assertEqual(self.provider.requests, [])
+        self.status('attached')
+
+        os.write(self.initial.master, f'/goal lock {child}\r'.encode())
+        event = self.wait_event('goal_lock_changed')
+        current = observer.until('state', lambda row: row['state']['goal_set_revision'] >=
+                                 event['seq'])['state']
+        stale = observer.goal_page(scope, first['next'])
+        self.assertEqual(stale['status'], 'conflict')
+        self.assertNotIn('goals', stale)
+        self.assertEqual(observer.goal_field(scope, child, 'objective')['status'], 'conflict')
+        self.assertEqual(observer.goal_field(observer.goal_scope(current), child, 'objective')
+                         ['value'], 'child wording')
 
     def test_controller_exclusion_generation_disconnect_and_classic_return(self):
         self.detach()
