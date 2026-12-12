@@ -377,6 +377,12 @@ int snag_app_goal_tool(struct app_state *app, const struct snag_response_item *c
 int snag_app_timer_tool(struct app_state *app, const struct snag_response_item *call,
     json_t **result, char *error, size_t error_size);
 int snag_app_goal_pause(struct app_state *app, const char *reason, char *error, size_t error_size);
+struct snag_app_admission {
+    bool attempted, committed;
+};
+int snag_app_commit_goal_pause(struct app_state *, json_t *, uint64_t generation,
+    struct snag_app_admission *, char *error, size_t error_size);
+int snag_app_view_goal_pause(struct app_state *);
 
 enum queue_command_kind {
     QUEUE_COMMAND_LIST,
