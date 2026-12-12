@@ -531,6 +531,31 @@ static int set_input_prompt(struct app_state *app, bool active);
 static void context_observe(struct app_state *app, const char *type, const json_t *data);
 
 static int
+present_committed_event(struct app_state *app, const char *type, uint64_t seq, char *error,
+    size_t error_size)
+{
+    struct snag_render_source source = {.offset = app->session.committed_start,
+        .len = (size_t)(app->session.committed_end - app->session.committed_start)};
+    if (app->session.binary) {
+        source.native_sequence = seq;
+        if (snag_session_binary_checkpoint_capture(
+                &app->session, &source.native_boundary, NULL, NULL, error, error_size) < 0)
+            return -1;
+    }
+    if ((!app->session.pending_log &&
+            snag_ui_send(&app->ui,
+                (struct snag_ui_command){.kind = SNAG_UI_DURABLE,
+                    .text = type,
+                    .data.durable = {app->session.log_fd, source, app->config->default_timeout_ms,
+                        app->config->display_output_bytes}}) < 0) ||
+        snag_ui_send(&app->ui,
+            (struct snag_ui_command){.kind = SNAG_UI_EVENT, .text = type, .data.seq = seq}) < 0) {
+        return snag_errorf(error, error_size, "durable event output failed");
+    }
+    return 0;
+}
+
+static int
 commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     const char *request, uint64_t generation, struct snag_app_admission *admission,
     char *error, size_t error_size)
@@ -597,24 +622,7 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
         ++app->input_generation;
     /* Chunk durability must not insert debug notices inside the public text. */
     if (!strcmp(type, "response_output")) return 0;
-    struct snag_render_source source = {.offset = app->session.committed_start,
-        .len = (size_t)(app->session.committed_end - app->session.committed_start)};
-    if (app->session.binary) {
-        source.native_sequence = seq;
-        if (snag_session_binary_checkpoint_capture(
-                &app->session, &source.native_boundary, NULL, NULL, error, error_size) < 0)
-            return -1;
-    }
-    if ((!app->session.pending_log &&
-            snag_ui_send(&app->ui,
-                (struct snag_ui_command){.kind = SNAG_UI_DURABLE,
-                    .text = type,
-                    .data.durable = {app->session.log_fd, source, app->config->default_timeout_ms,
-                        app->config->display_output_bytes}}) < 0) ||
-        snag_ui_send(&app->ui,
-            (struct snag_ui_command){.kind = SNAG_UI_EVENT, .text = type, .data.seq = seq}) < 0) {
-        return snag_errorf(error, error_size, "durable event output failed");
-    }
+    if (present_committed_event(app, type, seq, error, error_size) < 0) return -1;
     /* Accounting and its display projection are adopted before repainting. */
     if (app->ui.opened &&
         snag_string_in(
@@ -2071,7 +2079,8 @@ refresh_model_cache(struct app_state *app, char *error, size_t error_size)
             &app->store, providers, snag_time_ms(), &app->model_cache, error, error_size) < 0)
         goto out;
     app->capacity_cache_error[0] = '\0';
-    rc = 0;
+    app->settings_catalog_current = true;
+    rc = snag_ui_settings_adopted(&app->ui, &app->session);
 out:
     json_decref(providers);
     app->applying_controls = applying;
@@ -2083,7 +2092,12 @@ load_model_cache(struct app_state *app, bool refresh, char *error, size_t error_
 {
     int rc;
     if (refresh) return refresh_model_cache(app, error, error_size);
-    rc = snag_model_cache_reload_if_changed(&app->store, &app->model_cache, error, error_size);
+    bool adopted;
+    rc = snag_model_cache_reload(
+        &app->store, &app->model_cache, &adopted, error, error_size);
+    bool changed = adopted || app->settings_catalog_current != (rc == 0);
+    app->settings_catalog_current = rc == 0;
+    if (changed && snag_ui_settings_adopted(&app->ui, &app->session) < 0) return -1;
     if (rc == 0) app->capacity_cache_error[0] = '\0';
     if (rc == 1) {
         if (app->model_cache.providers) return 0;
@@ -2504,19 +2518,30 @@ change_fast(struct app_state *app, const char *argument)
     return app_textf(app, SNAG_UI_HOST, "Fast mode: %s", mode);
 }
 
+static bool
+model_selection_matches(const struct snag_session *session, const char *provider,
+    const char *model, const char *effort)
+{
+    return !strcmp(session->default_provider, provider) &&
+        !strcmp(session->default_model, model) && !strcmp(session->default_effort, effort);
+}
+
+static json_t *
+model_selection_event(const struct snag_session *session, const char *provider, const char *model,
+    const char *effort)
+{
+    return json_pack("{s:s,s:s,s:s,s:s,s:s,s:s}", "new_effort", effort, "new_model", model,
+        "new_provider", provider, "old_effort", session->default_effort, "old_model",
+        session->default_model, "old_provider", session->default_provider);
+}
+
 static int
 record_model_selection(struct app_state *app, const char *provider, const char *model,
     const char *effort, char *error, size_t error_size)
 {
-    if (strcmp(app->session.default_provider, provider) == 0 &&
-        strcmp(app->session.default_model, model) == 0 &&
-        strcmp(app->session.default_effort, effort) == 0)
-        return 0;
+    if (model_selection_matches(&app->session, provider, model, effort)) return 0;
     return commit_event(app, "model_selection_changed",
-        json_pack("{s:s,s:s,s:s,s:s,s:s,s:s}", "new_effort", effort, "new_model", model,
-            "new_provider", provider, "old_effort", app->session.default_effort, "old_model",
-            app->session.default_model, "old_provider", app->session.default_provider),
-        error, error_size);
+        model_selection_event(&app->session, provider, model, effort), error, error_size);
 }
 
 static int
@@ -2574,6 +2599,7 @@ commit_model_selection(struct app_state *app, const struct snag_provider_config 
         if (save) {
             (void)snag_strcpy(app->config->provider, sizeof(app->config->provider), name);
             (void)snag_strcpy(app->config->model, sizeof(app->config->model), model);
+            if (snag_ui_settings_adopted(&app->ui, &app->session) < 0) return -1;
         }
         return app_textf(app, SNAG_UI_HOST,
             "model: none; model-bound input is discarded until a real model is selected");
@@ -2620,6 +2646,7 @@ commit_model_selection(struct app_state *app, const struct snag_provider_config 
         (void)snprintf(app->config->model, sizeof(app->config->model), "%s", model);
         (void)snprintf(
             app->config->reasoning_effort, sizeof(app->config->reasoning_effort), "%s", effort);
+        if (snag_ui_settings_adopted(&app->ui, &app->session) < 0) return -1;
     }
     rc = app_textf(app, SNAG_UI_HOST, "model for %s: %s / %s / %s (until changed)",
         current_turn ? "next response in this turn" : "next turn", provider->name, model, effort);
@@ -3213,6 +3240,7 @@ reload_config(struct app_state *app, char *error, size_t error_size)
     *app->config = candidate;
     memset(&candidate, 0, sizeof(candidate));
     app->prompt_context.valid = false;
+    app->settings_catalog_current = cache.providers != NULL;
     if (cache.providers) {
         snag_model_cache_free(&app->model_cache);
         app->model_cache = cache;
@@ -3226,6 +3254,7 @@ reload_config(struct app_state *app, char *error, size_t error_size)
         app->turn_model = app->session.default_model;
         app->turn_effort = snag_app_resolve_effort(app->session.default_effort);
     }
+    rc = snag_ui_settings_adopted(&app->ui, &app->session);
     snag_ui_send(&app->ui, (struct snag_ui_command){.kind = SNAG_UI_COLOR,
                                .data.value = snag_cli_color(app->cli, app->config->color)});
     snag_ui_send(&app->ui, (struct snag_ui_command){.kind = SNAG_UI_MARKDOWN,
@@ -3237,7 +3266,6 @@ reload_config(struct app_state *app, char *error, size_t error_size)
                                    app->config->prompt_tool_spinner_off_delay_ms}});
     snag_auth_config_close(&previous);
     snag_config_free(&previous);
-    rc = 0;
 out:
     snag_mcp_close(mcp_candidate);
     snag_model_cache_free(&cache);
@@ -4943,9 +4971,11 @@ exact_turn_input(struct app_state *app, enum snag_term_action action, const char
 
 /* Local UI commands can finish in the worker without a submitted command line. */
 static int
-poll_input(struct app_state *app, int timeout_ms, enum snag_term_action *action, char **line)
+poll_input(struct app_state *app, int timeout_ms, enum snag_term_action *action, char **line,
+    bool idle_loop)
 {
-    int rc = snag_ui_poll(&app->ui, timeout_ms, action, line);
+    int rc = idle_loop ? snag_ui_poll_owner(&app->ui, timeout_ms, action, line) :
+        snag_ui_poll(&app->ui, timeout_ms, action, line);
     char error[256] = {0};
     if (rc >= 0 && snag_app_save_resume_options(app, error, sizeof(error)) < 0) {
         (void)app_error(app, error);
@@ -5012,7 +5042,7 @@ again:;
     /* Input remains actionable before response.created. An early steer rebuilds
      * the active request; a foreground slash command owns the composer until
      * it finishes. Neither needs a provider acknowledgement to be displayed. */
-    rc = poll_input(app, (int)timeout_ms, &action, &line);
+    rc = poll_input(app, (int)timeout_ms, &action, &line, false);
     history_warning(app);
     if (rc < 0) {
         int input_errno = errno;
@@ -7705,7 +7735,7 @@ pick_session_id(
         snag_ui_prompt(&app->ui, false, "session › ", frames, 1u, 0u) < 0)
         return -1;
     do {
-        rc = poll_input(app, -1, &action, &prefix);
+        rc = poll_input(app, -1, &action, &prefix, false);
     } while (rc == 0);
     if (rc < 0 || action != SNAG_TERM_SUBMIT || !prefix) {
         snag_errorf(error, error_size, "session selection cancelled");
@@ -8039,6 +8069,116 @@ snag_app_hold_work(struct app_state *app)
     app->ui.input_received_ms = 0u;
 }
 
+static bool
+primary_selection_idle(const struct app_state *app)
+{
+    const struct snag_session *session = &app->session;
+    enum snag_goal_status goal = snag_goals_status(session);
+    return !session->active_turn && !session->pending_input &&
+        !session->pending_log && !session->snapshot_read_only &&
+        !session->append_rollback_pending && !app->automatic_work_held &&
+        !app->input_closed && !snag_ui_leaving(&app->ui) &&
+        !session->pending_controls && !app->control_requested && !app->applying_controls &&
+        !app->provider_active && !app->pager && !app->tool_waiting && !app->transfer &&
+        !(session->queue_armed && session->pending_queue_count) &&
+        !(app->goal_armed && goal == SNAG_GOAL_ACTIVE && !session->last_turn_failed &&
+            !session->pending_queue_count && !app->interrupt_requested) &&
+        !(session->timer_id[0] && session->timer_due_ms &&
+            snag_time_ms() >= session->timer_due_ms && !app->interrupt_requested) &&
+        !app->irc_urgent.len &&
+        !(app->irc_background.len && goal != SNAG_GOAL_PAUSED && goal != SNAG_GOAL_BLOCKED);
+}
+
+static json_t *
+primary_selection_proof(const struct snag_ui *ui, const struct snag_session *session,
+    uint64_t seq)
+{
+    char revision[SNAG_SHA256_HEX_LEN + 1u];
+    snag_ui_settings_revision(ui, session, revision);
+    return json_pack("{s:s,s:s,s:b,s:I,s:s,s:s,s:{s:I,s:I,s:s},s:{s:s,s:s,s:s}}",
+        "id", ui->view_request, "status", "committed", "changed", seq != 0u,
+        "seq", (json_int_t)seq, "event", seq ? "model_selection_changed" : "",
+        "settings_revision", revision, "boundary", "seq", (json_int_t)(session->next_seq - 1u),
+        "end", (json_int_t)session->log_end, "sha256", session->prev_sha256,
+        "applied", "provider", session->default_provider, "model", session->default_model,
+        "effort", session->default_effort);
+}
+
+static int
+select_primary(struct app_state *app)
+{
+    struct snag_ui *ui = &app->ui;
+    const json_t *request = ui->frontend_message;
+    struct snag_session *session = &app->session;
+    const char *provider_name = snag_json_string(request, "provider");
+    const char *model = snag_json_string(request, "model");
+    const char *effort = snag_json_string(request, "effort");
+    if (snag_ui_view_admission_acquire(ui, ui->input_attachment) < 0) {
+        return snag_ui_view_result(
+            ui, ui->view_request, "rejected", 0u, "originating controller detached");
+    }
+
+    char revision[SNAG_SHA256_HEX_LEN + 1u], error[256] = {0};
+    snag_ui_settings_revision(ui, session, revision);
+    const char *status = "rejected", *detail = NULL;
+    const struct snag_provider_config *provider = snag_config_provider(app->config, provider_name);
+    const struct snag_model_cache *cache =
+        app->settings_catalog_current ? &app->model_cache : NULL;
+    struct snag_context_choice choice = {session->context_mode, session->context_tokens};
+    struct snag_model_capacity capacity;
+    uint64_t seq = 0u;
+    json_t *proof = NULL;
+    if (strcmp(snag_json_string(request, "session"), session->id) ||
+        strcmp(snag_json_string(request, "instance"), ui->view_instance) ||
+        strcmp(snag_json_string(request, "expected_settings_revision"), revision)) {
+        detail = "stale primary settings observation";
+    } else if (app->settings_write_uncertain) {
+        detail = "previous primary selection requires fresh recovery";
+    } else if (!primary_selection_idle(app)) {
+        detail = "owner is busy";
+    } else if (!provider || !snag_model_primary_allowed(cache, app->config, provider,
+            snag_provider_catalog_protocol(provider), model, effort)) {
+        detail = "primary selection target unavailable";
+    } else if (snag_model_capacity_resolve(cache, app->config, provider, model,
+            snag_provider_catalog_protocol(provider), &choice, &capacity, error,
+            sizeof(error)) < 0) {
+        detail = error;
+    } else if (model_selection_matches(session, provider_name, model, effort)) {
+        proof = primary_selection_proof(ui, session, 0u);
+    } else {
+        json_t *data = model_selection_event(session, provider_name, model, effort);
+        uint64_t failures = session->write_failures;
+        if (!data) {
+            detail = "primary selection could not be staged";
+        } else if (snag_session_commit(session, "model_selection_changed", data, &seq, error,
+                sizeof(error)) < 0) {
+            detail = error;
+            if (session->write_failures != failures || errno == ESTALE) {
+                /* A new ID cannot claim a pending candidate from this append. */
+                app->settings_write_uncertain = true;
+                status = "unknown";
+            }
+        } else {
+            proof = primary_selection_proof(ui, session, seq);
+        }
+    }
+    snag_ui_view_admission_release(ui);
+
+    if (seq) {
+        app->prompt_context.valid = false;
+        snag_app_voice_event(app, "model_selection_changed", NULL);
+    }
+    int rc = proof ? snag_ui_view_control_result(ui, proof) :
+        snag_ui_view_result(ui, ui->view_request, detail ? status : "unknown", 0u,
+            detail ? detail : "could not retain primary selection proof");
+    json_decref(proof);
+    if (rc < 0 || !seq) return rc;
+    if (snag_ui_view_state(ui, session) < 0 ||
+        present_committed_event(app, "model_selection_changed", seq, error, sizeof(error)) < 0)
+        return -1;
+    return set_input_prompt(app, false);
+}
+
 static int
 interactive_loop(struct app_state *app, const char *initial)
 {
@@ -8162,7 +8302,7 @@ interactive_loop(struct app_state *app, const char *initial)
                     goto ui_failed;
                 }
             }
-            int poll_rc = poll_input(app, idle_poll_timeout(app), &action, &owned);
+            int poll_rc = poll_input(app, idle_poll_timeout(app), &action, &owned, true);
             if (owned) app->input_received_ms = app->ui.input_received_ms;
             history_warning(app);
             if (poll_rc < 0) {
@@ -8196,6 +8336,12 @@ interactive_loop(struct app_state *app, const char *initial)
                     rc = run_ready_chains(app);
                     if (rc == 3 || rc == 6) goto operation_failed;
                 }
+                continue;
+            }
+            if (action == SNAG_TERM_SELECT_PRIMARY) {
+                rc = select_primary(app);
+                app->ui.input_received_ms = 0u;
+                if (rc < 0) goto ui_failed;
                 continue;
             }
             if (action == SNAG_TERM_PAUSE_ACTIVE_GOALS) {
@@ -8512,8 +8658,8 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     if (cli->update_model_cache) {
         if (refresh_model_cache(&app, error, sizeof(error)) < 0) goto fail;
     } else {
-        (void)snag_model_cache_load(&app.store, &app.model_cache, app.capacity_cache_error,
-            sizeof(app.capacity_cache_error));
+        app.settings_catalog_current = snag_model_cache_load(&app.store, &app.model_cache,
+            app.capacity_cache_error, sizeof(app.capacity_cache_error)) == 0;
     }
     app.config_path = config_path;
     app.irc_file_config = config.irc;

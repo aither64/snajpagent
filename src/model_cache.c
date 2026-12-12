@@ -248,13 +248,14 @@ same_cache_file(const snag_file_info *a, const snag_file_info *b)
 }
 
 static int
-load_cache(struct snag_store *store, struct snag_model_cache *cache, bool only_changed, char *error,
-    size_t error_size)
+load_cache(struct snag_store *store, struct snag_model_cache *cache, bool only_changed,
+    bool *adopted, char *error, size_t error_size)
 {
     snag_file_info st;
     int fd;
     int rc = -1;
 
+    if (adopted) *adopted = false;
     if (!store || store->root_fd < 0 || !cache) return snag_errno(EINVAL);
     fd = snag_open_read_security_at(store->root_fd, "models.json", false);
     if (fd < 0) {
@@ -291,6 +292,7 @@ load_cache(struct snag_store *store, struct snag_model_cache *cache, bool only_c
     if (rc == 0) {
         cache->loaded_file = st;
         cache->loaded_file_valid = true;
+        if (adopted) *adopted = true;
     }
 out: {
     int saved = errno;
@@ -305,14 +307,21 @@ int
 snag_model_cache_load(
     struct snag_store *store, struct snag_model_cache *cache, char *error, size_t error_size)
 {
-    return load_cache(store, cache, false, error, error_size);
+    return load_cache(store, cache, false, NULL, error, error_size);
+}
+
+int
+snag_model_cache_reload(struct snag_store *store, struct snag_model_cache *cache,
+    bool *adopted, char *error, size_t error_size)
+{
+    return load_cache(store, cache, true, adopted, error, error_size);
 }
 
 int
 snag_model_cache_reload_if_changed(
     struct snag_store *store, struct snag_model_cache *cache, char *error, size_t error_size)
 {
-    return load_cache(store, cache, true, error, error_size);
+    return snag_model_cache_reload(store, cache, NULL, error, error_size);
 }
 
 static int
@@ -474,10 +483,10 @@ out:
 }
 
 static json_t *
-bound_model(struct snag_model_cache *cache, const struct snag_provider_config *provider,
+bound_model(const struct snag_model_cache *cache, const struct snag_provider_config *provider,
     const char *protocol, const char *model)
 {
-    const json_t *source = provider_entry(cache->providers, provider->name);
+    const json_t *source = provider_entry(cache ? cache->providers : NULL, provider->name);
 
     if (!source || strcmp(snag_json_string(source, "base_url"), provider->base_url) ||
         strcmp(snag_json_string(source, "protocol"), protocol))
@@ -650,6 +659,47 @@ model_efforts(const struct snag_config *config, const char *provider, const char
     struct snag_model_limit_config rule = {0};
     if (config) (void)snag_config_resolve_limits(config, provider, model, &rule, NULL);
     return rule.reasoning_efforts ? rule.reasoning_efforts : json_object_get(metadata, "efforts");
+}
+
+static bool
+includes_effort(const json_t *efforts, const char *effort)
+{
+    size_t i;
+    json_t *value;
+    json_array_foreach((json_t *)efforts, i, value) {
+        if (!strcmp(json_string_value(value), effort)) return true;
+    }
+    return false;
+}
+
+bool
+snag_model_primary_allowed(const struct snag_model_cache *cache, const struct snag_config *config,
+    const struct snag_provider_config *provider, const char *protocol, const char *model,
+    const char *effort)
+{
+    const char *upstream = snag_config_model_upstream(provider, model);
+    if (snag_string_in(model, "default none") || snag_string_in(upstream, "default none") ||
+        !strcmp(effort, "default"))
+        return false;
+
+    const json_t *configured = model_efforts(config, provider->name, model, NULL);
+    if (configured && !includes_effort(configured, effort)) return false;
+    if (!strcmp(config->provider, provider->name) && !strcmp(config->model, model) &&
+        !strcmp(config->reasoning_effort, effort))
+        return true;
+    for (size_t i = 0u; i < config->model_limit_count; ++i) {
+        const struct snag_model_limit_config *rule = &config->model_limits[i];
+        if (!strcmp(rule->provider, provider->name) && !strcmp(rule->model, model) &&
+            !strchr(rule->model, '*') && includes_effort(rule->reasoning_efforts, effort))
+            return true;
+    }
+
+    /* A provider-wide rule can constrain or fill in efforts on a known model.
+     * It cannot supply the model's identity by itself. */
+    const json_t *metadata = bound_model(cache, provider, protocol, upstream);
+    const json_t *advertised = json_object_get(metadata, "efforts");
+    return metadata && (json_array_size(advertised) ? includes_effort(advertised, effort) :
+        configured != NULL);
 }
 
 const char *
