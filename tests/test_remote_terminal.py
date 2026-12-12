@@ -647,28 +647,30 @@ class RemoteStartupTests(unittest.TestCase):
             command = ["/usr/local/bin/snajpagent", "--resume",
                        "0123456789abcdef0123456789abcdef", "--help", "--",
                        "a b", "$(touch forbidden)", "résumé", ""]
+            host = "127.0.0.1"
+            ssh_command = shlex.quote(str(ssh))
+            fixture_ssh = ["--ssh", ssh_command]
             cases = [
-                ("mosh", []),
-                (shutil.which("mosh"), ["--no-init", "--"]),
+                ("mosh", fixture_ssh),
+                (shutil.which("mosh"), ["--no-init", *fixture_ssh, "--"]),
                 (shutil.which("mosh"), ["--client", str(client), "--server", "mosh-server",
                     "--predict", "never", "--family", "inet", "--port", "60001",
-                    "--ssh", shlex.quote(str(ssh)), "--bind-server", "any",
+                    *fixture_ssh, "--bind-server", "any",
                     "--experimental-remote-ip", "proxy"]),
-                ("mosh", ["--predict=never", "-p", "60002", "--ssh=" + shlex.quote(str(ssh))]),
-                ("mosh", ["--serv", "mosh-server", "--"]),
+                ("mosh", ["--predict=never", "-p", "60002", "--ssh=" + ssh_command]),
+                ("mosh", ["--serv", "mosh-server", *fixture_ssh, "--"]),
             ]
-            env = {"PATH": str(home) + os.pathsep + os.environ["PATH"],
-                   "MOSH_TEST_CAPTURE": str(capture), "POSIXLY_CORRECT": None}
+            env = {"MOSH_TEST_CAPTURE": str(capture), "POSIXLY_CORRECT": None}
             for executable, options in cases:
                 with self.subTest(options=options):
                     capture.unlink(missing_ok=True)
-                    child = RemoteProcess(home, [executable, *options, "snajpadev", *command],
+                    child = RemoteProcess(home, [executable, *options, host, *command],
                                           extra_env=env)
                     try:
                         child.until(b"SSH_ARGUMENTS_RECORDED", 8)
                         self.assertNotEqual(self.wait_exited(child), 0)
                         args = json.loads(capture.read_text())
-                        self.assertEqual(args[-3:-1], ["snajpadev", "--"])
+                        self.assertEqual(args[-3:-1], [host, "--"])
                         remote = shlex.split(args[-1])
                         self.assertEqual(remote[remote.index("--") + 1:], command)
                         self.assertFalse((home / "forbidden").exists())
