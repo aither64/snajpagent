@@ -4407,7 +4407,10 @@ pauses and recorded blockers remain in force. Terminal and replaced goals remain
 visible in the list and history.
 .PP
 On an ordinary native owner, an SV/1 client can list goals and read each goal's
-full wording and dependencies by ID.
+full wording and dependencies by ID. While the owner is idle, a bound controller
+can replace the wording of an unlocked, unfinished goal if the goal-set revision
+still matches. If the reply is lost, look up the original request ID on the same
+live owner.
 .PP
 An explicitly requested new goal can start while an existing goal is blocked.
 The blocked goal retains its state and dependency, including after session resume.
@@ -4436,10 +4439,10 @@ word is a control. One pair of outer double quotes is removed without interpreti
 backslash escapes. Wording must be nonblank valid UTF-8 within max_goal_prompt_bytes.
 .TP
 .BI /goal " set [ID] TEXT"
-Replace one unfinished goal with new wording, retaining its state, lock and
-blocker. The replacement gets a new ID and records its parent. Omit ID only with
-one unfinished goal; with none, set TEXT creates one. An unknown or terminal
-explicit ID fails.
+Replace the wording of one unfinished goal. The replacement keeps the goal's
+state and blocker, gets a new ID and starts unlocked. It records the previous
+goal as its parent. Omit ID only with one unfinished goal; with none, set TEXT
+creates one. An unknown or terminal explicit ID fails.
 .TP
 .BI /goal " pause [ID]"
 Pause all unfinished goals, including blocked goals, or just the supplied ID.

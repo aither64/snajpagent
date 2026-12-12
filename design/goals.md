@@ -35,11 +35,12 @@ quote the entire wording when its first word is a command. One pair of outer
 double quotes is removed; backslashes have no escape meaning. Empty or
 whitespace-only wording is rejected.
 
-`/goal set ID TEXT` replaces one unfinished goal. The replacement gets a fresh
-ID and retains its parent's state, lock and blocker. The parent remains visible
-as replaced. With one unfinished goal, `set TEXT` selects it; with none, it
-starts a goal. An unknown or terminal explicit ID fails. With several unfinished
-goals, `set`, `lock`, `unlock`, `complete`, `clear` and `cancel` require a full ID.
+`/goal set ID TEXT` replaces the wording of one unfinished goal. The replacement
+keeps the goal's state and blocker, gets a new ID and starts unlocked. It
+records the previous goal as its parent. The parent remains visible as replaced.
+With one unfinished goal, `set TEXT` selects it. With none, it starts a goal.
+An unknown or terminal explicit ID fails. With several unfinished goals,
+`set`, `lock`, `unlock`, `complete`, `clear` and `cancel` require a full ID.
 
 `/goal pause` pauses every unfinished goal, including blocked goals. Add an ID
 to pause only that goal. The current turn can finish; Ctrl-C on an empty composer
@@ -126,6 +127,9 @@ saved wording is never checked against a later lower configured limit.
 On ordinary native owners, [SV/1 goal reads](session-view.md#read-native-goals)
 page through the saved directory by live owner and goal-set revision. Read
 each goal's complete wording, blocker and wait destination by ID.
+An idle bound controller can [replace wording](session-view.md#replace-goal-wording)
+for an unlocked, unfinished goal using that exact observation. The edit
+preserves a paused or blocked state and leaves scheduling alone.
 
 A skill activated with one unfinished goal binds to that ID. With several goals,
 it retains the IDs unfinished at activation and stays active while any of those

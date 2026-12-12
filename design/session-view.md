@@ -242,6 +242,33 @@ the feature give `unavailable`. These reads work during another terminal's
 attachment and leave the controller and journal untouched.
 Goal text is returned only in the field reply.
 
+### Replace goal wording
+
+On an ordinary native owner with `goal_replace`, a bound controller may send
+`goal_replace` with `id`, `generation`, `session`, `instance`,
+`goal_set_revision`, `goal_id` and `objective`. Use a fresh request ID and the
+exact goal ID and revision from the current observation. The wording is literal,
+nonblank UTF-8 within `max_goal_prompt_bytes`. Admission requires an idle owner
+and an unlocked, unfinished target. The save preserves the goal's state and
+dependency, and leaves continuation and queued work under their existing controls.
+
+The `result` has `operation: "goal_replace"` and an `expected` object with
+`session`, `instance`, `goal_set_revision`, `goal_id` and the SHA-256 of the
+literal UTF-8 wording in `objective_sha256`. A `committed` result supplies
+`goal_id`, `new_goal_id`, the event `goal_replaced`, its `seq`, the resulting
+`goal_set_revision` and the verified `watermark`. The watermark has `seq`,
+`end` and `sha256`. An accepted identical wording returns `noop` with the same
+goal ID in both fields, `seq: 0`, an empty event and the verified current
+watermark. It keeps the original goal revision and writes no event.
+
+A matching repeat returns the saved result before checking current revision
+or control. Reusing the request ID for different wording, identity, revision
+or operation is refused. Use `receipt` to resolve a lost reply on the same live
+owner. `unknown` holds the decision for reconciliation. A restarted or forked
+owner can show the retained goal history, but a journal event alone cannot
+attribute the edit to an SV/1 request ID. Obtain a fresh observation and explicit
+decision before making another edit.
+
 ### Conditional direct submission
 
 Use `submit_direct` when a change since the last idle observation should

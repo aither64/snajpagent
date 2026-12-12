@@ -1695,7 +1695,7 @@ view_turn_input(void *opaque, enum snag_term_action action, uint64_t generation,
     memcpy(item->view_request, id, sizeof(item->view_request));
     if (turn_id) memcpy(item->turn_id, turn_id, sizeof(item->turn_id));
     if (action == SNAG_TERM_PAUSE_ACTIVE_GOALS || action == SNAG_TERM_SELECT_PRIMARY ||
-        action == SNAG_TERM_SUBMIT_DIRECT)
+        action == SNAG_TERM_SUBMIT_DIRECT || action == SNAG_TERM_GOAL_REPLACE)
         item->frontend_message = json_incref((json_t *)request);
     item->received_ms = snag_time_ms();
     item->attachment = generation;
@@ -4519,7 +4519,7 @@ poll_action(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, c
     }
     /* Nested pumps have no idle admission boundary. */
     bool idle_only = item->action == SNAG_TERM_SELECT_PRIMARY ||
-        item->action == SNAG_TERM_SUBMIT_DIRECT;
+        item->action == SNAG_TERM_SUBMIT_DIRECT || item->action == SNAG_TERM_GOAL_REPLACE;
     if (idle_only && !owner_loop) {
         int rc = snag_ui_view_result(ui, item->view_request, "rejected", 0u,
             "owner is busy with foreground work");
