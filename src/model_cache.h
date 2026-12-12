@@ -61,6 +61,8 @@ int snag_model_cache_load(
 /* Listing boundary: retain memory if unchanged, missing or invalid. Same return codes. */
 int snag_model_cache_reload_if_changed(
     struct snag_store *store, struct snag_model_cache *cache, char *error, size_t error_size);
+int snag_model_cache_reload(struct snag_store *, struct snag_model_cache *,
+    bool *adopted, char *error, size_t error_size);
 int snag_model_cache_replace(struct snag_store *store, const json_t *providers,
     uint64_t updated_at_ms, struct snag_model_cache *cache, char *error, size_t error_size);
 /* Update discovered providers without discarding unrelated cached providers. */
@@ -76,6 +78,9 @@ const json_t *snag_model_cache_find(
 /* Ordinary provider-local model view over source-bound upstream facts. */
 const json_t *snag_model_metadata(const struct snag_model_cache *cache,
     const struct snag_provider_config *provider, const char *model);
+bool snag_model_primary_allowed(const struct snag_model_cache *, const struct snag_config *,
+    const struct snag_provider_config *, const char *protocol, const char *model,
+    const char *effort);
 int snag_model_entry(const struct snag_model_cache *cache, const struct snag_config *config,
     size_t index, const char *fallback_effort, const char **provider, const char **model,
     const char **effort);

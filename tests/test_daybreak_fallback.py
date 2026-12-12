@@ -78,6 +78,8 @@ class Provider(BaseHTTPRequestHandler):
             return self.reply({'error': {'code': 'fixture_option_rejected'}}, 400)
         if self.path == DIRECT:
             self.server.direct_sha256 = hashlib.sha256(wire).hexdigest()
+            if body.get('model') == 'gpt-daybreak-subscription':
+                return self.reply(response())
             return self.reply(tool_response(22))
         return self.reply({'error': {'code': 'unexpected_route'}}, 404)
 
@@ -232,6 +234,20 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
                 if name == 'rejected':
                     self.assertEqual(self.server.calls[-1][2]['access_programs'],
                                      {'cyber': 'daybreak_red'})
+
+    def test_prefixed_subscription_primary_uses_the_ordinary_request(self):
+        child = self.launch()
+        model = 'gpt-daybreak-subscription'
+        self.command(child, f'/model codex/{model}/high', f'codex/{model}/high'.encode())
+        self.assertEqual(self.exchanges(), [])
+        self.command(child, 'Use the selected subscription model', b'HTTPS answer')
+        child.until_after(b'HTTPS answer', b'READY>', 8)
+        self.assertEqual(self.exchanges(),
+                         [('/oauth/token', (None, None)), (DIRECT, (SUBSCRIPTION, ACCOUNT))])
+        request = self.server.calls[-1][2]
+        self.assertEqual(request['model'], model)
+        self.assertNotIn('access_programs', request)
+        self.finish(child)
 
     def test_denial_and_ambiguous_server_error_keep_primary(self):
         for error, status in (({'code': 'authorization_denied'}, 403),

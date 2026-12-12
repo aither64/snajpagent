@@ -3046,6 +3046,20 @@ receipts, cancellation, detach and normal owner shutdown. Reconnect can query
 a receipt without repeating a prompt. A changed owner instance with an unknown
 receipt requires explicit reconciliation against history.
 .PP
+A client with the
+.B select_primary
+capability may submit an exact provider, ordinary model and explicit effort
+for the next turn. Use the session and instance from hello, the current
+controller generation and the settings revision from one passive state.
+The owner requires an idle session and validates the target using an exact
+configured tuple or the matching loaded provider catalog. A committed result
+identifies the applied settings and verified journal position, including when
+the settings already matched. Selection preserves the configuration file,
+drafts and paused queue.
+After a lost reply, look up the receipt on the original instance. A replacement
+instance retains the journal selection, and lookup there cannot attribute a
+prior request.
+.PP
 Typed command requests use the same serialized owner queue and reconnect receipts.
 Completed dispatch returns an immutable report containing the command and its
 immediate output. Reports stay outside model context, survive owner restarts,
