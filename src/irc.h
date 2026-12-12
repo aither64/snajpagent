@@ -257,6 +257,19 @@ bool snag_irc_enabled(const struct snag_config *config);
 int snag_irc_open(struct snag_irc **out, const struct snag_config *config, const char *cwd,
     snag_irc_event_fn event_fn, snag_irc_trace_fn trace_fn, void *event_opaque, char *error,
     size_t error_size);
+struct snag_irc_streams {
+    int agent_fd;
+    int operator_fd;
+};
+#ifdef __linux__
+enum snag_irc_stream_side { SNAG_IRC_STREAM_HOST, SNAG_IRC_STREAM_CLIENT };
+/* A managed runtime starts with no endpoints. The caller admits the cohort. */
+int snag_irc_open_managed(struct snag_irc **, const struct snag_config *, const char *,
+    snag_irc_event_fn, snag_irc_trace_fn, void *, char *, size_t);
+/* Consumes both FDs on every return. Locally remove an old owner before attaching again. */
+int snag_irc_attach_streams(struct snag_irc *, const struct snag_config *, const char *,
+    enum snag_irc_stream_side, const char *endpoint, struct snag_irc_streams, char *, size_t);
+#endif
 void snag_irc_close(struct snag_irc *irc);
 /* Engine-owned transitions; unrelated endpoint owners remain running. */
 int snag_irc_add(struct snag_irc *irc, const struct snag_config *config, const char *cwd,
