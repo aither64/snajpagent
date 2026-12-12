@@ -3551,6 +3551,7 @@ test_checkpoint_text_width(void)
 void test_store_binary(void);
 void test_store_optimize(void);
 int fixture_storage_command(const char *operation, const char *path);
+int fixture_pager_append(const char *journal_path, const char *index_path);
 void test_store_binary_receipt(void);
 void test_store_binary_receipts_find(void);
 void test_store_binary_image(void);
@@ -3615,6 +3616,8 @@ main(int argc, char **argv)
         return 0;
     }
 #endif
+    if (argc == 4 && !strcmp(argv[1], "--append-pager-fixture"))
+        return fixture_pager_append(argv[2], argv[3]);
     if (argc == 3 && (!strcmp(argv[1], "--storage-records") ||
         !strcmp(argv[1], "--archive-bytes") || !strcmp(argv[1], "--append-optional")))
         return fixture_storage_command(argv[1], argv[2]);

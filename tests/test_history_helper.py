@@ -1117,6 +1117,14 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             self.direct_checkpoint_after_input(journal, owner, provider)
             self.direct_uncertain_append(journal, owner, provider)
         if mode in ("repeat", "repeat-gap"):
+            pager = self.open_protected(root, dotdir, sid, values)
+            second_request = self.pair_request(first, second_bound)
+            page = self.protected_reply(pager, values, second_request)
+            self.assertEqual(page, {
+                "type": "protected_pairs_page", "session": sid, "request": second_request,
+                "page_watermark": second_bound, "proofs": second["proofs"],
+                "rows": second["rows"], "next_before": 0, "more": False,
+            })
             conditional = None
             after_submit = second_bound
             if mode == "repeat":
@@ -1178,6 +1186,45 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             self.assertEqual(read(second_bound), second)
             self.assert_repeated_direct_records(journal, first, second, followups, prompt, values,
                                                 broken=mode == "repeat-gap")
+            request = self.pair_request(first, final_bound)
+            newest = self.protected_reply(pager, values, request)
+            older = dict(request, through=second_bound["seq"], before=second["proofs"][1]["input"]["seq"])
+            for cut in (second["proofs"][1]["terminal"], second["proofs"][1]["receipt"]):
+                incomplete = self.open_protected(root, dotdir, sid, values)
+                self.assertEqual(self.protected_reply(incomplete, values, self.pair_request(first, cut)),
+                                 {"type": "coverage_hold", "reason": "unsupported", "rows": []})
+            if mode == "repeat-gap":
+                self.assertEqual(newest, {"type": "coverage_hold", "reason": "unsupported",
+                                          "rows": []})
+                self.assertEqual(self.protected_reply(pager, values, older), newest)
+            else:
+                self.assertEqual(newest["type"], "protected_pairs_page")
+                self.assertEqual((newest["request"], newest["page_watermark"]), (request, final_bound))
+                self.assertEqual(newest["proofs"][:2], second["proofs"])
+                self.assertEqual(newest["rows"][:4], second["rows"])
+                self.assertEqual(newest["next_before"], 0)
+                self.assertFalse(newest["more"])
+                self.assertEqual(len(newest["rows"]), 10)
+                witnesses = [proof["input"] for proof in newest["proofs"][2:]]
+                terminal_input = next(row["seq"] for row in read_events(journal)
+                    if after_submit["seq"] < row["seq"] and row["type"] == "input_received")
+                self.assertEqual(witnesses, [
+                    {"seq": conditional["seq"], "source": "submit", "request": conditional["id"]},
+                    {"seq": terminal_input, "source": "terminal"},
+                    {"seq": sent["seq"], "source": "submit", "request": sent["id"]},
+                ])
+                answer = self.protected_reply(pager, values, older)
+                self.assertEqual(answer, dict(page, request=older,
+                    rows=page["rows"][:2], proofs=page["proofs"][:1]))
+                cold = self.open_protected(root, dotdir, sid, values)
+                self.assertEqual(self.protected_reply(cold, values, older), answer)
+                # The requested cut must contain the selected later input and its close.
+                split = dict(older, through=second["proofs"][1]["receipt"]["seq"])
+                self.assertEqual(self.protected_reply(pager, values, split),
+                                 {"type": "coverage_hold", "reason": "contradiction", "rows": []})
+                self.assertEqual(self.protected_reply(cold, values, dict(older,
+                    before=older["before"] + 1)),
+                    {"type": "coverage_hold", "reason": "contradiction", "rows": []})
             if conditional is not None:
                 before = journal.read_bytes()
                 self.direct_uncertain_append(journal, owner, provider)
@@ -1188,6 +1235,9 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             self.addCleanup(owner.close)
             owner.bind()
         self.stop_managed(owner)
+        if mode == "repeat":
+            self.protected_pager_fixture(root, journal, first, second, values)
+
 
     def direct_admission_controls(self, owner, journal, direct):
         before = journal.read_bytes()
@@ -1435,6 +1485,212 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         self.assertEqual(read_boundary(journal), before)
         self.assertEqual(owner.draft(), draft)
         self.assertEqual(len(provider.requests), count)
+
+    @staticmethod
+    def pager_fixture_batches(journal, template, scope, input_seq, number, width, duplicate):
+        """Expand one real typed pair with new positions and synthetic content."""
+        start = next(row["seq"] for row in template if row["type"] == "input_received")
+        close = next(row["seq"] for row in template if row["type"] == "turn_completed")
+        events = {row["type"]: row["data"] for row in template if start <= row["seq"] <= close}
+        turn, response, item = (f"{number:032x}", f"{number + 100:032x}", f"{number + 200:032x}")
+        request = duplicate or f"{number + 300:032x}"
+        selected = events["input_received"]["text"]
+        prefix = []
+        for kind in ("input_received", "turn_started", "input_admitted", "response_started"):
+            data = dict(events[kind])
+            for key, value in (("turn_id", turn), ("response_id", response), ("turn_number", number)):
+                if key in data:
+                    data[key] = value
+            prefix.append({"type": kind, "data": data})
+        output = events["response_output"]
+        cuts = (0, width // 4, width // 2, width * 21 // 32, width)
+        fragments = [
+            {"type": "response_output", "data": dict(output, turn_id=turn,
+                response_id=response, offset=offset,
+                item=dict(output["item"], local_item_id=item, text="x" * (end - offset)))}
+            for offset, end in zip(cuts, cuts[1:])
+        ]
+        terminal = events["response_completed"]
+        final = dict(terminal["items"][0], local_item_id=item, text="x" * width)
+        # The receipt binds the entire raw range, and the fixture writer fills its
+        # terminal anchor from the immediately preceding canonical batch.
+        proof = {
+            "session": journal.parent.name, "instance": scope["instance"],
+            "turn": turn, "response": response, "policy": 1, "terminal": {},
+            "input": {"seq": input_seq, "source": "submit", "request": request,
+                      "id": f"event/{input_seq}/input_received", "begin": 0,
+                      "end": len(selected.encode()), "text": "synthetic input"},
+            "rows": [{"id": response + "/0", "ordinal": 0, "begin": 0, "end": width,
+                      "text": "<" * min(16 * 1024, width)}],
+        }
+        finish = dict(events["turn_completed"], turn_id=turn,
+                      final_response_id=response, final_item_id=item)
+        return [
+            prefix, fragments[:3], fragments[3:],
+            [{"type": "response_completed", "data": dict(terminal, turn_id=turn,
+                                                          response_id=response, items=[final])}],
+            [{"type": "projection", "data": proof}],
+            [{"type": "turn_completed", "data": finish}],
+        ]
+
+    def append_pager_fixture(self, journal, scope, template, bound, start, count, width, duplicate=None):
+        index = journal.with_name("history.idx")
+        commands = tempfile.TemporaryFile()
+        with commands:
+            sequence = bound["seq"]
+            for number in range(start, start + count):
+                for batch in self.pager_fixture_batches(
+                        journal, template, scope, sequence + 1, number, width, duplicate):
+                    commands.write(json.dumps(batch, separators=(",", ":")).encode() + b"\n")
+                    sequence += len(batch)
+            commands.seek(0)
+            written = subprocess.run([str(READER), "--append-pager-fixture", str(journal),
+                                      str(index)], stdin=commands, capture_output=True, timeout=30)
+        self.assertEqual(written.returncode, 0, written.stderr.decode(errors="replace"))
+        cuts = [json.loads(line) for line in written.stdout.splitlines()]
+        self.assertEqual(len(cuts), 6 * count)
+        self.assertEqual(cuts[-1]["seq"], sequence)
+        return cuts
+
+    def protected_pager_fixture(self, root, source, first, second, values):
+        sid = source.parent.name
+        dotdir = root / "pager-fixture"
+        directory = dotdir / "sessions" / sid
+        directory.mkdir(mode=0o700, parents=True)
+        for parent in (dotdir, directory.parent):
+            parent.chmod(0o700)
+        journal = directory / "journal.bin"
+        second_bound = second["watermark"]
+        with source.open("rb") as stream:
+            journal.write_bytes(stream.read(second_bound["end"]))
+        journal.chmod(0o600)
+        # Reuse the existing second pair's typed events, with distinct
+        # synthetic identifiers and much longer text.
+        raw = read_events(source)
+        first_seq = second["proofs"][1]["input"]["seq"]
+        template = [row for row in raw if first_seq <= row["seq"] <= second_bound["seq"]]
+        scope = dict(first, directory=self.file_identity(directory), journal=self.file_identity(journal))
+
+        def io_bytes(peer):
+            fields = Path(f"/proc/{peer.pid}/io").read_text().splitlines()
+            return int(next(line.split()[1] for line in fields if line.startswith("rchar:")))
+
+        def fetch(peer, request, prior=(0, 0)):
+            previous = prior
+            progress = []
+            # Two 36 MiB windows may cut within an exchange. Leave room for
+            # one cut per synthetic pair, staging and final assembly.
+            for _ in range(32):
+                reply = self.protected_reply(peer, values, request)
+                if reply["type"] != "protected_progress":
+                    return reply, progress
+                self.assertEqual(reply, {"type": "protected_progress", "session": sid,
+                    "request": request, "staged": reply["staged"], "checked": reply["checked"],
+                    "rows": []})
+                counters = (reply["staged"], reply["checked"])
+                self.assertGreaterEqual(counters[0], previous[0])
+                self.assertGreaterEqual(counters[1], previous[1])
+                self.assertNotEqual(counters, previous)
+                self.assertLessEqual(counters[1], counters[0])
+                self.assertLessEqual(counters[0], request["watermark"]["seq"])
+                progress.append(counters)
+                previous = counters
+            self.fail(f"protected scan did not finish its bounded fixture: {progress}")
+
+        width, count = 1536 * 1024, 12
+        cold_cuts = self.append_pager_fixture(journal, scope, template, second_bound, 3, count, width)
+        frozen = cold_cuts[-1]
+        self.assertGreater(frozen["end"], 32 * 1024 * 1024)
+        peer = self.open_protected(root, dotdir, sid, values)
+        request = self.pair_request(scope, frozen)
+        interrupted = self.protected_reply(peer, values, request)
+        self.assertEqual(interrupted["type"], "protected_progress")
+        index = journal.with_name("history.idx")
+        frozen_index_size = index.stat().st_size
+        renamed = index.with_suffix(".original")
+        index.rename(renamed)
+        try:
+            self.assertEqual(self.protected_reply(peer, values, request),
+                             {"type": "coverage_hold", "reason": "contradiction", "rows": []})
+        finally:
+            renamed.rename(index)
+        peer = self.open_protected(root, dotdir, sid, values)
+        before_io = io_bytes(peer)
+        page, progress = fetch(peer, request)
+        cold_cost = io_bytes(peer) - before_io
+        self.assertEqual(page["type"], "protected_pairs_page", page)
+        self.assertEqual(page["request"], request)
+        self.assertEqual(page["page_watermark"], frozen)
+        self.assertEqual(progress[0][1], 0)
+        self.assertLess(progress[0][0], frozen["seq"])
+        # Several expanded-record cuts must run after whole-batch staging.
+        self.assertGreaterEqual(sum(staged == frozen["seq"] and 0 < checked < staged
+                                    for staged, checked in progress), 2)
+        end_seq = {second_bound["seq"]} | {cut["seq"] for cut in cold_cuts}
+        self.assertTrue(any(checked and checked not in end_seq for _, checked in progress), progress)
+        self.assertTrue(page["more"])
+        self.assertGreater(page["next_before"], scope["initial"]["seq"])
+        self.assertLess(len(page["proofs"]), count)  # Escaped shared-page budget, not wire size.
+        self.assertEqual(len(page["rows"]), 2 * len(page["proofs"]))
+        self.assertLessEqual(len(json.dumps(page["rows"]).replace("<", "\\u003c").encode()),
+                             512 * 1024)
+        self.assertEqual(self.protected_reply(peer, values, request), page)
+        frame = json.dumps(request, separators=(",", ":")).encode()
+        for length in (512, 513):
+            child = peer if length == 512 else self.open_protected(root, dotdir, sid, values)
+            child.stdin.write(frame.ljust(length - 1) + b"\n")
+            child.stdin.flush()
+            self.assertEqual(self.protected_reply(child, values),
+                             page if length == 512 else {"type": "error", "code": "invalid"})
+
+        # Older stays at the exact certified old boundary while the source grows.
+        cold_peer = self.open_protected(root, dotdir, sid, values)
+        pending = self.protected_reply(cold_peer, values, request)
+        self.assertEqual(pending["type"], "protected_progress")
+        self.assertEqual(pending["checked"], 0)
+        later_cuts = self.append_pager_fixture(journal, scope, template, frozen, 3 + count, count, width)
+        advanced = later_cuts[-1]
+        self.assertGreater(advanced["end"] - frozen["end"], 32 * 1024 * 1024)
+        older = dict(request, watermark=advanced, before=page["next_before"])
+        next_page, progress = fetch(peer, older, prior=(frozen["seq"],) * 2)
+        self.assertEqual(next_page["type"], "protected_pairs_page", next_page)
+        self.assertEqual(next_page["request"], older)
+        self.assertEqual(next_page["page_watermark"], frozen)
+        self.assertTrue(next_page["proofs"][-1]["input"]["seq"] < page["next_before"])
+        self.assertEqual(progress[0][1], frozen["seq"])
+        self.assertLess(progress[0][0], advanced["seq"])
+        self.assertGreaterEqual(sum(staged == advanced["seq"] and frozen["seq"] < checked < staged
+                                    for staged, checked in progress), 2)
+        before_io = io_bytes(peer)
+        self.assertEqual(self.protected_reply(peer, values, older), next_page)
+        warm_cost = io_bytes(peer) - before_io
+        self.assertLess(warm_cost, cold_cost // 3)
+        interrupted_cut = (pending["staged"], pending["checked"])
+        self.assertEqual(fetch(cold_peer, older, prior=interrupted_cut)[0], next_page)
+
+        # Small pairs hit the independent 50-pair limit.
+        small_start = 3 + 2 * count
+        small = self.append_pager_fixture(journal, scope, template, advanced, small_start, 51, 128)[-1]
+        many, progress = fetch(peer, self.pair_request(scope, small), prior=(advanced["seq"],) * 2)
+        self.assertEqual(many["type"], "protected_pairs_page")
+        self.assertEqual((len(many["proofs"]), len(many["rows"])), (50, 100))
+        self.assertEqual(progress, [])
+        self.assertTrue(many["more"])
+        self.assertEqual(many["next_before"], many["proofs"][0]["input"]["seq"])
+
+        # Reopening an exact earlier page does not authorize a repeated Submit.
+        duplicate = page["proofs"][0]["input"]["request"]
+        ending = self.append_pager_fixture(journal, scope, template, small, small_start + 51, 1, 128,
+                                          duplicate=duplicate)[-1]
+        latest = dict(older, watermark=ending)
+        self.assertEqual(fetch(peer, latest, prior=(small["seq"],) * 2)[0],
+                         {"type": "coverage_hold", "reason": "contradiction", "rows": []})
+        before_files = set(directory.iterdir())
+        with index.open("r+b") as stream:
+            stream.truncate(frozen_index_size // 2)
+        self.assertEqual(self.protected_reply(cold_peer, values, older),
+                         {"type": "coverage_hold", "reason": "contradiction", "rows": []})
+        self.assertEqual(set(directory.iterdir()), before_files)
 
     def assert_repeated_direct_records(self, journal, first, second, followups, prompt, values, broken):
         output = subprocess.check_output([str(READER), "--storage-records", str(journal)], timeout=5)
@@ -2049,8 +2305,14 @@ prompt = {provider}/{model}/{effort}{chat: CHAT>}{rollout-idle: READY>}{rollout-
         info = path.stat()
         return {"dev": str(info.st_dev), "ino": str(info.st_ino)}
 
-    def open_protected(self, root, dotdir, sid, values):
-        child = subprocess.Popen([str(BINARY), "--internal-history-v1", str(dotdir), sid,
+    @staticmethod
+    def pair_request(first, bound):
+        return {key: first[key] for key in ("instance", "initial", "directory", "journal")} | {
+            "watermark": bound, "through": bound["seq"], "before": 0,
+        }
+
+    def open_protected(self, root, dotdir, sid, values, binary=BINARY):
+        child = subprocess.Popen([str(binary), "--internal-history-v1", str(dotdir), sid,
                                   "protected"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, env={"HOME": str(root)}, cwd=root)
         self.addCleanup(self.close_pipe, child, values)
@@ -2060,10 +2322,13 @@ prompt = {provider}/{model}/{effort}{chat: CHAT>}{rollout-idle: READY>}{rollout-
 
     def protected_reply(self, child, values, request=None):
         if request is not None:
-            child.stdin.write(json.dumps(request).encode() + b"\n")
+            frame = json.dumps(request, separators=(",", ":")).encode() + b"\n"
+            self.assertLessEqual(len(frame), 512)
+            child.stdin.write(frame)
             child.stdin.flush()
         line = child.stdout.readline(512 * 1024 + 1)
         self.assertTrue(line.endswith(b"\n"))
+        self.assertLessEqual(len(line), 512 * 1024)
         self.assertTrue(all(value.encode() not in line for value in values),
                         "history helper frame includes a synthetic credential")
         return json.loads(line)

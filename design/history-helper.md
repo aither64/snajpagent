@@ -261,3 +261,53 @@ preview limits. An open, unprotected, extra or inconsistent event holds the
 whole range with zero rows. The original watermark remains independently
 readable after later activity. The pipe accepts no caller-supplied literals
 and applies the first-page prefix, preview, deadline and frame limits.
+
+### Protected pairs paging
+
+On the same private pipe, send a JSON line with exactly `watermark`,
+`instance`, `initial`, `directory`, `journal`, `through` and `before`.
+The original input, instance and file identities use the first-page encoding.
+The line, including its newline, is at most 512 bytes. For the newest page,
+set `through` to the current idle watermark's sequence and `before` to zero.
+For an older page, keep `through` from the first page and use the exclusive
+`next_before` returned by the previous page. The caller still supplies the
+current idle watermark. The helper verifies the current prefix through that
+watermark before returning any page.
+
+A `protected_pairs_page` echoes `session` and the complete `request`. Its
+`page_watermark` is the exact verified batch-end anchor at `through`. The
+prefix through that anchor must end at a matching close or trailing
+checkpoints. A nonzero `before` must identify a proved input in that prefix,
+after the original input. The ordered `proofs` use the seven fields from
+the direct page, with exactly two matching rows per proof. Each page contains
+at most 50 whole pairs, ordered oldest to newest, with the same 16 KiB
+previews. Both the pipe frame, including its newline, and the escaped shared
+page fit within 512 KiB. When older pairs remain, `more` is true and
+`next_before` is the earliest input on this page. The page containing the
+original input returns `more: false` and `next_before: 0`.
+
+Each call stages whole verified batches against 32 MiB, charging the larger
+of physical extent and decoded batch size. A later watermark must extend
+both coordinates. The helper finishes any pending bound before extending it.
+Under the staged index root, each call accepts up to 4 MiB of records. Each
+record counts as the larger of its size including the header and the size of
+its projected event. To find the cut, the helper may also read the containing
+batch and project the next record. Indexed dependency reads and page assembly
+are separate work.
+
+The helper retains only its private checked cut, in-flight exchange, and
+closed-pair positions and identities. It checks the adjacent optional receipt
+at its real record position, then waits for the matching close. The first
+pair requires version 2 and later pairs require version 3. Repeated turn,
+response or Submit IDs hold the entire result.
+
+At a safe cut, `protected_progress` echoes `session` and `request` and carries
+`staged`, `checked` and empty `rows`. These sequence counters are monotonic,
+with `checked` at or below `staged`. Closure may require one final deferral
+before page assembly. Each exchange has a five-second cooperative deadline.
+The helper verifies the current file names and private descriptors again before
+replying. Older pages use indexed membership for the exact ancestor, receipts
+and closes. Missing evidence, an uncovered suffix, incompatible cuts, or an
+indivisible record or pair that exceeds a budget return an empty
+`coverage_hold`. Verification uses the existing append-only journal and index
+without writing or restoring a cursor from a request.

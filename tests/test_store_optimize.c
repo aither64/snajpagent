@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "fixture_store_binary.h"
 #include "fs.h"
+#include "store_binary_legacy.h"
 #include "store_binary_wire.h"
 
 #include <assert.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +14,7 @@
 
 void test_store_optimize(void);
 int fixture_storage_command(const char *operation, const char *path);
+int fixture_pager_append(const char *journal_path, const char *index_path);
 
 /* Expose exact canonical record bytes, including unknown optional metadata;
  * the public semantic history deliberately omits those records. */
@@ -74,6 +77,149 @@ fixture_storage_command(const char *operation, const char *path)
     return 0;
 }
 
+/* The Python fixture supplies semantic records in batch order. Use the normal
+ * native codecs so the pager sees real boundaries and membership paths. */
+static void
+pager_fixture_batch(const json_t *input, struct snag_binary_anchor *before,
+    const struct snag_binary_identity *identity, struct snag_binary_index_tree *tree,
+    int journal, int index, struct snag_buf *scratch, uint64_t *time, bool check_budget)
+{
+    size_t count = json_array_size(input);
+    assert(count && count <= 8u);
+    struct snag_binary_record records[8] = {0};
+    struct snag_buf payloads[8] = {0};
+    uint64_t turns = before->turns;
+    for (size_t i = 0u; i < count; ++i) {
+        const json_t *record = json_array_get(input, i);
+        const char *type = snag_json_string(record, "type");
+        json_t *data = json_object_get(record, "data");
+        struct snag_buf *payload = &payloads[i];
+        payload->max = SNAG_MAX_EVENT_LINE;
+        assert(type && data);
+        if (!strcmp(type, "projection")) {
+            assert(count == 1u);
+            char hash[SNAG_SHA256_HEX_LEN + 1u];
+            for (size_t j = 0u; j < sizeof(before->digest); ++j)
+                snprintf(hash + 2u * j, 3u, "%02x", (unsigned int)before->digest[j]);
+            json_t *terminal = json_pack("{s:I,s:I,s:s}", "seq",
+                (json_int_t)(before->next_seq - 1u), "end", (json_int_t)before->end,
+                "sha256", hash);
+            assert(terminal && !json_object_set_new(data, "terminal", terminal));
+            assert(!json_object_set_new(data, "created_ms", json_integer(identity->created_ms)));
+            assert(!snag_json_canonical(data, payload));
+            records[i].kind = SNAG_BINARY_PUBLIC_PROJECTION;
+            records[i].flags = SNAG_BINARY_RECORD_OPTIONAL;
+            records[i].version = SNAG_BINARY_DIRECT_PROJECTION_VERSION;
+        } else {
+            enum snag_binary_kind kind;
+            assert(!snag_binary_legacy_encode(payload, type, data, &kind));
+            if (kind == SNAG_BINARY_TURN_STARTED) ++turns;
+            records[i].kind = kind;
+            records[i].version = snag_binary_event_version(kind);
+        }
+        records[i].timestamp_ms = ++*time;
+        records[i].payload = payload->data;
+        records[i].size = payload->len;
+    }
+    struct snag_binary_anchor after;
+    struct snag_buf decoded = {.max = SNAG_BINARY_BATCH_MAX};
+    struct snag_buf wire = {.max = SNAG_BINARY_WIRE_BATCH_MAX};
+    struct snag_buf entries = {.max = SNAG_BINARY_INDEX_BATCH_MAX + 2048u};
+    assert(!snag_binary_batch_encode(&decoded, before, records, (uint32_t)count, turns, &after));
+    assert(!snag_binary_wire_encode(&wire, decoded.data, decoded.len));
+    assert(!snag_binary_index_tree_append_batch(&entries, tree, identity, before, &after,
+        decoded.data, decoded.len));
+    assert(!snag_write_full(journal, wire.data, wire.len));
+    assert(!snag_write_full(index, entries.data, entries.len));
+    if (check_budget) {
+        struct snag_binary_anchor checked;
+        struct snag_binary_batch batch;
+        size_t cost = wire.len > decoded.len ? wire.len : decoded.len;
+        size_t budget = cost - 1u;
+        assert(snag_binary_batch_read_budgeted(journal, after.end, before, scratch,
+            &batch, &checked, &budget) == 2 && budget == cost - 1u);
+        budget = cost;
+        assert(!snag_binary_batch_read_budgeted(journal, after.end, before, scratch,
+            &batch, &checked, &budget) && !budget);
+        assert(checked.next_seq == after.next_seq && checked.end == after.end &&
+            !memcmp(checked.digest, after.digest, sizeof(after.digest)));
+        budget = cost;
+        assert(snag_binary_batch_read_budgeted(journal, after.end - 1u, before, scratch,
+            &batch, &checked, &budget) < 0 && budget == cost);
+    }
+    *before = after;
+    snag_buf_free(&entries);
+    snag_buf_free(&wire);
+    snag_buf_free(&decoded);
+    for (size_t i = 0u; i < count; ++i) snag_buf_free(&payloads[i]);
+}
+
+int
+fixture_pager_append(const char *journal_path, const char *index_path)
+{
+    int journal = snag_open_history(journal_path), index = snag_open_history(index_path);
+    assert(journal >= 0 && index >= 0);
+    snag_file_info journal_info, index_info;
+    assert(!snag_fstat(journal, &journal_info) && !snag_fstat(index, &index_info));
+    struct snag_binary_identity identity;
+    struct snag_binary_anchor before;
+    unsigned char header[SNAG_BINARY_HEADER_SIZE];
+    assert(snag_pread(journal, header, sizeof(header), 0) == sizeof(header));
+    assert(!snag_binary_header_decode(header, sizeof(header), &identity, &before));
+    if (!index_info.st_size) {
+        unsigned char encoded[SNAG_BINARY_INDEX_HEADER_SIZE];
+        snag_binary_index_header_encode(encoded, &identity);
+        assert(!snag_write_full(index, encoded, sizeof(encoded)));
+    }
+    struct snag_binary_index_tree tree = {0};
+    struct snag_buf scratch = {.max = SNAG_BINARY_BATCH_MAX};
+    uint64_t time = identity.created_ms;
+    while (before.end < (uint64_t)journal_info.st_size) {
+        struct snag_binary_batch batch;
+        struct snag_binary_anchor after;
+        struct snag_buf entries = {.max = SNAG_BINARY_INDEX_BATCH_MAX + 2048u};
+        assert(!snag_binary_batch_read(journal, journal_info.st_size, &before, &scratch,
+            &batch, &after));
+        size_t offset = SNAG_BINARY_BATCH_HEADER_SIZE;
+        struct snag_binary_record record;
+        uint64_t sequence;
+        while (!snag_binary_record_next(&batch, &offset, &record, &sequence))
+            time = record.timestamp_ms;
+        assert(!snag_binary_index_tree_append_batch(index_info.st_size ? NULL : &entries,
+            &tree, &identity, &before, &after, batch.data, batch.size));
+        if (entries.len) assert(!snag_write_full(index, entries.data, entries.len));
+        snag_buf_free(&entries);
+        before = after;
+    }
+    int64_t index_end;
+    assert(!snag_binary_index_end(tree.count, &index_end));
+    assert(!snag_fstat(index, &index_info) && index_info.st_size == index_end);
+    struct snag_buf line = {.max = 8u * SNAG_MAX_EVENT_LINE};
+    bool first = true;
+    for (int c; (c = getchar()) != EOF;) {
+        if (c != '\n') {
+            assert(!snag_buf_putc(&line, (unsigned char)c));
+            continue;
+        }
+        json_t *input = json_loadb((const char *)line.data, line.len, JSON_REJECT_DUPLICATES, NULL);
+        pager_fixture_batch(input, &before, &identity, &tree, journal, index, &scratch,
+            &time, first);
+        json_decref(input);
+        snag_buf_reset(&line);
+        first = false;
+        printf("{\"seq\":%" PRIu64 ",\"end\":%" PRIu64 ",\"sha256\":\"", before.next_seq - 1u,
+            before.end);
+        for (size_t i = 0u; i < sizeof(before.digest); ++i)
+            printf("%02x", (unsigned int)before.digest[i]);
+        puts("\"}");
+    }
+    assert(!ferror(stdin) && !line.len);
+    snag_buf_free(&line);
+    snag_buf_free(&scratch);
+    assert(!close(index) && !close(journal));
+    return 0;
+}
+
 void
 test_store_optimize(void)
 {
@@ -108,6 +254,13 @@ test_store_optimize(void)
     struct snag_binary_batch batch;
     assert(!snag_binary_batch_read(fd, after.end, &initial, &scratch, &batch, &tail));
     assert(scratch.len == original_size && !memcmp(scratch.data, original, original_size));
+    size_t verification = original_size - 1u;
+    assert(snag_binary_batch_read_budgeted(fd, after.end, &initial, &scratch, &batch, &tail,
+        &verification) == 2 && verification == original_size - 1u);
+    verification = original_size;
+    assert(!snag_binary_batch_read_budgeted(fd, after.end, &initial, &scratch, &batch, &tail,
+        &verification) && !verification);
+
     assert(!memcmp(&tail, &after, sizeof(tail)));
     struct snag_binary_anchor before;
     assert(!snag_binary_batch_previous(fd, &after, &scratch, &batch, &before));

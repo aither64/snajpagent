@@ -829,10 +829,10 @@ read_wire_header(int fd, uint64_t offset,
     return snag_binary_wire_header(wire, sizeof(wire), header) == 0 ? 0 : invalid();
 }
 
-int
-snag_binary_batch_read(int fd, uint64_t boundary,
+static int
+batch_read(int fd, uint64_t boundary,
     const struct snag_binary_anchor *anchor, struct snag_buf *scratch,
-    struct snag_binary_batch *batch, struct snag_binary_anchor *next)
+    struct snag_binary_batch *batch, struct snag_binary_anchor *next, size_t *remaining)
 {
     if (fd < 0 || !anchor || !scratch || !batch || !next) return invalid();
     snag_buf_reset(scratch);
@@ -840,7 +840,7 @@ snag_binary_batch_read(int fd, uint64_t boundary,
         return invalid();
     }
     if (boundary - anchor->end < SNAG_BINARY_BATCH_HEADER_SIZE + 1u) {
-        return tail_is_open(fd, anchor->end, boundary);
+        return remaining ? invalid() : tail_is_open(fd, anchor->end, boundary);
     }
     unsigned char header[SNAG_BINARY_BATCH_HEADER_SIZE];
     if (read_wire_header(fd, anchor->end, header) < 0 ||
@@ -854,8 +854,11 @@ snag_binary_batch_read(int fd, uint64_t boundary,
     size_t needed;
     if (batch_wire_size(header, &needed) < 0) return -1;
     if (needed > boundary - anchor->end) {
-        return tail_is_open(fd, anchor->end, boundary);
+        return remaining ? invalid() : tail_is_open(fd, anchor->end, boundary);
     }
+    size_t decoded = (size_t)get_le(header + 8u, 8u);
+    size_t cost = needed > decoded ? needed : decoded;
+    if (remaining && cost > *remaining) return 2;
     struct snag_buf wire = {.max = SNAG_BINARY_WIRE_BATCH_MAX};
     int rc = -1;
     if (snag_buf_reserve(&wire, needed) < 0 ||
@@ -864,9 +867,14 @@ snag_binary_batch_read(int fd, uint64_t boundary,
     }
     snag_buf_reset(scratch);
     if (snag_binary_wire_decode(scratch, wire.data, needed) < 0) goto done;
+    if (remaining && (scratch->len < sizeof(header) ||
+            memcmp(scratch->data, header, sizeof(header)))) {
+        invalid();
+        goto done;
+    }
     size_t packed = (size_t)get_le(header + 72u, 8u);
     if (packed) {
-        size_t length = (size_t)get_le(header + 8u, 8u);
+        size_t length = decoded;
         size_t body = length - SNAG_BINARY_BATCH_HEADER_SIZE - SNAG_BINARY_BATCH_FOOTER_SIZE;
         if (ZSTD_findFrameCompressedSize(scratch->data + sizeof(header), packed) != packed) {
             invalid();
@@ -888,9 +896,27 @@ snag_binary_batch_read(int fd, uint64_t boundary,
         wire = swap;
     }
     rc = snag_binary_batch_decode(scratch->data, scratch->len, anchor, batch, next);
+    if (!rc && remaining) *remaining -= cost;
 done:
     snag_buf_free(&wire);
     return rc;
+}
+
+int
+snag_binary_batch_read(int fd, uint64_t boundary,
+    const struct snag_binary_anchor *anchor, struct snag_buf *scratch,
+    struct snag_binary_batch *batch, struct snag_binary_anchor *next)
+{
+    return batch_read(fd, boundary, anchor, scratch, batch, next, NULL);
+}
+
+int
+snag_binary_batch_read_budgeted(int fd, uint64_t boundary,
+    const struct snag_binary_anchor *anchor, struct snag_buf *scratch,
+    struct snag_binary_batch *batch, struct snag_binary_anchor *next, size_t *remaining)
+{
+    if (!remaining) return invalid();
+    return batch_read(fd, boundary, anchor, scratch, batch, next, remaining);
 }
 
 static bool
