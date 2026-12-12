@@ -41,10 +41,16 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/socket.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
 #define RESUME_COMMAND_MAX (4u * 1024u * 1024u)
+
+static const char managed_provider_settings[] =
+    "You can't change provider settings in this managed session.";
 
 #if SNAJPAGENT_VM
 struct snag_app_direct {
@@ -557,12 +563,106 @@ present_committed_event(struct app_state *app, const char *type, uint64_t seq, c
     return 0;
 }
 
+static bool
+managed_goal_lease_current(const struct app_state *app, uint64_t generation)
+{
+    return generation && !app->managed_initial_sha256 && !app->interrupt_requested &&
+        !app->input_closed && !app->automatic_work_held &&
+        generation == snag_ui_session_attachment(&app->ui);
+}
+
+static uint64_t
+managed_goal_admission_generation(const struct app_state *app)
+{
+    return app->session.active_turn && app->session.active_goal
+        ? app->managed_goal_turn_generation : app->managed_goal_generation;
+}
+
+static bool
+managed_goal_authorized(const struct app_state *app)
+{
+    return !app->managed_config_sha256 ||
+        managed_goal_lease_current(app, managed_goal_admission_generation(app));
+}
+
+static bool
+managed_goal_turn_authorized(const struct app_state *app)
+{
+    return !app->managed_goal_work_generation ||
+        managed_goal_lease_current(app, app->managed_goal_work_generation);
+}
+
+bool
+snag_app_hold_lost_goal_lease(struct app_state *app)
+{
+    if (managed_goal_turn_authorized(app)) return false;
+    app->interrupt_requested = true;
+    return true;
+}
+
+bool
+snag_app_provider_retry_allowed(const void *opaque)
+{
+    return managed_goal_turn_authorized(opaque) && snag_app_retry_allowed(opaque);
+}
+
+static bool
+managed_initial_matches(const struct app_state *app, const char *text)
+{
+    const struct snag_ui *ui = &app->ui;
+    const struct snag_session *session = &app->session;
+    if (!text || snag_text_blank(text) || !ui->input_interface || !ui->input_attachment ||
+        !snag_hex_is_lower(ui->view_request, SNAG_ID_HEX_LEN) ||
+        ui->input_captured || ui->input_local || ui->input_echoed ||
+        ui->input_view != SNAG_RENDER_ROLLOUT || snag_prompt_command(text) ||
+        session->turn_count || session->active_turn || session->pending_input ||
+        session->pending_queue_count || session->pending_steering_count ||
+        session->pending_controls || session->process_count || session->timer_id[0] ||
+        session->append_rollback_pending || app->automatic_work_held ||
+        snag_ui_active_goal_count(session) || app->draft_content)
+        return false;
+    char key[SNAG_ID_HEX_LEN + SNAG_SHA256_HEX_LEN + 1u];
+    char commitment[SNAG_SHA256_HEX_LEN + 1u];
+    memcpy(key, ui->view_request, SNAG_ID_HEX_LEN);
+    snag_sha256_hex(text, strlen(text), key + SNAG_ID_HEX_LEN);
+    snag_sha256_hex(key, sizeof(key) - 1u, commitment);
+    return !strcmp(commitment, app->managed_initial_sha256);
+}
+
 static int
 commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     const char *request, uint64_t generation, struct snag_app_admission *admission,
     char *error, size_t error_size)
 {
     uint64_t seq;
+    bool managed_first = app->managed_initial_sha256 && !strcmp(type, "input_received");
+    bool arms_goal = app->managed_config_sha256 &&
+        snag_string_in(type, "goal_started goal_resumed");
+    bool starts_managed_goal = app->managed_config_sha256 && !strcmp(type, "turn_started") &&
+        snag_string_in(snag_json_string(data, "input_kind"), "goal");
+    if (app->managed_initial_sha256 && !snag_string_in(type, "session_named session_options") &&
+        (!managed_first || generation != app->ui.input_attachment || !request ||
+            !managed_initial_matches(app, snag_json_string(data, "text")) ||
+            json_is_true(json_object_get(data, "read_only")) ||
+            json_object_get(data, "origin") || json_object_get(data, "content"))) {
+        json_decref(data);
+        return snag_fail(error, error_size, EPERM, "initial input is held");
+    }
+    if (app->managed_config_sha256 && (arms_goal || !strcmp(type, "goal_replaced")) &&
+        !app->managed_goal_command) {
+        json_decref(data);
+        return snag_fail(error, error_size, EPERM, "goal control requires the attached terminal");
+    }
+    if (app->managed_goal_command && !strncmp(type, "goal_", 5u))
+        generation = app->managed_goal_command;
+    if (starts_managed_goal) {
+        generation = app->managed_goal_work_generation;
+        if (!managed_goal_lease_current(app, generation) ||
+            snag_goals_status(&app->session) != SNAG_GOAL_ACTIVE) {
+            json_decref(data);
+            return snag_fail(error, error_size, EPERM, "goal continuation is held");
+        }
+    }
     enum snag_goal_status previous_goal_status = snag_goals_status(&app->session);
     if (app->ui.input_received_ms &&
         snag_string_in(type, "steering_added future_turn_queued future_turn_edited") &&
@@ -605,6 +705,12 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     } else {
         if (admission) admission->attempted = true;
         committed = snag_session_commit(&app->session, type, data, &seq, error, error_size);
+        if (!committed && managed_first) {
+            app->managed_initial_sha256 = NULL;
+            snag_ui_managed_initial_pending(&app->ui, false);
+        }
+        if (!committed && arms_goal) app->managed_goal_generation = generation;
+        if (!committed && starts_managed_goal) app->managed_goal_turn_generation = generation;
         if (generation) snag_ui_view_admission_release(&app->ui);
     }
 #if SNAJPAGENT_VM
@@ -764,7 +870,9 @@ commit_input(struct app_state *app, const char *type, json_t *data, const json_t
             ? app->ui.view_request
             : NULL;
     uint64_t before = app->session.next_seq;
-    int rc = commit_event_with_request(app, type, data, request, 0u, NULL, error, error_size);
+    uint64_t generation = app->managed_initial_sha256 ? app->ui.input_attachment : 0u;
+    int rc =
+        commit_event_with_request(app, type, data, request, generation, NULL, error, error_size);
     if (app->session.next_seq != before) {
         json_decref(app->draft_content);
         app->draft_content = remaining;
@@ -2541,6 +2649,7 @@ change_fast(struct app_state *app, const char *argument)
         else if (!strcmp(argument, "ultra")) tier = "ultrafast";
         else if (!strcmp(argument, "off")) tier = "default";
         else return app_error(app, "usage: /fast [on|ultra|off|status]");
+        if (app->managed_config_sha256) return app_error(app, managed_provider_settings);
     }
     if (tier && (!current || strcmp(current, tier))) {
         char error[256] = {0};
@@ -2576,6 +2685,8 @@ record_model_selection(struct app_state *app, const char *provider, const char *
     const char *effort, char *error, size_t error_size)
 {
     if (model_selection_matches(&app->session, provider, model, effort)) return 0;
+    if (app->managed_config_sha256)
+        return snag_fail(error, error_size, EPERM, "managed provider settings are fixed");
     return commit_event(app, "model_selection_changed",
         model_selection_event(&app->session, provider, model, effort), error, error_size);
 }
@@ -2843,6 +2954,7 @@ change_fallback(struct app_state *app, const char *argument)
     if (!argument)
         return app_textf(app, SNAG_UI_HOST, "Fallback: %s%s", fallback_model(app),
             app->session.turn_fallback_active ? " (serving this API call)" : "");
+    if (app->managed_config_sha256) return app_error(app, managed_provider_settings);
     if (!snag_strcpy(copy, sizeof(copy), argument))
         return app_error(app, "fallback selector is too long");
     char *selector = trim_selector_part(copy);
@@ -2894,6 +3006,8 @@ change_model(struct app_state *app, const char *value, bool active)
     int rc;
 
     if (value) {
+        if (app->managed_config_sha256 && strcmp(value, "list"))
+            return app_error(app, managed_provider_settings);
         copy = snag_strdup_checked(value, SNAG_CONFIG_PATH_MAX);
         if (!copy) return app_error(app, "model selector is too long");
         selector = trim_selector_part(copy);
@@ -3215,9 +3329,16 @@ reload_config(struct app_state *app, char *error, size_t error_size)
         snag_errorf(error, error_size, "cannot initialize configuration defaults");
         goto out;
     }
-    if (snag_config_load(&candidate, app->config_allow_create ? NULL : app->config_path,
-            app->store.root_path, error, error_size) < 0)
+    if (app->managed_config_sha256) {
+        if (snag_config_load_snapshot(&candidate, app->config_path, app->store.root_path,
+                app->managed_config_sha256, error, error_size) < 0)
+            goto out;
+        candidate.auto_update = false;
+        candidate.allow_model_change = false;
+    } else if (snag_config_load(&candidate, app->config_allow_create ? NULL : app->config_path,
+                   app->store.root_path, error, error_size) < 0) {
         goto out;
+    }
     file_network = candidate.irc;
     merge_file_network(app, &candidate);
     if (snag_irc_normalize(&candidate, error, error_size) < 0) goto out;
@@ -3338,6 +3459,11 @@ service_external(void *opaque)
 static int
 run_config_editor(struct app_state *app, bool *success, char *error, size_t error_size)
 {
+    if (app->managed_config_sha256) {
+        (void)snag_errorf(error, error_size,
+            "The configuration is fixed for this managed session.");
+        return 1;
+    }
     const char *editor = getenv("EDITOR");
 
     if (app->transfer) {
@@ -3399,6 +3525,8 @@ change_config(struct app_state *app, bool active)
 static int
 change_effort(struct app_state *app, const char *value, bool active)
 {
+    if (app->managed_config_sha256 && value)
+        return app_error(app, managed_provider_settings);
     char error[256] = {0};
     char *copy = NULL;
     char *effort = NULL;
@@ -3514,6 +3642,7 @@ change_context(struct app_state *app, const char *value, bool active)
     choice.mode = app->session.context_mode;
     choice.tokens = app->session.context_tokens;
     if (!value) return report_context(app, provider, &choice);
+    if (app->managed_config_sha256) return app_error(app, managed_provider_settings);
     copy = snag_strdup_checked(value, SNAG_CONFIG_PATH_MAX);
     if (!copy) return app_error(app, "context selector is too long");
     word = copy;
@@ -3611,6 +3740,8 @@ network_command(struct app_state *app, const char *line, bool *handled)
         strncmp(line, "/disconnect", 11u) == 0 && (!line[11] || isspace((unsigned char)line[11]));
     *handled = server || connect || disconnect;
     if (!*handled) return 0;
+    if (app->managed_config_sha256)
+        return app_error(app, "IRC is disabled for this managed session.");
     /* Model tools mutate live owners directly. Start terminal commands from
      * those authoritative roles so /disconnect also sees tool-created clients. */
     if (app->irc) snag_irc_roles(app->irc, &candidate);
@@ -4288,6 +4419,8 @@ handle_common_command(
         }
         if ((verb == 1u && argument[0] == 'a') ||
             (verb == 6u && !strncmp(argument, "attach", 6u))) {
+            if (app->managed_config_sha256)
+                return app_error(app, "You can't switch sessions from this managed terminal.");
             if (!app->ui.native) return app_error(app, "native attachment is unavailable here");
             while (verb < len && isspace((unsigned char)argument[verb])) ++verb;
             if (len == verb || len - verb > SNAG_ID_HEX_LEN)
@@ -4958,7 +5091,11 @@ snag_app_input_command(
         snag_buf_free(&commands.parts);
         return -1;
     }
+    uint64_t previous = app->managed_goal_command;
+    app->managed_goal_command = app->managed_config_sha256 && !app->managed_initial_sha256
+        ? app->ui.input_terminal_attachment : 0u;
     int rc = input_line_command(app, line, &commands, active, handled, prompt_ready);
+    app->managed_goal_command = previous;
     snag_buf_free(&commands.parts);
     return rc;
 }
@@ -5013,7 +5150,8 @@ poll_input(struct app_state *app, int timeout_ms, enum snag_term_action *action,
     int rc = idle_loop ? snag_ui_poll_owner(&app->ui, timeout_ms, action, line) :
         snag_ui_poll(&app->ui, timeout_ms, action, line);
     char error[256] = {0};
-    if (rc >= 0 && snag_app_save_resume_options(app, error, sizeof(error)) < 0) {
+    if (rc >= 0 && !app->managed_initial_sha256 &&
+        snag_app_save_resume_options(app, error, sizeof(error)) < 0) {
         (void)app_error(app, error);
     }
 #if SNAJPAGENT_VM
@@ -5042,7 +5180,8 @@ again:;
     if (service_pager(app) < 0 || service_attachment(app, app->pager != NULL) < 0) return -1;
     if (app->pager && timeout_ms > 25u) timeout_ms = 25u;
     if (snag_mcp_watching(app->mcp) && timeout_ms > 100u) timeout_ms = 100u;
-    if (snag_app_shutdown(app) || (app->interrupt_requested && !leaving)) {
+    if (snag_app_shutdown(app) || snag_app_hold_lost_goal_lease(app) ||
+        (app->interrupt_requested && !leaving)) {
         snag_app_audio_close(app);
         app->interrupt_requested = true;
         return 2;
@@ -6043,7 +6182,7 @@ turn_recovery_wait(struct app_state *app, struct turn_retry *retry)
            (policy || settings || snag_monotonic_ms() < deadline ||
                (goal && snag_goals_status(&app->session) == SNAG_GOAL_PAUSED))) {
         int rc = snag_app_active_input_pump(app, 25u);
-        if (rc == 2) break;
+        if (rc == 2 || snag_app_hold_lost_goal_lease(app)) break;
         if (app->control_requested && !app->session.response_open &&
             !app->session.pending_call_count) {
             if (apply_controls(app) < 0) {
@@ -6396,6 +6535,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         snag_secret_set_free(&protection);
         memset(&provider_failure, 0, sizeof(provider_failure));
         error[0] = '\0';
+        if (snag_app_hold_lost_goal_lease(app)) goto user_interrupted;
         bool reconfigured =
             (app->session.pending_controls & (SNAG_CONTROL_CONFIG | SNAG_CONTROL_RELOAD)) != 0u;
         if (apply_controls(app) < 0) goto fail;
@@ -6787,6 +6927,8 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             !compacted_before_response && cycle == 1u && !fallback_call &&
             fresh_public_response(app, &projection, steering);
 #endif
+        /* Closing responses use the turn's attachment even after goal status changes. */
+        if (snag_app_hold_lost_goal_lease(app)) goto user_interrupted;
         app->response_started_ms = snag_monotonic_ms();
         if (commit_event(app, "response_started",
                 snag_app_response_started_data(app, turn_id, response_id, cycle, &projection,
@@ -6845,6 +6987,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             capture_protection ? &protection : NULL, error, sizeof(error), &provider_retry_count);
         app->provider_request_ready = false;
         if (snag_app_provider_activity(app, false) < 0) goto fail;
+        if (provider_rc != 0 && snag_app_hold_lost_goal_lease(app)) provider_rc = 2;
         if (provider_rc < 0 && provider_failure.retry_after_ms > app->recovery_delay_ms)
             app->recovery_delay_ms = provider_failure.retry_after_ms;
         if (provider_rc == 0) {
@@ -7461,6 +7604,11 @@ run_tracked_turn(struct app_state *app, const char *prompt, const struct snag_qu
         prompt = app->session.active_prompt;
         content = NULL;
     }
+    uint64_t goal_generation = 0u;
+    if (goal_turn && app->managed_config_sha256) {
+        goal_generation = managed_goal_admission_generation(app);
+        if (!managed_goal_lease_current(app, goal_generation)) return 0;
+    }
     if (!app->session.active_turn && !queued && !goal_turn) {
         char error[256] = {0};
         if (!snag_text_valid(prompt, 1u, SNAG_MAX_DIRECT_PROMPT)) {
@@ -7542,7 +7690,14 @@ run_tracked_turn(struct app_state *app, const char *prompt, const struct snag_qu
     if (!app->input_closed) app->interrupt_requested = false;
     if (!app->input_received_ms) app->input_received_ms = snag_time_ms();
     app->ui.input_received_ms = 0u;
+    /* A later command can grant a new turn, but cannot change this turn's lease. */
+    uint64_t previous_goal_generation = app->managed_goal_work_generation;
+    app->managed_goal_work_generation = goal_generation;
     for (;;) {
+        if (snag_app_hold_lost_goal_lease(app)) {
+            rc = 1;
+            break;
+        }
         if (queued && !app->session.active_turn) {
             const struct snag_queued_turn *current = NULL;
             for (size_t i = 0; i < app->session.pending_queue_count; ++i)
@@ -7576,6 +7731,7 @@ run_tracked_turn(struct app_state *app, const char *prompt, const struct snag_qu
         retry.settings_invalid = false;
         rc = run_turn(
             app, &retry, retained, queued, goal_turn, timer_turn, read_only, retained_content);
+        if (snag_app_hold_lost_goal_lease(app)) break;
         if (app->session.turn_count != turns) queued = NULL;
         if (app->turn_policy_stopped) {
             retry.attempts = 0u;
@@ -7685,6 +7841,7 @@ run_tracked_turn(struct app_state *app, const char *prompt, const struct snag_qu
             }
         }
     }
+    app->managed_goal_work_generation = previous_goal_generation;
     if (app->interrupt_requested && !app->input_closed &&
         snag_goals_status(&app->session) == SNAG_GOAL_ACTIVE) {
         char error[256] = {0};
@@ -7962,7 +8119,7 @@ idle_poll_timeout(const struct app_state *app)
 static int
 run_ready_chains(struct app_state *app)
 {
-    if (app->automatic_work_held) return 0;
+    if (app->automatic_work_held || app->managed_initial_sha256) return 0;
     for (;;) {
         int turn_rc;
 
@@ -7985,7 +8142,8 @@ run_ready_chains(struct app_state *app)
             if (app->interrupt_requested) return 0;
             if (app->session.policy_stopped) return 0;
             if (app->session.active_goal &&
-                snag_goals_status(&app->session) != SNAG_GOAL_ACTIVE) return 0;
+                (!managed_goal_authorized(app) ||
+                    snag_goals_status(&app->session) != SNAG_GOAL_ACTIVE)) return 0;
             turn_rc = run_tracked_turn(app, app->session.active_prompt, NULL,
                 app->session.active_goal, app->session.active_read_only, NULL, false);
             if (turn_rc != 0 && turn_rc != SNAG_APP_INPUT_READY) return turn_rc;
@@ -8016,7 +8174,7 @@ run_ready_chains(struct app_state *app)
             if (turn_rc != 0 && turn_rc != SNAG_APP_INPUT_READY) return turn_rc;
             continue;
         }
-        if (app->goal_armed && !app->session.last_turn_failed &&
+        if (app->goal_armed && managed_goal_authorized(app) && !app->session.last_turn_failed &&
             app->session.pending_queue_count == 0u &&
             snag_goals_status(&app->session) == SNAG_GOAL_ACTIVE) {
             turn_rc =
@@ -8254,6 +8412,8 @@ select_primary(struct app_state *app)
         strcmp(snag_json_string(request, "instance"), ui->view_instance) ||
         strcmp(snag_json_string(request, "expected_settings_revision"), revision)) {
         detail = "stale primary settings observation";
+    } else if (app->managed_config_sha256) {
+        detail = "managed provider settings are fixed";
     } else if (app->settings_write_uncertain) {
         detail = "previous primary selection requires fresh recovery";
     } else if (!primary_selection_idle(app)) {
@@ -8460,6 +8620,27 @@ interactive_loop(struct app_state *app, const char *initial)
                 }
                 continue;
             }
+            if (app->managed_initial_sha256) {
+                if (action != SNAG_TERM_SUBMIT || !managed_initial_matches(app, owned)) {
+                    if (app->ui.view_request[0] && snag_ui_view_result(&app->ui,
+                            app->ui.view_request, "rejected", 0u, "initial input is held") < 0)
+                        goto ui_failed;
+                } else {
+                    uint64_t failures = app->session.write_failures;
+                    rc = run_tracked_turn(app, owned, NULL, false, false, NULL, false);
+                    if (app->managed_initial_sha256 && app->ui.view_request[0] &&
+                        snag_ui_view_result(&app->ui, app->ui.view_request,
+                            app->session.write_failures != failures ? "unknown" : "rejected", 0u,
+                            "initial input could not be committed") < 0)
+                        goto ui_failed;
+                    if ((rc == 3 || rc == 6) &&
+                        (!app->managed_initial_sha256 || app->session.write_failures != failures))
+                        goto operation_failed;
+                }
+                app->input_received_ms = app->ui.input_received_ms = 0u;
+                if (set_input_prompt(app, false) < 0) goto ui_failed;
+                continue;
+            }
             if (action == SNAG_TERM_SELECT_PRIMARY) {
                 rc = select_primary(app);
                 app->ui.input_received_ms = 0u;
@@ -8645,9 +8826,26 @@ direct_ui(struct snag_app_direct *direct, struct snag_ui *ui)
 }
 #endif /* SNAJPAGENT_VM */
 
+struct managed_new {
+    const char *config_sha256, *initial_sha256;
+};
+
+static bool
+managed_gateway_config(const struct snag_config *config)
+{
+    const struct snag_provider_config *gateway =
+        config->provider[0] ? snag_config_provider(config, config->provider) : NULL;
+    return gateway &&
+        gateway->auth == SNAG_AUTH_API_KEY && gateway->api_key.kind != SNAG_SECRET_NONE &&
+        gateway->exact_token_count == SNAG_TOKEN_COUNT_OFF && !gateway->fallback_daybreak &&
+        config->model[0] && !snag_string_in(config->model, "none default") &&
+        !config->fallback_model[0] && !snag_irc_enabled(config) &&
+        !json_object_size(config->mcp_servers);
+}
+
 static int
 run_owner(const struct snag_cli *cli, const char *program, struct snag_session_process *process,
-    int report_fd, struct snag_app_direct *direct)
+    int report_fd, struct snag_app_direct *direct, const struct managed_new *managed)
 {
     struct snag_cli effective = *cli, saved;
     json_t *saved_options = NULL;
@@ -8669,6 +8867,10 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     memset(&app, 0, sizeof(app));
     app.program = program;
     app.managed_owner = report_fd >= 0;
+    if (managed) {
+        app.managed_config_sha256 = managed->config_sha256;
+        app.managed_initial_sha256 = managed->initial_sha256;
+    }
     app.auth_directory.fd = -1;
     app.metrics_started_ms = snag_monotonic_ms();
     app.switch_target = SNAG_RENDER_VIEW_COUNT;
@@ -8683,7 +8885,8 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     snag_session_init(&app.session);
     (void)snag_http_init();
     if (snag_ui_init(&app.ui) < 0) {
-        owner_report(&report_fd, NULL, "Cannot initialize owner UI");
+        if (managed) (void)close(report_fd);
+        else owner_report(&report_fd, NULL, "Cannot initialize owner UI");
 #if SNAJPAGENT_VM
         direct_report(direct, NULL, "Cannot initialize owner UI");
 #endif
@@ -8698,7 +8901,8 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     direct_ui(direct, &app.ui);
 #endif /* SNAJPAGENT_VM */
     if (process && snag_ui_session_start(&app.ui, process) < 0) {
-        owner_report(&report_fd, NULL, "Cannot start native owner UI");
+        if (managed) (void)close(report_fd);
+        else owner_report(&report_fd, NULL, "Cannot start native owner UI");
         snag_ui_free(&app.ui);
         return 3;
     }
@@ -8756,7 +8960,17 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
             goto invalid;
     }
     app.config_allow_create = cli->config_path == NULL;
-    if (snag_config_load(&config, cli->config_path, dotdir, error, sizeof(error)) < 0) goto invalid;
+    if (managed) {
+        if (snag_config_load_snapshot(&config, cli->config_path, dotdir, managed->config_sha256,
+                error, sizeof(error)) < 0 || !managed_gateway_config(&config))
+            goto invalid;
+        config.auto_update = false;
+        config.allow_model_change = false;
+        app.ui.managed_new_off = true;
+        snag_ui_managed_initial_pending(&app.ui, true);
+    } else if (snag_config_load(&config, cli->config_path, dotdir, error, sizeof(error)) < 0) {
+        goto invalid;
+    }
     if (direct && snag_ui_leaving(&app.ui)) {
         rc = 0;
         goto out;
@@ -8927,7 +9141,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         rc = 0;
         goto out;
     }
-    if (!cli->execute) {
+    if (!cli->execute && !managed) {
         if (snag_irc_open(&app.irc, &config, app.session.cwd, snag_app_irc_event,
                 snag_app_irc_trace, &app, error, sizeof(error)) < 0 ||
             snag_irc_bind_conversations(app.irc, app.session.irc_conversations) < 0 ||
@@ -8984,10 +9198,15 @@ invalid:
 fail:
     rc = 3;
 report:
-    (void)snag_ui_text(&app.ui, SNAG_UI_ERROR, invalid_message);
+    if (!managed || report_fd < 0) (void)snag_ui_text(&app.ui, SNAG_UI_ERROR, invalid_message);
 out:
     (void)refresh_metrics(&app, true);
-    owner_report(&report_fd, app.session.log_fd >= 0 ? app.session.id : NULL, invalid_message);
+    if (managed && report_fd >= 0) {
+        (void)close(report_fd);
+        report_fd = -1;
+    } else {
+        owner_report(&report_fd, app.session.log_fd >= 0 ? app.session.id : NULL, invalid_message);
+    }
 #if SNAJPAGENT_VM
     if (direct && rc)
         direct_report(direct, NULL,
@@ -9081,7 +9300,7 @@ direct_main(void *opaque)
     cli.resume = direct->resume != NULL;
     cli.resume_id = direct->resume;
     cli.session_name = direct->name;
-    int status = run_owner(&cli, direct->program, NULL, -1, direct);
+    int status = run_owner(&cli, direct->program, NULL, -1, direct, NULL);
     snag_cli_free(&cli);
     snag_view_channel_close(&direct->channel);
     (void)pthread_mutex_lock(&direct->lock);
@@ -9307,15 +9526,15 @@ run_session(const struct snag_cli *cli, const char *program)
         rc = attach_session(cli, error, sizeof(error));
     } else if (cli->execute || cli->list || !snag_session_host_supported() ||
                !snag_term_host_capable()) {
-        return run_owner(cli, program, NULL, -1, NULL);
+        return run_owner(cli, program, NULL, -1, NULL, NULL);
     } else {
         rc = snag_session_process_start(&process);
         if (rc < 0) {
-            if (errno == ENOTTY) return run_owner(cli, program, NULL, -1, NULL);
+            if (errno == ENOTTY) return run_owner(cli, program, NULL, -1, NULL, NULL);
             (void)snag_errorf(
                 error, sizeof(error), "cannot start native session: %s", strerror(errno));
         } else if (rc == 0) {
-            rc = run_owner(cli, program, &process, -1, NULL);
+            rc = run_owner(cli, program, &process, -1, NULL, NULL);
             snag_session_process_close(&process);
             return rc;
         } else {
@@ -9434,7 +9653,7 @@ snag_app_owner_main(int argc, char **argv)
         return 3;
     }
     if (!rc)
-        rc = run_owner(&cli, argv[0], &process, report_fd, NULL);
+        rc = run_owner(&cli, argv[0], &process, report_fd, NULL, NULL);
     else {
         (void)close(report_fd);
         rc = 0;
@@ -9443,3 +9662,84 @@ snag_app_owner_main(int argc, char **argv)
     snag_cli_free(&cli);
     return rc;
 }
+
+#ifdef __linux__
+#if SNAJPAGENT_VM
+static bool
+managed_canonical_path(const char *path)
+{
+    if (!path || path[0] != '/' || !snag_text_valid(path, 1u, SNAG_PATH_MAX_BYTES)) return false;
+    char *resolved = realpath(path, NULL);
+    bool exact = resolved && !strcmp(path, resolved);
+    free(resolved);
+    return exact;
+}
+
+static bool
+managed_report_socket(int fd)
+{
+    struct sockaddr_storage peer;
+    socklen_t address_size = sizeof(peer);
+    int kind;
+    socklen_t kind_size = sizeof(kind);
+    return getpeername(fd, (struct sockaddr *)&peer, &address_size) == 0 &&
+        address_size >= sizeof(peer.ss_family) && peer.ss_family == AF_UNIX &&
+        getsockopt(fd, SOL_SOCKET, SO_TYPE, &kind, &kind_size) == 0 &&
+        kind_size == sizeof(kind) && kind == SOCK_STREAM &&
+        snag_session_peer_verify(fd) >= 0 && snag_fd_cloexec(fd) == 0;
+}
+#endif
+
+int
+snag_app_managed_new_main(int argc, char **argv)
+{
+    const int report_fd = 3;
+#if SNAJPAGENT_VM
+    if (argc == 14 && !strcmp(argv[2], "--dotdir") && !strcmp(argv[4], "--config") &&
+        !strcmp(argv[6], "--auth-dir") && !strcmp(argv[8], "--name") &&
+        !strcmp(argv[10], "--config-sha256") && !strcmp(argv[12], "--initial-sha256") &&
+        managed_report_socket(report_fd) && snag_session_host_supported() &&
+        snag_term_host_capable() && snag_isatty(STDIN_FILENO) == 1 &&
+        snag_isatty(STDOUT_FILENO) == 1 && snag_isatty(STDERR_FILENO) == 1 &&
+        managed_canonical_path(argv[3]) && managed_canonical_path(argv[5]) &&
+        managed_canonical_path(argv[7]) && snag_session_name_valid(argv[9]) &&
+        snag_hex_is_lower(argv[11], SNAG_SHA256_HEX_LEN) &&
+        snag_hex_is_lower(argv[13], SNAG_SHA256_HEX_LEN) && snag_text_locale_init()) {
+        char *cwd = getcwd(NULL, 0u);
+        const char *home = getenv("HOME");
+        bool work_root = cwd && home && !strcmp(cwd, home);
+        free(cwd);
+        if (work_root) {
+            struct snag_cli cli;
+            snag_cli_init(&cli);
+            cli.dotdir = argv[3];
+            cli.config_path = argv[5];
+            cli.auth_dir = argv[7];
+            cli.session_name = argv[9];
+            const struct managed_new managed = {argv[11], argv[13]};
+            struct snag_session_process process;
+            int rc = snag_session_process_start(&process);
+            if (rc == 0) {
+                rc = run_owner(&cli, argv[0], &process, report_fd, NULL, &managed);
+            } else {
+                (void)close(report_fd);
+                if (rc > 0) {
+                    char error[128] = {0};
+                    rc = snag_session_client_terminal(process.peer, true, process.child,
+                        NULL, NULL, NULL, error, sizeof(error));
+                    process.peer = -1;
+                }
+            }
+            snag_session_process_close(&process);
+            snag_cli_free(&cli);
+            return rc < 0 ? 3 : rc;
+        }
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
+    (void)close(report_fd);
+    return 2;
+}
+#endif

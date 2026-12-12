@@ -60,6 +60,9 @@ struct app_state {
     struct snag_mcp *mcp;
     bool retry_skill_binding;
     bool managed_owner;
+    const char *managed_config_sha256, *managed_initial_sha256;
+    uint64_t managed_goal_command, managed_goal_generation;
+    uint64_t managed_goal_turn_generation, managed_goal_work_generation;
     json_t *pinned_errors;
     /* Informational output from one command is shown in one pager invocation. */
     struct snag_buf *command_report;
@@ -456,6 +459,8 @@ bool snag_app_model_enabled(const struct app_state *app);
 int snag_app_active_input_pump(void *opaque, unsigned int timeout_ms);
 int snag_app_provider_input_pump(void *opaque, unsigned int timeout_ms);
 bool snag_app_retry_allowed(const void *opaque);
+bool snag_app_provider_retry_allowed(const void *opaque);
+bool snag_app_hold_lost_goal_lease(struct app_state *app);
 bool snag_app_wait_for_usage_limit(struct app_state *);
 int snag_app_provider_activity(struct app_state *app, bool active);
 int snag_app_irc_event(void *opaque, const struct snag_irc_event *event);

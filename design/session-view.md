@@ -584,3 +584,52 @@ validate it at the existing state-frame boundary and preserve their previous
 catalogue traversal when it is absent. Workspace lookup builds one temporary
 index, keeping navigation linear in the number of conversations. Explicit buffer
 selection still exposes retained routes and model-side shared-room views.
+
+## Private managed New startup
+
+On Linux with native terminal and Session View support, a trusted caller can
+launch a fresh named owner with this private, ordered argument vector:
+
+\`\`\`text
+--internal-managed-new-v1 --dotdir D --config F --auth-dir A --name NAME --config-sha256 H --initial-sha256 C
+\`\`\`
+
+D, F and A are existing canonical absolute paths. The caller supplies one
+working directory as both cwd and HOME, a foreground terminal and a connected
+same-user Unix stream on FD 3. H is the lowercase SHA-256 of the bounded private
+INI bytes used by the parser. The configuration explicitly selects one named
+API-key provider and a concrete model. Exact token counting, fallback,
+Daybreak and IRC must be off, with an empty MCP server list. The launcher
+chooses the profile it authorizes. This entry creates a new named session.
+
+The configuration editor is held in this mode. An attached terminal can ask
+to reload with `/configure`. Reload requires the same INI byte digest and can
+refresh retained sources from those settings. Earlier proved history remains
+readable at its original bound.
+
+The real terminal frontend stays attached while the child reports through
+FD 3. After establishing the owner, writer and view listeners, the child sends
+one SA/5 READY with the lowercase 32-hex session ID and closes FD 3.
+The frontend holds no copy of that descriptor. A caller verifies the exact
+attached child and state before detaching the frontend. A missing READY
+supplies no startup proof.
+
+The first managed state contains integer \`managed_new_off_v1: 1\`. The value
+reports effective automatic goal maintenance off for this owner. State reads
+and controller negotiation can proceed while initial input is held. During
+that hold, dispatch accepts only the current controller's plain rollout Submit.
+C is the lowercase SHA-256 of the concatenated ASCII request ID (32 lowercase
+hex characters) and SHA-256 of the exact submitted text (64 lowercase hex
+characters). The writer checks it again at admission and holds the originating
+generation through the durable input append. The durable event consumes
+the hold, including when presentation subsequently fails. The existing receipt
+and protected first-page attribution use that event's sequence and request ID.
+
+Model create, rewrite and resume goal actions remain held. An explicit
+operator goal start or resume from the attached terminal may arm manual
+continuation. Each new goal turn checks the active goal set and retains the
+attachment generation of that explicit command. Provider requests, retries
+and compaction require that same live generation. A replacement attachment
+can observe the owner. An explicit start or resume grants new work from that
+attachment. Goal status, guarded completion or blocking, and safety pause
+retain their existing purpose. Attachment and reload retain the startup policy.

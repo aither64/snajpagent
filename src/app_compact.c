@@ -138,7 +138,7 @@ run_responses_compaction(struct app_state *app, const json_t *create_request,
     rc = snag_provider_responses_create(
         &(struct snag_provider_connection){app->config, app->turn_provider, credential, &app->ui,
             snag_app_provider_input_pump, app, app->session.id,
-            app->turn_provider->request_timeout_ms, snag_app_retry_allowed, NULL, NULL,
+            app->turn_provider->request_timeout_ms, snag_app_provider_retry_allowed, NULL, NULL,
             &app->provider_transport},
         create_request, NULL, NULL, NULL, NULL, NULL, NULL, &graph, &failure, NULL, error,
         error_size, NULL);
@@ -190,7 +190,7 @@ prepare_native_compaction(struct app_state *app, struct snag_json_document *requ
         int discovery = snag_provider_native_compaction_protocol(
             &(struct snag_provider_connection){app->config, app->turn_provider, credential,
                 &app->ui, snag_app_provider_input_pump, app, app->session.id, 0,
-                snag_app_retry_allowed, NULL, NULL, &app->provider_transport},
+                snag_app_provider_retry_allowed, NULL, NULL, &app->provider_transport},
             snag_json_string(request->value, "model"), &responses_v2, error, error_size);
         if (discovery != 0) return discovery;
     }
@@ -421,6 +421,10 @@ run_compaction_attempt(struct app_state *app, const char *reason, bool active_pr
         input_tokens_bound = 0u;
         count_method = "unknown";
         stage_rc = SNAG_APP_COUNT_SKIPPED;
+        if (snag_app_hold_lost_goal_lease(app)) {
+            rc = 2;
+            goto out;
+        }
         if (use_exact || snag_media_request_has_images(projection.count_request.value)) {
             if (snag_app_provider_activity(app, true) < 0) goto out;
             stage_rc = snag_app_provider_count(app, projection.count_request.value, credential,
@@ -439,6 +443,10 @@ run_compaction_attempt(struct app_state *app, const char *reason, bool active_pr
         if (stage_rc != SNAG_PROVIDER_CONTEXT_OVERFLOW &&
             !(strcmp(count_method, "exact") == 0 && app->turn_capacity.hard_input_known &&
                 input_tokens_bound > app->turn_capacity.hard_input_tokens)) {
+            if (snag_app_hold_lost_goal_lease(app)) {
+                rc = 2;
+                goto out;
+            }
             if (snag_random_id(compact_id) < 0) {
                 snprintf(error, error_size, "cryptographic compact id generation failed");
                 goto out;
@@ -594,6 +602,7 @@ run_compaction(struct app_state *app, const char *reason, bool active_prefix,
 {
     bool did_compact = false;
     if (compacted) *compacted = false;
+    if (snag_app_hold_lost_goal_lease(app)) return 2;
     app->compaction_bounded = false;
     /* Ordinary turns retain their failure bound. Active goals keep making
      * real paced attempts; a permanent latch would make them report errors
@@ -609,6 +618,7 @@ run_compaction(struct app_state *app, const char *reason, bool active_prefix,
     }
     int rc = run_compaction_attempt(
         app, reason, active_prefix, credential, &did_compact, error, error_size);
+    if (rc != 0 && snag_app_hold_lost_goal_lease(app)) return 2;
     if (rc == SNAG_PROVIDER_USAGE_LIMIT && strcmp(reason, "manual") &&
         !snag_app_wait_for_usage_limit(app)) {
         app->compaction_bounded = true;
