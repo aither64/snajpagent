@@ -17,6 +17,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#endif
 #ifndef _WIN32
 #include <sys/resource.h>
 #endif
@@ -2977,6 +2982,383 @@ test_replay_checkpoint(void)
     snag_config_free(&config);
 }
 
+#ifdef __linux__
+static const char managed_endpoint[] = "team/00112233445566778899aabbccddeeff";
+
+static size_t
+test_socket_count(void)
+{
+    DIR *dir = opendir("/proc/self/fd");
+    struct dirent *entry;
+    size_t count = 0u;
+
+    assert(dir);
+    while ((entry = readdir(dir))) {
+        struct stat info;
+        if (fstatat(dirfd(dir), entry->d_name, &info, 0) == 0 && S_ISSOCK(info.st_mode))
+            ++count;
+    }
+    assert(closedir(dir) == 0);
+    return count;
+}
+
+static struct snag_irc *
+open_managed(const struct snag_config *config, struct capture *capture)
+{
+    struct snag_irc *irc = NULL;
+    char error[256u] = {0};
+
+    assert(snag_irc_open_managed(
+               &irc, config, "/fixture", capture_event, NULL, capture, error, sizeof(error)) == 0);
+    assert(snag_irc_bind_conversations(irc, NULL) == 0);
+    return irc;
+}
+
+static void
+assert_fd_closed(int fd)
+{
+    assert(fcntl(fd, F_GETFD) < 0 && errno == EBADF);
+}
+
+static void
+test_managed_irc(void)
+{
+    struct snag_config host_config, client_config;
+    struct capture host_capture = {0}, client_capture = {0};
+    struct snag_irc_destinations routes;
+    unsigned short port;
+    char address[64u], error[256u] = {0};
+    int agent[2], operator[2];
+
+    snag_socket trap = listen_local(&port);
+    size_t sockets = test_socket_count();
+    endpoint(address, port);
+    init_server_config(&host_config, port);
+    init_client_config(&client_config, address, "member_agent", "member_operator");
+    assert(snag_strcpy(client_config.irc.room_name, sizeof(client_config.irc.room_name), "#lab"));
+    struct snag_irc *host = open_managed(&host_config, &host_capture);
+    struct snag_irc *client = open_managed(&client_config, &client_capture);
+    assert(snag_irc_add(host, &host_config, "/fixture", true, address, error, sizeof(error)) < 0);
+    assert(snag_irc_configure(client, &client_config, "/fixture", error, sizeof(error)) < 0);
+    tick(host, 1u);
+    tick(client, 1u);
+    snag_irc_destinations(client, &routes);
+    assert(!routes.count && !client_capture.events[SNAG_IRC_CONNECTED]);
+    snag_irc_destinations(host, &routes);
+    assert(!routes.count && !host_capture.events[SNAG_IRC_CONNECTED]);
+    assert(test_socket_count() == sockets);
+
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, agent) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, operator) == 0);
+    int revoke = dup(agent[0]);
+    assert(revoke >= 0);
+    assert(snag_irc_attach_streams(host, &host_config, "/fixture", SNAG_IRC_STREAM_HOST,
+               managed_endpoint, (struct snag_irc_streams){agent[0], operator[0]}, error,
+               sizeof(error)) == 0);
+    assert(snag_irc_attach_streams(client, &client_config, "/fixture", SNAG_IRC_STREAM_CLIENT,
+               managed_endpoint, (struct snag_irc_streams){agent[1], operator[1]}, error,
+               sizeof(error)) == 0);
+    for (size_t i = 0u; i < 2u; ++i) {
+        assert((fcntl(agent[i], F_GETFD) & FD_CLOEXEC) && (fcntl(agent[i], F_GETFL) & O_NONBLOCK));
+        assert((fcntl(operator[i], F_GETFD) & FD_CLOEXEC) &&
+               (fcntl(operator[i], F_GETFL) & O_NONBLOCK));
+    }
+    wait_pair_event(host, client, &client_capture, SNAG_IRC_HISTORY_READY, 1u);
+    snag_irc_destinations(client, &routes);
+    assert(routes.count == 1u && routes.items[0].joined);
+    assert(!strcmp(routes.items[0].endpoint, managed_endpoint));
+    assert(!strcmp(routes.items[0].room, "#lab"));
+    struct snag_irc_query_target query;
+    assert(snag_irc_query_open(client, routes.items[0].target.id, SNAG_IRC_AGENT, "operator",
+               &query, error, sizeof(error)) == 0);
+    assert(snag_irc_query_send(client, &query, SNAG_IRC_MESSAGE, "connected private", false,
+               NULL, error, sizeof(error)) == 0);
+    uint64_t deadline = snag_monotonic_ms() + 2000u;
+    while (!host_capture.query_count[SNAG_IRC_OPERATOR]) {
+        assert(snag_monotonic_ms() < deadline);
+        tick(host, 1u);
+        tick(client, 1u);
+    }
+    assert(!strcmp(host_capture.query[SNAG_IRC_OPERATOR].text, "connected private"));
+    assert(!snag_irc_event_model_visible(&host_capture.query[SNAG_IRC_OPERATOR]));
+    assert(send_all(client, true, SNAG_IRC_MESSAGE, "connected agent", error, sizeof(error)) == 0);
+    wait_pair_event(client, host, &host_capture, SNAG_IRC_MESSAGE, 2u);
+    assert(!strcmp(host_capture.last_message.nick, "member_agent"));
+    assert(!host_capture.last_message.op);
+    assert(send_all(client, false, SNAG_IRC_MESSAGE,
+               "connected operator", error, sizeof(error)) == 0);
+    wait_pair_event(client, host, &host_capture, SNAG_IRC_MESSAGE, 3u);
+    assert(!strcmp(host_capture.last_message.nick, "member_operator"));
+    assert(host_capture.last_message.op);
+    char stream[SNAG_ID_HEX_LEN + 1u];
+    memcpy(stream, host_capture.last_message.stream, sizeof(stream));
+    uint64_t sequence = host_capture.last_message.sequence;
+
+    assert(shutdown(revoke, SHUT_RDWR) == 0);
+    assert(close(revoke) == 0);
+    wait_pair_event(client, host, &host_capture, SNAG_IRC_DISCONNECTED, 2u);
+    tick(client, 525u);
+    for (size_t i = 0u; i < 2u; ++i) {
+        assert_fd_closed(agent[i]);
+        assert_fd_closed(operator[i]);
+    }
+    assert(test_socket_count() == sockets);
+    assert(snag_socket_accept(trap) == SNAG_SOCKET_INVALID && errno == EAGAIN);
+    assert(send_all(client, true, SNAG_IRC_MESSAGE, "closed", error, sizeof(error)) == 1);
+    assert(send_all(host, false, SNAG_IRC_MESSAGE, "closed", error, sizeof(error)) == 1);
+    assert(snag_irc_query_send(client, &query, SNAG_IRC_MESSAGE, "stale", false,
+               NULL, error, sizeof(error)) != 0);
+    snag_irc_roles(host, &host_config);
+    snag_irc_roles(client, &client_config);
+    assert(!snag_irc_enabled(&host_config) && !snag_irc_enabled(&client_config));
+
+    assert(snag_irc_remove(host, true, managed_endpoint, error, sizeof(error)) == 0);
+    assert(snag_irc_remove(client, false, managed_endpoint, error, sizeof(error)) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, agent) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, operator) == 0);
+    assert(snag_irc_attach_streams(host, &host_config, "/fixture", SNAG_IRC_STREAM_HOST,
+               managed_endpoint, (struct snag_irc_streams){agent[0], operator[0]}, error,
+               sizeof(error)) == 0);
+    assert(snag_irc_attach_streams(client, &client_config, "/fixture", SNAG_IRC_STREAM_CLIENT,
+               managed_endpoint, (struct snag_irc_streams){agent[1], operator[1]}, error,
+               sizeof(error)) == 0);
+    wait_pair_event(host, client, &client_capture, SNAG_IRC_HISTORY_READY, 2u);
+    assert(host_capture.events[SNAG_IRC_MESSAGE] == 3u);
+    assert(send_all(host, false, SNAG_IRC_MESSAGE, "new handoff", error, sizeof(error)) == 0);
+    assert(!strcmp(host_capture.last_message.text, "new handoff"));
+    assert(!strcmp(host_capture.last_message.stream, stream));
+    assert(host_capture.last_message.sequence > sequence);
+    assert(snag_irc_query_send(client, &query, SNAG_IRC_MESSAGE, "stale", false,
+               NULL, error, sizeof(error)) != 0);
+
+    snag_irc_close(client);
+    snag_irc_close(host);
+    assert(test_socket_count() == sockets);
+    snag_config_free(&client_config);
+    snag_config_free(&host_config);
+    assert(snag_socket_close(trap) == 0);
+}
+
+static void
+test_managed_irc_rejection(void)
+{
+    struct snag_config config;
+    struct capture capture = {0};
+    int agent[2], operator[2];
+    char error[256u] = {0};
+    size_t sockets = test_socket_count();
+
+    init_client_config(&config, "127.0.0.1:1", "agent", "operator");
+    assert(snag_strcpy(config.irc.room_name, sizeof(config.irc.room_name), "#lab"));
+    struct snag_irc *irc = open_managed(&config, &capture);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, agent) == 0);
+    int duplicate = dup(agent[0]);
+    assert(duplicate >= 0);
+    assert(snag_irc_attach_streams(irc, &config, "/fixture", SNAG_IRC_STREAM_CLIENT,
+               managed_endpoint, (struct snag_irc_streams){agent[0], duplicate}, error,
+               sizeof(error)) < 0);
+    assert_fd_closed(agent[0]);
+    assert_fd_closed(duplicate);
+    assert(close(agent[1]) == 0);
+
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, agent) == 0);
+    int unconnected = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(unconnected >= 0);
+    assert(snag_irc_attach_streams(irc, &config, "/fixture", SNAG_IRC_STREAM_CLIENT,
+               managed_endpoint, (struct snag_irc_streams){agent[0], unconnected}, error,
+               sizeof(error)) < 0);
+    assert_fd_closed(agent[0]);
+    assert_fd_closed(unconnected);
+    assert(close(agent[1]) == 0);
+    assert(test_socket_count() == sockets);
+
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, agent) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, operator) == 0);
+    assert(snag_irc_attach_streams(irc, &config, "/fixture", SNAG_IRC_STREAM_CLIENT,
+               managed_endpoint, (struct snag_irc_streams){agent[0], operator[0]}, error,
+               sizeof(error)) == 0);
+    send_text(agent[1], ":fixture 433 * agent :fixture refusal\r\n");
+    wait_pair_event(NULL, irc, &capture, SNAG_IRC_DISCONNECTED, 4u);
+    assert_fd_closed(agent[0]);
+    assert_fd_closed(operator[0]);
+    assert(close(agent[1]) == 0);
+    assert(close(operator[1]) == 0);
+    assert(test_socket_count() == sockets);
+    snag_irc_close(irc);
+    snag_config_free(&config);
+}
+
+static void
+test_managed_irc_host_roles(void)
+{
+    struct snag_config config;
+    struct capture capture = {0};
+    int agent[2], operator[2];
+    char error[256u] = {0};
+    char wire[4096u];
+
+    init_server_config(&config, 1u);
+    struct snag_irc *host = open_managed(&config, &capture);
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, agent) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, operator) == 0);
+    int custody = fcntl(operator[0], F_DUPFD_CLOEXEC, 0);
+    assert(custody >= 0);
+    assert(snag_irc_attach_streams(host, &config, "/fixture", SNAG_IRC_STREAM_HOST,
+               managed_endpoint, (struct snag_irc_streams){agent[0], operator[0]}, error,
+               sizeof(error)) == 0);
+    send_text(agent[1], "CAP REQ :-" SNAJPAGENT_NAME "/agent\r\nCAP END\r\n"
+                        "NICK rawagent\r\nUSER rawagent 0 * :human\r\nJOIN #lab\r\n");
+    wait_wire(host, agent[1], wire, sizeof(wire), " 366 ");
+    send_text(agent[1], "PRIVMSG #lab :admitted agent\r\n");
+    wait_pair_event(NULL, host, &capture, SNAG_IRC_MESSAGE, 1u);
+    assert(!capture.last_message.op);
+    send_text(operator[1], "CAP REQ :" SNAJPAGENT_NAME "/agent\r\nCAP END\r\n"
+                           "NICK rawoperator\r\nUSER rawoperator 0 * :" SNAJPAGENT_NAME
+                           " agent\r\nJOIN #lab\r\nPRIVMSG #lab :admitted operator\r\n");
+    wait_pair_event(NULL, host, &capture, SNAG_IRC_MESSAGE, 2u);
+    assert(capture.last_message.op);
+    assert(!strcmp(capture.last_message.nick, "rawoperator"));
+    assert(close(agent[1]) == 0);
+    wait_pair_event(NULL, host, &capture, SNAG_IRC_DISCONNECTED, 2u);
+    assert_fd_closed(agent[0]);
+    assert_fd_closed(operator[0]);
+    (void)drain(operator[1], wire, sizeof(wire));
+    assert(recv(operator[1], wire, 1u, 0) == 0);
+    assert(close(operator[1]) == 0);
+    assert(close(custody) == 0);
+    snag_irc_close(host);
+    snag_config_free(&config);
+}
+
+static struct snag_irc *
+open_managed_client(struct capture *capture, unsigned short port, int agent, int operator)
+{
+    struct snag_config config;
+    char address[64u], error[256u] = {0};
+
+    endpoint(address, port);
+    init_client_config(&config, address, "agent", "operator");
+    assert(snag_strcpy(config.irc.room_name, sizeof(config.irc.room_name), "#lab"));
+    struct snag_irc *client = open_managed(&config, capture);
+    assert(snag_irc_attach_streams(client, &config, "/fixture", SNAG_IRC_STREAM_CLIENT,
+               managed_endpoint, (struct snag_irc_streams){agent, operator}, error,
+               sizeof(error)) == 0);
+    snag_config_free(&config);
+    return client;
+}
+
+static void
+managed_request_join(struct snag_irc *client, int fd, const char *nick)
+{
+    char greeting[256u], wire[4096u];
+
+    int n = snprintf(greeting, sizeof(greeting),
+        ":fixture 001 %s :Welcome\r\n:fixture 376 %s :End of MOTD\r\n", nick, nick);
+    assert(n > 0 && (size_t)n < sizeof(greeting));
+    send_text(fd, greeting);
+    wait_wire(client, fd, wire, sizeof(wire), "JOIN #lab\r\n");
+}
+
+static void
+test_managed_irc_join_refusal(const char *numeric)
+{
+    struct capture capture = {0};
+    struct snag_irc_route route;
+    struct snag_irc_destinations destinations;
+    char wire[4096u], error[256u] = {0};
+    int agent[2], operator[2];
+    unsigned short port;
+
+    snag_socket trap = listen_local(&port);
+    size_t sockets = test_socket_count();
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, agent) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, operator) == 0);
+    int custody = fcntl(agent[0], F_DUPFD_CLOEXEC, 0);
+    assert(custody >= 0);
+    struct snag_irc *client = open_managed_client(&capture, port, agent[0], operator[0]);
+    managed_request_join(client, agent[1], "agent");
+    managed_request_join(client, operator[1], "operator");
+    send_text(agent[1], ":agent!agent@fixture JOIN #lab\r\n");
+    wait_pair_event(NULL, client, &capture, SNAG_IRC_CONNECTED, 3u);
+    snag_irc_destinations(client, &destinations);
+    assert(destinations.count == 1u && destinations.items[0].joined);
+    snag_irc_capture_route(client, &route);
+    assert(route.count == 1u);
+
+    unsigned int disconnected = capture.events[SNAG_IRC_DISCONNECTED];
+    send_text(operator[1], ":fixture 403 operator #elsewhere :Unrelated room\r\n"
+                           ":fixture 471 peer #lab :Unrelated recipient\r\n");
+    drain_ready(client, operator[1], wire, sizeof(wire));
+    assert(capture.events[SNAG_IRC_DISCONNECTED] == disconnected);
+    assert(snag_irc_send_route(client, &route, false, SNAG_IRC_MESSAGE, "pending operator text",
+               NULL, error, sizeof(error)) == 0);
+    int n = snprintf(wire, sizeof(wire), ":fixture %s operator #lab :Join refused\r\n", numeric);
+    assert(n > 0 && (size_t)n < sizeof(wire));
+    send_text(operator[1], wire);
+    wait_pair_event(NULL, client, &capture, SNAG_IRC_DISCONNECTED, disconnected + 1u);
+    assert_fd_closed(agent[0]);
+    assert_fd_closed(operator[0]);
+    (void)drain(agent[1], wire, sizeof(wire));
+    assert(recv(agent[1], wire, 1u, 0) == 0);
+    (void)drain(operator[1], wire, sizeof(wire));
+    assert(!strstr(wire, "pending operator text"));
+    assert(recv(operator[1], wire, 1u, 0) == 0);
+    assert(snag_irc_send_route(client, &route, true, SNAG_IRC_MESSAGE, "retired route", NULL,
+               error, sizeof(error)) == 1);
+    tick(client, 525u);
+    assert(test_socket_count() == sockets + 3u);
+    assert(snag_socket_accept(trap) == SNAG_SOCKET_INVALID && errno == EAGAIN);
+
+    snag_irc_close(client);
+    assert(close(operator[1]) == 0);
+    assert(close(agent[1]) == 0);
+    assert(close(custody) == 0);
+    assert(snag_socket_close(trap) == 0);
+}
+
+static void
+test_managed_irc_room_scope(void)
+{
+    struct capture capture = {.retain_conversations = true};
+    int agent[2], operator[2];
+    char wire[4096u];
+
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, agent) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, operator) == 0);
+    struct snag_irc *client = open_managed_client(&capture, 1u, agent[0], operator[0]);
+    managed_request_join(client, agent[1], "agent");
+    managed_request_join(client, operator[1], "operator");
+    send_text(agent[1], ":agent!agent@fixture JOIN #lab\r\n");
+    send_text(operator[1], ":operator!operator@fixture JOIN #lab\r\n");
+    wait_pair_event(NULL, client, &capture, SNAG_IRC_CONNECTED, 4u);
+    wait_pair_event(NULL, client, &capture, SNAG_IRC_JOIN, 1u);
+    unsigned int joined = capture.events[SNAG_IRC_JOIN];
+    unsigned int messages = capture.events[SNAG_IRC_MESSAGE];
+    send_text(operator[1], ":operator!operator@fixture JOIN #elsewhere\r\n"
+                           ":peer!peer@fixture PRIVMSG #elsewhere :outside live\r\n"
+                           ":fixture BATCH +history chathistory #lab\r\n"
+                           "@batch=history;saj-id=00112233445566778899aabbccddeeff:1;"
+                           "saj-kind=message :peer!peer@fixture PRIVMSG #elsewhere "
+                           ":outside batch\r\n"
+                           ":fixture BATCH -history\r\n"
+                           ":peer!peer@fixture PRIVMSG #lab :inside room\r\n");
+    wait_pair_event(NULL, client, &capture, SNAG_IRC_MESSAGE, messages + 1u);
+    drain_ready(client, operator[1], wire, sizeof(wire));
+    assert(capture.events[SNAG_IRC_JOIN] == joined);
+    assert(capture.events[SNAG_IRC_MESSAGE] == messages + 1u);
+    assert(!strcmp(capture.last_message.text, "inside room"));
+    assert(snag_irc_conversations_valid(capture.conversations, capture.sequence + 1u));
+    char *retained = json_dumps(capture.conversations, 0);
+    assert(retained && !strstr(retained, "#elsewhere"));
+    free(retained);
+
+    snag_irc_close(client);
+    json_decref(capture.conversations);
+    assert(close(agent[1]) == 0);
+    assert(close(operator[1]) == 0);
+}
+#endif /* __linux__ */
+
 int
 main(int argc, char **argv)
 {
@@ -3017,6 +3399,32 @@ main(int argc, char **argv)
         puts("test_irc capacity: ok");
         return 0;
     }
+#ifdef __linux__
+    if (argc == 2 && !strcmp(argv[1], "--managed-join-refusal")) {
+        test_managed_irc_join_refusal("403");
+        test_managed_irc_join_refusal("471");
+        snag_network_free();
+        puts("test_irc managed join refusal: ok");
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--managed-room-scope")) {
+        test_managed_irc_room_scope();
+        snag_network_free();
+        puts("test_irc managed room scope: ok");
+        return 0;
+    }
+    test_managed_irc();
+    test_managed_irc_rejection();
+    test_managed_irc_host_roles();
+    test_managed_irc_join_refusal("403");
+    test_managed_irc_join_refusal("471");
+    test_managed_irc_room_scope();
+    if (argc == 2 && !strcmp(argv[1], "--managed-streams")) {
+        snag_network_free();
+        puts("test_irc managed streams: ok");
+        return 0;
+    }
+#endif
     test_validation();
     test_replay_membership_boundaries();
     test_replay_checkpoint();
