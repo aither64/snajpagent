@@ -225,24 +225,23 @@ barge_source_order(void)
     snag_voice_free(e.voice);
 }
 
-static uint64_t acknowledgement_sent;
+static json_t *native_feedback;
 
 static int
-delayed_progress(void *opaque, const json_t *event)
+record_native_feedback(void *opaque, const json_t *event)
 {
     (void)opaque;
-    assert(!strcmp(snag_json_string(event, "type"), "session.context.append"));
-    assert(!snag_sleep_ms(5u));
-    acknowledgement_sent = snag_monotonic_ms();
+    assert(!native_feedback);
+    native_feedback = json_incref((json_t *)event);
     return 0;
 }
 
 static void
-acknowledgement_clock(void)
+native_queue_record(void)
 {
     struct evaluation e = {0};
     e.started = snag_monotonic_ms();
-    struct snag_voice_io io = {delayed_progress, notice, play, interrupt};
+    struct snag_voice_io io = {record_native_feedback, notice, play, interrupt};
     json_t *tools = json_array();
     e.voice = snag_voice_new(&io, &e, "fixture", "asr", "cove", tools);
     json_decref(tools);
@@ -258,10 +257,40 @@ acknowledgement_clock(void)
         "content", "type", "input_text", "text", "Inspect the clock");
     assert(event && !snag_voice_event(e.voice, event, e.error, sizeof(e.error)));
     json_decref(event);
-    assert(!strcmp(e.call, "call"));
+    assert(!strcmp(e.call, "call") && snag_voice_result_ready(e.voice));
+
+    /* Capture the local record while the native pending call stays silent. */
+    FILE *capture = tmpfile();
+    assert(capture && !fflush(stdout));
+    int saved = dup(STDOUT_FILENO);
+    assert(saved >= 0 && dup2(fileno(capture), STDOUT_FILENO) >= 0);
+    uint64_t before = snag_monotonic_ms();
     uint64_t queued_at = 0u;
     assert(!send_queued(&e, &queued_at));
-    assert(acknowledgement_sent && queued_at >= acknowledgement_sent);
+    assert(dup2(saved, STDOUT_FILENO) >= 0);
+    assert(!close(saved));
+    assert(!native_feedback && snag_voice_result_ready(e.voice));
+    assert(queued_at && queued_at >= before);
+
+    rewind(capture);
+    json_t *queued = json_loadf(capture, JSON_REJECT_DUPLICATES, NULL);
+    assert(!fclose(capture));
+    const char *kind = snag_json_string(queued, "kind");
+    uint64_t recorded;
+    assert(kind && !strcmp(kind, "queue_ack_sent"));
+    assert(!snag_json_integer_u64(queued, "ms", &recorded));
+    assert(recorded >= before - e.started && recorded <= queued_at - e.started);
+    json_decref(queued);
+
+    const char *result = "Inspection complete.";
+    assert(!snag_voice_result(e.voice, e.call, result, e.error, sizeof(e.error)));
+    json_t *expected = json_pack("{s:s,s:s,s:s,s:[{s:s,s:s}]}", "type",
+        "delegation.context.append", "delegation_item_id", "call", "channel", "speakable",
+        "content", "type", "input_text", "text", result);
+    assert(expected && json_equal(native_feedback, expected));
+    json_decref(expected);
+    json_decref(native_feedback);
+    native_feedback = NULL;
     snag_voice_free(e.voice);
 }
 
@@ -274,7 +303,7 @@ main(void)
     pcm_fixture();
     host_startup();
     barge_source_order();
-    acknowledgement_clock();
+    native_queue_record();
 #if SNAJPAGENT_RESIDENT_VOICE
     assert(snag_app_voice_fixture_resident_source() == 0);
     assert(snag_app_voice_fixture_resident_completion() == 0);
