@@ -10,6 +10,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #define IRC_MAILBOX 64u
 #define IRC_RECORDS (IRC_MAILBOX * (SNAG_CONFIG_IRC_CLIENT_MAX + 1u))
 
@@ -89,6 +96,7 @@ struct snag_irc {
     bool stopping;
     bool identity_changed; /* Mailbox-locked; retained across command drains. */
     bool conversations_bound;
+    bool streams_only;
     int failure;
 };
 
@@ -479,12 +487,14 @@ host_owner(const struct snag_irc *irc)
     return irc->owner_count && irc->owners[0]->hosting ? irc->owners[0] : NULL;
 }
 
-int
-snag_irc_add(struct snag_irc *irc, const struct snag_config *config, const char *cwd, bool hosting,
-    const char *endpoint, char *error, size_t error_size)
+static int
+add_owner(struct snag_irc *irc, const struct snag_config *config, const char *cwd, bool hosting,
+    const char *endpoint, struct snag_irc_streams *streams, char *error, size_t error_size)
 {
     struct irc_owner *owner;
     struct snag_config local = *config;
+    snag_irc_trace_fn trace = irc->trace_fn ? receive_trace : NULL;
+    int rc;
 
     for (size_t i = 0u; i < irc->owner_count; ++i) {
         if (snag_irc_endpoint_equal(irc->owners[i]->endpoint, endpoint) &&
@@ -512,8 +522,14 @@ snag_irc_add(struct snag_irc *irc, const struct snag_config *config, const char 
             hosting ? local.irc.listen : local.irc.clients[0], sizeof(local.irc.listen), endpoint))
         goto fail;
     if (snag_wakeup_create(owner->wake) < 0) goto fail;
-    if (snag_irc_core_open(&owner->core, &local, cwd, true, receive_event,
-            irc->trace_fn ? receive_trace : NULL, owner, error, error_size) < 0 ||
+    if (streams) {
+        rc = snag_irc_core_open_streams(&owner->core, &local, cwd, streams, receive_event,
+            trace, owner, error, error_size);
+    } else {
+        rc = snag_irc_core_open(&owner->core, &local, cwd, true, receive_event, trace, owner,
+            error, error_size);
+    }
+    if (rc < 0 ||
         snag_irc_core_copy_history(owner->core, irc->history, hosting) < 0 ||
         snag_irc_core_view(owner->core, &owner->view) < 0)
         goto fail;
@@ -538,6 +554,65 @@ fail:
     free_owner(owner);
     return -1;
 }
+
+int
+snag_irc_add(struct snag_irc *irc, const struct snag_config *config, const char *cwd, bool hosting,
+    const char *endpoint, char *error, size_t error_size)
+{
+    if (irc->streams_only)
+        return snag_fail(error, error_size, EPERM, "managed IRC requires admitted streams");
+    return add_owner(irc, config, cwd, hosting, endpoint, NULL, error, error_size);
+}
+
+#ifdef __linux__
+static int
+prepare_stream(int fd, struct stat *identity)
+{
+    struct sockaddr_storage peer;
+    socklen_t address_size = sizeof(peer);
+    int type;
+    socklen_t type_size = sizeof(type);
+
+    if (snag_fd_cloexec(fd) < 0 || fstat(fd, identity) < 0 ||
+        getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_size) < 0 ||
+        type_size != sizeof(type) || type != SOCK_STREAM ||
+        getpeername(fd, (struct sockaddr *)&peer, &address_size) < 0 ||
+        address_size < sizeof(peer.ss_family) || peer.ss_family != AF_UNIX)
+        return -1;
+    int flags = fcntl(fd, F_GETFL);
+    return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+int
+snag_irc_attach_streams(struct snag_irc *irc, const struct snag_config *config, const char *cwd,
+    enum snag_irc_stream_side side, const char *endpoint, struct snag_irc_streams streams,
+    char *error, size_t error_size)
+{
+    struct stat agent, operator;
+    int rc;
+
+    if (!irc || !irc->streams_only || !config || !cwd || !endpoint ||
+        (side != SNAG_IRC_STREAM_HOST && side != SNAG_IRC_STREAM_CLIENT)) {
+        rc = snag_fail(error, error_size, EINVAL, "invalid managed IRC stream request");
+    } else if (irc->owner_count || irc->stopping || irc->failure) {
+        rc = snag_fail(error, error_size, EBUSY, "managed IRC is not ready for a stream pair");
+    } else if (prepare_stream(streams.agent_fd, &agent) < 0 ||
+        prepare_stream(streams.operator_fd, &operator) < 0 ||
+        (agent.st_dev == operator.st_dev && agent.st_ino == operator.st_ino)) {
+        rc = snag_fail(error, error_size, EINVAL, "managed IRC needs two distinct Unix streams");
+    } else {
+        rc = add_owner(irc, config, cwd, side == SNAG_IRC_STREAM_HOST, endpoint, &streams,
+            error, error_size);
+    }
+
+    int saved = errno;
+    if (streams.agent_fd >= 0) (void)close(streams.agent_fd);
+    if (streams.operator_fd >= 0 && streams.operator_fd != streams.agent_fd)
+        (void)close(streams.operator_fd);
+    errno = saved;
+    return rc;
+}
+#endif /* __linux__ */
 
 int
 snag_irc_bind_conversations(struct snag_irc *irc, const json_t *conversations)
@@ -668,9 +743,10 @@ snag_irc_preferences(struct snag_irc *irc, const struct snag_config *config, con
 void
 snag_irc_roles(const struct snag_irc *irc, struct snag_config *config)
 {
-    config->irc.listen_explicit = host_owner(irc) != NULL;
+    config->irc.listen_explicit = !irc->streams_only && host_owner(irc) != NULL;
     config->irc.client_count = 0u;
     memset(config->irc.clients, 0, sizeof(config->irc.clients));
+    if (irc->streams_only) return;
     for (size_t i = 0u; i < irc->owner_count; ++i) {
         const struct irc_owner *owner = irc->owners[i];
         char *dst =
@@ -724,6 +800,8 @@ snag_irc_configure(struct snag_irc *irc, const struct snag_config *config, const
     size_t next;
     char owned_cwd[SNAG_PATH_MAX_BYTES + 1u];
 
+    if (irc->streams_only)
+        return snag_fail(error, error_size, EPERM, "managed IRC requires admitted streams");
     /* Removal callbacks commit session state and replace its borrowed strings. */
     if (!snag_strcpy(owned_cwd, sizeof(owned_cwd), cwd)) return snag_errno(ENAMETOOLONG);
     cwd = owned_cwd;
@@ -876,10 +954,10 @@ snag_irc_local_identity(const struct snag_irc *irc, const struct snag_irc_event 
     return false;
 }
 
-int
-snag_irc_open(struct snag_irc **out, const struct snag_config *config, const char *cwd,
-    snag_irc_event_fn event_fn, snag_irc_trace_fn trace_fn, void *opaque, char *error,
-    size_t error_size)
+static int
+open_runtime(struct snag_irc **out, const struct snag_config *config, const char *cwd,
+    bool streams_only, snag_irc_event_fn event_fn, snag_irc_trace_fn trace_fn, void *opaque,
+    char *error, size_t error_size)
 {
     struct snag_irc *irc;
     int rc;
@@ -904,11 +982,16 @@ snag_irc_open(struct snag_irc **out, const struct snag_config *config, const cha
     irc->event_fn = event_fn;
     irc->trace_fn = trace_fn;
     irc->opaque = opaque;
+    irc->streams_only = streams_only;
     irc->wake[0] = irc->wake[1] = SNAG_WAKE_INVALID;
     if (snag_wakeup_create(irc->wake) < 0) goto fail;
     if (snag_irc_core_open(&irc->history, config, cwd, false, NULL, NULL, NULL, error, error_size) <
         0)
         goto fail;
+    if (streams_only) {
+        *out = irc;
+        return 0;
+    }
     if (config->irc.listen_explicit &&
         snag_irc_add(irc, config, cwd, true, config->irc.listen, error, error_size) < 0)
         goto fail;
@@ -922,6 +1005,28 @@ fail:
     snag_irc_close(irc);
     return -1;
 }
+
+int
+snag_irc_open(struct snag_irc **out, const struct snag_config *config, const char *cwd,
+    snag_irc_event_fn event_fn, snag_irc_trace_fn trace_fn, void *opaque, char *error,
+    size_t error_size)
+{
+    return open_runtime(out, config, cwd, false, event_fn, trace_fn, opaque, error, error_size);
+}
+
+#ifdef __linux__
+int
+snag_irc_open_managed(struct snag_irc **out, const struct snag_config *config, const char *cwd,
+    snag_irc_event_fn event_fn, snag_irc_trace_fn trace_fn, void *opaque, char *error,
+    size_t error_size)
+{
+    if (!out || !config || !cwd) return snag_errno(EINVAL);
+    struct snag_config local = *config;
+    local.irc.listen_explicit = false;
+    local.irc.client_count = 0u;
+    return open_runtime(out, &local, cwd, true, event_fn, trace_fn, opaque, error, error_size);
+}
+#endif /* __linux__ */
 
 void
 snag_irc_close(struct snag_irc *irc)

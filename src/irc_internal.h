@@ -25,6 +25,8 @@ struct snag_irc_core;
 int snag_irc_core_open(struct snag_irc_core **out, const struct snag_config *config,
     const char *cwd, bool network, snag_irc_event_fn event_fn, snag_irc_trace_fn trace_fn,
     void *opaque, char *error, size_t error_size);
+int snag_irc_core_open_streams(struct snag_irc_core **, const struct snag_config *, const char *,
+    struct snag_irc_streams *, snag_irc_event_fn, snag_irc_trace_fn, void *, char *, size_t);
 void snag_irc_core_close(struct snag_irc_core *irc);
 int snag_irc_core_retire(struct snag_irc_core *irc);
 int snag_irc_core_bind(

@@ -766,6 +766,38 @@ admits them. Commands acknowledge their result after all their earlier records
 have been admitted. Saturation backpressures only the producing owner; joined
 shutdown wakes blocked publishers and socket waits. See `interactive-io.md`.
 
+The private Linux managed runtime starts with zero IRC endpoints and keeps
+ordinary network role settings out of startup, reload and role export. An
+admitted caller attaches one host or client owner with two distinct connected
+Unix stream descriptors, labeled agent and operator, and an explicit room.
+The caller supplies a bounded stream identity containing a nonempty namespace,
+one `/` and exactly 32 lowercase hex digits. The namespace uses ASCII letters,
+digits, `.`, `_` and `-`. The slash keeps the identity outside the dialable TCP
+endpoint grammar. The identity scopes native routes and public history, and
+compares byte-for-byte on replay. The existing
+`team/<32 lowercase hex digits>` identity remains compatible and is the Team
+launcher convention, not a policy understood by the IRC core. Attachment
+consumes both descriptors on success or refusal, and the owner uses
+nonblocking, close-on-exec I/O. The host keeps the admitted role when
+registering each peer. The client admits channel membership, traffic and
+replay only for the specified room. Public history and private delivery use
+the existing IRC core.
+
+A requested-room join refusal or a stream failure shuts down both connections
+even if the supervisor holds a descriptor copy. It invalidates private routes
+and discards queued transport bytes. A new pair requires explicit removal of
+the prior owner and fresh caller admission. The engine retains the public room
+history and its native cursor. Older cores without managed endpoint support
+reject `team/...` during history restoration, while Team-coupled cores
+recognize only the `team/<32 lowercase hex digits>` identity. Retain a
+compatible runtime for sessions with managed events in public history, and
+fence Team-coupled cores before writing another opaque identity.
+
+The caller closes a failed runtime to join its owner and release descriptors.
+On a partial transfer, the supervisor shuts down all prepared streams and
+disposes of its retained and untransferred copies. The supervisor and managed
+bootstrap own descriptor handoff, Team grant checks and revocation.
+
 Failure to start the explicitly requested local listener is a startup error.
 An address-in-use collision stops startup with the endpoint and reason visible
 at verbosity zero. It does not fall through to another resolved address or
