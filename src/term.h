@@ -77,7 +77,8 @@ enum snag_term_action {
     SNAG_TERM_FEEDBACK,
     /* Owner actions admitted through the bound semantic controller. */
     SNAG_TERM_STEER_TURN,
-    SNAG_TERM_CANCEL_TURN
+    SNAG_TERM_CANCEL_TURN,
+    SNAG_TERM_PAUSE_ACTIVE_GOALS
 };
 
 struct snag_term_command {

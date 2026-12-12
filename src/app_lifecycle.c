@@ -97,6 +97,9 @@ confirm_delete(struct app_state *app, char prefix[9], char *error, size_t error_
         if (snag_tools_service(0, snag_ui_wake_fd(&app->ui), error, error_size) < 0) return -1;
         if (snag_app_voice_service(app) < 0) return -1;
         rc = snag_ui_poll(&app->ui, 25, &action, &line);
+        if (rc > 0 && action == SNAG_TERM_PAUSE_ACTIVE_GOALS)
+            rc = snag_ui_view_result(&app->ui, app->ui.view_request, "rejected", 0u,
+                "goal pause unavailable during confirmation");
         /* UI-local commands already ran and intentionally carry no text. */
         if (rc > 0 && action == SNAG_TERM_SUBMIT && !line) rc = 0;
         if (rc > 0 && action == SNAG_TERM_SUBMIT && line && line[0] == '/' && line[1] != '/') {
@@ -303,24 +306,103 @@ replace_goal(struct app_state *app, const char *id, const char *actor, const cha
         error, error_size);
 }
 
-int
-snag_app_goal_pause(struct app_state *app, const char *reason, char *error, size_t error_size)
+struct goal_pause_progress {
+    size_t paused;
+    bool uncertain;
+    struct snag_journal_cursor verified;
+};
+
+static void
+pause_watermark(struct goal_pause_progress *progress, const struct snag_session *session)
 {
-    /* Copy the directory: every successful commit replaces the immutable owner. */
+    progress->verified.offset = session->log_end;
+    progress->verified.next_seq = session->next_seq;
+    memcpy(progress->verified.prev_sha256, session->prev_sha256,
+        sizeof(progress->verified.prev_sha256));
+}
+
+static int
+pause_active_goals(struct app_state *app, const char *reason, uint64_t generation,
+    struct goal_pause_progress *progress, char *error, size_t error_size)
+{
+    /* Every append replaces the directory. Retain the admitted active set. */
     json_t *goals = json_incref(app->session.goals);
     const char *id;
     const json_t *goal;
     int rc = 0;
     json_object_foreach(goals, id, goal) {
         if (json_integer_value(json_object_get(goal, "status")) != SNAG_GOAL_ACTIVE) continue;
-        if (commit_goal_event(app, "goal_paused",
-                json_pack("{s:s,s:s}", "goal_id", id, "reason", reason), error, error_size) < 0) {
-            rc = -1;
-            break;
+        json_t *data = json_pack("{s:s,s:s}", "goal_id", id, "reason", reason);
+        if (progress) {
+            struct snag_app_admission admission = {0};
+            rc = data ? snag_app_commit_goal_pause(app, data, generation, &admission,
+                            error, error_size) : -1;
+            progress->uncertain = admission.attempted && !admission.committed;
+            if (admission.committed) {
+                ++progress->paused;
+                pause_watermark(progress, &app->session);
+            }
+        } else {
+            rc = commit_goal_event(app, "goal_paused", data, error, error_size);
         }
+        if (rc < 0) break;
     }
     json_decref(goals);
-    app->goal_armed = false;
+    if (!progress || (progress->paused && !snag_ui_active_goal_count(&app->session)))
+        app->goal_armed = false;
+    return rc;
+}
+
+int
+snag_app_goal_pause(struct app_state *app, const char *reason, char *error, size_t error_size)
+{
+    return pause_active_goals(app, reason, 0u, NULL, error, error_size);
+}
+
+int
+snag_app_view_goal_pause(struct app_state *app)
+{
+    struct snag_ui *ui = &app->ui;
+    const json_t *request = ui->frontend_message;
+    const char *session = snag_json_string(request, "session");
+    const char *instance = snag_json_string(request, "instance");
+    const char *turn = snag_json_string(request, "turn_id");
+    const char *current = app->session.active_turn ? app->session.active_turn_id : "";
+    const char *id = ui->view_request;
+    uint64_t revision, generation = ui->input_attachment;
+    if (!session || strcmp(session, app->session.id) || !instance ||
+        strcmp(instance, ui->view_instance) || strcmp(turn ? turn : "", current) ||
+        snag_json_integer_u64(request, "goal_set_revision", &revision) < 0 ||
+        revision != ui->goal_set_revision)
+        return snag_ui_view_result(ui, id, "rejected", 0u, "stale goal pause observation");
+    if (snag_ui_view_admission_acquire(ui, generation) < 0)
+        return snag_ui_view_result(ui, id, "rejected", 0u, "originating controller detached");
+    size_t active = snag_ui_active_goal_count(&app->session);
+    struct goal_pause_progress progress = {0};
+    pause_watermark(&progress, &app->session);
+    snag_ui_view_admission_release(ui);
+
+    char error[256] = {0};
+    if (active) (void)pause_active_goals(app, "user", generation, &progress, error, sizeof(error));
+    bool complete = !progress.uncertain && progress.paused == active;
+    const char *status = progress.uncertain ? "unknown" : !active ? "noop" :
+        complete ? "committed" : progress.paused ? "partial" : "rejected";
+    const struct snag_journal_cursor *bound = &progress.verified;
+    json_t *result = json_pack("{s:s,s:s,s:I,s:{s:I,s:I,s:s}}", "id", id, "status", status,
+        "paused_count", (json_int_t)progress.paused, "watermark",
+        "seq", (json_int_t)(bound->next_seq - 1u), "end", (json_int_t)bound->offset,
+        "sha256", bound->prev_sha256);
+    if (!result || (complete &&
+            (json_object_set_new(result, "goal_set_revision",
+                json_integer((json_int_t)ui->goal_set_revision)) < 0 ||
+                json_object_set_new(result, "active_goal_count",
+                    json_integer((json_int_t)snag_ui_active_goal_count(&app->session))) < 0)) ||
+        (error[0] && json_object_set_new(result, "detail", json_string(error)) < 0)) {
+        json_decref(result);
+        return snag_ui_view_result(ui, id, "unknown", 0u, "cannot retain goal pause result");
+    }
+    int rc = snag_ui_goal_pause_result(ui, result);
+    json_decref(result);
     return rc;
 }
 

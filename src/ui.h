@@ -19,7 +19,7 @@ struct snag_ui {
     bool input_error, input_local;
     bool input_interface, input_terminal_command, input_captured;
     int input_verbosity;
-    /* Owned frontend event from poll; released by the next poll or free. */
+    /* Owned frontend event or semantic goal pause request from poll. */
     json_t *frontend_message;
     /* Engine-local capture for the duration of semantic command dispatch. */
     struct snag_buf *command_report;
@@ -28,7 +28,8 @@ struct snag_ui {
     char view_request[SNAG_ID_HEX_LEN + 1u];
     char input_turn_id[SNAG_ID_HEX_LEN + 1u];
     uint64_t input_attachment;
-    uint64_t view_state_seq;
+    uint64_t view_state_seq, goal_set_revision;
+    char view_instance[SNAG_ID_HEX_LEN + 1u];
     struct {
         const char *status, *program; /* Static Daybreak observation spellings. */
         char turn[SNAG_ID_HEX_LEN + 1u], response[SNAG_ID_HEX_LEN + 1u];
@@ -66,6 +67,7 @@ enum snag_ui_operation {
     SNAG_UI_SESSION_REFUSE, SNAG_UI_SESSION_RELEASED, SNAG_UI_SESSION_BOUND,
     SNAG_UI_SESSION_READY,
     SNAG_UI_INPUT, SNAG_UI_VOICE_EVENT, SNAG_UI_VIEW_STATE, SNAG_UI_VIEW_RESULT,
+    SNAG_UI_GOAL_PAUSE_RESULT,
     SNAG_UI_COMMAND_RESULT, SNAG_UI_COMMAND_REPORT, SNAG_UI_STOP, SNAG_UI_NOTICE,
     SNAG_UI_PRESENTATION_REPLAY, SNAG_UI_EDITORS, SNAG_UI_FRONTEND, SNAG_UI_FRONTEND_VISIBLE
 };
@@ -90,7 +92,7 @@ struct snag_ui_command {
         struct snag_view_channel *view_channel;
         struct { uint64_t generation; unsigned char *bytes; bool *present;
             unsigned int mode; } session_voice;
-        const struct snag_session *session;
+        struct { const struct snag_session *session; char *instance; } listen;
         struct snag_term_prompt prompt;
         struct { uint32_t typing_pause_ms, tool_spinner_off_delay_ms; } timing;
         struct { int fd; enum snag_presentation kind; } public;
@@ -132,6 +134,8 @@ int snag_ui_session_direct(struct snag_ui *, struct snag_view_channel *);
 #endif
 int snag_ui_session_listen(struct snag_ui *, const struct snag_session *);
 int snag_ui_view_state(struct snag_ui *, const struct snag_session *);
+size_t snag_ui_active_goal_count(const struct snag_session *);
+int snag_ui_goal_pause_result(struct snag_ui *, const json_t *);
 /* Serialize the exact-turn journal commit with semantic controller release.
  * Between acquire and release, the engine must not call the presentation thread. */
 int snag_ui_view_admission_acquire(struct snag_ui *, uint64_t generation);

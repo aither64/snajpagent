@@ -399,6 +399,12 @@ snag_view_server_direct(struct snag_view_channel *channel, const char *session,
     return server;
 }
 
+const char *
+snag_view_server_instance(const struct snag_view_server *server)
+{
+    return server->instance;
+}
+
 void
 snag_view_server_close(struct snag_view_server *server)
 {
@@ -485,10 +491,13 @@ finish_receipt(struct snag_view_server *server, struct view_receipt *receipt,
 {
     struct view_draft *draft = receipt->draft;
     json_t *turn_id = json_object_get(receipt->result, "turn_id");
+    json_t *expected = json_object_get(receipt->result, "expected");
     bool clear = accepted && draft && receipt->draft_revision &&
         receipt->draft_revision == draft->revision && draft->revision < INT64_MAX;
     if (!result || json_object_set_new(result, "type", json_string("result")) < 0 ||
         (turn_id && json_object_set(result, "turn_id", turn_id) < 0) ||
+        (expected && (json_object_set(result, "expected", expected) < 0 ||
+            json_object_set_new(result, "operation", json_string("pause_active_goals")) < 0)) ||
         json_object_set_new(result, "draft_cleared", json_integer(
             (json_int_t)(clear ? draft->revision + 1u : 0u))) < 0) {
         json_decref(result);
@@ -527,6 +536,17 @@ snag_view_server_result(struct snag_view_server *server, const char *id,
         "status", status, "seq", (json_int_t)seq, "event", event ? event : "");
     return finish_receipt(server, receipt, result,
         !strcmp(status, "committed") || !strcmp(status, "discarded") || !strcmp(status, "local"));
+}
+
+int
+snag_view_server_goal_pause_result(struct snag_view_server *server, const json_t *result)
+{
+    if (!server) return 0;
+    const char *id = snag_json_string(result, "id");
+    struct view_receipt *receipt = id ? find_receipt(server, id) : NULL;
+    if (!receipt || !receipt->pending || !json_object_get(receipt->result, "expected"))
+        return snag_errno(ENOENT);
+    return finish_receipt(server, receipt, json_deep_copy(result), false);
 }
 
 int
@@ -627,7 +647,8 @@ refuse_request(struct view_peer *peer, const json_t *message, const char *error)
 {
     const char *type = snag_json_string(message, "type");
     const char *id = snag_json_string(message, "id");
-    if (type && snag_string_in(type, "submit command queue send steer cancel_turn") &&
+    if (type && snag_string_in(type, "submit command queue send steer cancel_turn "
+            "pause_active_goals") &&
         request_id(id))
         return reply(peer, json_pack("{s:s,s:s,s:s}", "type", "error", "id", id, "message", error));
     uint64_t edit;
@@ -835,8 +856,63 @@ turn_input(struct snag_view_server *server, struct view_peer *peer, const json_t
     server->receipts = server->pending = receipt;
     peer->waiting = receipt;
     if (server->callbacks.turn_input(server->callbacks.opaque,
-            cancel ? SNAG_TERM_CANCEL_TURN : SNAG_TERM_STEER_TURN, peer->generation,
-            id, turn_id, text) < 0)
+            cancel ? SNAG_TERM_CANCEL_TURN : SNAG_TERM_STEER_TURN, peer->generation, message) < 0)
+        return snag_view_server_result(server, id, "rejected", 0u, "admission unavailable");
+    return reply(peer, json_incref(receipt->result));
+}
+
+static int
+pause_active_goals(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
+{
+    const char *id = snag_json_bounded_string(json_object_get(message, "id"), SNAG_ID_HEX_LEN);
+    const char *session = snag_json_bounded_string(json_object_get(message, "session"),
+        SNAG_ID_HEX_LEN);
+    const char *instance = snag_json_bounded_string(json_object_get(message, "instance"),
+        SNAG_ID_HEX_LEN);
+    json_t *turn = json_object_get(message, "turn_id");
+    const char *turn_id = snag_json_bounded_string(turn, SNAG_ID_HEX_LEN);
+    uint64_t generation, revision;
+    if (!request_id(id) || !request_id(session) || !request_id(instance) ||
+        (!json_is_null(turn) && !request_id(turn_id)) ||
+        snag_json_integer_u64(message, "generation", &generation) < 0 || !generation ||
+        snag_json_integer_u64(message, "goal_set_revision", &revision) < 0)
+        return refuse_request(peer, message, "invalid goal pause request");
+    struct view_receipt *receipt = find_receipt(server, id);
+    if (receipt) {
+        const json_t *expected = json_object_get(receipt->result, "expected");
+        if (!expected || strcmp(session, snag_json_string(expected, "session")) ||
+            strcmp(instance, snag_json_string(expected, "instance")) ||
+            !json_equal(turn, json_object_get(expected, "turn_id")) ||
+            !json_equal(json_object_get(message, "goal_set_revision"),
+                json_object_get(expected, "goal_set_revision")))
+            return refuse_request(peer, message, "request ID already used");
+        return reply(peer, json_incref(receipt->result));
+    }
+    if (!server->callbacks.turn_input)
+        return refuse_request(peer, message, "goal pause unavailable");
+    if (strcmp(session, server->session) || strcmp(instance, server->instance))
+        return refuse_request(peer, message, "goal pause targets another owner");
+    if (!peer->bound || generation != peer->generation)
+        return refuse_request(peer, message, "stale controller generation");
+    if (server->pending)
+        return refuse_request(peer, message, "submission awaiting owner admission");
+    receipt = calloc(1u, sizeof(*receipt));
+    if (!receipt) return -1;
+    receipt->result = json_pack("{s:s,s:s,s:s,s:s,s:{s:s,s:s,s:O,s:I}}", "type", "result",
+        "id", id, "status", "pending", "operation", "pause_active_goals", "expected",
+        "session", session, "instance", instance, "turn_id", turn,
+        "goal_set_revision", (json_int_t)revision);
+    if (!receipt->result) {
+        free(receipt);
+        return -1;
+    }
+    memcpy(receipt->id, id, sizeof(receipt->id));
+    receipt->pending = true;
+    receipt->next = server->receipts;
+    server->receipts = server->pending = receipt;
+    peer->waiting = receipt;
+    if (server->callbacks.turn_input(server->callbacks.opaque, SNAG_TERM_PAUSE_ACTIVE_GOALS,
+            generation, message) < 0)
         return snag_view_server_result(server, id, "rejected", 0u, "admission unavailable");
     return reply(peer, json_incref(receipt->result));
 }
@@ -853,6 +929,8 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         !strcmp(type, "send") ? "type id text" :
         !strcmp(type, "steer") ? "type generation id turn_id text" :
         !strcmp(type, "cancel_turn") ? "type generation id turn_id" :
+        !strcmp(type, "pause_active_goals") ?
+            "type generation id session instance turn_id goal_set_revision" :
         (!strcmp(type, "dictate_done") || !strcmp(type, "dictate_cancel")) ?
             "type generation capture" :
         !strcmp(type, "draft_get") ? "type generation route" :
@@ -919,7 +997,8 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         }
         if (server->callbacks.turn_input &&
             (json_array_append_new(features, json_string("steer")) < 0 ||
-                json_array_append_new(features, json_string("cancel_turn")) < 0)) {
+                json_array_append_new(features, json_string("cancel_turn")) < 0 ||
+                json_array_append_new(features, json_string("pause_active_goals")) < 0)) {
             json_decref(capabilities);
             return -1;
         }
@@ -945,6 +1024,7 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         return reply(peer, receipt ? json_incref(receipt->result) :
             json_pack("{s:s,s:s,s:s}", "type", "result", "id", id, "status", "unknown"));
     }
+    if (!strcmp(type, "pause_active_goals")) return pause_active_goals(server, peer, message);
     if (!strcmp(type, "send")) return submit(server, peer, message);
     if (!strcmp(type, "reserve")) {
         if (peer->generation || (server->relay &&

@@ -492,7 +492,8 @@ static void context_observe(struct app_state *app, const char *type, const json_
 
 static int
 commit_event_with_request(struct app_state *app, const char *type, json_t *data,
-    const char *request, uint64_t generation, bool *admitted, char *error, size_t error_size)
+    const char *request, uint64_t generation, struct snag_app_admission *admission,
+    char *error, size_t error_size)
 {
     /* Reject new steering at admission. Historical steering records still
      * replay through the store so older journals remain readable. */
@@ -533,10 +534,15 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
         json_decref(data);
         committed = snag_errorf(error, error_size, "originating controller detached");
     } else {
+        if (admission) admission->attempted = true;
         committed = snag_session_commit(&app->session, type, data, &seq, error, error_size);
         if (generation) snag_ui_view_admission_release(&app->ui);
     }
-    if (admitted) *admitted = committed == 0;
+    if (admission) admission->committed = committed == 0;
+    /* Goal revisions follow durable engine commits, including a failed repaint. */
+    if (!committed && (!strncmp(type, "goal_", 5u) ||
+            (!strcmp(type, "turn_started") && app->session.active_goal)))
+        app->ui.goal_set_revision = seq;
     if (!committed && voice_event) snag_app_voice_event(app, type, voice_event);
     json_decref(voice_event);
     if (!committed && accounting) context_observe(app, type, accounting);
@@ -596,6 +602,14 @@ snag_app_commit_event(
     return commit_event_with_request(app, type, data, NULL, 0u, NULL, error, error_size);
 }
 #define commit_event snag_app_commit_event
+
+int
+snag_app_commit_goal_pause(struct app_state *app, json_t *data, uint64_t generation,
+    struct snag_app_admission *admission, char *error, size_t error_size)
+{
+    return commit_event_with_request(app, "goal_paused", data, NULL, generation, admission,
+        error, error_size);
+}
 
 int
 snag_app_queue_arm(struct app_state *app, bool armed)
@@ -4897,14 +4911,14 @@ exact_turn_input(struct app_state *app, enum snag_term_action action, const char
     if (refusal) return snag_ui_view_result(&app->ui, id, "rejected", 0u, refusal);
 
     char error[256] = {0};
-    bool admitted = false;
+    struct snag_app_admission admission = {0};
     uint64_t writes_failed = app->session.write_failures;
     const char *event = cancel ? "turn_cancel_requested" : "steering_added";
     json_t *data = cancel ? json_pack("{s:s}", "turn_id", turn_id) :
         snag_app_steering_added_data(turn_id, id, text[0] == '/' ? text + 1 : text);
-    (void)commit_event_with_request(app, event, data, id, generation, &admitted,
+    (void)commit_event_with_request(app, event, data, id, generation, &admission,
         error, sizeof(error));
-    if (!admitted) {
+    if (!admission.committed) {
         bool uncertain = app->session.write_failures != writes_failed;
         return snag_ui_view_result(&app->ui, id, uncertain ? "unknown" : "rejected", 0u,
             error[0] ? error : "exact turn input could not be retained");
@@ -5021,6 +5035,12 @@ again:;
             }
         }
         return 0;
+    }
+    if (action == SNAG_TERM_PAUSE_ACTIVE_GOALS) {
+        rc = snag_app_view_goal_pause(app);
+        app->ui.input_received_ms = 0u;
+        free(line);
+        return rc;
     }
     if (action == SNAG_TERM_STEER_TURN || action == SNAG_TERM_CANCEL_TURN) {
         rc = exact_turn_input(app, action, line);
@@ -8002,6 +8022,12 @@ interactive_loop(struct app_state *app, const char *initial)
                     rc = run_ready_chains(app);
                     if (rc == 3 || rc == 6) goto operation_failed;
                 }
+                continue;
+            }
+            if (action == SNAG_TERM_PAUSE_ACTIVE_GOALS) {
+                rc = snag_app_view_goal_pause(app);
+                app->ui.input_received_ms = 0u;
+                if (rc < 0) goto ui_failed;
                 continue;
             }
             if (action == SNAG_TERM_STEER_TURN || action == SNAG_TERM_CANCEL_TURN) {
