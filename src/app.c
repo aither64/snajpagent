@@ -5234,7 +5234,8 @@ poll_input(struct app_state *app, int timeout_ms, enum snag_term_action *action,
     int rc = idle_loop ? snag_ui_poll_owner(&app->ui, timeout_ms, action, line) :
         snag_ui_poll(&app->ui, timeout_ms, action, line);
     char error[256] = {0};
-    if (rc >= 0 && *action != SNAG_TERM_SUBMIT_DIRECT && !app->managed_initial_sha256 &&
+    if (rc >= 0 && *action != SNAG_TERM_SUBMIT_DIRECT && *action != SNAG_TERM_GOAL_REPLACE &&
+        !app->managed_initial_sha256 &&
         snag_app_save_resume_options(app, error, sizeof(error)) < 0) {
         (void)app_error(app, error);
     }
@@ -8594,6 +8595,103 @@ select_primary(struct app_state *app)
     return set_input_prompt(app, false);
 }
 
+static json_t *
+goal_replace_proof(const struct snag_ui *ui, const struct snag_session *session,
+    const char *goal, const char *replacement, uint64_t seq)
+{
+    return json_pack("{s:s,s:s,s:s,s:s,s:I,s:s,s:I,s:{s:I,s:I,s:s}}",
+        "id", ui->view_request, "status", seq ? "committed" : "noop",
+        "goal_id", goal, "new_goal_id", replacement, "seq", (json_int_t)seq,
+        "event", seq ? "goal_replaced" : "", "goal_set_revision",
+        (json_int_t)ui->goal_set_revision, "watermark",
+        "seq", (json_int_t)(session->next_seq - 1u), "end", (json_int_t)session->log_end,
+        "sha256", session->prev_sha256);
+}
+
+static int
+view_goal_replace(struct app_state *app)
+{
+    struct snag_ui *ui = &app->ui;
+    struct snag_session *session = &app->session;
+    const json_t *request = ui->frontend_message;
+    if (snag_ui_view_admission_acquire(ui, ui->input_attachment) < 0) {
+        return snag_ui_view_result(
+            ui, ui->view_request, "rejected", 0u, "originating controller detached");
+    }
+
+    const char *id = snag_json_string(request, "goal_id");
+    const char *objective = snag_json_string(request, "objective");
+    const json_t *goal = snag_goal_find(session, id);
+    const char *prompt = snag_json_string(goal, "prompt");
+    const char *status = "rejected", *detail = NULL;
+    char replacement[SNAG_ID_HEX_LEN + 1u], error[256] = {0};
+    json_t *proof = NULL, *voice_event = NULL;
+    uint64_t seq = 0u;
+    bool uncertain = false;
+    if (!ui->goal_access || app->managed_config_sha256 || app->managed_initial_sha256) {
+        detail = "goal replacement unavailable";
+    } else if (strcmp(snag_json_string(request, "session"), session->id) ||
+        strcmp(snag_json_string(request, "instance"), ui->view_instance) ||
+        (uint64_t)json_integer_value(json_object_get(request, "generation")) !=
+            ui->input_attachment) {
+        detail = "goal observation is stale";
+    } else if ((uint64_t)json_integer_value(json_object_get(request, "goal_set_revision")) !=
+        ui->goal_set_revision) {
+        detail = "goal set has changed";
+    } else if (!primary_selection_idle(app) || app->interrupt_requested || app->recovery_wait ||
+        session->last_turn_failed || session->policy_stopped || session->response_open ||
+        session->pending_steering_count || session->pending_call_count || session->process_count) {
+        detail = "owner is busy";
+    } else if (!goal) {
+        detail = "goal ID was not found";
+    } else if (!snag_goal_unfinished((enum snag_goal_status)json_integer_value(
+            json_object_get(goal, "status")))) {
+        detail = "goal is already finished";
+    } else if (json_is_true(json_object_get(goal, "locked"))) {
+        detail = "goal wording is locked";
+    } else if (!snag_text_valid(objective, 1u, app->config->max_goal_prompt_bytes)) {
+        detail = "goal wording exceeds the current byte limit";
+    } else if (prompt && !strcmp(objective, prompt)) {
+        proof = goal_replace_proof(ui, session, id, id, 0u);
+    } else {
+        json_t *event = snag_app_goal_replacement_event(id, "user", objective, replacement,
+            error, sizeof(error));
+        if (!event) {
+            detail = "goal replacement could not be staged";
+        } else {
+            uint64_t failures = session->write_failures;
+            voice_event = app->voice ? json_incref(event) : NULL;
+            if (snag_session_commit(session, "goal_replaced", event, &seq, error, sizeof(error)) <
+                0) {
+                uncertain = session->write_failures != failures || errno == ESTALE;
+                status = uncertain ? "unknown" : "rejected";
+                detail = uncertain ? "could not confirm goal replacement" :
+                    "goal replacement could not be staged";
+                seq = 0u;
+            } else {
+                ui->goal_set_revision = seq;
+                proof = goal_replace_proof(ui, session, id, replacement, seq);
+            }
+        }
+    }
+    snag_ui_view_admission_release(ui);
+
+    /* A wording edit leaves goal_armed and the queue alone. Save the outcome
+     * before updating either the goal snapshot or the terminal presentation. */
+    int rc = proof ? snag_ui_view_control_result(ui, proof) :
+        snag_ui_view_result(ui, ui->view_request, detail ? status : "unknown", 0u,
+            detail ? detail : "could not retain goal replacement receipt");
+    json_decref(proof);
+    if (uncertain) snag_app_hold_work(app);
+    if (seq && voice_event) snag_app_voice_event(app, "goal_replaced", voice_event);
+    json_decref(voice_event);
+    if (rc < 0 || !seq) return rc;
+    if (snag_ui_view_state(ui, session) < 0 ||
+        present_committed_event(app, "goal_replaced", seq, error, sizeof(error)) < 0)
+        return -1;
+    return set_input_prompt(app, false);
+}
+
 static int
 interactive_loop(struct app_state *app, const char *initial)
 {
@@ -8775,6 +8873,12 @@ interactive_loop(struct app_state *app, const char *initial)
             }
             if (action == SNAG_TERM_SELECT_PRIMARY) {
                 rc = select_primary(app);
+                app->ui.input_received_ms = 0u;
+                if (rc < 0) goto ui_failed;
+                continue;
+            }
+            if (action == SNAG_TERM_GOAL_REPLACE) {
+                rc = view_goal_replace(app);
                 app->ui.input_received_ms = 0u;
                 if (rc < 0) goto ui_failed;
                 continue;

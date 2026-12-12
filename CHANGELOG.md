@@ -79,6 +79,8 @@
 
 - Read a native goal’s full wording and dependencies by ID over SV/1.
 
+- Replace an unlocked, unfinished goal over SV/1 using the observed goal-set revision.
+
 - Select the next-turn provider, model and effort at an exact idle SV/1
   revision. The live owner retains an applied receipt for changes and
   verified no-ops.

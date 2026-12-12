@@ -664,7 +664,7 @@ refuse_request(struct view_peer *peer, const json_t *message, const char *error)
     const char *type = snag_json_string(message, "type");
     const char *id = snag_json_string(message, "id");
     if (type && snag_string_in(type, "submit command queue send steer cancel_turn "
-            "pause_active_goals select_primary submit_direct") &&
+            "pause_active_goals select_primary submit_direct goal_replace") &&
         request_id(id))
         return reply(peer, json_pack("{s:s,s:s,s:s}", "type", "error", "id", id, "message", error));
     uint64_t edit;
@@ -902,15 +902,18 @@ admit_scoped_action(struct snag_view_server *server, struct view_peer *peer,
     }
     bool pause = action == SNAG_TERM_PAUSE_ACTIVE_GOALS;
     bool direct = action == SNAG_TERM_SUBMIT_DIRECT;
-    if (!server->callbacks.turn_input || (direct && !direct_supported(server))) {
+    bool goal = action == SNAG_TERM_GOAL_REPLACE;
+    if (!server->callbacks.turn_input || (direct && !direct_supported(server)) ||
+        (goal && !server->goal_access)) {
         return refuse_request(peer, message, direct ? "direct submission unavailable" :
-            pause ? "goal pause unavailable" :
+            pause ? "goal pause unavailable" : goal ? "goal replacement unavailable" :
             "primary selection unavailable");
     }
     if (strcmp(snag_json_string(expected, "session"), server->session) ||
         strcmp(snag_json_string(expected, "instance"), server->instance)) {
         return refuse_request(peer, message, direct ? "direct submission targets another owner" :
             pause ? "goal pause targets another owner" :
+            goal ? "goal replacement targets another owner" :
             "primary selection targets another owner");
     }
     if (!peer->bound || generation != peer->generation)
@@ -946,8 +949,9 @@ scoped_control(struct snag_view_server *server, struct view_peer *peer, const js
     const char *instance = snag_json_bounded_string(json_object_get(message, "instance"),
         SNAG_ID_HEX_LEN);
     bool pause = action == SNAG_TERM_PAUSE_ACTIVE_GOALS;
+    bool goal = action == SNAG_TERM_GOAL_REPLACE;
     const char *invalid = pause ? "invalid goal pause request" :
-        "invalid primary selection request";
+        goal ? "invalid goal replacement request" : "invalid primary selection request";
     uint64_t generation;
     if (!request_id(id) || !request_id(session) || !request_id(instance) ||
         snag_json_integer_u64(message, "generation", &generation) < 0 || !generation)
@@ -963,6 +967,22 @@ scoped_control(struct snag_view_server *server, struct view_peer *peer, const js
             return refuse_request(peer, message, invalid);
         expected = json_pack("{s:s,s:s,s:O,s:I}", "session", session, "instance", instance,
             "turn_id", turn, "goal_set_revision", (json_int_t)revision);
+    } else if (goal) {
+        const char *goal_id = snag_json_bounded_string(json_object_get(message, "goal_id"),
+            SNAG_ID_HEX_LEN);
+        const char *objective = snag_json_bounded_string(json_object_get(message, "objective"),
+            SNAG_MAX_GOAL_PROMPT);
+        uint64_t revision;
+        if (!request_id(goal_id) || !snag_text_valid(objective, 1u, SNAG_MAX_GOAL_PROMPT) ||
+            snag_text_blank(objective) ||
+            snag_json_integer_u64(message, "goal_set_revision", &revision) < 0)
+            return refuse_request(peer, message, invalid);
+
+        char digest[SNAG_SHA256_HEX_LEN + 1u];
+        snag_sha256_hex(objective, strlen(objective), digest);
+        expected = json_pack("{s:s,s:s,s:I,s:s,s:s}", "session", session, "instance", instance,
+            "goal_set_revision", (json_int_t)revision, "goal_id", goal_id,
+            "objective_sha256", digest);
     } else {
         const char *revision = snag_json_bounded_string(
             json_object_get(message, "expected_settings_revision"), SNAG_SHA256_HEX_LEN);
@@ -1155,6 +1175,8 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             "type generation id session instance expected_settings_revision provider model effort" :
         !strcmp(type, "goal_read") ? "type session instance goal_set_revision after" :
         !strcmp(type, "goal_field") ? "type session instance goal_set_revision goal_id field" :
+        !strcmp(type, "goal_replace") ?
+            "type generation id session instance goal_set_revision goal_id objective" :
         (!strcmp(type, "dictate_done") || !strcmp(type, "dictate_cancel")) ?
             "type generation capture" :
         !strcmp(type, "draft_get") ? "type generation route" :
@@ -1236,6 +1258,11 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             json_decref(capabilities);
             return -1;
         }
+        if (server->goal_access && server->callbacks.turn_input &&
+            json_array_append_new(features, json_string("goal_replace")) < 0) {
+            json_decref(capabilities);
+            return -1;
+        }
         if (!capabilities || json_array_append_new(features,
             json_string(server->relay ? "detach" : "direct")) < 0 ||
             (server->relay &&
@@ -1264,6 +1291,8 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         return scoped_control(server, peer, message, SNAG_TERM_SELECT_PRIMARY);
     if (snag_string_in(type, "goal_read goal_field"))
         return read_goals(server, peer, message, !strcmp(type, "goal_field"));
+    if (!strcmp(type, "goal_replace"))
+        return scoped_control(server, peer, message, SNAG_TERM_GOAL_REPLACE);
     if (!strcmp(type, "submit_direct")) return submit_direct(server, peer, message);
     if (!strcmp(type, "send")) return submit(server, peer, message);
     if (!strcmp(type, "reserve")) {
