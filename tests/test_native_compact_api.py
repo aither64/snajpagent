@@ -15,6 +15,7 @@ from store_history import create_legacy, journal_paths, read_events
 from test_session_listing import append_event
 from test_access_token import response
 from test_remote_terminal import RemoteProcess
+from tmux_terminal import wait_event_count
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -411,6 +412,17 @@ def check_usage_limit_with_goal(binary, *, goal=True):
                     "quota reissued the compact request without backing off", len(server.requests))
                 server.failure = 0
                 child.until_after(b"Compacted", b"once", timeout=30)
+                # The answer can be rendered before its turn is committed.
+                events = read_events(journal)
+                interrupted, = [e for e in events if e["type"] == "compaction_interrupted"]
+                turn_id = next(e["data"]["turn_id"] for e in reversed(events)
+                               if e["seq"] < interrupted["seq"] and e["type"] == "turn_started")
+                previous = sum(e["seq"] < interrupted["seq"] and e["type"] == "turn_completed"
+                               for e in events)
+                settled = wait_event_count(state, "turn_completed", previous + 1)
+                assert any(e["seq"] > interrupted["seq"] and e["type"] == "turn_completed" and
+                           e["data"]["turn_id"] == turn_id for e in settled), (
+                    "compaction recovery did not complete its original turn", turn_id)
             else:
                 child.until_after(b"turn failed", "›".encode(), timeout=10)
             os.write(child.master, b"/exit\r")
@@ -419,7 +431,7 @@ def check_usage_limit_with_goal(binary, *, goal=True):
             if goal:
                 interrupted, = [e for e in events if e["type"] == "compaction_interrupted"]
                 recovered = next(e for e in events if e["seq"] > interrupted["seq"] and
-                                 e["type"] == "turn_completed")
+                                 e["type"] == "turn_completed" and e["data"]["turn_id"] == turn_id)
                 pending = [e for e in events if interrupted["seq"] <= e["seq"] <= recovered["seq"]]
                 assert any(e["type"] == "turn_recovery" for e in pending)
                 assert not any(e["type"] in ("goal_paused", "goal_blocked", "turn_failed")
