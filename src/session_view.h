@@ -56,6 +56,7 @@ struct snag_view_callbacks {
     int (*input_control)(void *, enum snag_term_action, const json_t *capture);
     int (*presented)(void *, uint64_t audio_epoch);
     int (*turn_input)(void *, enum snag_term_action, uint64_t generation, const json_t *request);
+    bool submit_direct;
 };
 
 #if SNAJPAGENT_VM
