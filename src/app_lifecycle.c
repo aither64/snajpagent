@@ -298,15 +298,25 @@ start_goal(struct app_state *app, const char *prompt, char *error, size_t error_
         json_pack("{s:s,s:s}", "goal_id", id, "prompt", prompt), error, error_size);
 }
 
+json_t *
+snag_app_goal_replacement_event(const char *id, const char *actor, const char *prompt,
+    char *replacement, char *error, size_t error_size)
+{
+    if (snag_random_id(replacement) < 0) return NULL;
+    json_t *event = json_pack("{s:s,s:s,s:s,s:s}",
+        "goal_id", id, "new_goal_id", replacement, "actor", actor, "prompt", prompt);
+    if (!event) (void)snag_errorf(error, error_size, "cannot allocate goal_replaced event");
+    return event;
+}
+
 static int
 replace_goal(struct app_state *app, const char *id, const char *actor, const char *prompt,
     char *error, size_t error_size)
 {
     char replacement[SNAG_ID_HEX_LEN + 1u];
-    if (snag_random_id(replacement) < 0) return -1;
-    return commit_goal_event(app, "goal_replaced", json_pack("{s:s,s:s,s:s,s:s}",
-        "goal_id", id, "new_goal_id", replacement, "actor", actor, "prompt", prompt),
+    json_t *event = snag_app_goal_replacement_event(id, actor, prompt, replacement,
         error, error_size);
+    return event ? commit_goal_event(app, "goal_replaced", event, error, error_size) : -1;
 }
 
 struct goal_pause_progress {

@@ -141,6 +141,10 @@ class View:
         self.send(type='goal_field', goal_id=goal_id, field=field, **scope)
         return self.until('goal_field')
 
+    def replace_goal(self, scope, goal_id, objective):
+        return dict(type='goal_replace', id=uuid.uuid4().hex, generation=self.generation,
+                    goal_id=goal_id, objective=objective, **scope)
+
     def command(self, text, request=None, **options):
         request = request or uuid.uuid4().hex
         self.send(type='command', generation=self.generation, id=request, text=text,
@@ -194,7 +198,9 @@ class SessionViewTests(unittest.TestCase):
             self.owner_options = ['--auth-dir', str(auth)]
         limit_file = self._testMethodName in (
             'test_retention_failure_preserves_bound_and_publishes_error',
-            'test_select_primary_uncertain_write_stays_attributed')
+            'test_select_primary_uncertain_write_stays_attributed',
+            'test_goal_replace_uncertain_write_remains_held',
+            'test_goal_replace_receipt_survives_presentation_failure')
         if limit_file:
             launcher = self.root / 'limited-owner.py'
             launcher.write_text(
@@ -226,6 +232,10 @@ class SessionViewTests(unittest.TestCase):
         elif self._testMethodName == 'test_goal_directory_pages_and_fields':
             journal = create_legacy(self.root / 'state', self.root, 'fake', 'host-model')
             self.seed_goal_directory(journal)
+            resume = ['--resume', journal.parent.name]
+        elif self._testMethodName.startswith('test_goal_replace_'):
+            journal = create_legacy(self.root / 'state', self.root, 'fake', 'host-model')
+            self.seed_edit_goals(journal)
             resume = ['--resume', journal.parent.name]
         child = self.start(resume)
         child.until('›'.encode(), 15)
@@ -259,6 +269,16 @@ class SessionViewTests(unittest.TestCase):
         self.goal_objective = '"\\' * (512 * 1024)
         append_event(journal, 'goal_started', dict(goal_id=large, prompt=self.goal_objective))
         append_event(journal, 'goal_cancelled', dict(goal_id=large))
+
+    def seed_edit_goals(self, journal):
+        self.edit_goal, self.other_goal = 'a' * 32, 'b' * 32
+        append_event(journal, 'goal_started',
+                     dict(goal_id=self.edit_goal, prompt='original wording'))
+        append_event(journal, 'goal_blocked', dict(goal_id=self.edit_goal, actor='model',
+                     reason='waiting for input', wait_for='operator'))
+        append_event(journal, 'goal_started', dict(goal_id=self.other_goal, prompt='other wording'))
+        append_event(journal, 'goal_paused', dict(goal_id=self.other_goal, reason='user'))
+        append_event(journal, 'goal_lock_changed', dict(goal_id=self.other_goal, locked=True))
 
     def identity(self):
         return subprocess.run(['ps', '-ww', '-p', str(self.owner), '-o', 'lstart=', '-o', 'command='],
@@ -639,6 +659,223 @@ class SessionViewTests(unittest.TestCase):
         self.assertEqual(observer.goal_field(scope, child, 'objective')['status'], 'conflict')
         self.assertEqual(observer.goal_field(observer.goal_scope(current), child, 'objective')
                          ['value'], 'child wording')
+
+    def test_goal_replace_exact_idle_and_receipt_recovery(self):
+        observer = self.view()
+        self.assertIn('goal_replace', observer.capabilities['features'])
+        scope = observer.goal_scope(observer.until('state')['state'])
+        original = self.journal.read_bytes()
+        refused = observer.replace_goal(scope, self.edit_goal, 'observer edit')
+        observer.send(**dict(refused, generation=1))
+        self.assertEqual(observer.until('error')['id'], refused['id'])
+        self.assertEqual(observer.receipt(refused['id'])['status'], 'unknown')
+        self.assertEqual(self.journal.read_bytes(), original)
+
+        # The target returns to the same unlocked wording and state.
+        revision = scope['goal_set_revision']
+        for action in ('lock', 'unlock'):
+            os.write(self.initial.master, f'/goal {action} {self.edit_goal}\r'.encode())
+            event = self.wait_event('goal_lock_changed', revision)
+            self.assertEqual(event['data']['locked'], action == 'lock')
+            revision = event['seq']
+            observer.until('state', lambda row: row['state']['goal_set_revision'] >= revision)
+        self.detach()
+        peer = self.view(bind=True)
+        current = peer.goal_scope(peer.until('state')['state'])
+        before = self.journal.read_bytes()
+        for expected, goal, text, reason in (
+                (scope, self.edit_goal, 'stale edit', 'goal set has changed'),
+                (current, self.other_goal, 'other wording', 'goal wording is locked'),
+                (current, 'f' * 32, 'missing edit', 'goal ID was not found'),
+                (current, self.edit_goal, 'x' * 4097, 'goal wording exceeds the current byte limit')):
+            op = peer.replace_goal(expected, goal, text)
+            peer.send(**op)
+            result = peer.result(op['id'])
+            self.assertEqual((result['status'], result['event']), ('rejected', reason))
+        noop = peer.replace_goal(current, self.edit_goal, 'original wording')
+        peer.send(**noop)
+        unchanged = peer.result(noop['id'])
+        self.assertEqual((unchanged['status'], unchanged['goal_id'], unchanged['new_goal_id']),
+                         ('noop', self.edit_goal, self.edit_goal))
+        self.assertEqual(unchanged['goal_set_revision'], current['goal_set_revision'])
+        self.assertEqual(self.journal.read_bytes(), before)
+
+        draft = peer.replace_draft(peer.draft()['revision'], 'unsent goal-adjacent draft')['draft']
+        queue = uuid.uuid4().hex
+        peer.send(type='queue', generation=peer.generation, id=queue, text='existing queue')
+        queued = peer.result(queue)
+        self.assertEqual(queued['event'], 'future_turn_queued')
+        objective = '  /goal literal wording \\ and é\n'
+        edit = peer.replace_goal(current, self.edit_goal, objective)
+        peer.send(**edit)
+        event = self.wait_event('goal_replaced', queued['seq'])
+        peer.close()
+        self.status('detached')
+        receipt = observer.receipt(edit['id'])
+        self.assertEqual(receipt['status'], 'committed')
+        self.assertEqual((receipt['goal_id'], receipt['new_goal_id']),
+                         (self.edit_goal, event['data']['new_goal_id']))
+        self.assertEqual(event['data']['prompt'], objective)
+        self.assertEqual(event['data']['actor'], 'user')
+        self.assertEqual((receipt['seq'], receipt['goal_set_revision'], receipt['watermark']['seq']),
+                         (event['seq'], event['seq'], event['seq']))
+        self.assertEqual(receipt['expected']['objective_sha256'],
+                         hashlib.sha256(objective.encode()).hexdigest())
+        self.assertEqual(receipt['draft_cleared'], 0)
+        view = dict(current, goal_set_revision=receipt['goal_set_revision'])
+        newer = receipt['new_goal_id']
+        goals = {goal['id']: goal for goal in observer.goal_page(view)['goals']}
+        self.assertEqual((goals[newer]['status'], goals[newer]['parent']),
+                         ('blocked', self.edit_goal))
+        self.assertEqual(goals[self.edit_goal]['replaced_by'], newer)
+        self.assertTrue(goals[self.other_goal]['locked'])
+        self.assertEqual(observer.goal_field(view, newer, 'blocker')['value'], 'waiting for input')
+        self.assertEqual(observer.goal_field(view, newer, 'wait_for')['value'], 'operator')
+
+        judge = self.view(bind=True)
+        self.assertEqual(judge.draft(), draft)
+        judge.send(**dict(edit, generation=judge.generation))
+        self.assertEqual(judge.result(edit['id']), receipt)
+        judge.send(**dict(edit, generation=judge.generation, objective='different intent'))
+        self.assertEqual(judge.until('error')['id'], edit['id'])
+        obsolete = judge.replace_goal(view, newer, 'stale controller')
+        self.assertNotEqual(edit['generation'], judge.generation)
+        judge.send(**dict(obsolete, generation=edit['generation']))
+        self.assertEqual(judge.until('error')['id'], obsolete['id'])
+        self.assertEqual([row for row in self.events() if row['type'] == 'goal_replaced'], [event])
+        self.assertEqual(self.provider.requests, [])
+        self.assertTrue(any(row['seq'] == queued['seq'] and row['type'] == 'future_turn_queued'
+                            for row in self.events()))
+
+        judge.send(type='quit', generation=judge.generation)
+        judge.until('control')
+        self.assertEqual(judge.until('exit')['status'], 0)
+        self.status('stored')
+        resumed = self.start(['--resume', self.sid, '-m', 'none'])
+        resumed.until('›'.encode(), 10)
+        self.finish(resumed, b'/s d')
+        successor = self.view(bind=True)
+        self.assertNotEqual(successor.capabilities['instance'], edit['instance'])
+        cold = successor.goal_scope(successor.until('state')['state'])
+        self.assertEqual(successor.goal_field(cold, newer, 'objective')['value'], objective)
+        self.assertEqual(successor.receipt(edit['id'])['status'], 'unknown')
+        successor.send(**dict(edit, generation=successor.generation))
+        self.assertEqual(successor.until('error')['id'], edit['id'])
+        successor.send(type='quit', generation=successor.generation)
+        successor.until('control')
+        self.assertEqual(successor.until('exit')['status'], 0)
+
+        predecessor = os.environ.get('SNAJPAGENT_GOAL_PREDECESSOR')
+        if predecessor:
+            old = RemoteProcess(self.root, [predecessor, *self.prefix[1:], '--resume', self.sid,
+                                            '-m', 'none'], wrapped=None, extra_env=self.env)
+            self.children.append(old)
+            old.until('›'.encode(), 10)
+            os.write(old.master, b'/goal status\r')
+            old.until(b'/goal literal wording', 10)
+            self.finish(old, b'/s d')
+            prior = self.view(bind=True)
+            self.assertNotIn('goal_read', prior.capabilities['features'])
+            self.assertNotIn('goal_replace', prior.capabilities['features'])
+            prior.send(type='quit', generation=prior.generation)
+            prior.until('control')
+            self.assertEqual(prior.until('exit')['status'], 0)
+
+        copied = create_legacy(self.root / 'state', self.root, 'fake', 'host-model')
+        append_event(copied, 'goal_started',
+                     dict(goal_id=self.edit_goal, prompt='original wording'))
+        append_event(copied, 'goal_paused', dict(goal_id=self.edit_goal, reason='user'))
+        other = self.start(['--resume', copied.parent.name, '-m', 'none'])
+        other.until('›'.encode(), 10)
+        self.finish(other, b'/s d')
+        fork = View(copied.parent)
+        self.views.append(fork)
+        fork.bind()
+        fork.send(**dict(edit, generation=fork.generation))
+        self.assertEqual(fork.until('error')['id'], edit['id'])
+        self.assertEqual(fork.receipt(edit['id'])['status'], 'unknown')
+        fork.send(type='quit', generation=fork.generation)
+        fork.until('control')
+        self.assertEqual(fork.until('exit')['status'], 0)
+
+    @unittest.skipUnless(hasattr(resource, 'prlimit'), 'live fixture write limit requires Linux')
+    def test_goal_replace_uncertain_write_remains_held(self):
+        self.detach()
+        peer = self.view(bind=True)
+        scope = peer.goal_scope(peer.until('state')['state'])
+        before = self.journal.read_bytes()
+        limits = resource.prlimit(self.owner, resource.RLIMIT_FSIZE)
+        edit = peer.replace_goal(scope, self.edit_goal, 'unconfirmed replacement')
+        resource.prlimit(self.owner, resource.RLIMIT_FSIZE, (len(before), limits[1]))
+        try:
+            peer.send(**edit)
+            uncertain = peer.result(edit['id'])
+        finally:
+            resource.prlimit(self.owner, resource.RLIMIT_FSIZE, limits)
+        self.assertEqual((uncertain['status'], uncertain['event']),
+                         ('unknown', 'could not confirm goal replacement'))
+        self.assertEqual(peer.receipt(edit['id']), uncertain)
+        other = peer.replace_goal(scope, self.edit_goal, 'later replacement')
+        peer.send(**other)
+        self.assertEqual(peer.result(other['id'])['status'], 'rejected')
+        self.assertEqual(self.journal.read_bytes(), before)
+        self.assertEqual(self.provider.requests, [])
+
+    @unittest.skipUnless(hasattr(resource, 'prlimit'), 'live fixture write limit requires Linux')
+    def test_goal_replace_receipt_survives_presentation_failure(self):
+        self.detach()
+        peer = self.view(bind=True)
+        path = self.directory / '.view-presentation.snb'
+        cap = self.journal.stat().st_size + 2048
+        for _ in range(10):
+            if path.stat().st_size >= cap:
+                break
+            result = peer.result(peer.command('/help'))
+            self.assertEqual(result['status'], 'completed')
+        self.assertGreaterEqual(path.stat().st_size, cap)
+        observer = self.view()
+        before = observer.until('state')['state']
+        self.assertNotIn('presentation_error', before)
+        edit = peer.replace_goal(observer.goal_scope(before), self.edit_goal, 'paint fault edit')
+        limits = resource.prlimit(self.owner, resource.RLIMIT_FSIZE)
+        resource.prlimit(self.owner, resource.RLIMIT_FSIZE, (cap, limits[1]))
+        try:
+            peer.send(**edit)
+            applied = peer.result(edit['id'])
+            failed = observer.until('state', lambda row: 'presentation_error' in row['state'])
+        finally:
+            resource.prlimit(self.owner, resource.RLIMIT_FSIZE, limits)
+        self.assertEqual(applied['status'], 'committed')
+        self.assertIn('retention stopped', failed['state']['presentation_error'].lower())
+        self.assertEqual(observer.receipt(edit['id']), applied)
+        self.assertEqual(self.wait_event('goal_replaced')['seq'], applied['seq'])
+
+    def test_goal_replace_refuses_foreground_work(self):
+        entered = threading.Event()
+
+        def held_response(handler, request, sequence):
+            entered.set()
+            self.release.wait(15)
+            self.provider.reply(handler, self.provider.response_body(sequence, 'goal probe').encode(),
+                                close_header=True)
+
+        self.provider.runtime_handler = held_response
+        self.detach()
+        peer = self.view(bind=True)
+        try:
+            self.assertEqual(peer.result(peer.submit('hold the foreground turn'))['status'],
+                             'committed')
+            self.assertTrue(entered.wait(8))
+            active = peer.until('state', lambda row: row['state']['active'])['state']
+            edit = peer.replace_goal(peer.goal_scope(active), self.edit_goal, 'busy replacement')
+            peer.send(**edit)
+            result = peer.result(edit['id'])
+            self.assertEqual(result['status'], 'rejected')
+            self.assertIn('owner is busy', result['event'])
+            self.assertFalse(any(row['type'] == 'goal_replaced' for row in self.events()))
+        finally:
+            self.release.set()
+        self.wait_event('turn_completed')
 
     def test_controller_exclusion_generation_disconnect_and_classic_return(self):
         self.detach()
