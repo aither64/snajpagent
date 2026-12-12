@@ -232,7 +232,7 @@ The owner must still be idle at the observed journal boundary, with no
 competing work, pending controls or recovery holds. If the owner has reserved
 the first input, only the original request can supply it. The controller lease
 covers the authoritative frontier check and the ordinary `input_received`
-append.
+append, including the admission used for protected direct provenance.
 Existing checkpoint upkeep may advance the frontier before staging the input.
 In that case the attempt is stale and the checkpoint alone remains committed.
 The operation preserves drafts and never falls through to steering or queueing.
@@ -652,8 +652,10 @@ chooses the profile it authorizes. This entry creates a new named session.
 
 The configuration editor is held in this mode. An attached terminal can ask
 to reload with `/configure`. Reload requires the same INI byte digest and can
-refresh retained sources from those settings. Earlier proved history remains
-readable at its original bound.
+refresh retained sources from those settings. Any reload attempt, even one the
+owner rejects, makes all subsequent pairs on that owner ineligible for
+protection. Earlier proved history remains readable
+at its original bound.
 
 The real terminal frontend stays attached while the child reports through
 FD 3. After establishing the owner, writer and view listeners, the child sends

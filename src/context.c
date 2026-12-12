@@ -846,8 +846,7 @@ static int
 append_host_input(json_t *input, const char *text)
 {
     struct snag_buf content = {.max = SNAG_CONTEXT_MAX_REQUEST};
-    int rc = snag_buf_printf(
-        &content, "[snajpagent host continuation — not a new user message]\n%s", text);
+    int rc = snag_buf_printf(&content, SNAG_HOST_CONTINUATION_PREFIX "%s", text);
     if (rc == 0)
         rc = json_array_append_new(
             input, json_pack("{s:s,s:s}", "role", "user", "content", (const char *)content.data));
@@ -1166,7 +1165,7 @@ render_input_time(json_t *entry)
     input_time((uint64_t)json_integer_value(json_object_get(entry, "received")), received);
     input_time((uint64_t)json_integer_value(json_object_get(entry, "first")), first);
     (void)snprintf(text, sizeof(text),
-        "[snajpagent input metadata — host-generated, not user text]\n"
+        SNAG_INPUT_METADATA_PREFIX
         "input=%s kind=%s received_at=%s first_context_at=%s\n"
         "Times describe host receipt and first request admission, not provider acceptance. "
         "The following input retains its original authority.",

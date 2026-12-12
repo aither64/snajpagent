@@ -1769,6 +1769,35 @@ replay skips both optional versions. The current helper can read the
 assistant group from either, and a composite page requires version 2 plus a
 later committed `turn_completed` for the same final item.
 
+Version 3 is the optional receipt for each subsequent direct pair on the same
+fresh managed New owner. The outer record, terminal anchor and row IDs
+follow version 2. The input adds a `source` tag. The `submit` source keeps
+the exact admitted request ID. The `terminal` source omits the request
+field and requires the actual attached editor's Submit and matching native
+attachment at input commit.
+
+A conditional Submit uses the input sequence committed under its controller
+fence, including when checkpoint upkeep advances the journal. A proved
+refusal before staging an input leaves the next proof armed.
+
+The live writer arms the next pair after a successful adjacent v2 or v3
+append and its matching turn close. It consumes that arm at input commit.
+Each producing request includes the proved prior input and final-text pairs
+in order and the actual new direct input. The writer compares a digest of
+the prior pairs against its in-memory proof and discards the proof when the
+owner exits. All requests use the same API-key profile selected by the fixed
+INI, retained auth and configured source snapshots and complete checked
+transport captures. A changed key file leaves the original retained
+snapshot in effect. A reload attempt invalidates the association. Changed INI
+bytes are refused. A reload of the original bytes can reacquire source snapshots.
+The writer holds proof on retry, recovery, auxiliary context
+or output, opaque continuation, or uncertain admission. It carries input
+and turn identity across admission and erases each request's literal set at
+the normal response boundary. A gap prevents further proof on this owner.
+Older semantic replay skips the optional records with no migration or backfill.
+The existing first-page and direct-page reads still verify their original
+one- and two-pair bounds. Later bounds hold with those readers.
+
 The first producer covers the first completed response to a fresh direct
 plain-text request from a private managed native launch with an explicit
 auth directory. It requires complete config inputs, zero IRC context and

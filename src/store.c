@@ -6286,7 +6286,7 @@ binary_ack_candidate(
 int
 snag_session_append_public_projection(struct snag_session *session, uint64_t terminal_seq,
     const char *instance, const char *response, const json_t *rows,
-    const char *turn, const json_t *input)
+    const char *turn, const json_t *input, bool second)
 {
     struct snag_binary_session *binary = session->binary;
     if (!binary || session->snapshot_read_only || session->lock_fd < 0 ||
@@ -6312,8 +6312,8 @@ snag_session_append_public_projection(struct snag_session *session, uint64_t ter
         goto done;
 
     struct snag_binary_record record = {.kind = SNAG_BINARY_PUBLIC_PROJECTION,
-        .version = input ? SNAG_BINARY_INITIAL_PROJECTION_VERSION :
-            SNAG_BINARY_PUBLIC_PROJECTION_VERSION,
+        .version = second ? SNAG_BINARY_DIRECT_PROJECTION_VERSION :
+            input ? SNAG_BINARY_INITIAL_PROJECTION_VERSION : SNAG_BINARY_PUBLIC_PROJECTION_VERSION,
         .flags = SNAG_BINARY_RECORD_OPTIONAL,
         .timestamp_ms = session->last_time_ms, .payload = payload.data, .size = payload.len};
     if (snag_binary_batch_encode(&batch, &binary->boundary, &record, 1u,

@@ -13,6 +13,7 @@
 
 #define SNAG_CONTEXT_MAX_REQUEST (32u * 1024u * 1024u)
 #define SNAG_CONTEXT_MAX_COMPACT (12u * 1024u * 1024u)
+#define SNAG_INPUT_METADATA_PREFIX "[snajpagent input metadata — host-generated, not user text]\n"
 
 int snag_context_codex_request(json_t *request);
 int snag_context_codex_compact_request(json_t *request);

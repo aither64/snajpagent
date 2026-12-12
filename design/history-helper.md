@@ -224,9 +224,40 @@ terminal item. Startup name and options, checkpoints and admission without
 steering contribute no rows. Additional visible input or output, uncovered
 events or a missing close hold both rows. An assistant-only version 1 receipt holds the
 composite request. The 4 MiB scan, five-second cooperative deadline, 16 KiB
-preview and 512 KiB frame limits also apply. Both request shapes share the
-same hold and malformed-request replies.
+preview and 512 KiB frame limits also apply. The protected modes share
+hold and malformed-request replies.
 
 The caller supplies the authorized journal, verified watermark and original
 producer instance. Native verification authenticates membership in that
-prefix. Portal authorization and publication revocation remain caller duties.
+prefix. The caller controls access and can withdraw permission to publish.
+
+### Protected direct page
+
+Before extending the first pair to a second, the writer checks that the
+serving provider is the record selected by the fixed configuration. The first
+pair alone does not establish eligibility for a second. Static credential
+coverage depends on the retained source snapshots and the complete transport
+capture for each producing request. Provider profile names are configuration
+labels. The writer uses the projection's host framing to check the direct
+input and any prior pair in the actual request.
+
+Add the integer `"direct":2` to the closed first-page request to verify up to
+two direct pairs through that exact idle watermark. `protected_direct_page`
+echoes the original first-page fields and `direct`. An ordered `proofs`
+array replaces the singular `proof`. Each proof keeps the existing fields
+and includes a closed `input` object.
+
+| Input origin | Fields |
+| --- | --- |
+| SV/1 Submit | `seq`, `source: "submit"`, `request` (32 lowercase hex characters) |
+| Attached editor Submit | `seq`, `source: "terminal"` |
+
+The first proof always carries the original SV/1 sequence and request ID.
+For a second pair the verifier requires the adjacent version 3 receipt and
+the subsequent matching final item close. It checks each pair in order in
+one forward walk, with at most two bounded receipt lookups. The frame
+contains exactly two or four chronological rows with unchanged IDs and
+preview limits. An open, unprotected, extra or inconsistent event holds the
+whole range with zero rows. The original watermark remains independently
+readable after later activity. The pipe accepts no caller-supplied literals
+and applies the first-page prefix, preview, deadline and frame limits.
