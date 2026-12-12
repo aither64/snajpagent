@@ -134,6 +134,10 @@ Legacy unassigned turns retain their original counting semantics. Native checkpo
 and its literal origins. Old single-goal records restore as a one-entry directory;
 saved wording is never checked against a later lower configured limit.
 
+On ordinary native owners, [SV/1 goal reads](session-view.md#read-native-goals)
+page through the saved directory by live owner and goal-set revision. Read
+each goal's complete wording, blocker and wait destination by ID.
+
 When a goal is active, a skill activated outside a visit or read-only query
 binds to all unfinished goal IDs. It stays active while any of those IDs is
 unfinished, including across restart and fork. Creating or replacing a goal

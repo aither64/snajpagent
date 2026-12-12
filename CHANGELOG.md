@@ -77,6 +77,8 @@
 - Fix Office document conversion on POSIX systems when LibreOffice creates
   symbolic links in its private font cache.
 
+- Read a native goal’s full wording and dependencies by ID over SV/1.
+
 - Select the next-turn provider, model and effort at an exact idle SV/1
   revision. The live owner retains an applied receipt for changes and
   verified no-ops.

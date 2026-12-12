@@ -77,6 +77,8 @@ void snag_view_server_step(struct snag_view_server *);
 /* Borrow immutable snapshots/receipts. Replaces pending coalescible state;
  * receipts survive a connection loss for the lifetime of this owner. */
 void snag_view_server_state(struct snag_view_server *, const json_t *);
+/* Owner-private committed snapshot, separate from the coalesced state. */
+void snag_view_server_goals(struct snag_view_server *, const json_t *, uint64_t);
 int snag_view_server_result(struct snag_view_server *, const char *id,
     const char *status, uint64_t seq, const char *event);
 int snag_view_server_control_result(struct snag_view_server *, const json_t *);

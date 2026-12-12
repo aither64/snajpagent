@@ -16,6 +16,8 @@
  * have no deadline; partial messages and unconsumed writes do. */
 #define VIEW_STALL_MS 5000u
 #define VIEW_HANDSHAKE_MS 15000u
+/* Only fixed-width metadata is paged. Long goal text uses one field reply. */
+#define VIEW_GOAL_PAGE_ROWS 64u
 
 struct snag_view_local {
     pthread_mutex_t lock;
@@ -273,11 +275,11 @@ struct snag_view_server {
     struct snag_session_relay *relay;
     struct snag_view_callbacks callbacks;
     char session[SNAG_ID_HEX_LEN + 1u], instance[SNAG_ID_HEX_LEN + 1u];
-    json_t *state, *reports;
+    json_t *state, *reports, *goals;
     json_t *empty_draft;
     struct view_draft *drafts;
-    uint64_t revision;
-    bool stopping, exiting, direct_quit;
+    uint64_t revision, goal_revision;
+    bool stopping, exiting, direct_quit, goal_access;
     unsigned int exit_status;
     struct view_peer *peers;
     struct view_receipt *receipts, *pending;
@@ -427,6 +429,7 @@ snag_view_server_close(struct snag_view_server *server)
     }
     json_decref(server->state);
     json_decref(server->reports);
+    json_decref(server->goals);
     while (server->drafts) {
         struct view_draft *draft = server->drafts;
         server->drafts = draft->next;
@@ -476,6 +479,17 @@ snag_view_server_state(struct snag_view_server *server, const json_t *state)
     json_decref(server->state);
     server->state = copy;
     ++server->revision;
+}
+
+void
+snag_view_server_goals(struct snag_view_server *server, const json_t *goals, uint64_t revision)
+{
+    if (!server || !server->relay) return;
+    json_t *snapshot = json_incref((json_t *)goals);
+    json_decref(server->goals);
+    server->goals = snapshot;
+    server->goal_revision = revision;
+    server->goal_access = true;
 }
 
 static struct view_receipt *
@@ -1012,6 +1026,117 @@ submit_direct(struct snag_view_server *server, struct view_peer *peer, const jso
 }
 
 static int
+goal_reply(struct snag_view_server *server, struct view_peer *peer, const char *type,
+    const char *status)
+{
+    return reply(peer, json_pack("{s:s,s:s,s:s,s:s,s:I}", "type", type, "status", status,
+        "session", server->session, "instance", server->instance,
+        "goal_set_revision", (json_int_t)server->goal_revision));
+}
+
+static const char *
+goal_row_status(const json_t *goal, const char *replacement)
+{
+    if (replacement) return "replaced";
+    switch ((enum snag_goal_status)json_integer_value(json_object_get(goal, "status"))) {
+    case SNAG_GOAL_ACTIVE:
+        return "active";
+    case SNAG_GOAL_PAUSED:
+        return "paused";
+    case SNAG_GOAL_BLOCKED:
+        return "blocked";
+    case SNAG_GOAL_COMPLETED:
+        return "completed";
+    case SNAG_GOAL_CANCELLED:
+        return "cancelled";
+    case SNAG_GOAL_NONE:
+        break;
+    }
+    return "unknown";
+}
+
+static int
+goal_page(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
+{
+    const json_t *after = json_object_get(message, "after");
+    const char *cut = snag_json_bounded_string(after, SNAG_ID_HEX_LEN);
+    if (!json_is_null(after) && !request_id(cut))
+        return goal_reply(server, peer, "goal_page", "invalid");
+
+    void *next = json_object_iter(server->goals);
+    if (cut) {
+        next = json_object_iter_at(server->goals, cut);
+        if (!next) return goal_reply(server, peer, "goal_page", "conflict");
+        next = json_object_iter_next(server->goals, next);
+    }
+
+    json_t *rows = json_array();
+    if (!rows) return -1;
+    const char *last = NULL;
+    for (size_t count = 0u; next && count < VIEW_GOAL_PAGE_ROWS; ++count) {
+        last = json_object_iter_key(next);
+        const json_t *goal = json_object_iter_value(next);
+        const char *parent = snag_json_string(goal, "parent");
+        const char *replacement = snag_json_string(goal, "replaced_by");
+        const char *status = goal_row_status(goal, replacement);
+        json_t *row = json_pack("{s:s,s:s,s:O,s:O,s:O,s:s?,s:s?}", "id", last,
+            "status", status, "revision", json_object_get(goal, "revision"),
+            "locked", json_object_get(goal, "locked"), "turns", json_object_get(goal, "turns"),
+            "parent", parent && *parent ? parent : NULL, "replaced_by", replacement);
+        if (!row || json_array_append_new(rows, row) < 0) {
+            json_decref(rows);
+            return -1;
+        }
+        next = json_object_iter_next(server->goals, next);
+    }
+    return reply(peer, json_pack("{s:s,s:s,s:s,s:s,s:I,s:o,s:s?}", "type", "goal_page",
+        "status", "ok", "session", server->session, "instance", server->instance,
+        "goal_set_revision", (json_int_t)server->goal_revision, "goals", rows,
+        "next", next ? last : NULL));
+}
+
+static int
+goal_field(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
+{
+    const char *id = snag_json_bounded_string(json_object_get(message, "goal_id"), SNAG_ID_HEX_LEN);
+    const char *field = snag_json_bounded_string(json_object_get(message, "field"), 16u);
+    if (!request_id(id) || !field || !snag_string_in(field, "objective blocker wait_for"))
+        return goal_reply(server, peer, "goal_field", "invalid");
+
+    const json_t *goal = json_object_get(server->goals, id);
+    if (!goal) return goal_reply(server, peer, "goal_field", "missing");
+    const char *key = !strcmp(field, "objective") ? "prompt" : field;
+    const char *value = snag_json_string(goal, key);
+    if (value && (!*value ||
+            (!strcmp(field, "wait_for") && !strcmp(value, "unspecified (older goal record)"))))
+        value = NULL;
+    return reply(peer, json_pack("{s:s,s:s,s:s,s:s,s:I,s:s,s:s,s:s?}", "type", "goal_field",
+        "status", "ok", "session", server->session, "instance", server->instance,
+        "goal_set_revision", (json_int_t)server->goal_revision, "goal_id", id,
+        "field", field, "value", value));
+}
+
+static int
+read_goals(struct snag_view_server *server, struct view_peer *peer, const json_t *message,
+    bool field)
+{
+    const char *type = field ? "goal_field" : "goal_page";
+    if (!server->goal_access) return goal_reply(server, peer, type, "unavailable");
+    const char *session = snag_json_bounded_string(json_object_get(message, "session"),
+        SNAG_ID_HEX_LEN);
+    const char *instance = snag_json_bounded_string(json_object_get(message, "instance"),
+        SNAG_ID_HEX_LEN);
+    uint64_t revision;
+    if (!request_id(session) || !request_id(instance) ||
+        snag_json_integer_u64(message, "goal_set_revision", &revision) < 0)
+        return goal_reply(server, peer, type, "invalid");
+    if (strcmp(session, server->session) || strcmp(instance, server->instance) ||
+        revision != server->goal_revision)
+        return goal_reply(server, peer, type, "conflict");
+    return field ? goal_field(server, peer, message) : goal_page(server, peer, message);
+}
+
+static int
 dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
 {
     const char *type = snag_json_string(message, "type");
@@ -1028,6 +1153,8 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             "type generation id session instance turn_id goal_set_revision" :
         !strcmp(type, "select_primary") ?
             "type generation id session instance expected_settings_revision provider model effort" :
+        !strcmp(type, "goal_read") ? "type session instance goal_set_revision after" :
+        !strcmp(type, "goal_field") ? "type session instance goal_set_revision goal_id field" :
         (!strcmp(type, "dictate_done") || !strcmp(type, "dictate_cancel")) ?
             "type generation capture" :
         !strcmp(type, "draft_get") ? "type generation route" :
@@ -1105,6 +1232,10 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             json_decref(capabilities);
             return -1;
         }
+        if (server->goal_access && json_array_append_new(features, json_string("goal_read")) < 0) {
+            json_decref(capabilities);
+            return -1;
+        }
         if (!capabilities || json_array_append_new(features,
             json_string(server->relay ? "detach" : "direct")) < 0 ||
             (server->relay &&
@@ -1131,6 +1262,8 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         return scoped_control(server, peer, message, SNAG_TERM_PAUSE_ACTIVE_GOALS);
     if (!strcmp(type, "select_primary"))
         return scoped_control(server, peer, message, SNAG_TERM_SELECT_PRIMARY);
+    if (snag_string_in(type, "goal_read goal_field"))
+        return read_goals(server, peer, message, !strcmp(type, "goal_field"));
     if (!strcmp(type, "submit_direct")) return submit_direct(server, peer, message);
     if (!strcmp(type, "send")) return submit(server, peer, message);
     if (!strcmp(type, "reserve")) {
