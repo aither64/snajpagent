@@ -1601,7 +1601,7 @@ append_skill_data(struct context_builder *builder, struct snag_buf *text, const 
 }
 
 static int
-append_skills(struct context_builder *builder)
+append_skills(struct context_builder *builder, bool *uncovered_auxiliary_input)
 {
     const struct snag_session *session = builder->session;
     struct snag_buf text = {.max = SNAG_MAX_EVENT_LINE};
@@ -1652,6 +1652,7 @@ append_skills(struct context_builder *builder)
             "All effects use the existing tools and permissions; "
             "skill declarations grant none.\n") < 0 ||
             append_skill_data(builder, &text, page) < 0) rc = -1;
+        if (!rc) *uncovered_auxiliary_input = true;
         json_decref(page);
         snag_buf_reset(&text);
     }
@@ -1710,7 +1711,7 @@ append_instruction_messages(struct context_builder *builder)
 /* Tail-kept truncation preserves the newest state. Explicit absence supersedes
  * a previously projected note without retaining its old contents as current. */
 static int
-append_worknote(struct context_builder *builder, const char *cwd)
+append_worknote(struct context_builder *builder, const char *cwd, bool *uncovered_auxiliary_input)
 {
     struct snag_buf message = {0};
     snag_file_info st;
@@ -1759,6 +1760,7 @@ append_worknote(struct context_builder *builder, const char *cwd)
         goto out;
     rc = append_host_input(builder->request_input, (const char *)message.data);
     installed = rc == 0;
+    if (installed) *uncovered_auxiliary_input = true;
 out:
     snag_buf_free(&message);
     free(text);
@@ -4304,7 +4306,8 @@ snag_context_build(struct snag_session *session, const char *model, const char *
         !builder.input_timing || !builder.deferred_input || !builder.tool_feedback ||
         append_messagef(&builder, "system", 8192u, "%s %s %s",
             harness, voice_policy, network_policy) < 0 ||
-        append_instruction_messages(&builder) < 0 || append_skills(&builder) < 0) {
+        append_instruction_messages(&builder) < 0 ||
+        append_skills(&builder, &projection->uncovered_auxiliary_input) < 0) {
         snag_errorf(error, error_size, "cannot initialize response projection");
         goto out;
     }
@@ -4468,7 +4471,7 @@ snag_context_build(struct snag_session *session, const char *model, const char *
     }
     if (ensure_conversation_input(builder.request_input) < 0) goto out;
     controller_start = json_array_size(builder.request_input);
-    if (append_worknote(&builder, session->cwd) < 0) {
+    if (append_worknote(&builder, session->cwd, &projection->uncovered_auxiliary_input) < 0) {
         snag_errorf(error, error_size, "cannot install the local work note");
         goto out;
     }

@@ -21,7 +21,12 @@ const char *snag_vm_public_state(const char *type);
 int snag_vm_public_source_bytes(json_t *event, const json_t *source_data);
 
 #define SNAG_VM_PREVIEW_BYTES (16u * 1024u)
+#define SNAG_VM_TERMINAL_ROWS 100u
 
+/* Whole terminal public ordinals and logical byte ranges. With a complete
+ * literal set also project bounded previews. NULL produces source coordinates only. */
+json_t *snag_vm_terminal_rows(const json_t *response, const struct snag_wire_secrets *literals,
+    uint64_t deadline);
 struct snag_vm_preview {
     struct snag_buf text, carry;
     bool clipped;

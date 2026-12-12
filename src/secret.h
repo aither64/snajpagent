@@ -11,6 +11,7 @@ struct snag_secret_set {
     const char **values;
     size_t capacity;
     struct snag_wire_secrets wire;
+    bool checked_config, unresolved_sources;
 };
 
 /* Zero-initialize once; subsequent builds retain old values through rotation. */
