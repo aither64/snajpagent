@@ -116,8 +116,22 @@ class ChannelWorkspaceTests(ChannelFixture):
         child.write(b'/private-cancelled-draft\r')
         child.repaint_until(b'No matches')
         self.channel('#side')
+        # Give the reopened frontend more history than fits in its live pane.
+        self.server.send('queryop', ''.join(
+            f':peer!u@fake PRIVMSG #side :pinned-side-row-{row:02d}\r\n'
+            for row in range(48)))
+        self.wait(lambda: any(e['data'].get('text') == 'pinned-side-row-47'
+                              for e in self.events()))
+        child.write(b'?pinned-side-row-00\r')
+        child.repaint_until(b'Match')
+        child.painted_until(b'pinned-side-row-00')
         child.write(b'/private-cancelled-draft\r')
         child.repaint_until(b'No matches')
+        child.command('workspace save')
+        self.wait_snapshot(lambda rows: rows and any(
+            not window['native'] and not window['history']['follow'] and
+            window['history']['key'] and (window['history']['route'] or {}).get('room') == '#side'
+            for window in self.state()['windows']))
         child.write(b'i/query 1/private-peer\r')
         child.repaint_until(b'[private-peer]')
         self.normal()
@@ -126,6 +140,9 @@ class ChannelWorkspaceTests(ChannelFixture):
         child.repaint_until(b'private-cancelled-draft^C')
         self.normal()
         child.finish('workspace detach')
+        reports = (self.path.parent / '.view-reports.jsonl').read_text().splitlines()
+        self.assertEqual(sum(json.loads(report)['command'] == '/query 1/private-peer'
+                             for report in reports), 2)
         self.child = self.workspace_start('--resume', 'channel-panes')
         self.child.attached()
         self.child.write(b'/private-cancelled-draft\r')
