@@ -8843,6 +8843,22 @@ managed_gateway_config(const struct snag_config *config)
         !json_object_size(config->mcp_servers);
 }
 
+#ifdef __linux__
+static void
+capture_managed_auth_directory(struct app_state *app, const struct snag_config *config)
+{
+    const struct snag_provider_config *codex = snag_config_provider(config, "codex");
+    snag_file_info info;
+    if (!codex || codex->auth != SNAG_AUTH_CHATGPT ||
+        strcmp(codex->base_url, SNAG_CHATGPT_BASE) || codex->api_key.kind != SNAG_SECRET_NONE ||
+        codex->auth_directory != &app->auth_directory || app->auth_directory.fd < 0 ||
+        snag_fstat(app->auth_directory.fd, &info) < 0 || !S_ISDIR(info.st_mode) || !info.st_ino)
+        return;
+    app->ui.managed_auth_dev = (uint64_t)info.st_dev;
+    app->ui.managed_auth_ino = (uint64_t)info.st_ino;
+}
+#endif
+
 static int
 run_owner(const struct snag_cli *cli, const char *program, struct snag_session_process *process,
     int report_fd, struct snag_app_direct *direct, const struct managed_new *managed)
@@ -8990,6 +9006,9 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
             &config, error, sizeof(error)) < 0) {
         goto invalid;
     }
+#ifdef __linux__
+    if (managed) capture_managed_auth_directory(&app, &config);
+#endif
     app.mcp = snag_mcp_open(app.store.root_fd, &config);
     if (!app.mcp) goto fail;
     if (cli->update_model_cache) {

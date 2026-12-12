@@ -510,6 +510,92 @@ class ProtectedHistoryTests(unittest.TestCase):
         self.managed_new_scenario(Path(directory.name), substitute=True)
 
     @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
+    def test_managed_auth_directory_tracks_the_opened_selector(self):
+        directory = tempfile.TemporaryDirectory(prefix="snag-managed-auth-directory-")
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        authdir, replacement = root / "auth", root / "replacement"
+        for path in (authdir, replacement):
+            path.mkdir(mode=0o700)
+        original_identity = self.file_identity(authdir)
+        replacement_identity = self.file_identity(replacement)
+        self.assertNotEqual(original_identity, replacement_identity)
+        provider = FakeResponses()
+        self.addCleanup(provider.close)
+        config = f"""[agent]
+provider = codex-lb
+model = host-model
+reasoning_effort = medium
+auto_update = false
+read_agents_md = false
+[provider codex-lb]
+auth = api_key
+base_url = http://127.0.0.1:{provider.port}/v1
+api_key = "{provider.credential}"
+exact_token_count = false
+[provider codex]
+auth = chatgpt
+base_url = https://chatgpt.com/backend-api/codex
+"""
+
+        def launch(name, text):
+            dotdir = root / name
+            dotdir.mkdir(mode=0o700)
+            ini = dotdir / "frozen.ini"
+            ini.write_text(text)
+            ini.chmod(0o600)
+            args = ["--internal-managed-new-v1", "--dotdir", str(dotdir), "--config", str(ini),
+                    "--auth-dir", str(authdir), "--name", name, "--config-sha256",
+                    hashlib.sha256(ini.read_bytes()).hexdigest(), "--initial-sha256", "0" * 64]
+            sid, front, master = self.managed_new_frontend(root, args)
+            session = dotdir / "sessions" / sid
+            view = self.managed_new_observer(session, front)
+            master.close()
+            front.wait(timeout=8)
+            return view, session
+
+        field = "managed_auth_directory_v1"
+        original, session = launch("Original", config)
+        first = original.until("state")["state"]
+        self.assertEqual(first.get(field), original_identity)
+        self.assertIs(type(first["managed_new_off_v1"]), int)
+        self.assertEqual(first["managed_new_off_v1"], 1)
+        journal = session / "journal.bin"
+        before = journal.read_bytes()
+        authdir.rename(root / "original-auth")
+        replacement.rename(authdir)
+        self.assertEqual(self.file_identity(authdir), replacement_identity)
+        reconnected = View(session)
+        self.addCleanup(reconnected.close)
+        self.assertEqual(reconnected.capabilities["instance"], original.capabilities["instance"])
+        self.assertEqual(reconnected.until("state")["state"], first)
+
+        fresh, _ = launch("Fresh", config)
+        self.assertNotEqual(fresh.capabilities["instance"], original.capabilities["instance"])
+        self.assertEqual(fresh.until("state")["state"][field], replacement_identity)
+        token, _ = launch("Token", config.replace("auth = chatgpt", "auth = codex_token"))
+        token_state = token.until("state")["state"]
+        self.assertNotIn(field, token_state)
+        self.assertEqual(token_state["managed_new_off_v1"], 1)
+
+        legacy_dotdir = root / "legacy"
+        legacy_dotdir.mkdir(mode=0o700)
+        ini = legacy_dotdir / "config.ini"
+        ini.write_text(config)
+        ini.chmod(0o600)
+        legacy = self.start_managed(BINARY, root, legacy_dotdir, authdir,
+            {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1",
+             "https_proxy": "http://127.0.0.1:1", "ALL_PROXY": "http://127.0.0.1:1"},
+            name="Legacy")
+        self.addCleanup(self.stop_managed, legacy)
+        legacy_state = legacy.states[-1] if legacy.states else legacy.until("state")["state"]
+        self.assertNotIn(field, legacy_state)
+        self.assertNotIn("managed_new_off_v1", legacy_state)
+        self.assertEqual(provider.requests, [])
+        self.assertEqual(provider.catalog_requests, [])
+        self.assertEqual(journal.read_bytes(), before)
+
+    @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
     def test_managed_goal_holds_retry_after_detach(self):
         self.managed_goal_failure(503)
 
@@ -646,18 +732,10 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         configuration.write_text(text)
         sid, front, master = self.managed_new_frontend(root, args)
         journal = dotdir / "sessions" / sid / "journal.bin"
-        observer = View(journal.parent)
-        self.addCleanup(observer.close)
-        pid, uid, _ = struct.unpack("3i", observer.peer.getsockopt(socket.SOL_SOCKET,
-                                                                  socket.SO_PEERCRED, 12))
-        self.assertEqual(uid, os.geteuid())
-        stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-        self.assertEqual(int(stat[1]), front.pid)
-        pidfd = os.pidfd_open(pid)
-        self.addCleanup(os.close, pidfd)
-        self.addCleanup(self.terminate_fixture_owner, pidfd)
+        observer = self.managed_new_observer(journal.parent, front)
         seen = observer.until("state")["state"]
         self.assertEqual(seen["managed_new_off_v1"], 1)
+        self.assertNotIn("managed_auth_directory_v1", seen)
         self.assertEqual(seen["active_goal_count"], 0)
         self.assertEqual(seen["name"], "Synthetic New")
         self.wait_terminal(master.fileno(), b"READY>")
@@ -888,6 +966,19 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             os.close(slave)
             receiver.close()
             sender.close()
+
+    def managed_new_observer(self, session, front):
+        view = View(session)
+        self.addCleanup(view.close)
+        pid, uid, _ = struct.unpack("3i", view.peer.getsockopt(socket.SOL_SOCKET,
+                                                              socket.SO_PEERCRED, 12))
+        self.assertEqual(uid, os.geteuid())
+        stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        self.assertEqual(int(stat[1]), front.pid)
+        pidfd = os.pidfd_open(pid)
+        self.addCleanup(os.close, pidfd)
+        self.addCleanup(self.terminate_fixture_owner, pidfd)
+        return view
 
     @staticmethod
     def close_new_frontend(proc):

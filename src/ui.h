@@ -25,6 +25,8 @@ struct snag_ui {
     struct snag_buf *command_report;
     bool command_error, command_report_passthrough;
     bool view_listening, managed_new_off;
+    /* Fixed for this managed owner; a zero inode leaves the evidence absent. */
+    uint64_t managed_auth_dev, managed_auth_ino;
     char view_request[SNAG_ID_HEX_LEN + 1u];
     char input_turn_id[SNAG_ID_HEX_LEN + 1u];
     uint64_t input_attachment, input_terminal_attachment;
