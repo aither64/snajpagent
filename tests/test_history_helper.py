@@ -434,11 +434,13 @@ class ProtectedHistoryTests(unittest.TestCase):
         owner = self.start_managed(BINARY, root, dotdir, authdir,
             {"SNAJPAGENT_IRC_UI_KEY": provider.credential,
              "XDG_CONFIG_HOME": str(root / "config"),
-             "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"})
+             "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"},
+            name="Synthetic New" if covered else "")
         sid = owner.capabilities["session"]
         journal = dotdir / "sessions" / sid / "journal.bin"
-        self.assertEqual(owner.result(owner.submit("echo the auxiliary source"))["status"],
-                         "committed")
+        request_id = owner.submit("echo the auxiliary source")
+        submitted = owner.result(request_id)
+        self.assertEqual(submitted["status"], "committed")
         terminal = self.wait_event(journal, "response_completed")
         self.wait_event(journal, "turn_completed", terminal["seq"])
         self.stop_managed(owner)
@@ -464,13 +466,26 @@ class ProtectedHistoryTests(unittest.TestCase):
         reply = self.protected_reply(peer, values,
             {"watermark": read_boundary(journal), "instance": owner.capabilities["instance"],
              "first": terminal["seq"], "last": terminal["seq"]})
+        scope = {"watermark": read_boundary(journal), "instance": owner.capabilities["instance"],
+                 "first": 1, "initial": {"seq": submitted["seq"], "id": request_id},
+                 "directory": self.file_identity(journal.parent),
+                 "journal": self.file_identity(journal)}
+        scope["last"] = scope["watermark"]["seq"]
+        composite = self.protected_reply(peer, values, scope)
         if covered:
+            self.assertTrue(any(row["type"] == "session_named" for row in events))
             self.assertEqual(reply["type"], "protected_page")
             self.assertEqual(reply["rows"],
                 [{"id": terminal["data"]["response_id"] + "/0", "role": "assistant",
                   "text": canary}])
+            self.assertEqual(composite["type"], "protected_initial_page")
+            self.assertEqual(composite["rows"],
+                [{"id": f"event/{submitted['seq']}/input_received", "role": "user",
+                  "text": "echo the auxiliary source"}] + reply["rows"])
         else:
-            self.assertEqual(reply, {"type": "coverage_hold", "reason": "unsupported", "rows": []})
+            hold = {"type": "coverage_hold", "reason": "unsupported", "rows": []}
+            self.assertEqual(reply, hold)
+            self.assertEqual(composite, hold)
         self.assertTrue(journal.read_bytes() == prefix, "passive helper changed the journal")
 
     def test_completed_projection_after_access_token_rotation(self):
@@ -591,8 +606,10 @@ prompt = {provider}/{model}/{effort}{chat: CHAT>}{rollout-idle: READY>}{rollout-
         sid = owner.capabilities["session"]
         journal = dotdir / "sessions" / sid / "journal.bin"
         instance = owner.capabilities["instance"]
-        self.assertEqual(owner.result(owner.submit("produce the first response"))["status"],
-                         "committed")
+        prompt = f"question {older} then {newer}"
+        request_id = owner.submit(prompt)
+        submitted = owner.result(request_id)
+        self.assertEqual(submitted["status"], "committed")
         self.assertTrue(reached.wait(5), "the transport did not reach the refreshed request")
         partial = self.wait_event(journal, "response_output")
         partial_bound = read_boundary(journal)
@@ -623,7 +640,19 @@ prompt = {provider}/{model}/{effort}{chat: CHAT>}{rollout-idle: READY>}{rollout-
         self.assertEqual(anchor["seq"], seq)
         receipt = applied["proof"]["receipt"]
         self.assertEqual(receipt["seq"], seq + 1)
-        proof_bytes = prefix[anchor["end"]:receipt["end"]]
+        records = subprocess.check_output([str(READER), "--storage-records", str(journal)],
+                                          timeout=5)
+        offset = 0
+        proof_bytes = b""
+        while offset < len(records):
+            size, sequence, _, kind, version, flags = struct.unpack_from("<QQQHHI", records,
+                                                                        offset)
+            self.assertGreaterEqual(size, 32)
+            if sequence == receipt["seq"]:
+                self.assertEqual((kind, version, flags), (0x8002, 2, 1))
+                proof_bytes = records[offset + 32:offset + size]
+                break
+            offset += size
         self.assertTrue(proof_bytes)
         for value in values:
             literal = value.encode()
@@ -634,10 +663,72 @@ prompt = {provider}/{model}/{effort}{chat: CHAT>}{rollout-idle: READY>}{rollout-
         self.assertEqual(applied["rows"],
             [{"id": terminal["data"]["response_id"] + "/0", "role": "assistant",
               "text": "answer <redacted:secret> then <redacted:secret>"}])
-        first = self.wait_event(journal, "input_received")["seq"]
+        received = self.wait_event(journal, "input_received")
+        first = received["seq"]
+        self.assertEqual(submitted["seq"], first)
+        self.assertTrue(received["data"]["text"] == prompt, "raw replay changed the input")
         self.assertEqual(lookup(committed, first), hold)
         forged = dict(committed, sha256="a" * 64)
         contradiction = dict(hold, reason="contradiction")
+
+        scope = {"watermark": committed, "first": 1, "last": committed["seq"],
+                 "instance": instance, "initial": {"seq": first, "id": request_id},
+                 "directory": self.file_identity(journal.parent), "journal": self.file_identity(journal)}
+
+        def initial_page(bound=committed, child=peer, **overrides):
+            request = dict(scope, watermark=bound, last=bound["seq"])
+            request.update(overrides)
+            return self.protected_reply(child, values, request)
+
+        composite = dict(scope, type="protected_initial_page", session=sid,
+            proof=dict(applied["proof"], turn=terminal["data"]["turn_id"],
+                       response=terminal["data"]["response_id"]),
+            rows=[{"id": f"event/{first}/input_received", "role": "user",
+                   "text": "question <redacted:secret> then <redacted:secret>"}] +
+                 applied["rows"])
+        del composite["instance"]  # The response binds it inside proof.
+        self.assertEqual(initial_page(), composite)
+        self.assertEqual(initial_page(), composite)
+        self.assertEqual(initial_page(child=self.open_protected(root, dotdir, sid, values)),
+                         composite)
+        for incomplete in (partial_bound, anchor, receipt):
+            self.assertEqual(initial_page(incomplete), hold)
+        self.assertEqual(initial_page(initial={"seq": first + 1, "id": request_id}),
+                         contradiction)
+        self.assertEqual(initial_page(initial={"seq": first, "id": "0" * 32}), contradiction)
+        self.assertEqual(initial_page(instance="0" * 32), contradiction)
+        self.assertEqual(initial_page(forged), contradiction)
+        oversized = dict(committed, end=4 * 1024 * 1024 + 1)
+        self.assertEqual(initial_page(oversized), dict(hold, reason="limit"))
+        self.assertEqual(initial_page(directory=scope["journal"]), contradiction)
+        self.assertEqual(initial_page(journal=scope["directory"]), contradiction)
+        for invalid in ("01", "+1", "18446744073709551616"):
+            self.assertEqual(initial_page(journal=dict(scope["journal"], ino=invalid)),
+                             {"type": "error", "code": "invalid"})
+
+        # An identical verified prefix in a different inode has different custody.
+        original = journal.with_suffix(".original")
+        journal.rename(original)
+        try:
+            shutil.copyfile(original, journal)
+            journal.chmod(0o600)
+            self.assertEqual(initial_page(), contradiction)
+        finally:
+            original.replace(journal)
+        self.assertEqual(initial_page(), composite)
+
+        # The same journal under a different directory also loses custody.
+        original_dir = journal.parent.with_suffix(".original")
+        journal.parent.rename(original_dir)
+        try:
+            journal.parent.mkdir(mode=0o700)
+            original_dir.joinpath(journal.name).rename(journal)
+            self.assertEqual(initial_page(), contradiction)
+        finally:
+            journal.rename(original_dir / journal.name)
+            journal.parent.rmdir()
+            original_dir.replace(journal.parent)
+        self.assertEqual(initial_page(), composite)
         self.assertEqual(lookup(forged), contradiction)
         self.assertEqual(lookup(committed, producer="0" * 32), contradiction)
         self.assertEqual(self.protected_reply(peer, values, {"redactions": values}),
@@ -659,23 +750,48 @@ prompt = {provider}/{model}/{effort}{chat: CHAT>}{rollout-idle: READY>}{rollout-
         key.write_text("fixture-predecessor\n")
         key.chmod(0o600)
         local_config = config + f"auth = api_key\nbase_url = {base}/v1\napi_key = {key}\n"
-        predecessor = os.getenv("SNAG_TEST_HISTORY_PREDECESSOR")
-        if predecessor:
-            ini.write_text(local_config + ui)
-            resumed = RemoteProcess(root, [predecessor, *args, "--resume", sid],
-                                    wrapped=None, extra_env=offline)
-            self.addCleanup(resumed.close)
-            resumed.until(b"READY>", 10)
-            os.write(resumed.master, b"predecessor append\r")
-            later = self.wait_event(journal, "response_completed", seq)
-            self.wait_event(journal, "turn_completed", later["seq"])
-            os.write(resumed.master, b"/exit\r")
-            resumed.wait(0)
-            self.assertTrue(journal.read_bytes().startswith(prefix))
-            self.assertEqual(calls[-1], "predecessor")
-            advanced = read_boundary(journal)
-            self.assertEqual(lookup(advanced, later["seq"], later["seq"]), hold)
-            self.assertEqual(lookup(advanced)["rows"], applied["rows"])
+        predecessor = os.getenv("SNAG_TEST_HISTORY_PREDECESSOR", str(BINARY))
+        ini.write_text(local_config + ui)
+        resumed = RemoteProcess(root, [predecessor, *args, "--resume", sid],
+                                wrapped=None, extra_env=offline)
+        self.addCleanup(resumed.close)
+        resumed.until(b"READY>", 10)
+        os.write(resumed.master, b"subsequent input\r")
+        later = self.wait_event(journal, "response_completed", seq)
+        self.wait_event(journal, "turn_completed", later["seq"])
+        os.write(resumed.master, b"/exit\r")
+        resumed.wait(0)
+        self.assertTrue(journal.read_bytes().startswith(prefix))
+        self.assertEqual(calls[-1], "predecessor")
+        advanced = read_boundary(journal)
+        self.assertEqual(lookup(advanced, later["seq"], later["seq"]), hold)
+        self.assertEqual(lookup(advanced)["rows"], applied["rows"])
+        self.assertEqual(initial_page(advanced), hold)
+        self.assertEqual(initial_page(), composite)
+
+        if os.getenv("SNAG_TEST_HISTORY_PREDECESSOR"):
+            legacy = self.start_managed(Path(predecessor), root, dotdir, authdir, offline)
+            legacy_id = legacy.capabilities["session"]
+            legacy_journal = dotdir / "sessions" / legacy_id / "journal.bin"
+            legacy_request = legacy.submit("first input from the older writer")
+            legacy_input = legacy.result(legacy_request)
+            self.assertEqual(legacy_input["status"], "committed")
+            legacy_terminal = self.wait_event(legacy_journal, "response_completed")
+            self.wait_event(legacy_journal, "turn_completed", legacy_terminal["seq"])
+            self.stop_managed(legacy)
+            legacy_bound = read_boundary(legacy_journal)
+            legacy_scope = {"watermark": legacy_bound, "first": 1, "last": legacy_bound["seq"],
+                            "instance": legacy.capabilities["instance"],
+                            "initial": {"seq": legacy_input["seq"], "id": legacy_request},
+                            "directory": self.file_identity(legacy_journal.parent),
+                            "journal": self.file_identity(legacy_journal)}
+            legacy_peer = self.open_protected(root, dotdir, legacy_id, values)
+            self.assertEqual(self.protected_reply(legacy_peer, values, legacy_scope), hold)
+            narrow = {key: legacy_scope[key] for key in ("watermark", "instance")}
+            narrow.update(first=legacy_terminal["seq"], last=legacy_terminal["seq"])
+            legacy_assistant = self.protected_reply(legacy_peer, values, narrow)
+            self.assertEqual(legacy_assistant["type"], "protected_page")
+            self.assertEqual(legacy_assistant["rows"][0]["role"], "assistant")
 
         # A first response can finish normally while a configured source is unresolved.
         missing = root / "unavailable-key"
@@ -693,7 +809,7 @@ prompt = {provider}/{model}/{effort}{chat: CHAT>}{rollout-idle: READY>}{rollout-
             {"watermark": read_boundary(other), "instance": fresh.capabilities["instance"],
              "first": uncertainty["seq"], "last": uncertainty["seq"]}), hold)
 
-    def start_managed(self, binary, root, dotdir, authdir, offline):
+    def start_managed(self, binary, root, dotdir, authdir, offline, name=""):
         receiver, sender = socket.socketpair()
         master, slave = pty.openpty()
         try:
@@ -705,7 +821,7 @@ prompt = {provider}/{model}/{effort}{chat: CHAT>}{rollout-idle: READY>}{rollout-
                     "os.dup2(fds[0], 3); os.dup2(fds[1], 4)\n"
                     "os.execv(sys.argv[3], sys.argv[3:])")
             args = [sys.executable, "-c", shim, str(sender.fileno()), str(master), str(binary),
-                    "--internal-session-owner", str(dotdir), "--new", "",
+                    "--internal-session-owner", str(dotdir), "--new", name,
                     "--auth-dir", str(authdir)]
             launcher = subprocess.Popen(args, stdin=slave, stdout=slave, stderr=slave,
                 pass_fds=(sender.fileno(), master), cwd=root,
@@ -738,6 +854,11 @@ prompt = {provider}/{model}/{effort}{chat: CHAT>}{rollout-idle: READY>}{rollout-
                     return row
             time.sleep(.02)
         self.fail(f"missing synthetic journal event {kind}")
+
+    @staticmethod
+    def file_identity(path):
+        info = path.stat()
+        return {"dev": str(info.st_dev), "ino": str(info.st_ino)}
 
     def open_protected(self, root, dotdir, sid, values):
         child = subprocess.Popen([str(BINARY), "--internal-history-v1", str(dotdir), sid,

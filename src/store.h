@@ -439,7 +439,8 @@ int snag_session_commit(struct snag_session *session, const char *type, json_t *
 /* Adjacent metadata only. The caller owns the exact completed terminal and its
  * private projection. Returns 1 when that slot is unavailable or over budget. */
 int snag_session_append_public_projection(struct snag_session *, uint64_t terminal_seq,
-    const char *instance, const char *response, const json_t *rows);
+    const char *instance, const char *response, const json_t *rows,
+    const char *turn, const json_t *input);
 /* Receipt-pinned native image, or one indexed checkpoint record in the legacy log. */
 int snag_session_checkpoint(struct snag_session *, char *error, size_t error_size);
 /* Capture the existing voice import operation's current durable destination

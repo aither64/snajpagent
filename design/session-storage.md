@@ -1757,6 +1757,18 @@ inventory nor a digest of a credential. The terminal watermark is the ordinary
 journal digest. The payload is limited to 512 KiB and 100 whole public rows,
 using the existing 16 KiB preview limit.
 
+Version 2 preserves the assistant group and adds the direct turn ID and an
+`input` object with the durable input sequence, SV/1 request ID, native row ID,
+source byte interval and printable user preview. The writer retains the
+request and sequence after the managed input commit and binds them when the
+reducer consumes that pending plain input into the first direct turn. The
+committed prompt and the sole assistant item use the same checked literal
+union and whole-source filter. If this input association or preview is
+unavailable, the assistant group can still qualify for version 1. Semantic
+replay skips both optional versions. The current helper can read the
+assistant group from either, and a composite page requires version 2 plus a
+later committed `turn_completed` for the same final item.
+
 The first producer covers the first completed response to a fresh direct
 plain-text request from a private managed native launch with an explicit
 auth directory. It requires complete config inputs, zero IRC context and

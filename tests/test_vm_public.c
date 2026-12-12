@@ -85,6 +85,10 @@ test_terminal_protection_group(void)
     assert(!json_array_clear(items));
     /* Whole-group acceptance still needs a live deadline when no row was visited. */
     assert(!snag_vm_terminal_rows(terminal, &secrets, snag_monotonic_ms()));
+    struct snag_buf preview = {.max = SNAG_VM_PREVIEW_BYTES};
+    assert(snag_vm_terminal_preview(&preview, "", 0u, &secrets, 0u) < 0 &&
+        errno == ETIMEDOUT);
+    snag_buf_free(&preview);
     json_decref(terminal);
 }
 

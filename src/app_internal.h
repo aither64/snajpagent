@@ -65,6 +65,11 @@ struct app_state {
     struct snag_buf *command_report;
     struct app_view_terminal *view_terminal;
 #if SNAJPAGENT_VM
+    struct {
+        uint64_t sequence;
+        char request[SNAG_ID_HEX_LEN + 1u], session[SNAG_ID_HEX_LEN + 1u];
+        char turn[SNAG_ID_HEX_LEN + 1u];
+    } initial_input;
     struct snag_buf view_control_reports[7];
     unsigned int view_controls, view_control_errors;
     struct app_view_command *view_command;

@@ -391,8 +391,8 @@ snag_vm_plain_preview(struct snag_buf *text, const char *input, size_t length, b
     return 0;
 }
 
-static int
-terminal_preview(struct snag_buf *preview, const char *text, size_t length,
+int
+snag_vm_terminal_preview(struct snag_buf *preview, const char *text, size_t length,
     const struct snag_wire_secrets *literals, uint64_t deadline)
 {
     bool clipped = false;
@@ -419,6 +419,7 @@ terminal_preview(struct snag_buf *preview, const char *text, size_t length,
         if (snag_wire_secret_match(preview->data + i, preview->len - i, literals))
             return snag_errno(EINVAL);
     }
+    if (snag_monotonic_ms() >= deadline) return snag_errno(ETIMEDOUT);
     return 0;
 }
 
@@ -453,7 +454,7 @@ snag_vm_terminal_rows(const json_t *response, const struct snag_wire_secrets *li
         if (!row) goto failed;
         if (literals) {
             struct snag_buf preview = {.max = SNAG_VM_PREVIEW_BYTES};
-            int rc = terminal_preview(&preview, text, length, literals, deadline);
+            int rc = snag_vm_terminal_preview(&preview, text, length, literals, deadline);
             if (!rc) {
                 rc = json_object_set_new(row, "text",
                     json_stringn(preview.data ? (const char *)preview.data : "", preview.len));

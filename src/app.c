@@ -30,6 +30,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <pthread.h>
 #include <signal.h>
@@ -586,6 +587,14 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     }
     char view_request[SNAG_ID_HEX_LEN + 1u] = {0};
     if (request) (void)snag_strcpy(view_request, sizeof(view_request), request);
+#if SNAJPAGENT_VM
+    /* The reducer consumes exactly the pending direct input on turn admission. */
+    bool starts_initial = !strcmp(type, "turn_started") && app->initial_input.sequence &&
+        app->session.pending_input && !app->session.turn_count &&
+        !strcmp(app->initial_input.session, app->session.id) &&
+        snag_string_in(snag_json_string(data, "input_kind"), "direct") &&
+        !json_object_get(data, "content");
+#endif
     json_t *voice_event = app->voice ? json_incref(data) : NULL;
     json_t *accounting =
         snag_string_in(type, "response_started response_completed") ? json_incref(data) : NULL;
@@ -598,6 +607,29 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
         committed = snag_session_commit(&app->session, type, data, &seq, error, error_size);
         if (generation) snag_ui_view_admission_release(&app->ui);
     }
+#if SNAJPAGENT_VM
+    if (!committed) {
+        const struct snag_session *session = &app->session;
+        if (!strcmp(type, "input_received")) {
+            app->initial_input.sequence = 0u;
+            app->initial_input.turn[0] = '\0';
+            if (app->managed_owner && !app->cli->resume && !session->turn_count &&
+                snag_hex_is_lower(view_request, SNAG_ID_HEX_LEN) &&
+                !json_object_get(session->pending_input, "origin") &&
+                !json_object_get(session->pending_input, "content")) {
+                app->initial_input.sequence = seq;
+                memcpy(app->initial_input.request, view_request, sizeof(view_request));
+                memcpy(app->initial_input.session, session->id, sizeof(session->id));
+            }
+        } else if (starts_initial) {
+            memcpy(app->initial_input.turn, session->active_turn_id,
+                sizeof(app->initial_input.turn));
+        } else if (snag_string_in(type, "input_cancelled turn_started turn_completed "
+                       "turn_interrupted turn_failed turn_completed_silent")) {
+            app->initial_input.sequence = 0u;
+        }
+    }
+#endif
     if (admission) {
         admission->committed = committed == 0;
         if (!committed) admission->sequence = seq;
@@ -6133,14 +6165,37 @@ fresh_public_response(const struct app_state *app, const struct snag_context_pro
 }
 
 static json_t *
-protected_response_rows(const json_t *response, const struct snag_secret_set *protection)
+protected_response_rows(const json_t *response, const struct snag_secret_set *protection,
+    uint64_t deadline)
 {
     if (!protection->checked_config || protection->unresolved_sources) return NULL;
     for (size_t i = 0u; i < protection->wire.count; ++i) {
         const unsigned char *secret = (const unsigned char *)protection->wire.values[i];
         if (!snag_utf8_valid(secret, strlen((const char *)secret), true)) return NULL;
     }
-    return snag_vm_terminal_rows(response, &protection->wire, snag_monotonic_ms() + 5000u);
+    return snag_vm_terminal_rows(response, &protection->wire, deadline);
+}
+static json_t *
+protected_initial_input(const struct app_state *app, const char *turn,
+    const struct snag_secret_set *protection, uint64_t deadline)
+{
+    if (!app->initial_input.sequence || strcmp(app->initial_input.turn, turn) ||
+        !app->session.active_prompt) return NULL;
+    const char *text = app->session.active_prompt;
+    size_t bytes = strlen(text);
+    struct snag_buf preview = {.max = SNAG_VM_PREVIEW_BYTES};
+    json_t *input = NULL;
+    if (snag_vm_terminal_preview(&preview, text, bytes, &protection->wire, deadline) == 0) {
+        char id[64];
+        uint64_t seq = app->initial_input.sequence;
+        snprintf(id, sizeof(id), "event/%" PRIu64 "/input_received", seq);
+        input = json_pack("{s:I,s:s,s:s,s:I,s:I,s:o}", "seq", (json_int_t)seq,
+            "request", app->initial_input.request, "id", id, "begin", (json_int_t)0,
+            "end", (json_int_t)bytes, "text",
+            json_stringn(preview.data ? (const char *)preview.data : "", preview.len));
+    }
+    snag_buf_free(&preview);
+    return input;
 }
 #endif /* SNAJPAGENT_VM */
 
@@ -7074,24 +7129,30 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             "turn_id", turn_id, "usage", snag_response_usage_json(&graph.usage),
             "continuation", graph.continuation ? graph.continuation : json_null(),
             "continuation_scope", projection.continuation_scope);
-        json_t *rows = NULL;
+        json_t *rows = NULL, *initial = NULL;
 #if SNAJPAGENT_VM
         if (capture_protection && !graph.observed_auxiliary_output &&
-            (decision.outcome == SNAG_GRAPH_FINAL || decision.outcome == SNAG_GRAPH_REFUSAL))
-            rows = protected_response_rows(completed, &protection);
+            (decision.outcome == SNAG_GRAPH_FINAL || decision.outcome == SNAG_GRAPH_REFUSAL)) {
+            uint64_t deadline = snag_monotonic_ms() + 5000u;
+            rows = protected_response_rows(completed, &protection, deadline);
+            if (json_array_size(rows) == 1u)
+                initial = protected_initial_input(app, turn_id, &protection, deadline);
+        }
 #endif
         struct snag_app_admission terminal = {0};
         int completed_rc = commit_event_with_request(app, "response_completed", completed, NULL,
             0u, &terminal, error, sizeof(error));
         if (!completed_rc && json_array_size(rows) &&
             snag_session_append_public_projection(
-                &app->session, terminal.sequence, app->ui.view_instance, response_id, rows) < 0) {
+                &app->session, terminal.sequence, app->ui.view_instance, response_id, rows,
+                turn_id, initial) < 0) {
             /* The provider response is already durable. Stop at this journal
              * boundary and leave any disputed projection to native recovery. */
             completed_rc = snag_errorf(error, sizeof(error),
                 "response projection durability is uncertain");
         }
         json_decref(rows);
+        json_decref(initial);
         snag_secret_set_free(&protection);
         if (completed_rc < 0) goto fail;
         if (daybreak_call && snag_ui_fallback_daybreak(

@@ -193,6 +193,40 @@ the completion frame also leaves the response uncovered. This includes
 progress and keepalive frames whose aggregate the message reducer skips.
 The observation persists across transport retries of the same request.
 
+### Protected first page
+
+On the same private pipe, send the closed request below with the original
+managed SV/1 input sequence and request ID and the identities of the open
+session directory and binary journal. File identities use canonical unsigned
+decimal strings. Sequence and end coordinates are positive signed 64-bit
+integers. The native binary header occupies 96 bytes.
+
+```json
+{"watermark":{"seq":8,"end":4096,"sha256":"<64 lowercase hex characters>"},"instance":"<32 lowercase hex characters>","first":1,"last":8,"initial":{"seq":2,"id":"<32 lowercase hex characters>"},"directory":{"dev":"1","ino":"2"},"journal":{"dev":"1","ino":"3"}}
+```
+
+A `protected_initial_page` includes the `session` and echoes `watermark`,
+`first`, `last`, `initial`, `directory` and `journal`. Its `proof` contains
+policy 1, the original `instance`, `turn` and `response` IDs, and the
+verified `terminal` and adjacent `receipt` watermarks. The
+receipt sequence is the terminal sequence plus one. The requested watermark
+also covers a distinct, later `turn_completed` for the same final item.
+The helper checks the directory and journal descriptors against the current
+names through refresh and before returning the frame.
+
+A successful page contains two whole previews in order, the user
+`event/<seq>/input_received` and the assistant `<response_id>/0`. The user
+preview comes from the committed pending input consumed by the first direct
+turn. Version 2 binds it to the producing request before the writer discards
+the literal union. The scan covers the full range from sequence 1,
+including contiguous matching output fragments that contributed to the
+terminal item. Startup name and options, checkpoints and admission without
+steering contribute no rows. Additional visible input or output, uncovered
+events or a missing close hold both rows. An assistant-only version 1 receipt holds the
+composite request. The 4 MiB scan, five-second cooperative deadline, 16 KiB
+preview and 512 KiB frame limits also apply. Both request shapes share the
+same hold and malformed-request replies.
+
 The caller supplies the authorized journal, verified watermark and original
 producer instance. Native verification authenticates membership in that
 prefix. Portal authorization and publication revocation remain caller duties.

@@ -6159,7 +6159,8 @@ binary_ack_candidate(
 
 int
 snag_session_append_public_projection(struct snag_session *session, uint64_t terminal_seq,
-    const char *instance, const char *response, const json_t *rows)
+    const char *instance, const char *response, const json_t *rows,
+    const char *turn, const json_t *input)
 {
     struct snag_binary_session *binary = session->binary;
     if (!binary || session->snapshot_read_only || session->lock_fd < 0 ||
@@ -6178,10 +6179,16 @@ snag_session_append_public_projection(struct snag_session *session, uint64_t ter
     struct snag_binary_anchor after;
     struct snag_binary_index_tree tree = binary->tree;
     int rc = 1;
-    if (!projection || snag_json_canonical(projection, &payload) < 0) goto done;
+    if (!projection || (input &&
+            (json_object_set_new(projection, "turn", json_string(turn)) < 0 ||
+                json_object_set(projection, "input", (json_t *)input) < 0)) ||
+        snag_json_canonical(projection, &payload) < 0)
+        goto done;
 
     struct snag_binary_record record = {.kind = SNAG_BINARY_PUBLIC_PROJECTION,
-        .version = SNAG_BINARY_PUBLIC_PROJECTION_VERSION, .flags = SNAG_BINARY_RECORD_OPTIONAL,
+        .version = input ? SNAG_BINARY_INITIAL_PROJECTION_VERSION :
+            SNAG_BINARY_PUBLIC_PROJECTION_VERSION,
+        .flags = SNAG_BINARY_RECORD_OPTIONAL,
         .timestamp_ms = session->last_time_ms, .payload = payload.data, .size = payload.len};
     if (snag_binary_batch_encode(&batch, &binary->boundary, &record, 1u,
             session->turn_count, &after) < 0 ||

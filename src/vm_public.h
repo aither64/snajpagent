@@ -27,6 +27,9 @@ int snag_vm_public_source_bytes(json_t *event, const json_t *source_data);
  * literal set also project bounded previews. NULL produces source coordinates only. */
 json_t *snag_vm_terminal_rows(const json_t *response, const struct snag_wire_secrets *literals,
     uint64_t deadline);
+/* Filter a complete source item, then check the resulting plain preview. */
+int snag_vm_terminal_preview(struct snag_buf *, const char *, size_t,
+    const struct snag_wire_secrets *, uint64_t deadline);
 struct snag_vm_preview {
     struct snag_buf text, carry;
     bool clipped;
