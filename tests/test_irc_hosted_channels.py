@@ -2,11 +2,68 @@
 """Hosted room selectors use the same commands and exact routes as clients."""
 
 import json
+import os
 import re
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
+from irc_client import IRCClient
+from store_history import journal_paths
 from test_irc_queries import QueryFixture
-from tmux_terminal import read_events
+from test_remote_terminal import RemoteProcess
+from test_vm_frontend import BINARY
+from tmux_terminal import FakeResponses, free_loopback_port, read_events, write_irc_config
+
+
+class LaunchTopicTests(unittest.TestCase):
+    def test_resume_from_long_working_directory(self):
+        provider = FakeResponses()
+        self.addCleanup(provider.close)
+
+        def respond(handler, request, sequence):
+            provider.reply(handler, provider.response_body(sequence, 'fixture answer').encode(),
+                           close_header=True)
+            handler.close_connection = True
+
+        provider.runtime_handler = respond
+        with tempfile.TemporaryDirectory(prefix='snag-topic-') as name:
+            root = Path(name).resolve()
+            config, state = root / 'config.ini', root / 'state'
+            write_irc_config(config, provider.port, 'host-model')
+            env = {'SNAJPAGENT_IRC_UI_KEY': 'irc-ui-secret', 'PAGER': '',
+                   'NO_PROXY': '127.0.0.1', 'no_proxy': '127.0.0.1'}
+            parent = root / ('d' * 180)
+            # Start a three-byte character at byte 276 so the 277-byte prefix
+            # budget would split it if the topic were cut by bytes alone.
+            stem = parent / ('x' * (276 - len(os.fsencode(parent)) - 1))
+            cwd = Path(str(stem) + '界' * 12)
+            cwd.mkdir(parents=True)
+            prefix = [str(BINARY), '--dotdir', str(state), '--config', str(config)]
+            seed = subprocess.run([*prefix, '-e', '--', 'ping'], cwd=cwd,
+                env={**os.environ, **env, 'HOME': str(cwd)}, capture_output=True, timeout=15)
+            self.assertEqual(seed.returncode, 0, seed.stderr)
+            journal, = journal_paths(state)
+            for hosted in (False, True):
+                with self.subTest(hosted=hosted):
+                    port = free_loopback_port()
+                    network = ['-s', f'127.0.0.1:{port}', '-r', 'lab'] if hosted else ['--no-listen']
+                    term = RemoteProcess(root, [*prefix, '--resume', journal.parent.name,
+                        '--view', 'rollout', *network], wrapped=None, extra_env=env)
+                    try:
+                        term.until('›'.encode(), 8)
+                        if hosted:
+                            peer = IRCClient(port, 'topic-reader')
+                            try:
+                                topic = os.fsencode(stem) + b'...'
+                                peer.wait(b' 332 topic-reader #lab :' + topic + b'\r\n')
+                            finally:
+                                peer.close()
+                        os.write(term.master, b'/exit\r')
+                        term.wait(0)
+                    finally:
+                        term.close()
 
 
 class HostedChannelTests(QueryFixture):
