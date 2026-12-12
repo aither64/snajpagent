@@ -226,7 +226,7 @@ snag_app_retry_allowed(const void *opaque)
 static bool
 turn_retry_available(const struct app_state *app, const struct turn_retry *retry)
 {
-    return snag_app_retry_allowed(app) && !retry->stop_retries && !app->turn_policy_stopped &&
+    return snag_app_provider_retry_allowed(app) && !retry->stop_retries && !app->turn_policy_stopped &&
            !app->interrupt_requested && !app->input_closed &&
            (snag_goals_status(&app->session) == SNAG_GOAL_ACTIVE ||
                (snag_goals_status(&app->session) == retry->goal_status &&
@@ -384,7 +384,7 @@ snag_app_recovery_delay(struct app_state *app, bool settings)
 static bool
 reserve_retry(struct app_state *app, struct turn_retry *retry, enum snag_failure_kind kind)
 {
-    if (!snag_app_retry_allowed(app) || app->interrupt_requested || app->input_closed ||
+    if (!snag_app_provider_retry_allowed(app) || app->interrupt_requested || app->input_closed ||
         app->turn_policy_stopped || retry->stop_retries) {
         return false;
     }

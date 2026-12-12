@@ -77,7 +77,7 @@ struct ui_hard_exit_watchdog {
 
 struct ui_action {
     uint64_t received_ms;
-    uint64_t attachment;
+    uint64_t attachment, terminal_attachment;
     bool interface_input, terminal_command, captured;
     int verbosity;
     char view_request[SNAG_ID_HEX_LEN + 1u];
@@ -110,6 +110,7 @@ struct snag_ui_runtime {
     _Atomic uint64_t interrupt;
     _Atomic uint64_t pause_until;
     _Atomic uint64_t session_pending, session_attachment;
+    _Atomic bool managed_initial_pending;
     pthread_mutex_t view_admission;
     _Atomic uint64_t session_releasing, session_failures;
 };
@@ -1565,6 +1566,11 @@ view_submit(void *opaque, const char *id, const char *text, const json_t *route,
     if (display->suspended || display->input_closed ||
         (generation && atomic_load(&runtime->session_attachment) != generation))
         return snag_errno(ESTALE);
+    if (atomic_load(&runtime->managed_initial_pending) &&
+        (!generation || terminal || queued || capture || echoed || local ||
+            !json_is_string(route) || strcmp(json_string_value(route), "rollout") ||
+            snag_prompt_command(text)))
+        return snag_errno(EPERM);
     if (queue_full(&runtime->actions) || display->local) return snag_errno(EAGAIN);
     /* Semantic controllers paint independently; refresh their submission snapshot
      * from the shared animation state instead of the owner's last terminal frame. */
@@ -1704,7 +1710,8 @@ static int
 view_control(void *opaque, bool quit)
 {
     struct snag_ui_display *display = opaque;
-    if (display->input_closed) return snag_errno(ESTALE);
+    if (display->input_closed || atomic_load(&display->runtime->managed_initial_pending))
+        return snag_errno(ESTALE);
     if (quit) {
         atomic_store(&display->runtime->exit_requested, true);
         display->input_closed = true;
@@ -1721,7 +1728,9 @@ view_input_control(void *opaque, enum snag_term_action action, const json_t *cap
 {
     struct snag_ui_display *display = opaque;
     uint64_t attachment = atomic_load(&display->runtime->session_attachment);
-    if (!attachment || display->suspended || display->input_closed) return snag_errno(ESTALE);
+    if (!attachment || display->suspended || display->input_closed ||
+        atomic_load(&display->runtime->managed_initial_pending))
+        return snag_errno(ESTALE);
     struct ui_action *item = calloc(1u, sizeof(*item));
     if (!item) return -1;
     if (input_capture_read(capture, item) < 0) {
@@ -2946,6 +2955,7 @@ admit_input(struct snag_ui_display *display, const char *text, uint64_t attachme
 {
     struct snag_ui_runtime *runtime = display->runtime;
     if (!text || !snag_text_valid(text, 0u, SNAG_MAX_DIRECT_PROMPT)) return snag_errno(EINVAL);
+    if (atomic_load(&runtime->managed_initial_pending)) return snag_errno(EPERM);
     if (!display->term.opened || display->suspended || display->input_closed ||
         display->native_barrier || atomic_load(&runtime->session_attachment) != attachment ||
         (display->native && !attachment)) {
@@ -3115,6 +3125,11 @@ read_input(struct snag_ui_display *display, int timeout_ms)
     }
     item->action = action;
     item->text = text;
+    /* This path consumes the actual terminal editor, separate from view_submit
+     * and relayed semantic input. Keep its original live attachment. */
+    if (display->native && action == SNAG_TERM_SUBMIT &&
+        display->relay->phase == SNAG_SESSION_ATTACHED)
+        item->terminal_attachment = display->relay->generation;
     errno = saved_errno;
     return finish_input(display, item, rc);
 }
@@ -3802,7 +3817,9 @@ snag_ui_view_state(struct snag_ui *ui, const struct snag_session *session)
         session->default_model, "effort", session->default_effort, "service_tier",
         session->service_tier ? session->service_tier : "", "name",
         session->name ? session->name : "");
-    if (!state || json_object_set_new(state, "active_turn_id", session->active_turn ?
+    if (!state || (ui->managed_new_off &&
+            json_object_set_new(state, "managed_new_off_v1", json_integer(1)) < 0) ||
+        json_object_set_new(state, "active_turn_id", session->active_turn ?
             json_string(session->active_turn_id) : json_null()) < 0 ||
         (ui->view_listening &&
             (json_object_set_new(state, "active_goal_count",
@@ -3878,6 +3895,12 @@ snag_ui_fallback_daybreak(struct snag_ui *ui, const struct snag_session *session
     ui->fallback_daybreak.program = program;
     ui->view_state_seq = UINT64_MAX;
     return snag_ui_view_state(ui, session);
+}
+
+void
+snag_ui_managed_initial_pending(struct snag_ui *ui, bool pending)
+{
+    atomic_store(&ui->runtime->managed_initial_pending, pending);
 }
 
 int
@@ -4006,6 +4029,7 @@ snag_ui_init(struct snag_ui *ui)
     display->runtime = runtime;
     atomic_init(&runtime->fatal, 0);
     atomic_init(&runtime->session_pending, 0u);
+    atomic_init(&runtime->managed_initial_pending, false);
     atomic_init(&runtime->session_attachment, 0u);
     atomic_init(&runtime->session_releasing, 0u);
     atomic_init(&runtime->session_failures, 0u);
@@ -4418,7 +4442,7 @@ poll_action(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, c
     ui->input_error = ui->input_local = false;
     ui->input_interface = ui->input_terminal_command = ui->input_captured = false;
     ui->input_verbosity = -1;
-    ui->input_attachment = 0u;
+    ui->input_attachment = ui->input_terminal_attachment = 0u;
     ui->input_turn_id[0] = '\0';
     if (ui->view_request[0] &&
         snag_ui_view_result(ui, ui->view_request, "rejected", 0u, "input was not admitted") < 0)
@@ -4499,6 +4523,7 @@ poll_action(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, c
     memcpy(ui->view_request, item->view_request, sizeof(ui->view_request));
     memcpy(ui->input_turn_id, item->turn_id, sizeof(ui->input_turn_id));
     ui->input_attachment = item->attachment;
+    ui->input_terminal_attachment = item->terminal_attachment;
     ui->input_received_ms = item->received_ms;
     ui->input_turn_generation = item->snapshot.turn_generation;
     ui->input_error = item->input_error;

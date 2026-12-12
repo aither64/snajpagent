@@ -208,7 +208,10 @@ commit_goal_event(struct app_state *app, const char *type, json_t *data,
 {
     if (!data) return snag_errorf(error, error_size, "cannot allocate %s event", type);
     int rc = snag_app_commit_event(app, type, data, error, error_size);
-    if (!rc) app->goal_armed = snag_goals_status(&app->session) == SNAG_GOAL_ACTIVE;
+    if (!rc) app->goal_armed = snag_goals_status(&app->session) == SNAG_GOAL_ACTIVE &&
+        (!app->managed_config_sha256 ||
+            (app->managed_goal_generation &&
+                app->managed_goal_generation == snag_ui_session_attachment(&app->ui)));
     return rc;
 }
 
@@ -458,6 +461,8 @@ snag_app_goal_command(struct app_state *app, const char *line, bool active)
     while (isspace((unsigned char)*rest)) ++rest;
     if (!*rest && !strcmp(command, "status")) return render_goal(app);
     if (!*rest && !strcmp(command, "help")) return snag_app_help(app, "/state goal");
+    if (app->managed_config_sha256 && !app->managed_goal_command)
+        return goal_error(app, "Change goals from the attached terminal.");
     char error[256] = {0};
     bool control = snag_string_in(command, "pause resume lock unlock complete cancel clear");
     if (control) {
@@ -489,9 +494,18 @@ snag_app_goal_command(struct app_state *app, const char *line, bool active)
         }
         if (rc < 0) return goal_error(app, error);
         if (!strcmp(command, "resume") &&
-            snag_goals_status(&app->session) == SNAG_GOAL_ACTIVE &&
-            snag_app_goal_resume_input(app, active, error, sizeof(error)) < 0)
-            return goal_error(app, error);
+            snag_goals_status(&app->session) == SNAG_GOAL_ACTIVE) {
+            if (app->managed_config_sha256) {
+                if (snag_ui_view_admission_acquire(&app->ui, app->managed_goal_command) < 0)
+                    return goal_error(app,
+                        "This goal cannot continue without the original terminal attachment.");
+                app->managed_goal_generation = app->managed_goal_command;
+                app->goal_armed = true;
+                snag_ui_view_admission_release(&app->ui);
+            } else if (snag_app_goal_resume_input(app, active, error, sizeof(error)) < 0) {
+                return goal_error(app, error);
+            }
+        }
         return render_goal(app);
     }
     bool set = !strcmp(command, "set");
@@ -542,6 +556,8 @@ snag_app_goal_tool(struct app_state *app, const struct snag_response_item *call,
     *result = NULL;
     size_t limit = app->config->max_goal_prompt_bytes;
     if (!strcmp(call->name, "create_goal")) {
+        if (app->managed_config_sha256)
+            return tool_result(false, "Automatic goal maintenance is off.", result);
         if (snag_goal_scope_active(&app->session))
             return tool_result(false, "Continue the assigned goal only in this turn.", result);
         const char *objective;
@@ -560,6 +576,8 @@ snag_app_goal_tool(struct app_state *app, const struct snag_response_item *call,
     if (!snag_json_arg_keys(call->arguments, "action", "id text wait_for", error, error_size) ||
         !snag_json_arg_text(call->arguments, "action", 1u, 8u, false, &action, error, error_size))
         return tool_result(false, error, result);
+    if (app->managed_config_sha256 && snag_string_in(action, "rewrite resume"))
+        return tool_result(false, "Automatic goal maintenance is off.", result);
     json_t *id_value = json_object_get(call->arguments, "id");
     if (id_value && !json_is_null(id_value) && (!json_is_string(id_value) ||
             json_string_length(id_value) != SNAG_ID_HEX_LEN ||

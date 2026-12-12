@@ -24,10 +24,10 @@ struct snag_ui {
     /* Engine-local capture for the duration of semantic command dispatch. */
     struct snag_buf *command_report;
     bool command_error, command_report_passthrough;
-    bool view_listening;
+    bool view_listening, managed_new_off;
     char view_request[SNAG_ID_HEX_LEN + 1u];
     char input_turn_id[SNAG_ID_HEX_LEN + 1u];
-    uint64_t input_attachment;
+    uint64_t input_attachment, input_terminal_attachment;
     uint64_t view_state_seq, goal_set_revision, settings_generation;
     char view_instance[SNAG_ID_HEX_LEN + 1u];
     struct {
@@ -142,6 +142,7 @@ size_t snag_ui_active_goal_count(const struct snag_session *);
 int snag_ui_goal_pause_result(struct snag_ui *, const json_t *);
 /* Serialize the exact-turn journal commit with semantic controller release.
  * Between acquire and release, the engine must not call the presentation thread. */
+void snag_ui_managed_initial_pending(struct snag_ui *, bool pending);
 int snag_ui_view_admission_acquire(struct snag_ui *, uint64_t generation);
 void snag_ui_view_admission_release(struct snag_ui *);
 int snag_ui_fallback_daybreak(struct snag_ui *, const struct snag_session *,
