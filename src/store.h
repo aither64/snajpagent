@@ -436,6 +436,12 @@ int snag_session_each_event_from_checkpoint(
 /* Consumes data on success and failure. */
 int snag_session_commit(struct snag_session *session, const char *type, json_t *data,
     uint64_t *written_seq, char *error, size_t error_size);
+/* Commit input_received only at the given journal end after normal upkeep.
+ * The caller owns admission exclusion. Returns 1 for a stale cursor before
+ * input staging, 0 for a committed input, or -1 on failure. Consumes data. */
+int snag_session_commit_input_at(struct snag_session *session, json_t *data,
+    const struct snag_journal_cursor *expected, uint64_t *written_seq, char *error,
+    size_t error_size);
 /* Adjacent metadata only. The caller owns the exact completed terminal and its
  * private projection. Returns 1 when that slot is unavailable or over budget. */
 int snag_session_append_public_projection(struct snag_session *, uint64_t terminal_seq,

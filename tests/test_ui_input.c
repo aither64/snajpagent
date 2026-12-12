@@ -1148,7 +1148,7 @@ test_checkpoint_during_output_retains_its_snapshot_and_reply(void)
     display.view = snag_view_server_direct(&pair[1],
         "11111111111111111111111111111111", (struct snag_view_callbacks){
             view_bound, view_submit, view_control, &display, view_feedback, view_draft,
-            view_input_control, view_presented, NULL});
+            view_input_control, view_presented, NULL, false});
     assert(display.view);
     assert(queue_open(&runtime.actions) == 0);
     assert(snag_wakeup_create(runtime.commands) == 0);
@@ -1452,7 +1452,7 @@ test_capture_waits_for_the_matching_presented_epoch(void)
     assert(display.view_state && snag_view_channel_pair(pair) == 0);
     display.view = snag_view_server_direct(&pair[1], "11111111111111111111111111111111",
         (struct snag_view_callbacks){view_bound, view_submit, view_control, &display,
-            view_feedback, view_draft, view_input_control, view_presented, NULL});
+            view_feedback, view_draft, view_input_control, view_presented, NULL, false});
     assert(display.view);
     json_t *reply = audio_ack_exchange(display.view, &pair[0],
         json_pack("{s:s,s:i}", "type", "hello", "version", 1), "capabilities");

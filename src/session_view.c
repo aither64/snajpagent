@@ -5,6 +5,7 @@
 #include "turn.h"
 #include "vm_text.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -744,7 +745,7 @@ refuse_request(struct view_peer *peer, const json_t *message, const char *error)
     const char *type = snag_json_string(message, "type");
     const char *id = snag_json_string(message, "id");
     if (type && snag_string_in(type, "submit command queue send steer cancel_turn "
-            "pause_active_goals select_primary") &&
+            "pause_active_goals select_primary submit_direct") &&
         request_id(id))
         return reply(peer, json_pack("{s:s,s:s,s:s}", "type", "error", "id", id, "message", error));
     uint64_t edit;
@@ -957,8 +958,15 @@ turn_input(struct snag_view_server *server, struct view_peer *peer, const json_t
     return reply(peer, json_incref(receipt->result));
 }
 
+static bool
+direct_supported(const struct snag_view_server *server)
+{
+    return server->relay && server->callbacks.turn_input &&
+        server->callbacks.submit_direct;
+}
+
 static int
-admit_scoped_control(struct snag_view_server *server, struct view_peer *peer,
+admit_scoped_action(struct snag_view_server *server, struct view_peer *peer,
     const json_t *message, uint64_t generation, const json_t *expected,
     enum snag_term_action action)
 {
@@ -974,13 +982,16 @@ admit_scoped_control(struct snag_view_server *server, struct view_peer *peer,
         return reply(peer, json_incref(receipt->result));
     }
     bool pause = action == SNAG_TERM_PAUSE_ACTIVE_GOALS;
-    if (!server->callbacks.turn_input) {
-        return refuse_request(peer, message, pause ? "goal pause unavailable" :
+    bool direct = action == SNAG_TERM_SUBMIT_DIRECT;
+    if (!server->callbacks.turn_input || (direct && !direct_supported(server))) {
+        return refuse_request(peer, message, direct ? "direct submission unavailable" :
+            pause ? "goal pause unavailable" :
             "primary selection unavailable");
     }
     if (strcmp(snag_json_string(expected, "session"), server->session) ||
         strcmp(snag_json_string(expected, "instance"), server->instance)) {
-        return refuse_request(peer, message, pause ? "goal pause targets another owner" :
+        return refuse_request(peer, message, direct ? "direct submission targets another owner" :
+            pause ? "goal pause targets another owner" :
             "primary selection targets another owner");
     }
     if (!peer->bound || generation != peer->generation)
@@ -1051,7 +1062,46 @@ scoped_control(struct snag_view_server *server, struct view_peer *peer, const js
             "effort", effort);
     }
     if (!expected) return -1;
-    int rc = admit_scoped_control(server, peer, message, generation, expected, action);
+    int rc = admit_scoped_action(server, peer, message, generation, expected, action);
+    json_decref(expected);
+    return rc;
+}
+
+static int
+submit_direct(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
+{
+    const char *id = snag_json_bounded_string(json_object_get(message, "id"), SNAG_ID_HEX_LEN);
+    const char *session = snag_json_bounded_string(
+        json_object_get(message, "session"), SNAG_ID_HEX_LEN);
+    const char *instance = snag_json_bounded_string(
+        json_object_get(message, "instance"), SNAG_ID_HEX_LEN);
+    const char *text = snag_json_bounded_string(json_object_get(message, "text"),
+        SNAG_MAX_DIRECT_PROMPT);
+    json_t *watermark = json_object_get(message, "watermark");
+    const char *hash = snag_json_bounded_string(json_object_get(watermark, "sha256"),
+        SNAG_SHA256_HEX_LEN);
+    uint64_t generation, seq, end;
+    if (!request_id(id) || !request_id(session) || !request_id(instance) ||
+        snag_json_integer_u64(message, "generation", &generation) < 0 || !generation ||
+        !snag_json_exact_keys(watermark, "seq end sha256") ||
+        snag_json_integer_u64(watermark, "seq", &seq) < 0 || !seq ||
+        snag_json_integer_u64(watermark, "end", &end) < 0 || !end ||
+        !hash || strlen(hash) != SNAG_SHA256_HEX_LEN ||
+        !snag_hex_is_lower(hash, SNAG_SHA256_HEX_LEN) ||
+        !text || !snag_text_valid(text, 1u, SNAG_MAX_DIRECT_PROMPT) || snag_text_blank(text))
+        return refuse_request(peer, message, "invalid direct submission");
+    const char *first = text;
+    while (isspace((unsigned char)*first)) ++first;
+    if (first[0] == '/' && first[1] != '/')
+        return refuse_request(peer, message, "invalid direct submission");
+    char digest[SNAG_SHA256_HEX_LEN + 1u];
+    snag_sha256_hex(text, strlen(text), digest);
+    json_t *expected = json_pack("{s:s,s:s,s:I,s:O,s:s}", "session", session,
+        "instance", instance, "generation", (json_int_t)generation,
+        "watermark", watermark, "text_sha256", digest);
+    if (!expected) return -1;
+    int rc = admit_scoped_action(server, peer, message, generation, expected,
+        SNAG_TERM_SUBMIT_DIRECT);
     json_decref(expected);
     return rc;
 }
@@ -1066,6 +1116,7 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         !strcmp(type, "receipt") ? "type id" :
         !strcmp(type, "presented") ? "type generation audio" :
         !strcmp(type, "send") ? "type id text" :
+        !strcmp(type, "submit_direct") ? "type generation id session instance watermark text" :
         !strcmp(type, "steer") ? "type generation id turn_id text" :
         !strcmp(type, "cancel_turn") ? "type generation id turn_id" :
         !strcmp(type, "pause_active_goals") ?
@@ -1144,6 +1195,11 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             json_decref(capabilities);
             return -1;
         }
+        if (direct_supported(server) &&
+            json_array_append_new(features, json_string("submit_direct")) < 0) {
+            json_decref(capabilities);
+            return -1;
+        }
         if (!capabilities || json_array_append_new(features,
             json_string(server->relay ? "detach" : "direct")) < 0 ||
             (server->relay &&
@@ -1170,6 +1226,7 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         return scoped_control(server, peer, message, SNAG_TERM_PAUSE_ACTIVE_GOALS);
     if (!strcmp(type, "select_primary"))
         return scoped_control(server, peer, message, SNAG_TERM_SELECT_PRIMARY);
+    if (!strcmp(type, "submit_direct")) return submit_direct(server, peer, message);
     if (!strcmp(type, "send")) return submit(server, peer, message);
     if (!strcmp(type, "reserve")) {
         if (peer->generation || (server->relay &&
