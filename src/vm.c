@@ -246,7 +246,7 @@ static int emit(void *, const void *, size_t);
 static void clipboard_settle(struct vm *);
 static int native_broker_step(struct vm *, struct vm_native *);
 static void native_reconcile_step(struct vm *);
-static void attach(struct vm *, const char *);
+static bool attach(struct vm *, const char *);
 static int draw(struct vm *);
 
 static struct snag_vm_terminal *
@@ -1978,14 +1978,14 @@ open_report(struct vm *vm, struct snag_vm_connection *connection, json_t *report
     notice(vm, "Command report  gg/G: first/last  :reports: earlier output  :history: session");
 }
 
-static void
+static bool
 attach(struct vm *vm, const char *selector)
 {
-    if (*selector && !open_history(vm, selector)) return;
+    if (*selector && !open_history(vm, selector)) return false;
     struct vm_window *window = &vm->windows[vm->focus];
     if (window->kind != VIEW_TRANSCRIPT) {
         command_error(vm, "Use :attach SESSION or Enter in the session picker");
-        return;
+        return false;
     }
     if (snag_session_host_supported()) {
         window->native = true;
@@ -1997,7 +1997,7 @@ attach(struct vm *vm, const char *selector)
             if (!native) {
                 window->native = false;
                 command_error(vm, "Cannot allocate pane");
-                return;
+                return false;
             }
             snag_view_channel_init(&native->channel, -1);
             native->window = window->id;
@@ -2010,23 +2010,23 @@ attach(struct vm *vm, const char *selector)
             window->native = false;
             command_error(vm,
                 "Retained frontend input; :recover restores unsent text before :attach");
-            return;
+            return false;
         }
         if (window->launch) {
             native->phase = NATIVE_RECONCILE;
             vm->composer = vm->insert = true;
             notice(vm, "Starting owner; frontend input is retained until it is ready");
             changed(vm);
-            return;
+            return true;
         }
         struct snag_vm_connection *c = connection_for(vm, window->session_id, true);
-        if (!c) { command_error(vm, "Cannot retain session controller"); return; }
+        if (!c) { command_error(vm, "Cannot retain session controller"); return false; }
         if ((!c->control || !snag_view_channel_opened(&c->channel) ||
                 (c->hello && !c->bound && !c->deadline)) &&
             snag_vm_connection_open(c, &vm->store, true) < 0) {
             window->native = false;
             command_error(vm, c->message);
-            return;
+            return false;
         }
         if (native->terminal && (snag_vm_terminal_fd(native->terminal) < 0 ||
             !snag_view_channel_opened(&native->channel))) {
@@ -2044,20 +2044,20 @@ attach(struct vm *vm, const char *selector)
             vm->composer = vm->insert = true;
             notice(vm, "Reconciling saved drafts before opening the frontend");
             changed(vm);
-            return;
+            return true;
         }
         if (!native->terminal) {
 #ifndef _WIN32
             int pair[2];
             if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) < 0) {
                 command_error(vm, "Cannot open frontend channel");
-                return;
+                return false;
             }
             if (snag_fd_cloexec(pair[0]) < 0 || snag_fd_cloexec(pair[1]) < 0 ||
                 fcntl(pair[0], F_SETFL, O_NONBLOCK) < 0) {
                 (void)close(pair[0]); (void)close(pair[1]);
                 command_error(vm, "Cannot configure frontend channel");
-                return;
+                return false;
             }
             unsigned int rows = window->rectangle.rows ? window->rectangle.rows : 24u;
             unsigned int columns = window->rectangle.columns ? window->rectangle.columns : 80u;
@@ -2068,34 +2068,35 @@ attach(struct vm *vm, const char *selector)
                 (void)close(pair[0]);
                 window->native = false;
                 command_error(vm, "Cannot start standalone frontend");
-                return;
+                return false;
             }
             snag_view_channel_init(&native->channel, pair[0]);
             native->phase = NATIVE_TERMINAL;
 #else
             command_error(vm, "Private frontend unavailable on this platform");
-            return;
+            return false;
 #endif
         }
         window->load = LOAD_NONE;
         vm->composer = vm->insert = true;
         notice(vm, "INSERT  Esc: window navigation; :close detaches this frontend");
         changed(vm);
-        return;
+        return true;
     }
     struct snag_vm_connection *c = connection_for(vm, window->session_id, true);
-    if (!c) { command_error(vm, "Cannot retain session connection"); return; }
+    if (!c) { command_error(vm, "Cannot retain session connection"); return false; }
     if (!snag_session_host_supported() && !c->direct) {
         command_error(vm, "Use :session to start a stored session; "
             "attaching another process is unavailable");
-        return;
+        return false;
     }
     if (!c->bound && !c->direct && snag_vm_connection_open(c, &vm->store, true) < 0) {
         command_error(vm, c->message);
-        return;
+        return false;
     }
     notice(vm, c->message);
     changed(vm);
+    return true;
 }
 
 static void
@@ -5010,8 +5011,16 @@ input_event(void *opaque, const struct snag_vm_input_event *event)
         } else if ((key == 'i' || key == 'a' || key == 'I' || key == 'A') &&
             window->kind == VIEW_TRANSCRIPT) {
             if (snag_session_host_supported()) {
-                attach(vm, "");
-                if (window->native) return 0;
+                bool attached = attach(vm, "");
+                if (window->native) {
+                    if (attached) {
+                        /* The new editor must paint its live prompt before draining typeahead. */
+                        window->follow = true;
+                        window->native_offset = 0u;
+                        window->native_select = false;
+                    }
+                    return 0;
+                }
             }
             struct snag_vm_connection *c = connection_for(vm, window->session_id, true);
             if (c) {
