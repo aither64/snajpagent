@@ -111,7 +111,7 @@ COMMON_SRC += src/ui_frontend.c
 COMMON_SRC += src/store_convert.c src/send.c
 COMMON_SRC += src/mcp.c src/mcp_http.c src/mcp_catalog.c src/mcp_snapshot.c src/mcp_auth.c src/mcp_cli.c
 COMMON_SRC += src/irc_address.c src/app_irc.c src/edit_history.c
-COMMON_SRC += src/vm.c
+COMMON_SRC += src/vm.c src/stop_evidence.c
 ifeq ($(WITH_VM),1)
 COMMON_SRC += src/session_view.c src/vm_connection.c src/vm_report.c
 COMMON_SRC += src/vm_editor.c src/vm_selection.c src/vm_navigation.c
@@ -185,6 +185,7 @@ TEST_BIN += tests/test_irc_send
 all: $(BIN)
 
 src/history_helper.o src/main.o: src/history_helper.h
+src/stop_evidence.o src/main.o: src/stop_evidence.h
 
 .c.o:
 	$(CC) $(CPPFLAGS) $(JANSSON_CFLAGS) $(CURL_CFLAGS) $(CFLAGS) $(DEPFLAGS) -Isrc -c $< -o $@
@@ -637,6 +638,7 @@ endif
 	./tests/test_tools
 	./tests/test_store
 	python3 tests/test_store_history.py ./$(BIN)
+	python3 tests/test_stop_evidence.py ./$(BIN)
 ifeq ($(WITH_VM),1)
 	python3 tests/test_history_helper.py ./$(BIN)
 endif
