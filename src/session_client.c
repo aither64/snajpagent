@@ -503,10 +503,10 @@ confirm_terminal_move(int fd, const volatile sig_atomic_t *cancelled)
     return 1;
 }
 
-int
-snag_session_client_terminal(int peer, bool attached, uint64_t child,
-                             snag_session_connect_fn connect, void *opaque,
-    struct snag_session_typeahead *typeahead, char *error, size_t error_size)
+static int
+terminal_client(int peer, bool attached, uint64_t child, snag_session_connect_fn connect,
+    void *opaque, struct snag_session_typeahead *typeahead, bool inherited,
+    char *error, size_t error_size)
 {
     struct snag_session_client client = {.terminal = -1, .peer = -1, .target = -1};
     struct snag_shutdown shutdown;
@@ -615,6 +615,14 @@ snag_session_client_terminal(int peer, bool attached, uint64_t child,
         }
         if (event == SNAG_SESSION_EXIT || event == SNAG_SESSION_DETACH) {
             result = event == SNAG_SESSION_EXIT ? client.event_data[0] : 0;
+            goto out;
+        }
+        if (inherited && event == SNAG_SESSION_ERROR) {
+            (void)snag_errorf(error, error_size, "%s", client.event_data);
+            goto out;
+        }
+        if (inherited && (event == SNAG_SESSION_SWITCH || event == SNAG_SESSION_SUSPEND)) {
+            (void)snag_errorf(error, error_size, "inherited terminal attachment has ended");
             goto out;
         }
         if (event == SNAG_SESSION_COMMAND) {
@@ -740,6 +748,61 @@ out: {
         return result;
     }
 }
+
+int
+snag_session_client_terminal(int peer, bool attached, uint64_t child,
+    snag_session_connect_fn connect, void *opaque, struct snag_session_typeahead *typeahead,
+    char *error, size_t error_size)
+{
+    return terminal_client(peer, attached, child, connect, opaque, typeahead, false,
+        error, error_size);
+}
+
+#ifdef __linux__
+static bool
+connected_unix_stream(int fd)
+{
+    struct sockaddr_storage address;
+    socklen_t address_size = sizeof(address);
+    int type;
+    socklen_t type_size = sizeof(type);
+    return getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_size) == 0 &&
+        type_size == sizeof(type) && type == SOCK_STREAM &&
+        getpeername(fd, (struct sockaddr *)&address, &address_size) == 0 &&
+        address_size >= sizeof(address.ss_family) && address.ss_family == AF_UNIX;
+}
+
+int
+snag_session_client_inherited_main(int argc)
+{
+    const int peer = 3;
+    const char *failure;
+    if (argc != 2) {
+        (void)close(peer);
+        (void)fprintf(stderr, "snajpagent: --internal-session-attach-fd accepts no arguments\n");
+        return 2;
+    }
+    if (!connected_unix_stream(peer)) {
+        failure = "fd 3 must be a connected Unix stream";
+    } else if (!snag_session_host_supported()) {
+        failure = "native attachment is unavailable on this host";
+    } else if (!snag_text_locale_init()) {
+        failure = "a UTF-8 locale is required";
+    } else if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO) || !isatty(STDERR_FILENO)) {
+        failure = "attachment requires terminal stdin, stdout and stderr";
+    } else {
+        /* Use the same stream for reserve, commit, display and keyboard input. */
+        char error[256] = "";
+        int rc = terminal_client(peer, false, 0u, NULL, NULL, NULL, true, error, sizeof(error));
+        if (rc >= 0) return rc;
+        (void)fprintf(stderr, "snajpagent: %s\n", error);
+        return 3;
+    }
+    (void)close(peer);
+    (void)fprintf(stderr, "snajpagent: %s\n", failure);
+    return 3;
+}
+#endif
 #else
 int
 snag_session_client_terminal(int peer, bool attached, uint64_t child,

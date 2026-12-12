@@ -10,6 +10,7 @@
 #include "render.h"
 #include "remote.h"
 #include "send.h"
+#include "session_client.h"
 #include "snajpagent.h"
 #include "skills.h"
 #include "store_convert.h"
@@ -36,6 +37,9 @@ run(int argc, char **argv)
 #ifdef __linux__
     if (argc > 1 && !strcmp(argv[1], "--internal-codex-enrollment-v1"))
         return snag_auth_enrollment_main(argc);
+    if (argc > 1 && !strcmp(argv[1], "--internal-session-attach-fd")) {
+        return snag_session_client_inherited_main(argc);
+    }
 #endif
 #if SNAJPAGENT_VM
     if (argc > 1 && !strcmp(argv[1], "--internal-history-v1"))
