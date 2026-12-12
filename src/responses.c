@@ -489,28 +489,31 @@ part_snapshot(struct snag_responses_stream *stream, size_t output_index,
     struct snag_wire_item *item, size_t content_index, const json_t *part, bool complete)
 {
     const char *type = snag_json_string(part, "type");
-    const char *text;
 
     if (!json_is_object(part) || !type)
         return stream_fail(stream, EPROTO, "invalid message content part");
-    if (strcmp(type, "output_text") == 0) {
-        text = snag_json_string(part, "text");
-        return reconcile_part(
-            stream, output_index, item, content_index, SNAG_WIRE_PART_TEXT, text, false, complete);
+    bool refusal = !strcmp(type, "refusal");
+    if (refusal || !strcmp(type, "output_text")) {
+        const json_t *annotations = json_object_get(part, "annotations");
+        const char *keys = refusal ? (annotations ? "annotations refusal type" : "refusal type")
+                                   : (annotations ? "annotations text type" : "text type");
+        /* Watch the raw parts before normalization discards their metadata. */
+        if (!snag_json_exact_keys(part, keys) ||
+            (annotations && (!json_is_array(annotations) || json_array_size(annotations)))) {
+            stream->observed_auxiliary_output = true;
+        }
+        enum snag_wire_part_kind kind = refusal ? SNAG_WIRE_PART_REFUSAL : SNAG_WIRE_PART_TEXT;
+        const char *text = snag_json_string(part, refusal ? "refusal" : "text");
+        return reconcile_part(stream, output_index, item, content_index, kind, text, false,
+            complete);
     }
-    if (strcmp(type, "refusal") == 0) {
-        text = snag_json_string(part, "refusal");
-        return reconcile_part(stream, output_index, item, content_index, SNAG_WIRE_PART_REFUSAL,
-            text, false, complete);
-    }
-    {
-        struct snag_wire_part *wire_part =
-            part_at(stream, item, content_index, SNAG_WIRE_PART_INERT, true);
 
-        if (!wire_part) return -1;
-        if (complete) wire_part->complete = true;
-        return 0;
-    }
+    stream->observed_auxiliary_output = true;
+    struct snag_wire_part *wire_part =
+        part_at(stream, item, content_index, SNAG_WIRE_PART_INERT, true);
+    if (!wire_part) return -1;
+    if (complete) wire_part->complete = true;
+    return 0;
 }
 
 static int
@@ -756,6 +759,7 @@ item_snapshot(struct snag_responses_stream *stream, size_t output_index, const j
 
     if (!json_is_object(snapshot) || !type)
         return stream_fail(stream, EPROTO, "invalid response output item");
+    if (!snag_string_in(type, "message reasoning")) stream->observed_auxiliary_output = true;
     if (output_index < stream->item_count) {
         const struct snag_wire_item *item = &stream->items[output_index];
         /* Recognized continuation and hosted-search identities cannot change class. */
@@ -1066,8 +1070,17 @@ clarification_item_safe(const json_t *item)
 static int
 dispatch_event(struct snag_responses_stream *stream, const char *type, const json_t *root)
 {
-    if (strcmp(type, "keepalive") == 0) return 0;
     json_t *output = json_object_get(json_object_get(root, "response"), "output");
+    /* Only the completion aggregate passes every raw part through reconciliation. */
+    if (strcmp(type, "response.completed") && output &&
+        (!json_is_array(output) || json_array_size(output))) {
+        stream->observed_auxiliary_output = true;
+    }
+    if (strcmp(type, "keepalive") == 0) return 0;
+    bool reasoning_activity = snag_string_in(type,
+        "response.reasoning_summary_part.added response.reasoning_summary_part.done "
+        "response.reasoning_summary_text.delta response.reasoning_summary_text.done "
+        "response.reasoning_text.delta response.reasoning_text.done");
     if (snag_string_in(type, "response.failed response.incomplete error")) {
         struct snag_provider_failure failure;
         if (snag_provider_failure_from_json(root, &failure) < 0)
@@ -1076,6 +1089,7 @@ dispatch_event(struct snag_responses_stream *stream, const char *type, const jso
     }
     if (output && (!json_is_array(output) || json_array_size(output))) {
         if (!json_is_array(output)) {
+            stream->observed_auxiliary_output = true;
             stream->retry_unsafe = true;
             (void)snprintf(stream->clarification_skipped, sizeof(stream->clarification_skipped),
                 "response_output_snapshot");
@@ -1084,6 +1098,7 @@ dispatch_event(struct snag_responses_stream *stream, const char *type, const jso
             const json_t *item = json_array_get(output, i);
             const char *kind = snag_json_string(item, "type");
             if (kind && !strcmp(kind, "reasoning")) continue;
+            if (!snag_string_in(kind, "message")) stream->observed_auxiliary_output = true;
             stream->retry_unsafe = true;
             if (snag_string_in(type, "response.failed response.incomplete error") &&
                 stream->created && clarification_item_safe(item)) {
@@ -1121,20 +1136,14 @@ dispatch_event(struct snag_responses_stream *stream, const char *type, const jso
             snag_string_in(type, "response.output_text.delta response.output_text.done") ||
             snag_string_in(type,
                 "response.function_call_arguments.delta response.function_call_arguments.done") ||
-            snag_string_in(type,
-                "response.reasoning_summary_part.added response.reasoning_summary_part.done "
-                "response.reasoning_summary_text.delta response.reasoning_summary_text.done "
-                "response.reasoning_text.delta response.reasoning_text.done");
+            reasoning_activity;
         /* Private reasoning has no delivered output or tool side effects.
          * A new attempt discards its unfinished continuation with the stream. */
         bool reasoning =
             (snag_string_in(type, "response.output_item.added response.output_item.done") &&
                 snag_string_in(
                     snag_json_string(json_object_get(root, "item"), "type"), "reasoning")) ||
-            snag_string_in(type,
-                "response.reasoning_summary_part.added response.reasoning_summary_part.done "
-                "response.reasoning_summary_text.delta response.reasoning_summary_text.done "
-                "response.reasoning_text.delta response.reasoning_text.done");
+            reasoning_activity;
         if (!reasoning) stream->retry_unsafe = true;
         if (!safe && !stream->clarification_skipped[0]) {
             const char *kind = snag_json_string(json_object_get(root, "item"), "type");
@@ -1165,7 +1174,12 @@ dispatch_event(struct snag_responses_stream *stream, const char *type, const jso
     if (strcmp(type, "response.completed") == 0) return handle_response_completed(stream, root);
     if (snag_string_in(type, "response.failed response.incomplete error"))
         return handle_provider_failure(stream, root, type);
-    if (strncmp(type, "response.", sizeof("response.") - 1u) == 0) return 0;
+    if (strncmp(type, "response.", sizeof("response.") - 1u) == 0) {
+        /* Activity-only events can outlive their omission from the final graph. */
+        if (!reasoning_activity && !snag_string_in(type, "response.queued response.in_progress"))
+            stream->observed_auxiliary_output = true;
+        return 0;
+    }
     return stream_fail(stream, ENOTSUP, "unknown Responses stream event: %s", type);
 }
 
@@ -1384,6 +1398,7 @@ snag_responses_stream_finish(struct snag_responses_stream *stream,
     struct snag_response_graph staged = {0};
     staged.usage = stream->usage;
     memcpy(staged.service_tier, stream->service_tier, sizeof(staged.service_tier));
+    staged.observed_auxiliary_output = stream->observed_auxiliary_output;
     if (snag_response_graph_set_provider_id(&staged, stream->response_id) < 0) {
         (void)stream_fail(stream, errno ? errno : EPROTO, "invalid provider response id");
         goto staged_out;

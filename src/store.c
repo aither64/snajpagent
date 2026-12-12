@@ -6283,6 +6283,80 @@ binary_ack_candidate(
     return 0;
 }
 
+int
+snag_session_append_public_projection(struct snag_session *session, uint64_t terminal_seq,
+    const char *instance, const char *response, const json_t *rows,
+    const char *turn, const json_t *input)
+{
+    struct snag_binary_session *binary = session->binary;
+    if (!binary || session->snapshot_read_only || session->lock_fd < 0 ||
+        binary->faulted || binary->candidate || binary->io_pending ||
+        session->committed_end != session->log_end || !terminal_seq ||
+        terminal_seq != session->next_seq - 1u)
+        return 1;
+
+    json_t *projection = json_pack("{s:s,s:I,s:s,s:s,s:i,s:{s:I,s:I,s:s},s:O}",
+        "session", session->id, "created_ms", (json_int_t)binary->identity.created_ms,
+        "instance", instance, "response", response, "policy", 1,
+        "terminal", "seq", (json_int_t)terminal_seq, "end", (json_int_t)session->log_end,
+        "sha256", session->prev_sha256, "rows", rows);
+    struct snag_buf payload = {.max = SNAG_BINARY_PUBLIC_PROJECTION_BYTES};
+    struct snag_buf batch = {.max = SNAG_BINARY_BATCH_MAX};
+    struct snag_binary_anchor after;
+    struct snag_binary_index_tree tree = binary->tree;
+    int rc = 1;
+    if (!projection || (input &&
+            (json_object_set_new(projection, "turn", json_string(turn)) < 0 ||
+                json_object_set(projection, "input", (json_t *)input) < 0)) ||
+        snag_json_canonical(projection, &payload) < 0)
+        goto done;
+
+    struct snag_binary_record record = {.kind = SNAG_BINARY_PUBLIC_PROJECTION,
+        .version = input ? SNAG_BINARY_INITIAL_PROJECTION_VERSION :
+            SNAG_BINARY_PUBLIC_PROJECTION_VERSION,
+        .flags = SNAG_BINARY_RECORD_OPTIONAL,
+        .timestamp_ms = session->last_time_ms, .payload = payload.data, .size = payload.len};
+    if (snag_binary_batch_encode(&batch, &binary->boundary, &record, 1u,
+            session->turn_count, &after) < 0 ||
+        snag_binary_index_tree_append_batch(NULL, &tree, &binary->identity, &binary->boundary,
+            &after, batch.data, batch.len) < 0 ||
+        snag_binary_io_submit(binary->io, &record, 1u, session->turn_count) < 0)
+        goto done;
+
+    binary->io_pending = true;
+    struct snag_binary_io_result result = {0};
+    rc = binary_take(binary, &result, &batch);
+    if (rc < 0 && result.error && !result.retryable) {
+        /* Encoding failed before the I/O owner took up the optional write. */
+        rc = 1;
+        goto done;
+    }
+    if (rc < 0 && result.retryable && snag_binary_io_retry(binary->io) == 0) {
+        /* Reconcile the original bytes at the same slot. A complete matching
+         * write is synced in place, and an exact partial write resumes there. */
+        binary->io_pending = true;
+        rc = binary_take(binary, &result, &batch);
+    }
+    if (rc < 0 || result.checkpoint_receipt || !binary_anchor_equal(&result.durable, &after)) {
+        binary->faulted = true;
+        ++session->write_failures;
+        rc = -1;
+        goto done;
+    }
+    /* A projection changes the canonical frontier, never the reducer's state
+     * or the last semantic event's coordinates used by the terminal. */
+    binary->boundary = after;
+    binary->tree = tree;
+    session->next_seq = after.next_seq;
+    session->log_end = (int64_t)after.end;
+    binary_hex(session->prev_sha256, after.digest, sizeof(after.digest));
+done:
+    json_decref(projection);
+    snag_buf_free(&payload);
+    snag_buf_free(&batch);
+    return rc;
+}
+
 static int
 commit_binary_session(struct snag_session *session, const char *type, json_t *data,
     uint64_t *written_seq, char *error, size_t error_size)

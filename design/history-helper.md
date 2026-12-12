@@ -148,3 +148,85 @@ and suffix projection each use one 100-event, 4 MiB scan step. Native
 verification can read additional bytes, including walking the prefix on
 cold open. The read uses the five-second cooperative deadline and the
 caller's enclosing process deadline.
+
+## Protected completed ranges
+
+Invoke `--internal-history-v1 ABS_DOTDIR FULL_NATIVE_ID protected` on a private
+pipe. The helper sends `{"type":"protected_ready","session":"FULL_NATIVE_ID"}`
+before reading requests. This mode takes a committed native watermark, the
+expected historical producer instance and inclusive positive sequences. It
+opens neither credentials nor a writer. Each request is an independent bounded
+verification against the caller's admitted prefix.
+
+```json
+{"watermark":{"seq":27,"end":4096,"sha256":"<64 lowercase hex characters>"},"instance":"<32 lowercase hex characters>","first":23,"last":23}
+```
+
+A successful `protected_page` echoes `session`, `watermark`, `first` and `last`.
+The `proof` contains the policy version, producing instance and the verified
+`terminal` and `receipt` watermarks. The receipt is the physically adjacent
+optional record. Rows contain only `id`, `role` and `text`, with the same
+assistant row IDs as the reverse reader. No literal set is accepted. The
+existing live, stopped and forward modes retain their fixture contracts.
+
+`{"type":"coverage_hold","reason":"unsupported","rows":[]}` means that the
+requested range has no complete coverage. A conflicting source or binding uses
+`contradiction`. A bounded verification or projection uses `limit` when it runs
+out of work or space. The helper rejects malformed requests separately. The
+first slice requires one whole protected terminal group and holds a range
+containing uncovered input, tool, streaming, failed or interrupted rows. The
+reader bounds the native prefix at 32 MiB, page traversal at the native history
+page budget and the cooperative verification deadline at five seconds.
+A reopened helper can recheck the original producer and bound with no token.
+
+The producer requires `exact_token_count = false` for the serving provider.
+Requests that included workspace or global work-note text, skill catalog
+entries or catalog diagnostics remain uncovered. Removing those sources after
+projection leaves the response ineligible. Observed hosted or other auxiliary
+provider activity also leaves the response uncovered, including activity absent
+from the final graph. The producer checks streamed and terminal-only message
+parts before normalization. Text and refusal parts can qualify with absent
+annotations or an empty annotations array. Nonempty annotations, unknown
+fields and inert parts leave the response uncovered even if subsequent
+snapshots omit them. A nonempty or malformed response output aggregate outside
+the completion frame also leaves the response uncovered. This includes
+progress and keepalive frames whose aggregate the message reducer skips.
+The observation persists across transport retries of the same request.
+
+### Protected first page
+
+On the same private pipe, send the closed request below with the original
+managed SV/1 input sequence and request ID and the identities of the open
+session directory and binary journal. File identities use canonical unsigned
+decimal strings. Sequence and end coordinates are positive signed 64-bit
+integers. The native binary header occupies 96 bytes.
+
+```json
+{"watermark":{"seq":8,"end":4096,"sha256":"<64 lowercase hex characters>"},"instance":"<32 lowercase hex characters>","first":1,"last":8,"initial":{"seq":2,"id":"<32 lowercase hex characters>"},"directory":{"dev":"1","ino":"2"},"journal":{"dev":"1","ino":"3"}}
+```
+
+A `protected_initial_page` includes the `session` and echoes `watermark`,
+`first`, `last`, `initial`, `directory` and `journal`. Its `proof` contains
+policy 1, the original `instance`, `turn` and `response` IDs, and the
+verified `terminal` and adjacent `receipt` watermarks. The
+receipt sequence is the terminal sequence plus one. The requested watermark
+also covers a distinct, later `turn_completed` for the same final item.
+The helper checks the directory and journal descriptors against the current
+names through refresh and before returning the frame.
+
+A successful page contains two whole previews in order, the user
+`event/<seq>/input_received` and the assistant `<response_id>/0`. The user
+preview comes from the committed pending input consumed by the first direct
+turn. Version 2 binds it to the producing request before the writer discards
+the literal union. The scan covers the full range from sequence 1,
+including contiguous matching output fragments that contributed to the
+terminal item. Startup name and options, checkpoints and admission without
+steering contribute no rows. Additional visible input or output, uncovered
+events or a missing close hold both rows. An assistant-only version 1 receipt holds the
+composite request. The 4 MiB scan, five-second cooperative deadline, 16 KiB
+preview and 512 KiB frame limits also apply. Both request shapes share the
+same hold and malformed-request replies.
+
+The caller supplies the authorized journal, verified watermark and original
+producer instance. Native verification authenticates membership in that
+prefix. Portal authorization and publication revocation remain caller duties.
