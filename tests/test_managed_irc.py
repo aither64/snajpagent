@@ -39,6 +39,7 @@ def sha256(text):
 @unittest.skipUnless(sys.platform == "linux", "managed IRC requires Linux VM")
 class ManagedIRCTests(unittest.TestCase):
     wait_terminal = history.ProtectedHistoryTests.wait_terminal
+    wait_event = history.ProtectedHistoryTests.wait_event
     stop_managed = history.ProtectedHistoryTests.stop_managed
     managed_new_observer = history.ProtectedHistoryTests.managed_new_observer
     terminate_fixture_owner = staticmethod(history.ProtectedHistoryTests.terminate_fixture_owner)
@@ -418,6 +419,40 @@ exact_token_count = false
             self.command(ctl, ids, creds, RELEASE, side, transfer, RELEASED)
         self.stop_managed(view)
 
+    def test_protected_room_turn_tracks_admission_without_disclosing_chat(self):
+        lead = self.launch("lead")
+        member = self.launch("member")
+        initial = {}
+        for owner, _, _, _, _, request, prompt, _, _ in (lead, member):
+            receipt = owner.result(owner.submit(prompt, request=request))
+            self.assertEqual(receipt["status"], "committed")
+            initial[owner] = receipt["seq"]
+            self.completed(owner, receipt["seq"])
+        agent, operator = self.pair(), self.pair()
+        for side, (_, _, control, credentials, ids, *_) in enumerate((lead, member)):
+            self.offer(control, ids, credentials, side, 1, (agent[side], operator[side]))
+        for side, (_, _, control, credentials, ids, *_) in enumerate((lead, member)):
+            self.command(control, ids, credentials, ACTIVATE, side, 1, ACTIVATED)
+        owner, journal, _, _, _, request, _, _, _ = lead
+        source, _ = self.room_state(owner)
+        peer = member[0]
+        _, route = self.room_state(peer)
+        chat = "lead_agent: synthetic room admission"
+        self.assertEqual(peer.result(peer.submit(chat, route=route))["status"], "committed")
+        admitted = self.wait_event(journal, "irc_admitted", after=source["seq"])
+        self.assertTrue(admitted["data"]["sequences"])
+        self.completed(owner, admitted["seq"])
+        protected = self.protected_turns(owner, journal, initial[owner], request)
+        self.assertEqual(protected["type"], "protected_turns_page", protected.get("reason"))
+        self.assertEqual(protected["proofs"][-1]["input"],
+                         {"seq": admitted["seq"], "source": "irc"})
+        self.assertEqual(protected["proofs"][-1]["kind"], "direct")
+        self.assertEqual(protected["rows"][-1]["text"], "synthetic completion")
+        self.assertNotIn(chat, json.dumps(protected["rows"]))
+        for side, (view, _, control, credentials, ids, *_) in enumerate((lead, member)):
+            self.command(control, ids, credentials, RELEASE, side, 1, RELEASED)
+            self.stop_managed(view)
+
     def host_definition(self, name="record_result"):
         return json.dumps({"v": 1, "type": "host_tool", "instructions":
             "Call host_record_result once with the fixture evidence.", "tool": {
@@ -430,6 +465,22 @@ exact_token_count = false
 
     def test_host_tool_loses_mismatched_reply_without_reissue(self):
         self.host_result(mismatch=True)
+
+    def protected_turns(self, view, journal, initial, request):
+        bound = read_boundary(journal)
+        identify = history.ProtectedHistoryTests.file_identity
+        scope = {"watermark": bound, "through": bound["seq"], "before": 0, "turns": 1,
+                 "instance": view.capabilities["instance"], "initial": {"seq": initial, "id": request},
+                 "directory": identify(journal.parent), "journal": identify(journal)}
+        dotdir = journal.parents[2]
+        helper = subprocess.run(
+            [str(BINARY), "--internal-history-v1", str(dotdir), journal.parent.name, "protected"],
+            input=json.dumps(scope, separators=(",", ":")).encode() + b"\n",
+            capture_output=True, timeout=12, cwd=dotdir.parent, env={"HOME": str(dotdir.parent)})
+        self.assertEqual(helper.returncode, 0)
+        ready, page = map(json.loads, helper.stdout.splitlines())
+        self.assertEqual(ready, {"type": "protected_ready", "session": journal.parent.name})
+        return page
 
     def host_result(self, mismatch):
         def respond(provider, wire, sequence):
@@ -467,6 +518,12 @@ exact_token_count = false
             self.assertEqual(tool.recv(1), b"")
         else:
             self.assertFalse(select.select([tool], [], [], 0)[0])
+            protected = self.protected_turns(view, journal, result["seq"], request)
+            self.assertEqual(protected["type"], "protected_turns_page", protected.get("reason"))
+            self.assertEqual(protected["proofs"][0]["v"], 4)
+            self.assertEqual([row["text"] for row in protected["rows"]],
+                             [prompt, "Tool started", "Tool finished", "host tool completed"])
+            self.assertNotIn("fixture evidence", json.dumps(protected["rows"]))
         self.stop_managed(view)
 
     def test_host_tool_refuses_wrong_digest_and_collision(self):

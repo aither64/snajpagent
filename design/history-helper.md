@@ -378,6 +378,11 @@ the latest effective edit at consumption. Steering keeps its original event ID
 at the response that admitted it. Tool rows carry fixed lifecycle labels.
 Assistant rows use the actual terminal public ordinals, including proved
 partials on interruption.
+IRC admissions consume exact prior model-visible room records. A room turn
+can appear with an IRC input witness and only its rollout output rows.
+Passive chat and reminders remain in their own history. Private query input
+holds the protected rollout. A retained host tool selects coding-turn
+coverage, which verifies tool disposition and returns only its fixed labels.
 
 Pages contain whole groups, including a proved group with zero rows. The
 existing byte bounds apply with up to 100 groups and 100 rows per page. The
