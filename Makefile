@@ -685,6 +685,7 @@ endif
 	python3 tests/test_stop_evidence.py ./$(BIN)
 ifeq ($(WITH_VM),1)
 	python3 tests/test_history_helper.py ./$(BIN)
+	python3 tests/test_history_snapshot.py ./$(BIN)
 endif
 	./tests/test_write
 	$(MAKE) rulescheck

@@ -18,7 +18,7 @@ enum snag_render_view { SNAG_RENDER_CHAT, SNAG_RENDER_ROLLOUT, SNAG_RENDER_VIEW_
 struct snag_history_turn {
     char *user, *assistant;
     const char *status;
-    bool timer, partial, continuation;
+    bool timer, partial, continuation, inherited;
 };
 
 enum snag_presentation {

@@ -608,7 +608,7 @@ snag_store_materialize_binary_context_checkpoint(struct snag_session *source,
         return snag_fail(error, error_size, EINVAL, "invalid native checkpoint target");
     }
     if ((frame->core.version != 2u && frame->core.version != 3u && frame->core.version != 4u &&
-        frame->core.version != 5u &&
+        frame->core.version != 5u && frame->core.version != 6u &&
         frame->core.version != SNAG_BINARY_CORE_VERSION) || frame->provider.version != 1u ||
         frame->access.version != 1u || !frame->access.size) {
         return snag_fail(error, error_size, ENOTSUP, "native checkpoint sections unavailable");
@@ -1329,7 +1329,7 @@ verify_checkpoint(int fd, const struct snag_binary_anchor *boundary,
     if (source_header(fd, &identity, &root) < 0) return -1;
     if (snag_binary_checkpoint_frame_decode(bytes, size, &identity, boundary, &frame) != 0 ||
         (frame.core.version != 2u && frame.core.version != 3u && frame.core.version != 4u &&
-            frame.core.version != 5u &&
+            frame.core.version != 5u && frame.core.version != 6u &&
             frame.core.version != SNAG_BINARY_CORE_VERSION) || frame.provider.version != 1u) {
         return snag_fail(error, error_size, EINVAL, "invalid native checkpoint frame");
     }

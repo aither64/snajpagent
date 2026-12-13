@@ -709,6 +709,108 @@ test_forward_history(struct snag_store *store, const char *cwd)
     snag_session_close(&session);
 }
 
+static json_t *
+fork_fixture(const char *child)
+{
+    return checked_json(json_pack(
+        "{s:i,s:s,s:s,s:{s:i,s:i,s:s},s:s,s:s,s:s,s:s,s:s,s:s,s:s,s:s}",
+        "version", 1, "child", child, "source", "11111111111111111111111111111111",
+        "watermark", "seq", 10, "end", (int)SNAG_BINARY_HEADER_SIZE, "sha256",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "operation", "22222222222222222222222222222222", "user", "inherited question",
+        "assistant", "inherited answer", "snapshot_sha256",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "request_id", "33333333333333333333333333333333", "turn_id",
+        "44444444444444444444444444444444", "response_id",
+        "55555555555555555555555555555555", "item_id",
+        "66666666666666666666666666666666"));
+}
+
+static void
+test_fork_session(struct snag_store *store, const char *cwd)
+{
+    static const char child[] = "77777777777777777777777777777777";
+    char error[256] = {0};
+    struct snag_session session, restored, collision;
+    json_t *fork = fork_fixture(child);
+    snag_session_init(&session);
+    snag_session_init(&restored);
+    snag_session_init(&collision);
+    assert(snag_json_exact_keys(fork,
+        "version child source watermark operation user assistant snapshot_sha256 "
+        "request_id turn_id response_id item_id"));
+    assert(json_integer_value(json_object_get(fork, "version")) == 1);
+    const char *id_names[] = {
+        "child", "source", "operation", "request_id", "turn_id", "response_id", "item_id"};
+    for (size_t i = 0u; i < sizeof(id_names) / sizeof(*id_names); ++i) {
+        const char *id = snag_json_string(fork, id_names[i]);
+        assert(id && snag_hex_is_lower(id, SNAG_ID_HEX_LEN));
+        for (size_t j = 0u; j < i; ++j)
+            assert(strcmp(id, snag_json_string(fork, id_names[j])));
+    }
+    const json_t *watermark = json_object_get(fork, "watermark");
+    uint64_t seq = 0u, end = 0u;
+    assert(!strcmp(snag_json_string(fork, "child"), child) &&
+        snag_json_exact_keys(watermark, "seq end sha256") &&
+        snag_json_integer_u64(watermark, "seq", &seq) == 0 && seq >= 2u &&
+        snag_json_integer_u64(watermark, "end", &end) == 0 &&
+        end >= SNAG_BINARY_HEADER_SIZE && end <= INT64_MAX &&
+        snag_hex_is_lower(snag_json_string(watermark, "sha256"), SNAG_SHA256_HEX_LEN) &&
+        snag_hex_is_lower(
+            snag_json_string(fork, "snapshot_sha256"), SNAG_SHA256_HEX_LEN) &&
+        snag_text_valid(snag_json_string(fork, "user"), 1u, 16u * 1024u) &&
+        snag_text_valid(snag_json_string(fork, "assistant"), 1u, 16u * 1024u));
+    assert(snag_session_fork_valid(fork, child));
+    json_t *embedded = json_deep_copy(fork);
+    assert(embedded && json_object_set_new(
+        embedded, "user", checked_json(json_stringn("a\0b", 3u))) == 0);
+    assert(!snag_session_fork_valid(embedded, child));
+    json_decref(embedded);
+    assert(snag_session_prepare_fork(&session, child, cwd, "default", "model", "high", fork,
+               error, sizeof(error)) == 0);
+    assert(!strcmp(session.id, child) && session.next_seq == 3u && session.turn_count == 0u &&
+        !session.pending_input && json_equal(session.fork, fork));
+    assert(snag_session_persist(store, &session, error, sizeof(error)) == 0);
+    unsigned char header[SNAG_BINARY_HEADER_SIZE];
+    struct snag_binary_identity identity;
+    struct snag_binary_anchor root;
+    assert(pread(session.log_fd, header, sizeof(header), 0) == (ssize_t)sizeof(header));
+    assert(snag_binary_header_decode(header, sizeof(header), &identity, &root) == 0);
+    assert(identity.required_read == SNAG_BINARY_FEATURE_FORK &&
+        identity.required_write == SNAG_BINARY_FEATURE_FORK);
+    json_t *state = snag_checkpoint_state_encode(&session);
+    assert(state && snag_checkpoint_state_decode(state, &restored) == 0 &&
+        json_equal(restored.fork, fork) && !restored.turn_count && !restored.pending_input);
+    json_decref(state);
+    snag_session_close(&restored);
+    assert(snag_session_checkpoint(&session, error, sizeof(error)) == 0);
+
+    assert(snag_session_prepare_fork(&collision, child, cwd, "default", "model", "high", fork,
+               error, sizeof(error)) == 0);
+    assert(snag_session_persist(store, &collision, error, sizeof(error)) < 0);
+    snag_session_close(&collision);
+    snag_session_close(&session);
+
+    snag_session_init(&session);
+    assert(snag_session_open(store, &session, child, error, sizeof(error)) == 0);
+    /* Persistence and the explicit checkpoint each add one optional physical
+     * receipt after the two semantic Fork events. */
+    assert(session.next_seq == 5u);
+    assert(session.checkpoint_seq == 4u);
+    assert(session.turn_count == 0u);
+    assert(!session.pending_input);
+    assert(json_equal(session.fork, fork));
+    snag_session_close(&session);
+
+    json_t *invalid = json_deep_copy(fork);
+    assert(invalid && json_object_set(invalid, "item_id", json_object_get(invalid, "request_id")) ==
+            0 &&
+        !snag_session_fork_valid(invalid, child));
+    json_decref(invalid);
+    assert(!snag_session_fork_valid(fork, "88888888888888888888888888888888"));
+    json_decref(fork);
+}
+
 static void
 test_history_prefix(struct snag_store *store, const char *cwd)
 {
@@ -3690,6 +3792,7 @@ main(int argc, char **argv)
 #endif
     test_reverse_history(&store, cwd);
     test_forward_history(&store, cwd);
+    test_fork_session(&store, cwd);
     test_history_prefix(&store, cwd);
     test_history_snapshot_refresh(&store, cwd);
     test_native_history_observe(&store, cwd);

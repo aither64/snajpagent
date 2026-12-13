@@ -4538,7 +4538,8 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
 
     def managed_new_frontend(self, root, args, digest=None, report=True, packet=False,
                              cwd=None, write_fault=False, binary=BINARY, environment=None,
-                             report_fault=None, expected_failure=False, lose_status=None):
+                             report_fault=None, expected_failure=False, lose_status=None,
+                             auxiliary_fd=None):
         if digest is not None:
             args = [*args[:10], digest, *args[11:]]
         receiver, sender = socket.socketpair(type=socket.SOCK_DGRAM if packet else socket.SOCK_STREAM)
@@ -4551,13 +4552,17 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             control, child_control = socket.socketpair()
             status, child_status = socket.socketpair(type=socket.SOCK_DGRAM)
             report_fd = sender.fileno() if report else -1
+            auxiliary = auxiliary_fd if auxiliary_fd is not None else -1
             command = [sys.executable, "-c", MANAGED_FRONTEND_CUSTODIAN,
-                       str(child_control.fileno()), str(child_status.fileno()), str(report_fd), "-1",
+                       str(child_control.fileno()), str(child_status.fileno()), str(report_fd),
+                       str(auxiliary),
                        str(int(write_fault)), str({None: 0, "P": 1, "S": 2}[lose_status]),
                        str(binary), *args]
             inherited = [child_control.fileno(), child_status.fileno()]
             if report:
                 inherited.append(sender.fileno())
+            if auxiliary_fd is not None:
+                inherited.append(auxiliary_fd)
             environment = environment or {}
             child = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave,
                 pass_fds=tuple(inherited), cwd=root if cwd is None else cwd,
@@ -4679,6 +4684,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             if select.select([master], [], [], 0.1)[0]:
                 output.extend(os.read(master, 16384))
         self.assertTrue(marker in output, "managed fixture terminal did not settle")
+        return bytes(output)
 
     def test_completed_projection_after_access_token_rotation(self):
         directory = tempfile.TemporaryDirectory(prefix="snag-protected-")

@@ -31,6 +31,7 @@ enum snag_binary_kind {
     SNAG_BINARY_CONTROL_FINISHED = 18,
     SNAG_BINARY_FALLBACK_CHANGED = 19,
     SNAG_BINARY_TURN_FALLBACK_STARTED = 20,
+    SNAG_BINARY_SESSION_FORKED = 21,
     SNAG_BINARY_TIMER_SCHEDULED = 32,
     SNAG_BINARY_TIMER_FIRED = 33,
     SNAG_BINARY_TIMER_CANCELLED = 34,
@@ -129,6 +130,14 @@ enum snag_binary_pause {
 struct snag_binary_text {
     const unsigned char *data;
     size_t size;
+};
+
+struct snag_binary_session_fork {
+    unsigned char child[16], source[16], operation[16];
+    unsigned char request[16], turn[16], response[16], item[16];
+    uint64_t source_seq, source_end;
+    unsigned char source_sha256[32], snapshot_sha256[32];
+    struct snag_binary_text user, assistant;
 };
 
 struct snag_binary_asset {
@@ -921,6 +930,7 @@ struct snag_binary_event {
             struct snag_binary_selection selection;
             struct snag_binary_context_choice context;
         } turn_fallback;
+        struct snag_binary_session_fork fork;
         enum snag_binary_steering steering;
         struct { struct snag_binary_selection before, after; } model;
         struct {

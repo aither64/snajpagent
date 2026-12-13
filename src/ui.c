@@ -1704,7 +1704,8 @@ view_turn_input(void *opaque, enum snag_term_action action, uint64_t generation,
 {
     struct snag_ui_display *display = opaque;
     struct snag_ui_runtime *runtime = display->runtime;
-    if (!generation || atomic_load(&runtime->session_attachment) != generation ||
+    bool passive = action == SNAG_TERM_SNAPSHOT_READY;
+    if ((!passive && (!generation || atomic_load(&runtime->session_attachment) != generation)) ||
         display->suspended || display->input_closed)
         return snag_errno(ESTALE);
     struct ui_action *item = calloc(1u, sizeof(*item));
@@ -1717,11 +1718,11 @@ view_turn_input(void *opaque, enum snag_term_action action, uint64_t generation,
     }
     const char *id = snag_json_string(request, "id");
     const char *turn_id = snag_json_string(request, "turn_id");
-    memcpy(item->view_request, id, sizeof(item->view_request));
+    if (id) memcpy(item->view_request, id, sizeof(item->view_request));
     if (turn_id) memcpy(item->turn_id, turn_id, sizeof(item->turn_id));
     if (action == SNAG_TERM_PAUSE_ACTIVE_GOALS || action == SNAG_TERM_SELECT_PRIMARY ||
         action == SNAG_TERM_SUBMIT_DIRECT || action == SNAG_TERM_GOAL_REPLACE ||
-        action == SNAG_TERM_PREPARE_SHUTDOWN)
+        action == SNAG_TERM_PREPARE_SHUTDOWN || action == SNAG_TERM_SNAPSHOT_READY)
         item->frontend_message = json_incref((json_t *)request);
     item->received_ms = snag_time_ms();
     item->attachment = generation;
@@ -2043,7 +2044,8 @@ apply_session(struct snag_ui_display *display, const struct snag_ui_command *com
         struct snag_view_callbacks callbacks = {
             view_bound, view_submit, view_control, display, view_feedback, view_draft,
             view_input_control, view_presented, view_turn_input,
-            command->data.listen.submit_direct, command->data.listen.prepare_shutdown};
+            command->data.listen.submit_direct, command->data.listen.prepare_shutdown,
+            command->data.listen.snapshot_ready};
         display->view =
             display->direct
                 ? snag_view_server_direct(display->direct_channel, session->id, callbacks)
@@ -2573,6 +2575,8 @@ apply_message(struct snag_ui_display *display, struct snag_ui_command *command, 
     }
     case SNAG_UI_VIEW_CONTROL_RESULT:
         return snag_view_server_control_result(display->view, command->data.voice);
+    case SNAG_UI_SNAPSHOT_READY:
+        return snag_view_server_snapshot_result(display->view, command->data.voice);
     case SNAG_UI_VIEW_RESULT: {
         const json_t *r = command->data.voice;
         uint64_t seq;
@@ -3820,9 +3824,10 @@ snag_ui_session_listen(struct snag_ui *ui, const struct snag_session *session)
     bool goal_directory = ui->native && !ui->direct && (ui->goal_access || ui->managed_new_off);
     bool prepare_shutdown = ui->native && !ui->direct &&
         (ui->managed_new_off || ui->managed_new_select);
+    bool snapshot_ready = ui->native && !ui->direct && ui->snapshot_ready_access;
     int rc = snag_ui_send(ui, (struct snag_ui_command){.kind = SNAG_UI_SESSION_LISTEN,
         .data.listen = {session, ui->view_instance, ui->submit_direct, goal_directory,
-            ui->goal_access, ui->direct_tail_access, prepare_shutdown}});
+            ui->goal_access, ui->direct_tail_access, prepare_shutdown, snapshot_ready}});
     if (!rc) {
         ui->view_listening = SNAJPAGENT_VM && session != NULL;
         ui->view_goal_directory = ui->view_listening && goal_directory;
@@ -4148,6 +4153,13 @@ snag_ui_prepare_shutdown(struct snag_ui *ui, uint64_t generation, const json_t *
         .data.prepare_shutdown = {generation, &accepted, result}});
     if (rc == 0 && accepted) ui->view_request[0] = '\0';
     return rc < 0 ? -1 : accepted ? 1 : 0;
+}
+
+int
+snag_ui_snapshot_ready_result(struct snag_ui *ui, const json_t *result)
+{
+    return snag_ui_send(
+        ui, (struct snag_ui_command){.kind = SNAG_UI_SNAPSHOT_READY, .data.voice = result});
 }
 
 int
@@ -4731,16 +4743,22 @@ poll_action(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, c
     /* Nested pumps have no idle admission boundary. */
     bool idle_only = item->action == SNAG_TERM_SELECT_PRIMARY ||
         item->action == SNAG_TERM_SUBMIT_DIRECT || item->action == SNAG_TERM_GOAL_REPLACE ||
-        item->action == SNAG_TERM_PREPARE_SHUTDOWN;
+        item->action == SNAG_TERM_PREPARE_SHUTDOWN ||
+        item->action == SNAG_TERM_SNAPSHOT_READY;
     if (idle_only && !owner_loop) {
-        int rc = snag_ui_view_result(ui, item->view_request, "rejected", 0u,
-            "owner is busy with foreground work");
+        json_t *result = item->action == SNAG_TERM_SNAPSHOT_READY
+            ? json_pack("{s:s,s:s}", "type", "snapshot_ready", "status", "busy") : NULL;
+        int rc = result ? snag_ui_snapshot_ready_result(ui, result) :
+            snag_ui_view_result(ui, item->view_request, "rejected", 0u,
+                "owner is busy with foreground work");
+        json_decref(result);
         json_decref(item->frontend_message);
         free(item);
         return rc;
     }
     /* Independent semantic send has a receipt ID and no controller generation. */
-    if (item->interface_input && (item->attachment || !item->view_request[0]) &&
+    if (item->interface_input && item->action != SNAG_TERM_SNAPSHOT_READY &&
+        (item->attachment || !item->view_request[0]) &&
         (item->attachment != atomic_load(&runtime->session_attachment) ||
             (ui->native && !item->attachment))) {
         if (item->steering) atomic_fetch_sub(&runtime->steering_pending, 1u);
@@ -5217,6 +5235,14 @@ history_show(
                 error[0] ? error : strerror(saved));
             (void)snag_ui_text(ui, SNAG_UI_ERROR, message);
             errno = saved;
+        }
+        if (!rc && !conversation && session->fork && count > session->turn_count && !before) {
+            struct snag_history_turn inherited = {
+                .user = (char *)snag_json_string(session->fork, "user"),
+                .assistant = (char *)snag_json_string(session->fork, "assistant"),
+                .inherited = true,
+            };
+            rc = history_display(&history, &inherited);
         }
         bool first = true;
         for (size_t i = json_array_size(window.events); !rc && i; --i) {

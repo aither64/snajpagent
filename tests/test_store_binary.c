@@ -1117,7 +1117,7 @@ test_store_binary(void)
     }
     /* Unsupported versions/features stay rejected even with a valid checksum,
      * including writer requirements that a read-only parser might overlook. */
-    static const size_t unsupported[] = {8u, 12u, 16u, 24u, 56u};
+    static const size_t unsupported[] = {8u, 12u, 56u};
     for (size_t i = 0; i < sizeof(unsupported) / sizeof(*unsupported); ++i) {
         unsigned char bad[sizeof(header)];
         memcpy(bad, header, sizeof(bad));
@@ -1125,6 +1125,21 @@ test_store_binary(void)
         rehash(bad, sizeof(bad));
         assert(snag_binary_header_decode(bad, sizeof(bad), &decoded, &anchor) < 0);
     }
+    for (size_t offset = 16u; offset <= 24u; offset += 8u) {
+        unsigned char bad[sizeof(header)];
+        memcpy(bad, header, sizeof(bad));
+        bad[offset + 1u] = 1u;
+        rehash(bad, sizeof(bad));
+        assert(snag_binary_header_decode(bad, sizeof(bad), &decoded, &anchor) < 0);
+    }
+    identity.required_read = identity.required_write = SNAG_BINARY_FEATURE_FORK;
+    snag_binary_header_encode(header, &identity);
+    struct snag_binary_anchor fork_anchor;
+    assert(!snag_binary_header_decode(header, sizeof(header), &decoded, &fork_anchor));
+    assert(decoded.required_read == SNAG_BINARY_FEATURE_FORK &&
+        decoded.required_write == SNAG_BINARY_FEATURE_FORK);
+    identity.required_read = identity.required_write = 0u;
+    snag_binary_header_encode(header, &identity);
     const unsigned int old_minor[] = {0u, 1u, 4u, 65535u};
     for (size_t i = 0u; i < 4u; ++i) {
         unsigned char bad[SNAG_BINARY_HEADER_SIZE];

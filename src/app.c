@@ -44,6 +44,13 @@
 #include <sys/stat.h>
 #ifdef __linux__
 #include <sys/socket.h>
+#ifndef F_GET_SEALS
+#define F_GET_SEALS 1034
+#define F_SEAL_SEAL 0x0001
+#define F_SEAL_SHRINK 0x0002
+#define F_SEAL_GROW 0x0004
+#define F_SEAL_WRITE 0x0008
+#endif
 #endif
 #include <time.h>
 #include <unistd.h>
@@ -921,7 +928,7 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
         !strcmp(app->initial_input.session, app->session.id) &&
         snag_string_in(snag_json_string(data, "input_kind"), "direct") &&
         !json_object_get(data, "content");
-    bool follows_covered = app->direct_history.covered_turns &&
+    bool follows_covered = (app->direct_history.covered_turns || app->session.fork) &&
         app->session.turn_count == app->direct_history.covered_turns;
     bool starts_direct = !strcmp(type, "turn_started") && app->direct_history.sequence &&
         app->session.pending_input && follows_covered &&
@@ -1047,7 +1054,7 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
             }
             app->initial_input.sequence = 0u;
             app->initial_input.turn[0] = '\0';
-            if (app->managed_owner && !app->cli->resume && !session->turn_count &&
+            if (app->managed_owner && !app->cli->resume && !session->turn_count && !session->fork &&
                 snag_hex_is_lower(view_request, SNAG_ID_HEX_LEN) &&
                 !json_object_get(session->pending_input, "origin") &&
                 !json_object_get(session->pending_input, "content")) {
@@ -6791,7 +6798,8 @@ direct_protection_request(const struct app_state *app, const json_t *request, co
     static const char host[] = SNAG_HOST_CONTINUATION_PREFIX;
     const json_t *input = json_object_get(request, "input");
     const char *prompt = app->session.active_prompt, *user = NULL;
-    uint64_t turns = app->session.turn_count, users = 0u, assistants = 0u;
+    uint64_t turns = app->session.turn_count + (app->session.fork ? 1u : 0u);
+    uint64_t users = 0u, assistants = 0u;
     unsigned char pairs[32] = {0};
     bool pending = false;
     if (!prompt || json_object_get(request, "conversation") ||
@@ -6816,16 +6824,22 @@ direct_protection_request(const struct app_state *app, const json_t *request, co
         }
         if (strlen(text) != json_string_length(json_object_get(item, "content"))) return false;
         if (snag_string_in(role, "assistant")) {
-            if (!snag_json_exact_keys(item, "role content phase") ||
-                !snag_string_in(snag_json_string(item, "phase"), "final_answer") || pending ||
-                users != assistants + 1u || users >= turns)
+            bool seed = app->session.fork && users == 1u;
+            bool typed = seed ? snag_json_exact_keys(item, "role content") :
+                snag_json_exact_keys(item, "role content phase") &&
+                snag_string_in(snag_json_string(item, "phase"), "final_answer");
+            if (!typed || pending || users != assistants + 1u || users >= turns)
                 return false;
             direct_protection_pair(pairs, user, text);
             ++assistants;
         } else {
             if (!snag_json_exact_keys(item, "role content")) return false;
             if (snag_string_in(role, "user")) {
-                if (pending) {
+                if (app->session.fork && !users) {
+                    if (strcmp(snag_json_string(app->session.fork, "user"), text)) return false;
+                    user = text;
+                    ++users;
+                } else if (pending) {
                     pending = false;
                     user = text;
                     if (++users == turns && strcmp(prompt, text)) return false;
@@ -7143,6 +7157,28 @@ checked_direct_literals(const struct snag_secret_set *protection, uint64_t deadl
         if (!snag_utf8_valid((const unsigned char *)secret, strlen(secret), true)) return false;
     }
     return deadline == UINT64_MAX || snag_monotonic_ms() < deadline;
+}
+
+static bool
+managed_fork_fields_safe(const struct snag_config *config, const json_t *fork)
+{
+    struct snag_secret_set protection = {0};
+    uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
+    bool safe = snag_secret_set_build_retained_until(
+        &protection, config, NULL, deadline, NULL, 0u) == 0 &&
+        checked_direct_literals(&protection, deadline);
+    const char *const fields[] = {"user", "assistant"};
+
+    for (size_t i = 0u; safe && i < sizeof(fields) / sizeof(*fields); ++i) {
+        const char *value = snag_json_string(fork, fields[i]);
+        struct snag_buf preview = {.max = SNAG_VM_PREVIEW_BYTES};
+        size_t bytes = strlen(value);
+        safe = snag_vm_terminal_preview(&preview, value, bytes, &protection.wire, deadline) == 0 &&
+            preview.len == bytes && !memcmp(preview.data, value, bytes);
+        snag_buf_free(&preview);
+    }
+    snag_secret_set_free(&protection);
+    return safe;
 }
 
 static json_t *
@@ -7803,7 +7839,11 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         }
         bool capture_protection = false;
 #if SNAJPAGENT_VM
-        bool later = app->session.turn_count > 1u;
+        /* A fork's inherited exchange is not a local turn, but its first local
+         * response extends an existing protected pair and therefore uses the
+         * same version-3 projection as every later direct response. */
+        bool later = app->session.turn_count > 1u ||
+            (app->session.fork && app->session.turn_count > 0u);
         uint64_t protection_started = snag_monotonic_ms();
         uint64_t protection_deadline = app->managed_subscription_primary
             ? managed_subscription_deadline(app) : UINT64_MAX;
@@ -7813,7 +7853,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             ((cycle == 1u && !fallback_call) || fallback_candidate) &&
             direct_public_response(app, &projection, steering, fallback_candidate);
         bool direct_history = clean && !read_only && !retry->attempts &&
-            (app->session.turn_count == 1u || (later && app->direct_history.sequence &&
+            (!later || (app->direct_history.sequence &&
                 app->direct_history.covered_turns == app->session.turn_count - 1u &&
                 !strcmp(app->direct_history.turn, turn_id)));
         bool direct_sources = direct_history && direct_protection_sources(
@@ -9555,12 +9595,63 @@ prepare_shutdown_action(struct app_state *app)
      * performs the ordinary supervised drain. */
     return rc < 0 ? -1 : 0;
 }
+
+static const char *
+snapshot_ready_refusal(struct app_state *app)
+{
+    const struct snag_ui *ui = &app->ui;
+    const struct snag_session *session = &app->session;
+    const json_t *request = ui->frontend_message;
+    const json_t *bound = json_object_get(request, "watermark");
+    const char *hash = snag_json_string(bound, "sha256");
+    if (!app->managed_owner || !ui->snapshot_ready_access || app->managed_initial_sha256 ||
+        !ui->submit_direct || !snag_app_model_enabled(app) || app->shutdown_prepared)
+        return "unavailable";
+    if (!owner_idle(app, false) || app->interrupt_requested || app->recovery_wait ||
+        session->last_turn_failed || session->policy_stopped || session->response_open ||
+        session->pending_queue_count || session->pending_steering_count ||
+        session->pending_call_count || session->process_count || session->timer_id[0] ||
+        json_object_size(session->timers) || json_object_size(session->goals) ||
+        app->queue_edit_id[0] || app->draft_content || app->attaching || app->transfer ||
+        app->tool_active || app->provider_request_ready)
+        return "busy";
+    if (strcmp(snag_json_string(request, "session"), session->id) ||
+        strcmp(snag_json_string(request, "instance"), ui->view_instance) ||
+        (uint64_t)json_integer_value(json_object_get(bound, "seq")) != session->next_seq - 1u ||
+        json_integer_value(json_object_get(bound, "end")) != session->log_end ||
+        !hash || strcmp(hash, session->prev_sha256))
+        return "conflict";
+    return NULL;
+}
+
+static int
+snapshot_ready_action(struct app_state *app)
+{
+    const char *status = snapshot_ready_refusal(app);
+    const json_t *request = app->ui.frontend_message;
+    json_t *result = status
+        ? json_pack("{s:s,s:s}", "type", "snapshot_ready", "status", status)
+        : json_pack("{s:s,s:s,s:s,s:s,s:O}", "type", "snapshot_ready", "status", "ok",
+              "session", app->session.id, "instance", app->ui.view_instance,
+              "watermark", json_object_get(request, "watermark"));
+    if (!result) return -1;
+    int rc = snag_ui_snapshot_ready_result(&app->ui, result);
+    json_decref(result);
+    return rc;
+}
 #else
 static int
 prepare_shutdown_action(struct app_state *app)
 {
     return snag_ui_view_result(&app->ui, app->ui.view_request, "rejected", 0u,
         "shutdown preparation unavailable");
+}
+
+static int
+snapshot_ready_action(struct app_state *app)
+{
+    (void)app;
+    return snag_errno(ENOTSUP);
 }
 #endif
 
@@ -10196,6 +10287,12 @@ interactive_loop(struct app_state *app, const char *initial)
                 if (rc < 0) goto ui_failed;
                 continue;
             }
+            if (action == SNAG_TERM_SNAPSHOT_READY) {
+                rc = snapshot_ready_action(app);
+                app->ui.input_received_ms = 0u;
+                if (rc < 0) goto ui_failed;
+                continue;
+            }
             if (action == SNAG_TERM_SUBMIT_DIRECT) {
                 rc = admit_direct_input(app);
                 app->input_received_ms = app->ui.input_received_ms = 0u;
@@ -10386,6 +10483,7 @@ direct_ui(struct snag_app_direct *direct, struct snag_ui *ui)
 struct managed_new {
     const char *config_sha256, *initial_sha256;
     const struct managed_resume *resume;
+    const json_t *fork;
     bool allow_primary_selection;
 };
 
@@ -10902,6 +11000,10 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     if (app.managed_subscription_primary &&
         managed_subscription_protection_open(&app, error, sizeof(error)) < 0)
         goto invalid;
+    if (managed && managed->fork && !managed_fork_fields_safe(&config, managed->fork)) {
+        invalid_message = "managed fork snapshot cannot be inherited safely";
+        goto invalid;
+    }
     if (app.managed_resume &&
         (app.managed_subscription_primary != (managed->resume->auth_revision[0] != '\0') ||
             (app.managed_subscription_primary &&
@@ -11073,17 +11175,32 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
             invalid_message = "configured prompt cannot be rendered with the current selection";
             goto invalid;
         }
-        if (snag_session_prepare(&app.session, cwd,
-                selected_provider ? selected_provider->name : "none", new_model, new_effort,
-                error, sizeof(error)) < 0) {
+        int prepared = managed && managed->fork
+            ? snag_session_prepare_fork(&app.session,
+                  snag_json_string(managed->fork, "child"), cwd,
+                  selected_provider ? selected_provider->name : "none", new_model, new_effort,
+                  managed->fork, error, sizeof(error))
+            : snag_session_prepare(&app.session, cwd,
+                  selected_provider ? selected_provider->name : "none", new_model, new_effort,
+                  error, sizeof(error));
+        if (prepared < 0) {
             goto fail;
+        }
+        if (managed && managed->fork) {
+            snag_context_start_new(&app.session);
+#if SNAJPAGENT_VM
+            app.direct_history.armed = true;
+            direct_protection_pair(app.direct_history.covered_pairs,
+                snag_json_string(managed->fork, "user"),
+                snag_json_string(managed->fork, "assistant"));
+#endif
         }
         if (cli->session_name &&
             (commit_event(&app, "session_named", json_pack("{s:s}", "name", cli->session_name),
                  error, sizeof(error)) < 0 ||
                 persist_session(&app, error, sizeof(error)) < 0))
             goto fail;
-        snag_context_start_new(&app.session);
+        if (!managed || !managed->fork) snag_context_start_new(&app.session);
         app.turn_model = app.session.default_model;
         app.turn_effort = snag_app_resolve_effort(app.session.default_effort);
         app.turn_provider = selected_provider;
@@ -11127,6 +11244,8 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     app.ui.submit_direct = managed != NULL;
     app.ui.goal_access = app.ui.native && !managed && !app.managed_config_sha256;
 #if SNAJPAGENT_VM
+    app.ui.snapshot_ready_access = app.ui.native && managed && managed->initial_sha256 &&
+        !managed->allow_primary_selection && !cli->resume && !managed->fork;
     app.ui.direct_tail_access = app.ui.native && managed && app.managed_config_sha256 &&
         !app.managed_subscription_primary && !cli->resume && app.session.binary &&
         app.auth_directory.fd >= 0;
@@ -11147,7 +11266,8 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     (void)snag_ui_history_open(&app.ui, dotdir, app.session.dir_path);
     history_warning(&app);
     if (snag_ui_orientation(&app.ui, &app.session, cli->resume) < 0 ||
-        (cli->resume && snag_ui_history(&app.ui, &app.session, config.resume_history_turns) < 0) ||
+        ((cli->resume || app.session.fork) &&
+            snag_ui_history(&app.ui, &app.session, config.resume_history_turns) < 0) ||
         (cli->resume && snag_goals_status(&app.session) != SNAG_GOAL_NONE &&
             snag_app_goal_command(&app, "/goal", false) < 0) ||
         (cli->resume && app.session.pending_queue_count != 0u && !app.session.queue_armed &&
@@ -11665,6 +11785,116 @@ managed_report_socket(int fd)
         kind_size == sizeof(kind) && kind == SOCK_STREAM &&
         snag_session_peer_verify(fd) >= 0 && snag_fd_cloexec(fd) == 0;
 }
+
+static bool
+managed_fork_id(const char *id)
+{
+    return id && snag_hex_is_lower(id, SNAG_ID_HEX_LEN);
+}
+
+static void
+managed_snapshot_hash(const char *user, const char *assistant,
+    char out[SNAG_SHA256_HEX_LEN + 1u])
+{
+    static const char *const role[] = {"user", "assistant"};
+    const char *text[] = {user, assistant};
+    struct snag_sha256 sha;
+    snag_sha256_init(&sha);
+    for (size_t i = 0u; i < 2u; ++i) {
+        const char *part[] = {role[i], text[i]};
+        for (size_t j = 0u; j < 2u; ++j) {
+            uint64_t length = strlen(part[j]);
+            unsigned char be[8];
+            for (size_t k = 0u; k < sizeof(be); ++k)
+                be[sizeof(be) - 1u - k] = (unsigned char)(length >> (8u * k));
+            snag_sha256_update(&sha, be, sizeof(be));
+            snag_sha256_update(&sha, part[j], (size_t)length);
+        }
+    }
+    snag_sha256_final_hex(&sha, out);
+}
+
+static json_t *
+managed_fork_read(int fd, const char *expected_sha256)
+{
+    struct stat st;
+    struct snag_buf bytes = {.max = 512u * 1024u};
+    json_t *seed = NULL, *fork = NULL;
+    char actual[SNAG_SHA256_HEX_LEN + 1u], snapshot[SNAG_SHA256_HEX_LEN + 1u];
+    char request[SNAG_ID_HEX_LEN + 1u], turn[SNAG_ID_HEX_LEN + 1u];
+    char response[SNAG_ID_HEX_LEN + 1u], item[SNAG_ID_HEX_LEN + 1u];
+
+    if (fd < 0 || !snag_hex_is_lower(expected_sha256, SNAG_SHA256_HEX_LEN) ||
+        snag_fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_nlink != 0 ||
+        st.st_size <= 0 ||
+        st.st_size > (off_t)bytes.max || lseek(fd, 0, SEEK_CUR) != 0 ||
+        snag_fd_cloexec(fd) < 0)
+        goto out;
+    int seals = fcntl(fd, F_GET_SEALS);
+    int required = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+    if (seals < 0 || (seals & required) != required) goto out;
+    if (snag_buf_reserve(&bytes, (size_t)st.st_size + 1u) < 0) goto out;
+    while (bytes.len < (size_t)st.st_size) {
+        ssize_t got = snag_pread(fd, bytes.data + bytes.len,
+            (size_t)st.st_size - bytes.len, (int64_t)bytes.len);
+        if (got <= 0) goto out;
+        bytes.len += (size_t)got;
+    }
+    if (bytes.data[0] != '{' || bytes.data[bytes.len - 1u] != '}' ||
+        memchr(bytes.data, '\0', bytes.len))
+        goto out;
+    snag_sha256_hex(bytes.data, bytes.len, actual);
+    if (strcmp(actual, expected_sha256)) goto out;
+    seed = json_loadb((const char *)bytes.data, bytes.len, JSON_REJECT_DUPLICATES, NULL);
+    const char *child = snag_json_string(seed, "child");
+    const char *source = snag_json_string(seed, "source");
+    const char *operation = snag_json_string(seed, "operation");
+    const char *user = snag_json_string(seed, "user");
+    const char *assistant = snag_json_string(seed, "assistant");
+    const json_t *watermark = json_object_get(seed, "watermark");
+    const char *source_sha256 = snag_json_string(watermark, "sha256");
+    uint64_t seq, end;
+    if (!snag_json_exact_keys(seed,
+            "version child source watermark operation user assistant") ||
+        json_integer_value(json_object_get(seed, "version")) != 1 ||
+        !managed_fork_id(child) || !managed_fork_id(source) || !managed_fork_id(operation) ||
+        !strcmp(child, source) || !strcmp(child, operation) || !strcmp(source, operation) ||
+        !snag_json_exact_keys(watermark, "seq end sha256") ||
+        snag_json_integer_u64(watermark, "seq", &seq) < 0 || seq < 2u ||
+        snag_json_integer_u64(watermark, "end", &end) < 0 ||
+        end < SNAG_BINARY_HEADER_SIZE || end > INT64_MAX ||
+        !source_sha256 || !snag_hex_is_lower(source_sha256, SNAG_SHA256_HEX_LEN) ||
+        !snag_text_valid(user, 1u, 16u * 1024u) ||
+        !snag_text_valid(assistant, 1u, 16u * 1024u) ||
+        strlen(user) != json_string_length(json_object_get(seed, "user")) ||
+        strlen(assistant) != json_string_length(json_object_get(seed, "assistant")))
+        goto out;
+    do {
+        if (snag_random_id(request) < 0 || snag_random_id(turn) < 0 ||
+            snag_random_id(response) < 0 || snag_random_id(item) < 0)
+            goto out;
+    } while (!strcmp(request, child) || !strcmp(request, source) ||
+        !strcmp(request, operation) || !strcmp(turn, child) || !strcmp(turn, source) ||
+        !strcmp(turn, operation) || !strcmp(turn, request) || !strcmp(response, child) ||
+        !strcmp(response, source) || !strcmp(response, operation) || !strcmp(response, request) ||
+        !strcmp(response, turn) || !strcmp(item, child) || !strcmp(item, source) ||
+        !strcmp(item, operation) || !strcmp(item, request) || !strcmp(item, turn) ||
+        !strcmp(item, response));
+    managed_snapshot_hash(user, assistant, snapshot);
+    fork = json_pack("{s:i,s:s,s:s,s:O,s:s,s:s,s:s,s:s,s:s,s:s,s:s,s:s}",
+        "version", 1, "child", child, "source", source, "watermark", watermark,
+        "operation", operation, "user", user, "assistant", assistant,
+        "snapshot_sha256", snapshot, "request_id", request, "turn_id", turn,
+        "response_id", response, "item_id", item);
+    if (!snag_session_fork_valid(fork, child)) {
+        json_decref(fork);
+        fork = NULL;
+    }
+out:
+    json_decref(seed);
+    snag_buf_free(&bytes);
+    return fork;
+}
 #endif
 
 int
@@ -11673,6 +11903,7 @@ snag_app_managed_new_main(int argc, char **argv)
     const int report_fd = 3;
 #if SNAJPAGENT_VM
     struct managed_resume resume = {0};
+    json_t *fork = NULL;
     bool selection = argc == 15 && !strcmp(argv[14], "--allow-primary-selection");
     bool resuming = (argc == 14 || selection) && !strcmp(argv[8], "--resume") &&
         !strcmp(argv[12], "--resume-cut") && snag_hex_is_lower(argv[9], SNAG_ID_HEX_LEN) &&
@@ -11680,9 +11911,14 @@ snag_app_managed_new_main(int argc, char **argv)
     bool creating = (argc == 14 || selection) && !strcmp(argv[8], "--name") &&
         !strcmp(argv[12], "--initial-sha256") && snag_session_name_valid(argv[9]) &&
         snag_hex_is_lower(argv[13], SNAG_SHA256_HEX_LEN);
+    bool fork_input = argc == 14 && !strcmp(argv[12], "--fork-sha256");
+    bool forking = fork_input && !strcmp(argv[8], "--name") &&
+        snag_session_name_valid(argv[9]) &&
+        snag_hex_is_lower(argv[13], SNAG_SHA256_HEX_LEN) &&
+        (fork = managed_fork_read(4, argv[13])) != NULL;
     if ((argc == 14 || selection) && !strcmp(argv[2], "--dotdir") &&
         !strcmp(argv[4], "--config") &&
-        !strcmp(argv[6], "--auth-dir") && (creating || resuming) &&
+        !strcmp(argv[6], "--auth-dir") && (creating || resuming || forking) &&
         !strcmp(argv[10], "--config-sha256") &&
         managed_report_socket(report_fd) && snag_session_host_supported() &&
         snag_term_host_capable() && snag_isatty(STDIN_FILENO) == 1 &&
@@ -11704,7 +11940,7 @@ snag_app_managed_new_main(int argc, char **argv)
             cli.resume = resuming;
             cli.resume_id = resuming ? argv[9] : NULL;
             const struct managed_new managed = {
-                argv[11], resuming ? NULL : argv[13], resuming ? &resume : NULL, selection};
+                argv[11], creating ? argv[13] : NULL, resuming ? &resume : NULL, fork, selection};
             struct snag_session_process process;
             int rc = snag_session_process_start(&process);
             if (rc == 0) {
@@ -11720,12 +11956,18 @@ snag_app_managed_new_main(int argc, char **argv)
             }
             snag_session_process_close(&process);
             snag_cli_free(&cli);
+            json_decref(fork);
+            if (fork_input) (void)close(4);
             return rc < 0 ? 3 : rc;
         }
     }
+    json_decref(fork);
 #else
     (void)argc;
     (void)argv;
+#endif
+#if SNAJPAGENT_VM
+    if (fork_input) (void)close(4);
 #endif
     (void)close(report_fd);
     return 2;

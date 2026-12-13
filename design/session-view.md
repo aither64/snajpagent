@@ -136,6 +136,7 @@ response lifecycle and wire digest without storing this observation.
 | `direct_tail` with `session`, `instance`, and `watermark` | With the optional `direct_tail` capability, read the current protected direct prompt and eligible committed reply preview. The peer can remain passive. |
 | `submit_direct` with `generation`, `id`, `session`, `instance`, `watermark`, `text`, and optional `protected_direct_revision` | With the optional `submit_direct` capability, accept one plain rollout input only if the named owner is idle at the specified journal boundary. A guarded request also requires the exact protected-history and settings observation. |
 | `prepare_shutdown` with `generation`, `id`, `session`, `instance`, and `watermark` | With the optional `prepare_shutdown` capability, seal a fully idle managed owner at the exact durable journal boundary. The owner retains passive state and receipt lookup until its supervisor stops it. |
+| `snapshot_ready` with `session`, `instance` and `watermark` | With the optional `snapshot_ready` capability, passively confirm that the original managed owner is still fully idle at the exact source boundary before a supervisor starts a forked child. |
 | `send` with `id` and `text` | Uses the same rollout input admission and receipts as `submit`, independently of the controlling attachment. Requires hello and the advertised capability; accepts no generation, route, command or draft revision. The existing controller and draft remain unchanged. |
 | `queue` with the same fields as `submit` | Retains the draft as a future rollout turn through ordinary queue admission. Only the rollout route is accepted. The capability is required; older owners retain `/queue TEXT`. Receipt identity includes queued versus immediate intent. |
 | `command` with `generation`, `id`, `text`, `route`, and optional `draft_revision` | `pending`, then `completed` with an immutable report or `terminal` before executing any effect. Uses the same mailbox, receipt and draft-revision rules as submission. |
@@ -447,6 +448,44 @@ original instance; every later pair must carry the fresh writer instance, and
 no pair can straddle the cut. The helper echoes the sealed request and returns
 the actual receipt instance in every proof. Existing requests without `sealed`
 retain their original single-instance behavior.
+
+### Managed fork snapshot
+
+The optional passive `snapshot_ready` request is advertised only by a fresh
+default managed owner that started from its supervised initial input. It has
+exactly `type`, `session`, `instance` and `watermark`, acquires no controller and
+changes no state. The owner returns exactly `type: "snapshot_ready"`,
+`status: "ok"` and the three source echoes only after a fresh top-level engine
+comparison proves the exact idle watermark, no goals and no unsettled direct
+input, queue, draft, compaction, transfer or option work. A refusal contains
+only `type` and a status of
+`invalid`, `conflict`, `busy` or `unavailable`. The supervisor repeats this
+check after any wait before issuing the child.
+
+On Linux, the private managed child uses this ordered startup form:
+
+```text
+--internal-managed-new-v1 --dotdir D --config F --auth-dir A --name NAME --config-sha256 H --fork-sha256 C
+```
+
+FD 3 keeps the existing READY/EOF contract. FD 4 is an anonymous sealed memfd,
+positioned at zero, containing one strict UTF-8 JSON object and no trailing
+newline. Its exact keys are `version`, `child`, `source`, `watermark`,
+`operation`, `user` and `assistant`. The version is 1. IDs are distinct
+32-character lowercase hexadecimal strings. The source watermark is the closed
+parent boundary. The two texts are nonempty and at most 16 KiB each; the whole
+object is at most 512 KiB. `C` is the lowercase SHA-256 of those exact bytes.
+The owner verifies the descriptor, seals, size, keys, IDs and digest and closes
+FD 4 before it creates storage or listeners.
+
+The child journal starts with `session_created` followed by one
+`session_forked` event at sequence 2. That event preserves the frozen source,
+watermark, operation and texts, their role-text digest, and fresh child-local
+request, turn, response and item IDs. It represents inherited context, not a
+Submit receipt, executed turn or usage. The child starts idle with no timers,
+goals, queues, drafts, local turns or provider usage. Its first real prompt is a
+normal child-local direct turn. The inherited exchange appears once in that
+request context and the source owner remains unchanged.
 
 ### Primary settings selection
 

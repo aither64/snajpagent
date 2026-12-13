@@ -102,7 +102,8 @@ metadata_kind(enum snag_binary_kind kind)
 {
     return (kind >= SNAG_BINARY_SESSION_CREATED && kind <= SNAG_BINARY_SERVICE_TIER_CHANGED) ||
         (kind == SNAG_BINARY_RETRY_AUTO_CHANGED ||
-        kind == SNAG_BINARY_FALLBACK_CHANGED || kind == SNAG_BINARY_TURN_FALLBACK_STARTED);
+        kind == SNAG_BINARY_FALLBACK_CHANGED || kind == SNAG_BINARY_TURN_FALLBACK_STARTED ||
+        kind == SNAG_BINARY_SESSION_FORKED);
 }
 
 static bool
@@ -300,6 +301,31 @@ read_metadata(const json_t *data, struct snag_binary_event *event, struct snag_b
     switch (event->kind) {
     case SNAG_BINARY_SESSION_CREATED:
         return read_created(data, event);
+    case SNAG_BINARY_SESSION_FORKED: {
+        const json_t *watermark = json_object_get(data, "watermark");
+        uint64_t version;
+        struct snag_binary_session_fork *fork = &event->data.fork;
+        if (!snag_json_exact_keys(data,
+                "version child source watermark operation user assistant snapshot_sha256 "
+                "request_id turn_id response_id item_id") ||
+            snag_json_integer_u64(data, "version", &version) < 0 || version != 1u ||
+            !snag_json_exact_keys(watermark, "seq end sha256") ||
+            read_id(data, "child", fork->child) < 0 ||
+            read_id(data, "source", fork->source) < 0 ||
+            read_id(data, "operation", fork->operation) < 0 ||
+            read_id(data, "request_id", fork->request) < 0 ||
+            read_id(data, "turn_id", fork->turn) < 0 ||
+            read_id(data, "response_id", fork->response) < 0 ||
+            read_id(data, "item_id", fork->item) < 0 ||
+            snag_json_integer_u64(watermark, "seq", &fork->source_seq) < 0 ||
+            snag_json_integer_u64(watermark, "end", &fork->source_end) < 0 ||
+            read_digest(watermark, "sha256", fork->source_sha256) < 0 ||
+            read_digest(data, "snapshot_sha256", fork->snapshot_sha256) < 0 ||
+            read_text(data, "user", &fork->user) < 0 ||
+            read_text(data, "assistant", &fork->assistant) < 0)
+            return -1;
+        return 0;
+    }
     case SNAG_BINARY_CWD_CHANGED:
         if (!snag_json_exact_keys(data, "new_cwd old_cwd")) return invalid();
         if (read_text(data, "old_cwd", &event->data.cwd.before) < 0 ||
@@ -2307,6 +2333,25 @@ put_metadata(json_t *data, const struct snag_binary_event *event)
     switch (event->kind) {
     case SNAG_BINARY_SESSION_CREATED:
         return put_created(data, event);
+    case SNAG_BINARY_SESSION_FORKED: {
+        const struct snag_binary_session_fork *fork = &event->data.fork;
+        json_t *watermark = json_pack("{s:I,s:I}", "seq", (json_int_t)fork->source_seq,
+            "end", (json_int_t)fork->source_end);
+        int rc = (!watermark || put_digest(watermark, "sha256", fork->source_sha256) < 0 ||
+            snag_json_set_new(data, "version", json_integer(1)) < 0 ||
+            put_id(data, "child", fork->child) < 0 || put_id(data, "source", fork->source) < 0 ||
+            put_id(data, "operation", fork->operation) < 0 ||
+            put_text(data, "user", fork->user) < 0 ||
+            put_text(data, "assistant", fork->assistant) < 0 ||
+            put_digest(data, "snapshot_sha256", fork->snapshot_sha256) < 0 ||
+            put_id(data, "request_id", fork->request) < 0 ||
+            put_id(data, "turn_id", fork->turn) < 0 ||
+            put_id(data, "response_id", fork->response) < 0 ||
+            put_id(data, "item_id", fork->item) < 0 ||
+            json_object_set(data, "watermark", watermark) < 0) ? -1 : 0;
+        json_decref(watermark);
+        return rc;
+    }
     case SNAG_BINARY_CWD_CHANGED:
         if (put_text(data, "old_cwd", event->data.cwd.before) < 0 ||
             put_text(data, "new_cwd", event->data.cwd.after) < 0) {

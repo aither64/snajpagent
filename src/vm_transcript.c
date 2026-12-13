@@ -328,6 +328,18 @@ static int
 event_block(struct transcript *view, uint64_t seq, const char *type,
     const json_t *data, const json_t *source)
 {
+    if (!strcmp(type, "session_forked")) {
+        const char *user = snag_json_string(data, "user");
+        const char *assistant = snag_json_string(data, "assistant");
+        const char *source_user = snag_json_string(source, "user");
+        const char *source_assistant = snag_json_string(source, "assistant");
+        if (!user || !assistant || !source_user || !source_assistant ||
+            text_block(view, seq, "input_received", "inherited operator", user,
+                source_user, NULL) < 0)
+            return -1;
+        return text_block(view, seq, "assistant", "inherited assistant", assistant,
+            source_assistant, NULL);
+    }
     if (!strcmp(type, "response_completed")) return call_metadata(view, data);
     if (!strcmp(type, "tool_started") || !strcmp(type, "tool_finished"))
         return tool_block(view, seq, type, data);
