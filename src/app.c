@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "app_internal.h"
+#include "host_tool.h"
 #include "commands.h"
 #include "store_internal.h"
 #include "http.h"
@@ -1598,6 +1599,9 @@ context_preview(struct app_state *app, const struct snag_provider_config *provid
         .history_orientation = app->history_orientation,
         .goal_recovery_rebase = app->history_recovery_rebase,
         .mcp_tools = snag_mcp_tools(app->mcp)};
+#if defined(__linux__) && SNAJPAGENT_VM
+    if (app->host_tool) snag_host_tool_context(app->host_tool, &control);
+#endif
     struct snag_input_observation input = {0};
     struct snag_auth_tokens tokens = {0};
     json_t *steering = snag_app_steering_snapshot(&app->session);
@@ -10858,6 +10862,9 @@ struct managed_new {
     const json_t *fork;
     bool allow_primary_selection;
     int *irc_control;
+#if defined(__linux__) && SNAJPAGENT_VM
+    struct snag_host_tool *host_tool;
+#endif
 };
 
 #if SNAJPAGENT_VM
@@ -11235,6 +11242,9 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         app.managed_config_sha256 = managed->config_sha256;
         app.managed_initial_sha256 = managed->initial_sha256;
         app.irc_supervised = managed->irc_control != NULL;
+#if defined(__linux__) && SNAJPAGENT_VM
+        app.host_tool = managed->host_tool;
+#endif
         app.managed_resume = managed->resume != NULL;
         app.managed_primary_selection = managed->allow_primary_selection;
     }
@@ -12328,6 +12338,12 @@ snag_app_managed_new_main(int argc, char **argv)
     bool supervised_irc = argc >= 15 && !strcmp(argv[argc - 1], "--irc-control-v1");
     int irc_control = supervised_irc ? 5 : -1;
     if (supervised_irc) --argc;
+    const char *host_definition = NULL;
+    struct snag_host_tool host_tool = {.fd = -1};
+    if (argc >= 16 && !strcmp(argv[argc - 2], "--host-tool-v1")) {
+        host_definition = argv[argc - 1];
+        argc -= 2;
+    }
     bool selection = argc == 15 && !strcmp(argv[14], "--allow-primary-selection");
     bool resuming = (argc == 14 || selection) && !strcmp(argv[8], "--resume") &&
         !strcmp(argv[12], "--resume-cut") && snag_hex_is_lower(argv[9], SNAG_ID_HEX_LEN) &&
@@ -12336,7 +12352,8 @@ snag_app_managed_new_main(int argc, char **argv)
         !strcmp(argv[12], "--initial-sha256") && snag_session_name_valid(argv[9]) &&
         snag_hex_is_lower(argv[13], SNAG_SHA256_HEX_LEN);
     bool fork_input = argc == 14 && !strcmp(argv[12], "--fork-sha256");
-    bool forking = fork_input && !supervised_irc && !strcmp(argv[8], "--name") &&
+    bool forking = fork_input && !host_definition && !supervised_irc &&
+        !strcmp(argv[8], "--name") &&
         snag_session_name_valid(argv[9]) &&
         snag_hex_is_lower(argv[13], SNAG_SHA256_HEX_LEN) &&
         (fork = managed_fork_read(4, argv[13])) != NULL;
@@ -12356,6 +12373,11 @@ snag_app_managed_new_main(int argc, char **argv)
         bool work_root = cwd && home && !strcmp(cwd, home);
         free(cwd);
         if (work_root) {
+            if (host_definition && (!creating || selection ||
+                    snag_host_tool_open(&host_tool, 4, host_definition) < 0)) {
+                if (host_tool.fd < 0) (void)close(4);
+                goto refused;
+            }
             struct snag_cli cli;
             snag_cli_init(&cli);
             cli.dotdir = argv[3];
@@ -12368,13 +12390,15 @@ snag_app_managed_new_main(int argc, char **argv)
                 .config_sha256 = argv[11], .initial_sha256 = creating ? argv[13] : NULL,
                 .resume = resuming ? &resume : NULL, .fork = fork,
                 .allow_primary_selection = selection,
-                .irc_control = supervised_irc ? &irc_control : NULL};
+                .irc_control = supervised_irc ? &irc_control : NULL,
+                .host_tool = host_definition ? &host_tool : NULL};
             struct snag_session_process process;
             int rc = snag_session_process_start(&process);
             if (rc == 0) {
                 rc = run_owner(&cli, argv[0], &process, report_fd, NULL, &managed);
             } else {
                 (void)close(report_fd);
+                snag_host_tool_close(&host_tool);
                 if (irc_control >= 0) {
                     (void)close(irc_control);
                     irc_control = -1;
@@ -12390,11 +12414,14 @@ snag_app_managed_new_main(int argc, char **argv)
             snag_cli_free(&cli);
             json_decref(fork);
             if (fork_input) (void)close(4);
+            snag_host_tool_close(&host_tool);
             if (irc_control >= 0) (void)close(irc_control);
             return rc < 0 ? 3 : rc;
         }
     }
+refused:
     json_decref(fork);
+    snag_host_tool_close(&host_tool);
     if (irc_control >= 0) (void)close(irc_control);
 #else
     (void)argc;

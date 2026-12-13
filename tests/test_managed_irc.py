@@ -4,6 +4,7 @@
 import array
 import fcntl
 import hashlib
+import json
 import os
 import pty
 import select
@@ -49,7 +50,8 @@ class ManagedIRCTests(unittest.TestCase):
             self.addCleanup(sock.close)
         return pair
 
-    def launch(self, name, opt_in=True, invalid_fd=False):
+    def launch(self, name, opt_in=True, invalid_fd=False, host_packet=None, host_digest=None,
+               respond_with=None):
         temporary = tempfile.TemporaryDirectory(prefix="sjirc-")
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name).resolve()
@@ -68,7 +70,8 @@ class ManagedIRCTests(unittest.TestCase):
             if provider.latest_user(wire) == "synthetic busy release":
                 busy.set()
                 assert release.wait(8), "fixture did not release its response"
-            body = provider.response_body(sequence, "synthetic completion").encode()
+            body = (respond_with(provider, wire, sequence) if respond_with else
+                    provider.response_body(sequence, "synthetic completion")).encode()
             provider.reply(handler, body, close_header=True)
 
         provider.runtime_handler = respond
@@ -95,25 +98,33 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         frozen.write_text(config)
         frozen.chmod(0o600)
         ready, child_ready = self.pair()
-        kind = socket.SOCK_STREAM if invalid_fd else socket.SOCK_SEQPACKET
+        kind = socket.SOCK_STREAM if invalid_fd and host_packet is None else socket.SOCK_SEQPACKET
         irc, child_irc = self.pair(kind)
         for sock in (irc, child_irc):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        if host_packet is not None:
+            self.assertFalse(opt_in)
+            self.assertEqual(irc.send(host_packet), len(host_packet))
         control, child_control = self.pair()
         status, child_status = self.pair(socket.SOCK_DGRAM)
         master, slave = pty.openpty()
         with os.fdopen(master, "rb", buffering=0) as terminal, os.fdopen(slave, "rb") as tty:
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
             setup = "import os,sys; os.dup2(4,5); os.close(4); os.execv(sys.argv[1],sys.argv[1:])"
+            program = [sys.executable, "-c", setup, str(BINARY)] if host_packet is None else [
+                str(BINARY)]
             command = [sys.executable, "-c", history.MANAGED_FRONTEND_CUSTODIAN,
                        str(child_control.fileno()), str(child_status.fileno()),
                        str(child_ready.fileno()), str(child_irc.fileno()), "0", "0",
-                       sys.executable, "-c", setup, str(BINARY), "--internal-managed-new-v1",
+                       *program, "--internal-managed-new-v1",
                        "--dotdir", str(state), "--config", str(frozen), "--auth-dir", str(auth),
                        "--name", name, "--config-sha256", sha256(config),
                        "--initial-sha256", sha256(request + sha256(prompt))]
             if opt_in:
                 command.append("--irc-control-v1")
+            if host_packet is not None:
+                command.extend(("--host-tool-v1", host_digest or
+                                hashlib.sha256(host_packet).hexdigest()))
             inherited = (child_control, child_status, child_ready, child_irc)
             process = subprocess.Popen(command, stdin=tty, stdout=tty, stderr=tty, cwd=root,
                 pass_fds=tuple(sock.fileno() for sock in inherited),
@@ -262,6 +273,63 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             self.addCleanup(recovered.close)
             self.assertEqual(recovered.capabilities["instance"], view.capabilities["instance"])
             self.stop_managed(view)
+
+    def host_definition(self, name="record_result"):
+        return json.dumps({"v": 1, "type": "host_tool", "instructions":
+            "Call host_record_result once with the fixture evidence.", "tool": {
+                "name": name, "description": "Deliver fixture evidence.", "parameters": {
+                    "type": "object", "properties": {"detail": {"type": "string"}},
+                    "required": ["detail"], "additionalProperties": False}}}).encode()
+
+    def test_host_tool_detached_exact_call_and_result(self):
+        self.host_result(mismatch=False)
+
+    def test_host_tool_loses_mismatched_reply_without_reissue(self):
+        self.host_result(mismatch=True)
+
+    def host_result(self, mismatch):
+        def respond(provider, wire, sequence):
+            names = [tool.get("name") for tool in wire["tools"]]
+            assert names.count("host_record_result") == (0 if sequence == 2 and mismatch else 1)
+            assert "Call host_record_result once" in json.dumps(wire["input"])
+            if sequence == 1:
+                return provider.function_body(sequence, "one-host-tool", "host_record_result",
+                                              {"detail": "fixture evidence"})
+            assert sequence == 2
+            assert ("unknown" if mismatch else "committed") in json.dumps(wire["input"])
+            return provider.response_body(sequence, "host tool completed")
+
+        packet = self.host_definition()
+        view, journal, tool, creds, ids, request, prompt, _, _ = self.launch(
+            "tool", opt_in=False, host_packet=packet, respond_with=respond)
+        self.assertFalse(select.select([tool], [], [], 0)[0])
+        result = view.result(view.submit(prompt, request=request))
+        self.assertEqual(result["status"], "committed")
+        raw, ancillary, flags, _ = tool.recvmsg(128 * 1024, socket.CMSG_SPACE(CREDS.size))
+        self.assertFalse(flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC))
+        self.assertEqual(ancillary, [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, CREDS.pack(*creds))])
+        call = json.loads(raw)
+        self.assertRegex(call["call_id"], "^[a-f0-9]{32}$")
+        turn = next(row["data"]["turn_id"] for row in read_events(journal)
+                    if row["type"] == "turn_started")
+        self.assertEqual(call, {"v": 1, "type": "call", "session": ids[0].decode(),
+            "instance": ids[1].decode(), "turn": turn, "call_id": call["call_id"],
+            "name": "record_result", "arguments": {"detail": "fixture evidence"}})
+        reply_id = "0" * 32 if mismatch else call["call_id"]
+        tool.send(json.dumps(dict(v=1, type="result", call_id=reply_id,
+                                 status="committed")).encode())
+        self.completed(view, result["seq"])
+        if mismatch:
+            self.assertEqual(tool.recv(1), b"")
+        else:
+            self.assertFalse(select.select([tool], [], [], 0)[0])
+        self.stop_managed(view)
+
+    def test_host_tool_refuses_wrong_digest_and_collision(self):
+        self.launch("digest", opt_in=False, invalid_fd=True, host_packet=self.host_definition(),
+                    host_digest="0" * 64)
+        self.launch("collision", opt_in=False, invalid_fd=True,
+                    host_packet=self.host_definition("exec_command"))
 
 
 if __name__ == "__main__":

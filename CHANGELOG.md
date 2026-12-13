@@ -72,8 +72,7 @@
 
 - Support supervisor-controlled IRC for fresh managed sessions on Linux.
 
-- Request the Ultrafast service tier with `/fast ultra` without changing the model
-  or reasoning effort. `/fast on` selects regular Fast.
+- Allow a Linux supervisor to provide one tool to a new managed session.
 
 - Fix Ctrl-C on plain POSIX terminals so it interrupts `/compact` while the
   command checks model limits.
@@ -103,6 +102,9 @@
 
 - Resume sessions from deeply nested directories. Hosted IRC rooms shorten
   long working-directory topics without changing the working directory.
+
+- Request the Ultrafast service tier with `/fast ultra` without changing the model
+  or reasoning effort. `/fast on` selects regular Fast.
 
 - Fix Office document conversion on POSIX systems when LibreOffice creates
   symbolic links in its private font cache.
