@@ -265,7 +265,7 @@ struct view_receipt {
 struct view_peer {
     struct snag_view_channel channel;
     uint64_t generation, deadline, revision, draft_revision, tail_reply;
-    bool hello, bound, closing, reports, reports_ready, snapshot_waiting;
+    bool hello, bound, closing, reports, reports_ready, read_waiting;
     struct view_draft *draft;
     size_t report_cursor;
     struct view_receipt *waiting;
@@ -283,11 +283,11 @@ struct snag_view_server {
     struct view_draft *drafts;
     uint64_t revision, goal_revision, direct_tail_revision;
     bool stopping, exiting, direct_quit, goal_directory, goal_access, direct_tail_access;
-    bool snapshot_pending;
+    enum snag_term_action read_pending;
     pthread_mutex_t *direct_tail_mutex;
     const bool *direct_tail_closed;
     unsigned int exit_status;
-    struct view_peer *peers, *snapshot_peer;
+    struct view_peer *peers, *read_peer;
     struct view_receipt *receipts, *pending;
     int (*irc_reader)(void *, uint64_t, const json_t *);
     uint64_t irc_read_serial;
@@ -343,7 +343,7 @@ route_draft(struct snag_view_server *server, const json_t *route)
 static void
 release_peer(struct snag_view_server *server, struct view_peer *peer)
 {
-    if (server->snapshot_peer == peer) server->snapshot_peer = NULL;
+    if (server->read_peer == peer) server->read_peer = NULL;
     if (!peer->generation) return;
     if (server->relay) snag_session_relay_view_release(server->relay, peer->generation);
     if (peer->bound) (void)server->callbacks.bound(server->callbacks.opaque, 0u);
@@ -1510,6 +1510,19 @@ goal_page(struct snag_view_server *server, struct view_peer *peer, const json_t 
         "next", next ? last : NULL));
 }
 
+static bool
+request_view_read(struct snag_view_server *server, struct view_peer *peer,
+    enum snag_term_action action, const json_t *message)
+{
+    if (server->read_pending || !server->callbacks.turn_input ||
+        server->callbacks.turn_input(server->callbacks.opaque, action, 0u, message) < 0)
+        return false;
+    peer->read_waiting = true;
+    server->read_pending = action;
+    server->read_peer = peer;
+    return true;
+}
+
 static int
 goal_field(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
 {
@@ -1518,6 +1531,10 @@ goal_field(struct snag_view_server *server, struct view_peer *peer, const json_t
     if (!request_id(id) || !field || !snag_string_in(field, "objective blocker wait_for"))
         return goal_reply(server, peer, "goal_field", "invalid");
 
+    if (server->relay && server->callbacks.goal_policy) {
+        return request_view_read(server, peer, SNAG_TERM_GOAL_FIELD, message) ? 0 :
+            goal_reply(server, peer, "goal_field", "unavailable");
+    }
     const json_t *goal = json_object_get(server->goals, id);
     if (!goal) return goal_reply(server, peer, "goal_field", "missing");
     const char *key = !strcmp(field, "objective") ? "prompt" : field;
@@ -1536,7 +1553,8 @@ read_goals(struct snag_view_server *server, struct view_peer *peer, const json_t
     bool field)
 {
     const char *type = field ? "goal_field" : "goal_page";
-    if (field ? !server->goal_access : !server->goal_directory) {
+    bool field_access = server->goal_access || (server->relay && server->callbacks.goal_policy);
+    if (field ? !field_access : !server->goal_directory) {
         return goal_reply(server, peer, type, "unavailable");
     }
     const char *session = snag_json_bounded_string(json_object_get(message, "session"),
@@ -1616,18 +1634,11 @@ snapshot_ready(struct snag_view_server *server, struct view_peer *peer, const js
     if (strcmp(session, server->session) || strcmp(instance, server->instance))
         return reply(peer,
             json_pack("{s:s,s:s}", "type", "snapshot_ready", "status", "conflict"));
-    if (server->snapshot_pending)
+    if (server->read_pending)
         return reply(peer,
             json_pack("{s:s,s:s}", "type", "snapshot_ready", "status", "busy"));
-    if (!server->callbacks.turn_input ||
-        server->callbacks.turn_input(server->callbacks.opaque,
-            SNAG_TERM_SNAPSHOT_READY, 0u, message) < 0)
-        return reply(peer,
-            json_pack("{s:s,s:s}", "type", "snapshot_ready", "status", "unavailable"));
-    peer->snapshot_waiting = true;
-    server->snapshot_pending = true;
-    server->snapshot_peer = peer;
-    return 0;
+    return request_view_read(server, peer, SNAG_TERM_SNAPSHOT_READY, message) ? 0 :
+        reply(peer, json_pack("{s:s,s:s}", "type", "snapshot_ready", "status", "unavailable"));
 }
 
 static int
@@ -1959,7 +1970,7 @@ step_peer(struct snag_view_server *server, struct view_peer *peer)
         peer->waiting = NULL;
         return reply(peer, json_incref(receipt->result));
     }
-    if (peer->snapshot_waiting) {
+    if (peer->read_waiting) {
         json_t *unexpected = NULL;
         int rc = snag_view_channel_read(&peer->channel, &unexpected);
         json_decref(unexpected);
@@ -1996,22 +2007,29 @@ step_peer(struct snag_view_server *server, struct view_peer *peer)
 }
 
 int
-snag_view_server_snapshot_result(struct snag_view_server *server, const json_t *result)
+snag_view_server_read_result(struct snag_view_server *server, const json_t *result)
 {
+    if (!server) return snag_errno(EINVAL);
+    if (!server->read_pending) return 0;
     const char *type = snag_json_string(result, "type");
     const char *status = snag_json_string(result, "status");
-    bool ok = type && status && !strcmp(status, "ok") && snag_json_arg_keys(result,
-        "type status session instance watermark", "goal_set_revision", NULL, 0u) &&
-        !strcmp(type, "snapshot_ready");
-    bool refused = status && snag_string_in(status, "invalid conflict busy unavailable") &&
-        type && snag_json_exact_keys(result, "type status") && !strcmp(type, "snapshot_ready");
-    if (!server || (!ok && !refused)) return snag_errno(EINVAL);
-    if (!server->snapshot_pending) return 0;
-    struct view_peer *peer = server->snapshot_peer;
-    server->snapshot_pending = false;
-    server->snapshot_peer = NULL;
+    bool goal = server->read_pending == SNAG_TERM_GOAL_FIELD;
+    if (!type || strcmp(type, goal ? "goal_field" : "snapshot_ready") || !status)
+        return snag_errno(EINVAL);
+    bool ok = !strcmp(status, "ok");
+    bool valid = goal
+        ? snag_json_exact_keys(result, ok
+            ? "type status session instance goal_set_revision goal_id field value"
+            : "type status session instance goal_set_revision")
+        : (ok ? snag_json_arg_keys(result, "type status session instance watermark",
+                    "goal_set_revision", NULL, 0u)
+              : snag_json_exact_keys(result, "type status"));
+    if (!valid) return snag_errno(EINVAL);
+    struct view_peer *peer = server->read_peer;
+    server->read_pending = SNAG_TERM_NONE;
+    server->read_peer = NULL;
     if (!peer) return 0;
-    peer->snapshot_waiting = false;
+    peer->read_waiting = false;
     return reply(peer, json_incref((json_t *)result));
 }
 

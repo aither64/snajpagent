@@ -1714,7 +1714,7 @@ view_turn_input(void *opaque, enum snag_term_action action, uint64_t generation,
 {
     struct snag_ui_display *display = opaque;
     struct snag_ui_runtime *runtime = display->runtime;
-    bool passive = action == SNAG_TERM_SNAPSHOT_READY;
+    bool passive = action == SNAG_TERM_SNAPSHOT_READY || action == SNAG_TERM_GOAL_FIELD;
     if ((!passive && (!generation || atomic_load(&runtime->session_attachment) != generation)) ||
         display->suspended || display->input_closed)
         return snag_errno(ESTALE);
@@ -1732,7 +1732,7 @@ view_turn_input(void *opaque, enum snag_term_action action, uint64_t generation,
     if (turn_id) memcpy(item->turn_id, turn_id, sizeof(item->turn_id));
     if (action == SNAG_TERM_PAUSE_ACTIVE_GOALS || action == SNAG_TERM_SELECT_PRIMARY ||
         action == SNAG_TERM_SUBMIT_DIRECT || action == SNAG_TERM_GOAL_REPLACE ||
-        action == SNAG_TERM_PREPARE_SHUTDOWN || action == SNAG_TERM_SNAPSHOT_READY ||
+        action == SNAG_TERM_PREPARE_SHUTDOWN || passive ||
         action == SNAG_TERM_GOAL_POLICY || action == SNAG_TERM_GOAL_MUTATE)
         item->frontend_message = json_incref((json_t *)request);
     item->received_ms = snag_time_ms();
@@ -2602,8 +2602,12 @@ apply_message(struct snag_ui_display *display, struct snag_ui_command *command, 
     }
     case SNAG_UI_VIEW_CONTROL_RESULT:
         return snag_view_server_control_result(display->view, command->data.voice);
-    case SNAG_UI_SNAPSHOT_READY:
-        return snag_view_server_snapshot_result(display->view, command->data.voice);
+    case SNAG_UI_VIEW_READ:
+#if SNAJPAGENT_VM
+        return snag_view_server_read_result(display->view, command->data.voice);
+#else
+        return 0;
+#endif
     case SNAG_UI_IRC_READ_RESULT:
 #if SNAJPAGENT_VM
         return snag_view_server_irc_reply(display->view, command->data.irc_read.serial,
@@ -4220,10 +4224,10 @@ snag_ui_prepare_shutdown(struct snag_ui *ui, uint64_t generation, const json_t *
 }
 
 int
-snag_ui_snapshot_ready_result(struct snag_ui *ui, const json_t *result)
+snag_ui_view_read_result(struct snag_ui *ui, const json_t *result)
 {
     return snag_ui_send(
-        ui, (struct snag_ui_command){.kind = SNAG_UI_SNAPSHOT_READY, .data.voice = result});
+        ui, (struct snag_ui_command){.kind = SNAG_UI_VIEW_READ, .data.voice = result});
 }
 
 int
@@ -4846,7 +4850,7 @@ poll_action(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, c
     if (idle_only && !owner_loop) {
         json_t *result = item->action == SNAG_TERM_SNAPSHOT_READY
             ? json_pack("{s:s,s:s}", "type", "snapshot_ready", "status", "busy") : NULL;
-        int rc = result ? snag_ui_snapshot_ready_result(ui, result) :
+        int rc = result ? snag_ui_view_read_result(ui, result) :
             snag_ui_view_result(ui, item->view_request, "rejected", 0u,
                 scoped_goal ? "busy" :
                     "owner is busy with foreground work");
@@ -4857,6 +4861,7 @@ poll_action(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, c
     }
     /* Independent semantic send has a receipt ID and no controller generation. */
     if (item->interface_input && item->action != SNAG_TERM_SNAPSHOT_READY &&
+        item->action != SNAG_TERM_GOAL_FIELD &&
         (item->attachment || !item->view_request[0]) &&
         (item->attachment != atomic_load(&runtime->session_attachment) ||
             (ui->native && !item->attachment))) {
