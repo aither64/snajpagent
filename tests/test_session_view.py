@@ -567,6 +567,10 @@ class SessionViewTests(unittest.TestCase):
     def test_observer_is_read_only_and_snapshot_is_a_committed_prefix(self):
         peer = self.view()
         snapshot = peer.until('state')['state']
+        self.assertNotIn('direct_tail', peer.capabilities['features'])
+        peer.send(type='direct_tail', session=self.sid, instance=peer.capabilities['instance'],
+                  watermark={key: snapshot[key] for key in ('seq', 'end', 'sha256')})
+        self.assertEqual(peer.until('direct_tail'), {'type': 'direct_tail', 'status': 'unavailable'})
         data = self.journal.read_bytes()
         prefix = data[:snapshot['end']]
         if self.journal.name == 'events.jsonl':

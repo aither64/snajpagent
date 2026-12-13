@@ -154,7 +154,8 @@ first transport attempt. It borrows the transport's complete set of literals.
 The preview advances only where accepted live deltas match acknowledged journal
 appends. The owner withholds unresolved literal prefixes and checks the rendered
 text for literals that formatting could recreate. The preview stays out of the
-journal and protocol replies.
+journal and is available only through the owner's
+[protected live direct text read](session-view.md#protected-live-direct-text).
 
 ## Protected completed ranges
 

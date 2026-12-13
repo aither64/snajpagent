@@ -113,8 +113,19 @@ struct snag_ui_runtime {
     _Atomic uint64_t session_pending, session_attachment;
     _Atomic bool managed_initial_pending;
     pthread_mutex_t view_admission;
+    pthread_mutex_t direct_tail_guard;
+    bool direct_tail_closed; /* Guarded by direct_tail_guard; one-way for this owner. */
     _Atomic uint64_t session_releasing, session_failures;
 };
+
+static void
+close_direct_tail(struct snag_ui_runtime *runtime)
+{
+    if (!runtime) return;
+    (void)pthread_mutex_lock(&runtime->direct_tail_guard);
+    runtime->direct_tail_closed = true;
+    (void)pthread_mutex_unlock(&runtime->direct_tail_guard);
+}
 
 struct ui_conversation_tab {
     struct ui_conversation_tab *next;
@@ -198,7 +209,7 @@ retain_output(struct snag_ui_display *display, const struct snag_ui_command *com
             json_decref(state);
             return -1;
         }
-        snag_view_server_state(display->view, state);
+        snag_view_server_state(display->view, state, NULL);
         json_decref(display->view_state);
         display->view_state = state;
     }
@@ -206,7 +217,7 @@ retain_output(struct snag_ui_display *display, const struct snag_ui_command *com
     return snag_render_warning_ctx(&display->render, display->presentation_error);
 }
 
-static int view_state(struct snag_ui_display *, const json_t *);
+static int view_state(struct snag_ui_display *, const json_t *, const json_t *);
 
 static int
 view_feedback(void *opaque, const json_t *route, enum snag_term_feedback kind,
@@ -224,7 +235,7 @@ view_feedback(void *opaque, const json_t *route, enum snag_term_feedback kind,
     if (!display->term.input_only) return 0;
     display->term.prompt_clock.captured = false;
     snag_term_capture_prompt_clock(&display->term, time(NULL));
-    return view_state(display, display->view_state);
+    return view_state(display, display->view_state, NULL);
 }
 
 static bool queue_push(struct ui_queue *, void *);
@@ -840,7 +851,7 @@ extra_tab(const struct snag_ui_display *display, const struct ui_conversation_ta
     return connection || tab->draft.len || display->conversation == tab;
 }
 
-static int view_state(struct snag_ui_display *, const json_t *);
+static int view_state(struct snag_ui_display *, const json_t *, const json_t *);
 static int read_input(struct snag_ui_display *, int timeout_ms);
 
 static int
@@ -857,7 +868,7 @@ apply_prompt(struct snag_ui_display *display)
     }
     term->blank_local = display->prompt.values[0] != NULL;
     if (snag_term_configure_prompt(&display->term, &display->prompt, &display->term) < 0) return -1;
-    return view_state(display, display->view_state);
+    return view_state(display, display->view_state, NULL);
 }
 
 static const struct snag_irc_destination *
@@ -1360,7 +1371,7 @@ view_bound(void *opaque, uint64_t generation)
     atomic_store(&runtime->session_pending, 0u);
     atomic_store(&runtime->session_releasing, 0u);
     snag_wakeup_send(runtime->actions.wake[1]);
-    return view_state(display, display->view_state) < 0 ? -1 : drafts;
+    return view_state(display, display->view_state, NULL) < 0 ? -1 : drafts;
 }
 
 static bool
@@ -1660,7 +1671,7 @@ view_submit(void *opaque, const char *id, const char *text, const json_t *route,
         } else if (!capture) goto stale;
         item->local = true;
         item->action = SNAG_TERM_NONE;
-        if (view_state(display, display->view_state) < 0) goto stale;
+        if (view_state(display, display->view_state, NULL) < 0) goto stale;
     }
     item->steering = !local && !queued && item->snapshot.view == SNAG_RENDER_ROLLOUT &&
                      item->snapshot.active && !snag_prompt_command(text);
@@ -1723,6 +1734,7 @@ view_control(void *opaque, bool quit)
     if (display->input_closed || atomic_load(&display->runtime->managed_initial_pending))
         return snag_errno(ESTALE);
     if (quit) {
+        close_direct_tail(display->runtime);
         atomic_store(&display->runtime->exit_requested, true);
         display->input_closed = true;
     } else {
@@ -1988,6 +2000,10 @@ apply_session(struct snag_ui_display *display, const struct snag_ui_command *com
             if (display->native) snag_session_listener_close(&display->listener);
             return -1;
         }
+        snag_view_server_direct_tail_guard(display->view, &display->runtime->direct_tail_guard,
+            &display->runtime->direct_tail_closed);
+        snag_view_server_direct_tail_access(display->view,
+            command->data.listen.direct_tail_access);
         if (command->data.listen.goal_access)
             snag_view_server_goals(display->view, session->goals, session->next_seq - 1u);
         memcpy(command->data.listen.instance, snag_view_server_instance(display->view),
@@ -2323,7 +2339,7 @@ snag_ui_input_capture_forward(json_t *capture, const json_t *state, const char *
 #endif
 
 static int
-view_state(struct snag_ui_display *display, const json_t *state)
+view_state(struct snag_ui_display *display, const json_t *state, const json_t *tail)
 {
     if (!state) return 0;
     if (display->frontend) {
@@ -2368,7 +2384,7 @@ view_state(struct snag_ui_display *display, const json_t *state)
     }
     json_decref(display->term.skills_catalog);
     display->term.skills_catalog = json_incref(json_object_get(copy, "skills_catalog"));
-    snag_view_server_state(display->view, copy);
+    snag_view_server_state(display->view, copy, tail);
     json_decref(display->view_state);
     display->view_state = copy;
     return 0;
@@ -2388,7 +2404,7 @@ view_audio(struct snag_ui_display *display)
         json_decref(copy);
         return -1;
     }
-    snag_view_server_state(display->view, copy);
+    snag_view_server_state(display->view, copy, NULL);
     json_decref(display->view_state);
     display->view_state = copy;
     return 0;
@@ -2479,8 +2495,13 @@ apply_message(struct snag_ui_display *display, struct snag_ui_command *command, 
                 break;
             }
         }
-        return view_state(display, command->data.voice);
+        return view_state(display, command->data.voice, command->direct_tail);
     }
+    case SNAG_UI_DIRECT_TAIL_REVOKE:
+#if SNAJPAGENT_VM
+        snag_view_server_direct_tail_access(display->view, false);
+#endif
+        return 0;
     case SNAG_UI_COMMAND_REPORT:
         return snag_view_server_report(display->view, command->data.voice, command->text);
     case SNAG_UI_COMMAND_RESULT: {
@@ -2546,7 +2567,7 @@ apply_message(struct snag_ui_display *display, struct snag_ui_command *command, 
         json_decref(term->irc_names);
         term->irc_names = json_incref((json_t *)command->data.voice);
         term->completion_armed = false;
-        return view_state(display, display->view_state);
+        return view_state(display, display->view_state, NULL);
     case SNAG_UI_DESTINATIONS:
         if (snag_term_set_destinations(term, command->data.destinations) < 0) return -1;
         if (render->view == SNAG_RENDER_CHAT && !display->conversation) {
@@ -2677,7 +2698,7 @@ apply_message(struct snag_ui_display *display, struct snag_ui_command *command, 
     case SNAG_UI_SPINNERS:
         display->prompt.states = command->data.value;
         if (snag_term_set_spinner_states(term, command->data.value) < 0) return -1;
-        return view_state(display, display->view_state);
+        return view_state(display, display->view_state, NULL);
     case SNAG_UI_DRAFT:
         return snag_term_restore_draft(term, command->text);
     case SNAG_UI_FRONTEND_VISIBLE:
@@ -2935,6 +2956,7 @@ finish_input(struct snag_ui_display *display, struct ui_action *item, int rc)
     } else if (item->action == SNAG_TERM_INTERRUPT && !display->frontend) {
         atomic_store(&runtime->interrupt, display->turn_generation);
     } else if (item->action == SNAG_TERM_EXIT) {
+        close_direct_tail(runtime);
         atomic_store(&runtime->exit_requested, true);
         display->input_closed = true;
     } else if (item->action == SNAG_TERM_CANCEL && term->input_backlog) {
@@ -3065,7 +3087,10 @@ read_input(struct snag_ui_display *display, int timeout_ms)
             control = HELD_INTERRUPT;
         }
 #endif
-        if (control == HELD_EXIT) atomic_store(&runtime->exit_requested, true);
+        if (control == HELD_EXIT) {
+            close_direct_tail(runtime);
+            atomic_store(&runtime->exit_requested, true);
+        }
         if (control == HELD_INTERRUPT) publish_held_interrupt(display);
         if (control == HELD_YIELD) {
             struct ui_action *item = calloc(1u, sizeof(*item));
@@ -3475,7 +3500,10 @@ presentation_main(void *opaque)
         if (read_input(display, message || banner || runnable ? 0 : -1) < 0) {
             int error = errno ? errno : EIO;
             atomic_store(&runtime->fatal, error);
-            if (!input_condition(error)) display->input_closed = true;
+            if (!input_condition(error)) {
+                close_direct_tail(runtime);
+                display->input_closed = true;
+            }
             snag_wakeup_send(runtime->actions.wake[1]);
         }
         if (local_feedback(display) < 0) atomic_store(&runtime->fatal, errno ? errno : EIO);
@@ -3501,7 +3529,10 @@ presentation_main(void *opaque)
                 !(message->saved_errno == ECANCELED && atomic_load(&runtime->exit_requested))) {
                 int error = errno ? errno : EIO;
                 atomic_store(&runtime->fatal, error);
-                if (!input_condition(error)) display->input_closed = true;
+                if (!input_condition(error)) {
+                    close_direct_tail(runtime);
+                    display->input_closed = true;
+                }
             }
             take_snapshot(display, &message->snapshot, message->command.text);
             atomic_store(&runtime->view, (unsigned int)display->render.view);
@@ -3518,6 +3549,7 @@ presentation_main(void *opaque)
             snag_render_flush_pending(&display->render, UI_RENDER_BATCH) < 0 &&
             !(errno == ECANCELED && atomic_load(&runtime->exit_requested))) {
             atomic_store(&runtime->fatal, errno ? errno : EIO);
+            close_direct_tail(runtime);
             display->input_closed = true;
             snag_wakeup_send(runtime->actions.wake[1]);
         }
@@ -3528,6 +3560,7 @@ presentation_main(void *opaque)
             if (!display->native_barrier && display->prompt.source && apply_prompt(display) < 0 &&
                 !(errno == ECANCELED && atomic_load(&runtime->exit_requested))) {
                 atomic_store(&runtime->fatal, errno ? errno : EIO);
+                close_direct_tail(runtime);
                 display->input_closed = true;
                 snag_wakeup_send(runtime->actions.wake[1]);
             }
@@ -3723,10 +3756,11 @@ int
 snag_ui_session_listen(struct snag_ui *ui, const struct snag_session *session)
 {
     int rc = snag_ui_send(ui, (struct snag_ui_command){.kind = SNAG_UI_SESSION_LISTEN,
-        .data.listen = {session, ui->view_instance, ui->submit_direct, ui->goal_access}});
+        .data.listen = {session, ui->view_instance, ui->submit_direct, ui->goal_access,
+            ui->direct_tail_access}});
     if (!rc) {
         ui->view_listening = SNAJPAGENT_VM && session != NULL;
-        ui->view_state_seq = UINT64_MAX;
+        if (!ui->direct_tail_access) ui->view_state_seq = UINT64_MAX;
         if (session) {
             ui->goal_set_revision = session->next_seq - 1u;
             rc = snag_ui_view_state(ui, session);
@@ -3863,12 +3897,40 @@ snag_ui_settings_adopted(struct snag_ui *ui, const struct snag_session *session)
 {
     ++ui->settings_generation;
     if (!ui->view_listening) return 0;
-    ui->view_state_seq = UINT64_MAX;
+    if (!ui->direct_tail_access) ui->view_state_seq = UINT64_MAX;
     return snag_ui_view_state(ui, session);
 }
 
 int
 snag_ui_view_state(struct snag_ui *ui, const struct snag_session *session)
+{
+#if SNAJPAGENT_VM
+    /* A direct-tail owner publishes state only through the engine join. Keep
+     * the last joined marker until a changed watermark supplies its next tail. */
+    if (ui->direct_tail_access) return 0;
+#endif
+    return snag_ui_view_state_tail(ui, session, NULL);
+}
+
+void
+snag_ui_direct_tail_close(struct snag_ui *ui)
+{
+    if (ui && ui->direct_tail_access) close_direct_tail(ui->runtime);
+}
+
+void
+snag_ui_direct_tail_revoke(struct snag_ui *ui)
+{
+    if (!ui->direct_tail_access) return;
+    snag_ui_direct_tail_close(ui);
+    ui->direct_tail_access = false;
+    if (ui->runtime && ui->view_listening)
+        (void)snag_ui_send(ui, (struct snag_ui_command){.kind = SNAG_UI_DIRECT_TAIL_REVOKE});
+}
+
+int
+snag_ui_view_state_tail(struct snag_ui *ui, const struct snag_session *session,
+    const json_t *tail)
 {
     /* Classic completion consumes the same catalog as workspace frontends. */
     if ((!ui->view_listening && !session->skills_catalog) ||
@@ -3950,7 +4012,8 @@ snag_ui_view_state(struct snag_ui *ui, const struct snag_session *session)
 #endif
     const json_t *goals = session->goals ? session->goals : json_null();
     int rc = snag_ui_send(ui, (struct snag_ui_command){.kind = SNAG_UI_VIEW_STATE,
-        .goals = ui->goal_access ? goals : NULL, .data.voice = state});
+        .goals = ui->goal_access ? goals : NULL,
+        .direct_tail = ui->direct_tail_access ? tail : NULL, .data.voice = state});
     json_decref(state);
     if (!rc) ui->view_state_seq = session->next_seq;
     return rc;
@@ -3967,7 +4030,7 @@ snag_ui_fallback_daybreak(struct snag_ui *ui, const struct snag_session *session
         return -1;
     ui->fallback_daybreak.status = status;
     ui->fallback_daybreak.program = program;
-    ui->view_state_seq = UINT64_MAX;
+    if (!ui->direct_tail_access) ui->view_state_seq = UINT64_MAX;
     return snag_ui_view_state(ui, session);
 }
 
@@ -4129,7 +4192,12 @@ snag_ui_init(struct snag_ui *ui)
         errno = rc;
         goto input_mutex;
     }
-    if (snag_wakeup_create(runtime->input.control) < 0) goto view_mutex;
+    rc = pthread_mutex_init(&runtime->direct_tail_guard, NULL);
+    if (rc != 0) {
+        errno = rc;
+        goto view_mutex;
+    }
+    if (snag_wakeup_create(runtime->input.control) < 0) goto tail_mutex;
     if (snag_wakeup_create(runtime->commands) < 0) goto input_control;
     if (queue_open(&runtime->actions) < 0) goto commands;
     if (snag_term_signals_block(&runtime->saved_mask) < 0) goto actions;
@@ -4148,6 +4216,8 @@ commands:
     snag_wakeup_close(runtime->commands);
 input_control:
     snag_wakeup_close(runtime->input.control);
+tail_mutex:
+    (void)pthread_mutex_destroy(&runtime->direct_tail_guard);
 view_mutex:
     (void)pthread_mutex_destroy(&runtime->view_admission);
 input_mutex:
@@ -4169,6 +4239,7 @@ snag_ui_free(struct snag_ui *ui)
     json_decref(ui->frontend_message);
     ui->frontend_message = NULL;
     if (!runtime) return;
+    close_direct_tail(runtime);
     (void)send_message(ui, &message, NULL);
     (void)pthread_join(runtime->thread, NULL);
     while ((action = queue_pop(&runtime->actions))) {
@@ -4193,6 +4264,7 @@ snag_ui_free(struct snag_ui *ui)
     snag_wakeup_close(runtime->input.control);
     (void)pthread_mutex_destroy(&runtime->input.lock);
     (void)pthread_mutex_destroy(&runtime->view_admission);
+    (void)pthread_mutex_destroy(&runtime->direct_tail_guard);
     free(runtime->input.bytes);
     (void)snag_term_signals_restore(&runtime->saved_mask);
     free(runtime);
@@ -4487,6 +4559,7 @@ snag_ui_leaving(const struct snag_ui *ui)
 void
 snag_ui_request_exit(struct snag_ui *ui)
 {
+    close_direct_tail(ui->runtime);
     atomic_store(&ui->runtime->exit_requested, true);
     snag_wakeup_send(ui->runtime->actions.wake[1]);
     snag_wakeup_send(ui->runtime->commands[1]);

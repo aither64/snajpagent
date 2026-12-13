@@ -79,6 +79,8 @@
 - Return to the live prompt when entering INSERT from workspace history. The
   editor receives any queued keystrokes once the prompt is visible.
 
+- Read the protected prompt and a preview of the committed reply over SV/1.
+
 - Submit a new question over SV/1 once the original owner confirms that the
   cancelled turn has ended.
 

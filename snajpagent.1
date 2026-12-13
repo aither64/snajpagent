@@ -3046,6 +3046,13 @@ receipts, cancellation, detach and normal owner shutdown. Reconnect can query
 a receipt without repeating a prompt. A changed owner instance with an unknown
 receipt requires explicit reconciliation against history.
 .PP
+On a live owner that supports
+.BR direct_tail ,
+an SV/1 viewer can read the protected prompt and a preview of the reply at the
+current watermark. The preview includes only text the owner has committed and
+clears when the response ends. A viewer can reconnect to the same owner without
+taking control.
+.PP
 A client with the
 .B select_primary
 capability may submit an exact provider, ordinary model and explicit effort

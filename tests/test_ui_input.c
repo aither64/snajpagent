@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "ui.h"
+#include "fs.h"
 #include "irc.h"
 #include "update.h"
 
@@ -9,6 +10,10 @@
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <string.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 static size_t allocations, snapshots, freed_text;
 static bool allocation_fails;
@@ -220,6 +225,172 @@ test_ui_initialization_does_not_reserve_owner_transports(void)
     snag_ui_free(&ui);
 }
 
+#if SNAJPAGENT_VM
+static int
+tail_fence_bound(void *opaque, uint64_t generation)
+{
+    (void)opaque;
+    (void)generation;
+    return 0;
+}
+
+static int
+tail_fence_submit(void *opaque, const char *id, const char *text, const json_t *route,
+    uint64_t generation, bool terminal, bool queued, int verbosity, bool echoed, bool local,
+    const json_t *capture)
+{
+    (void)opaque;
+    (void)id;
+    (void)text;
+    (void)route;
+    (void)generation;
+    (void)terminal;
+    (void)queued;
+    (void)verbosity;
+    (void)echoed;
+    (void)local;
+    (void)capture;
+    return 0;
+}
+
+static int
+tail_fence_control(void *opaque, bool quit)
+{
+    (void)opaque;
+    (void)quit;
+    return 0;
+}
+
+#ifndef _WIN32
+static json_t *
+tail_fence_exchange(struct snag_view_server *server, struct snag_view_channel *client,
+    json_t *request)
+{
+    assert(request && snag_view_channel_send(client, request) == 0);
+    json_decref(request);
+    for (unsigned int i = 0u; i < 32u; ++i) {
+        if (client->output) assert(snag_view_channel_write(client) >= 0);
+        snag_view_server_step(server);
+        json_t *reply = NULL;
+        int rc = snag_view_channel_read(client, &reply);
+        assert(rc >= 0);
+        if (rc) return reply;
+    }
+    assert(!"direct tail fixture reply missing");
+    return NULL;
+}
+
+static void
+test_partial_direct_tail_closes_before_ui_cleanup(bool quit)
+{
+    static const char hash[] =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    struct snag_ui ui;
+    assert(snag_ui_init(&ui) == 0);
+
+    char *root = snag_path_join(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp",
+        "snag-view-tail-fence-XXXXXX");
+    assert(root && mkdtemp(root));
+    int dir = open(root, O_RDONLY | O_DIRECTORY);
+    assert(dir >= 0);
+    int lock = snag_create_private_at(dir, "lock", true);
+    assert(lock >= 0 && snag_lock_file(lock, false) == 0);
+    struct snag_session_relay relay = {0};
+    struct snag_view_callbacks callbacks = {tail_fence_bound, tail_fence_submit,
+        tail_fence_control, NULL, NULL, NULL, NULL, NULL, NULL, false};
+    struct snag_view_server *server = snag_view_server_open(dir, root, lock,
+        "0123456789abcdef0123456789abcdef", &relay, callbacks);
+    assert(server);
+    snag_view_server_direct_tail_guard(server, &ui.runtime->direct_tail_guard,
+        &ui.runtime->direct_tail_closed);
+    snag_view_server_direct_tail_access(server, true);
+
+    char *large = malloc(2u * SNAG_SESSION_FRAME_MAX + 1u);
+    assert(large);
+    memset(large, 'x', 2u * SNAG_SESSION_FRAME_MAX);
+    large[2u * SNAG_SESSION_FRAME_MAX] = '\0';
+    json_t *state = json_pack("{s:i,s:i,s:s}", "seq", 7, "end", 99, "sha256", hash);
+    json_t *tail = json_pack("{s:s,s:{s:s}}", "phase", "active", "preview", "text", large);
+    assert(state && tail);
+    snag_view_server_state(server, state, tail);
+
+    int fd = snag_session_view_connect(dir, root);
+    assert(fd >= 0);
+    struct snag_view_channel client;
+    snag_view_channel_init(&client, fd);
+    json_t *reply = tail_fence_exchange(server, &client,
+        json_pack("{s:s,s:i}", "type", "hello", "version", 1));
+    assert(!strcmp(snag_json_string(reply, "type"), "capabilities"));
+    json_decref(reply);
+
+    json_t *request = json_pack("{s:s,s:s,s:s,s:O}", "type", "direct_tail", "session",
+        "0123456789abcdef0123456789abcdef", "instance",
+        snag_view_server_instance(server), "watermark", state);
+    assert(request && snag_view_channel_send(&client, request) == 0);
+    json_decref(request);
+    assert(snag_view_channel_write(&client) == 1);
+    snag_view_server_step(server); /* Admit and queue the positive. */
+    snag_view_server_step(server); /* Write exactly its first bounded fragment. */
+    reply = NULL;
+    assert(snag_view_channel_read(&client, &reply) == 0 && !reply && client.input.len > 0u);
+
+    if (quit) {
+        struct snag_ui_display display = {.runtime = ui.runtime};
+        assert(view_control(&display, true) == 0 && display.input_closed);
+    } else {
+        ui.direct_tail_access = true;
+        ui.view_listening = true;
+        snag_ui_direct_tail_revoke(&ui);
+    }
+    assert(ui.runtime->direct_tail_closed);
+    snag_view_server_step(server);
+    assert(snag_view_channel_read(&client, &reply) < 0 && !reply);
+
+    snag_view_channel_close(&client);
+    snag_view_server_close(server);
+    json_decref(tail);
+    json_decref(state);
+    free(large);
+    assert(close(lock) == 0);
+    assert(snag_unlink_at(dir, "lock", false) == 0);
+    assert(close(dir) == 0 && rmdir(root) == 0);
+    free(root);
+    snag_ui_free(&ui);
+}
+#endif
+
+static void
+test_direct_tail_revocation_precedes_display_cleanup(void)
+{
+    struct snag_ui ui;
+    assert(snag_ui_init(&ui) == 0);
+    assert(!ui.runtime->direct_tail_closed);
+    ui.direct_tail_access = true;
+    ui.view_listening = true;
+    snag_ui_direct_tail_close(&ui);
+    assert(ui.runtime->direct_tail_closed && ui.direct_tail_access);
+    snag_ui_direct_tail_revoke(&ui);
+    assert(ui.runtime->direct_tail_closed && !ui.direct_tail_access);
+    snag_ui_free(&ui);
+
+    struct snag_ui_runtime runtime = {0};
+    struct snag_ui_display display = {.runtime = &runtime};
+    assert(pthread_mutex_init(&runtime.view_admission, NULL) == 0);
+    assert(pthread_mutex_init(&runtime.direct_tail_guard, NULL) == 0);
+    assert(snag_wakeup_create(runtime.actions.wake) == 0);
+    assert(view_control(&display, true) == 0);
+    assert(runtime.direct_tail_closed && display.input_closed &&
+        atomic_load(&runtime.exit_requested));
+    snag_wakeup_close(runtime.actions.wake);
+    assert(pthread_mutex_destroy(&runtime.direct_tail_guard) == 0);
+    assert(pthread_mutex_destroy(&runtime.view_admission) == 0);
+#ifndef _WIN32
+    test_partial_direct_tail_closes_before_ui_cleanup(false);
+    test_partial_direct_tail_closes_before_ui_cleanup(true);
+#endif
+}
+#endif
+
 static void
 test_queued_prompt_keeps_the_presenter_view(void)
 {
@@ -373,7 +544,8 @@ static void
 test_editor_close_stops_drafts_before_releasing_storage(void)
 {
     for (unsigned int queued = 0u; queued < 2u; ++queued) {
-        struct snag_ui_runtime runtime = {.view_admission = PTHREAD_MUTEX_INITIALIZER};
+        struct snag_ui_runtime runtime = {.view_admission = PTHREAD_MUTEX_INITIALIZER,
+            .direct_tail_guard = PTHREAD_MUTEX_INITIALIZER};
         runtime.actions.wake[0] = runtime.actions.wake[1] = SNAG_WAKE_INVALID;
         struct snag_ui_display display = {.runtime = &runtime, .direct = true};
         snag_term_init(&display.term);
@@ -709,7 +881,7 @@ test_frontend_keeps_only_the_consumed_state_catalog(void)
         "unconsumed", "body", "owner state must not be copied or republished");
     assert(state);
     json_t *catalog = json_object_get(state, "skills_catalog");
-    assert(view_state(&display, state) == 0);
+    assert(view_state(&display, state, NULL) == 0);
     assert(!display.view_state && display.term.skills_catalog == catalog);
     json_decref(state);
     assert(!strcmp(snag_json_string(json_array_get(display.term.skills_catalog, 0u),
@@ -717,15 +889,15 @@ test_frontend_keeps_only_the_consumed_state_catalog(void)
     /* Reapplying a catalog must retain it before releasing the previous reference. */
     state = json_object();
     assert(state && json_object_set(state, "skills_catalog", catalog) == 0);
-    assert(view_state(&display, state) == 0 && display.term.skills_catalog == catalog);
+    assert(view_state(&display, state, NULL) == 0 && display.term.skills_catalog == catalog);
     json_decref(state);
     state = json_pack("{s:[{s:s}]}", "skills_catalog", "name", "replacement");
-    assert(state && view_state(&display, state) == 0);
+    assert(state && view_state(&display, state, NULL) == 0);
     json_decref(state);
     assert(!strcmp(snag_json_string(json_array_get(display.term.skills_catalog, 0u),
         "name"), "replacement"));
     state = json_object();
-    assert(state && view_state(&display, state) == 0);
+    assert(state && view_state(&display, state, NULL) == 0);
     assert(!display.view_state && !display.term.skills_catalog);
     json_decref(state);
     snag_term_close(&display.term);
@@ -858,7 +1030,7 @@ test_audio_updates_preserve_unrelated_display_state(void)
     display.term.input_only = true;
     json_t *state = json_pack("{s:[],s:{s:s}}", "skills_catalog",
         "work_context", "directory", "original");
-    assert(state && view_state(&display, state) == 0);
+    assert(state && view_state(&display, state, NULL) == 0);
     json_decref(state);
     json_free_t release;
     json_get_alloc_funcs(&state_malloc, &release);
@@ -974,7 +1146,7 @@ test_display_refresh_reuses_its_immutable_session_snapshot(void)
         for (size_t i = 0u; i < (pass ? 128u : 1u); ++i)
             assert(json_array_append_new(catalog,
                 json_pack("{s:s}", "name", "retained skill")) == 0);
-        assert(view_state(&display, state) == 0);
+        assert(view_state(&display, state, NULL) == 0);
         json_t *previous = json_incref(display.view_state);
         /* Engine-owned input remains mutable; the display must first isolate it. */
         assert(json_object_set_new(json_object_get(state, "work_context"),
@@ -991,7 +1163,7 @@ test_display_refresh_reuses_its_immutable_session_snapshot(void)
         state_allocations = state_bytes = 0u;
         display.color = SNAG_COLOR_ALWAYS;
         json_set_alloc_funcs(count_state_malloc, release);
-        int rc = view_state(&display, display.view_state);
+        int rc = view_state(&display, display.view_state, NULL);
         json_set_alloc_funcs(state_malloc, release);
         assert(rc == 0);
         counts[pass] = state_allocations;
@@ -1006,7 +1178,7 @@ test_display_refresh_reuses_its_immutable_session_snapshot(void)
         display.color = SNAG_COLOR_NEVER;
         state_malloc_fails = true;
         json_set_alloc_funcs(count_state_malloc, release);
-        rc = view_state(&display, display.view_state);
+        rc = view_state(&display, display.view_state, NULL);
         json_set_alloc_funcs(state_malloc, release);
         state_malloc_fails = false;
         assert(rc < 0 && display.view_state == published);
@@ -1398,7 +1570,8 @@ test_checkpoint_during_output_retains_its_snapshot_and_reply(void)
 {
 #if SNAJPAGENT_VM
     allocation_fails = false;
-    struct snag_ui_runtime runtime = {.view_admission = PTHREAD_MUTEX_INITIALIZER};
+    struct snag_ui_runtime runtime = {.view_admission = PTHREAD_MUTEX_INITIALIZER,
+        .direct_tail_guard = PTHREAD_MUTEX_INITIALIZER};
     struct snag_ui_display display = {.runtime = &runtime};
     struct snag_term *term = &display.term;
     struct snag_view_channel pair[2];
@@ -1698,7 +1871,8 @@ audio_ack_exchange(struct snag_view_server *server, struct snag_view_channel *pe
 static void
 test_capture_waits_for_the_matching_presented_epoch(void)
 {
-    struct snag_ui_runtime runtime = {.view_admission = PTHREAD_MUTEX_INITIALIZER};
+    struct snag_ui_runtime runtime = {.view_admission = PTHREAD_MUTEX_INITIALIZER,
+        .direct_tail_guard = PTHREAD_MUTEX_INITIALIZER};
     runtime.actions.wake[0] = runtime.actions.wake[1] = SNAG_WAKE_INVALID;
     runtime.commands[0] = runtime.commands[1] = SNAG_WAKE_INVALID;
     struct snag_ui_display display = {.runtime = &runtime, .direct = true};
@@ -1904,6 +2078,7 @@ main(void)
     test_owner_dictation_control_preserves_capture_and_attachment();
 #if SNAJPAGENT_VM
     test_capture_waits_for_the_matching_presented_epoch();
+    test_direct_tail_revocation_precedes_display_cleanup();
 #endif /* SNAJPAGENT_VM */
     test_audio_state_uses_the_ordinary_terminal_and_preserves_capture_guard();
 #ifndef _WIN32
