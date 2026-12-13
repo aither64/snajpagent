@@ -29,7 +29,7 @@ struct snag_session_relay {
     bool voice_offered;
     unsigned char command_reference[SNAG_SESSION_COMMAND_BYTES];
     bool command_reply, command_admitted;
-    bool view_reserved, view_attached;
+    bool view_reserved, view_attached, sealed;
 };
 
 /* On success takes ownership of a private PTY master and optional initial
@@ -66,5 +66,8 @@ int snag_session_relay_control(struct snag_session_relay *, enum snag_session_me
 int snag_session_relay_view_reserve(struct snag_session_relay *, uint64_t *generation);
 int snag_session_relay_view_bind(struct snag_session_relay *, uint64_t generation);
 void snag_session_relay_view_release(struct snag_session_relay *, uint64_t generation);
+/* Permanently refuse later classic and semantic attachments while retaining
+ * the current semantic peer long enough to return the prepared receipt. */
+int snag_session_relay_seal(struct snag_session_relay *, uint64_t generation);
 
 #endif

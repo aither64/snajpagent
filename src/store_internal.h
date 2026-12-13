@@ -117,6 +117,7 @@ int snag_store_open_session_directory(struct snag_store *store, struct snag_sess
 /* Existing opens return 1 for native, 0 for legacy; only absence permits fallback.
  * New creation remains legacy until native provisional persistence is integrated. */
 int snag_store_open_session_files(struct snag_session *, bool create, char *, size_t);
+int snag_store_open_session_files_strict(struct snag_session *, char *, size_t);
 int snag_store_load_binary_session(struct snag_session *, enum snag_tail_policy, char *, size_t);
 int snag_store_remove_upload_staging(int session_fd, char *error, size_t error_size);
 int snag_store_scan_log(struct snag_session *session, enum snag_tail_policy tail_policy,

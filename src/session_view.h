@@ -67,7 +67,7 @@ struct snag_view_callbacks {
     int (*input_control)(void *, enum snag_term_action, const json_t *capture);
     int (*presented)(void *, uint64_t audio_epoch);
     int (*turn_input)(void *, enum snag_term_action, uint64_t generation, const json_t *request);
-    bool submit_direct;
+    bool submit_direct, prepare_shutdown;
 };
 
 #if SNAJPAGENT_VM
@@ -101,6 +101,11 @@ void snag_view_server_goals(struct snag_view_server *, const json_t *, uint64_t)
 int snag_view_server_result(struct snag_view_server *, const char *id,
     const char *status, uint64_t seq, const char *event);
 int snag_view_server_control_result(struct snag_view_server *, const json_t *);
+/* Atomically seal the bound relay and publish its preallocated prepared
+ * receipt. No mutation is accepted after this succeeds; passive peers and
+ * receipt lookup remain available until ordinary owner shutdown. */
+int snag_view_server_prepare_shutdown(
+    struct snag_view_server *, uint64_t generation, const json_t *);
 int snag_view_server_command_result(struct snag_view_server *, const json_t *);
 int snag_view_server_report(struct snag_view_server *, const json_t *, const char *error);
 bool snag_view_server_attached(const struct snag_view_server *);

@@ -100,11 +100,12 @@ struct app_state {
     bool retry_skill_binding;
     bool managed_owner;
     const char *managed_config_sha256, *managed_initial_sha256;
-    bool managed_primary_selection;
+    bool managed_primary_selection, managed_resume;
 #if SNAJPAGENT_VM
     bool managed_subscription_primary, managed_subscription_protection_failed;
-    bool managed_subscription_transition;
+    bool managed_subscription_transition, managed_subscription_gateway_covered;
     char managed_subscription_account[SNAG_ACCOUNT_ID_MAX + 1u];
+    char managed_subscription_auth_revision[SNAG_AUTH_REVISION_MAX + 1u];
     struct snag_secret_set managed_subscription_secrets;
     uint64_t managed_subscription_local_ms;
 #endif
@@ -120,6 +121,8 @@ struct app_state {
         char request[SNAG_ID_HEX_LEN + 1u], session[SNAG_ID_HEX_LEN + 1u];
         char turn[SNAG_ID_HEX_LEN + 1u];
     } initial_input;
+    uint64_t managed_original_input_sequence;
+    char managed_original_input_request[SNAG_ID_HEX_LEN + 1u];
     struct {
         uint64_t terminal_attachment, controller_attachment, sequence;
         uint64_t covered_turns;
@@ -269,6 +272,7 @@ struct app_state {
     char recovery_error[256];
     bool queue_edit_was_armed;
     bool input_closed;
+    bool shutdown_prepared;
     bool execute;
     bool networked;
     bool request_networked; /* Capabilities frozen when constructing a request. */
@@ -566,6 +570,7 @@ int snag_app_irc_channel_target(struct app_state *, const struct snag_irc_scopes
     size_t);
 int snag_app_irc_restore(struct app_state *app, char *error, size_t error_size);
 int snag_app_save_resume_options(struct app_state *, char *, size_t);
+int snag_app_resume_options_clean(struct app_state *, bool *, char *, size_t);
 int snag_app_restore_resume_options(
     struct snag_cli *, struct snag_cli *, const struct snag_session *, json_t **, char *, size_t);
 int snag_app_irc_flush_urgent(struct app_state *app, char *error, size_t error_size);

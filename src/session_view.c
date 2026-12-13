@@ -741,6 +741,37 @@ snag_view_server_control_result(struct snag_view_server *server, const json_t *r
 }
 
 int
+snag_view_server_prepare_shutdown(
+    struct snag_view_server *server, uint64_t generation, const json_t *result)
+{
+    const char *id = result ? snag_json_string(result, "id") : NULL;
+    struct view_receipt *receipt = server && id ? find_receipt(server, id) : NULL;
+    if (!receipt || !receipt->pending || !json_object_get(receipt->result, "expected") ||
+        !server->relay || !server->relay->view_attached ||
+        server->relay->generation != generation)
+        return snag_errno(ESTALE);
+    json_t *prepared = json_deep_copy(result);
+    json_t *expected = json_object_get(receipt->result, "expected");
+    json_t *operation = json_object_get(receipt->result, "operation");
+    if (!prepared || json_object_set_new(prepared, "type", json_string("result")) < 0 ||
+        json_object_set(prepared, "expected", expected) < 0 ||
+        json_object_set(prepared, "operation", operation) < 0 ||
+        json_object_set_new(prepared, "draft_cleared", json_integer(0)) < 0) {
+        json_decref(prepared);
+        return -1;
+    }
+    if (snag_session_relay_seal(server->relay, generation) < 0) {
+        json_decref(prepared);
+        return -1;
+    }
+    json_decref(receipt->result);
+    receipt->result = prepared;
+    receipt->pending = false;
+    if (server->pending == receipt) server->pending = NULL;
+    return 0;
+}
+
+int
 snag_view_server_report(struct snag_view_server *server, const json_t *report, const char *error)
 {
     if (!server) return 0;
@@ -839,7 +870,7 @@ refuse_request(struct view_peer *peer, const json_t *message, const char *error)
     const char *type = snag_json_string(message, "type");
     const char *id = snag_json_string(message, "id");
     if (type && snag_string_in(type, "submit command queue send steer cancel_turn "
-            "pause_active_goals select_primary submit_direct goal_replace") &&
+            "pause_active_goals select_primary submit_direct goal_replace prepare_shutdown") &&
         request_id(id))
         return reply(peer, json_pack("{s:s,s:s,s:s}", "type", "error", "id", id, "message", error));
     uint64_t edit;
@@ -1078,17 +1109,21 @@ admit_scoped_action(struct snag_view_server *server, struct view_peer *peer,
     bool pause = action == SNAG_TERM_PAUSE_ACTIVE_GOALS;
     bool direct = action == SNAG_TERM_SUBMIT_DIRECT;
     bool goal = action == SNAG_TERM_GOAL_REPLACE;
+    bool shutdown = action == SNAG_TERM_PREPARE_SHUTDOWN;
     if (!server->callbacks.turn_input || (direct && !direct_supported(server)) ||
-        (goal && !server->goal_access)) {
+        (goal && !server->goal_access) ||
+        (shutdown && (!server->relay || !server->callbacks.prepare_shutdown))) {
         return refuse_request(peer, message, direct ? "direct submission unavailable" :
-            pause ? "goal pause unavailable" : goal ? "goal replacement unavailable" :
+            pause ? "goal pause unavailable" : goal ? "goal replacement unavailable" : shutdown ?
+            "shutdown preparation unavailable" :
             "primary selection unavailable");
     }
     if (strcmp(snag_json_string(expected, "session"), server->session) ||
         strcmp(snag_json_string(expected, "instance"), server->instance)) {
         return refuse_request(peer, message, direct ? "direct submission targets another owner" :
             pause ? "goal pause targets another owner" :
-            goal ? "goal replacement targets another owner" :
+            goal ? "goal replacement targets another owner" : shutdown ?
+            "shutdown preparation targets another owner" :
             "primary selection targets another owner");
     }
     if (!peer->bound || generation != peer->generation)
@@ -1112,6 +1147,34 @@ admit_scoped_action(struct snag_view_server *server, struct view_peer *peer,
     if (server->callbacks.turn_input(server->callbacks.opaque, action, generation, message) < 0)
         return snag_view_server_result(server, id, "rejected", 0u, "admission unavailable");
     return reply(peer, json_incref(receipt->result));
+}
+
+static int
+prepare_shutdown(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
+{
+    const char *id = snag_json_bounded_string(json_object_get(message, "id"), SNAG_ID_HEX_LEN);
+    const char *session = snag_json_bounded_string(
+        json_object_get(message, "session"), SNAG_ID_HEX_LEN);
+    const char *instance = snag_json_bounded_string(
+        json_object_get(message, "instance"), SNAG_ID_HEX_LEN);
+    const json_t *watermark = json_object_get(message, "watermark");
+    const char *hash = snag_json_bounded_string(
+        json_object_get(watermark, "sha256"), SNAG_SHA256_HEX_LEN);
+    uint64_t generation, seq, end;
+    if (!request_id(id) || !request_id(session) || !request_id(instance) ||
+        snag_json_integer_u64(message, "generation", &generation) < 0 || !generation ||
+        !snag_json_exact_keys(watermark, "seq end sha256") ||
+        snag_json_integer_u64(watermark, "seq", &seq) < 0 || !seq ||
+        snag_json_integer_u64(watermark, "end", &end) < 0 || !end || !hash ||
+        strlen(hash) != SNAG_SHA256_HEX_LEN || !snag_hex_is_lower(hash, SNAG_SHA256_HEX_LEN))
+        return refuse_request(peer, message, "invalid shutdown preparation");
+    json_t *expected = json_pack("{s:s,s:s,s:I,s:O}", "session", session,
+        "instance", instance, "generation", (json_int_t)generation, "watermark", watermark);
+    if (!expected) return -1;
+    int rc = admit_scoped_action(
+        server, peer, message, generation, expected, SNAG_TERM_PREPARE_SHUTDOWN);
+    json_decref(expected);
+    return rc;
 }
 
 static int
@@ -1405,6 +1468,8 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         !strcmp(type, "goal_field") ? "type session instance goal_set_revision goal_id field" :
         !strcmp(type, "goal_replace") ?
             "type generation id session instance goal_set_revision goal_id objective" :
+        !strcmp(type, "prepare_shutdown") ?
+            "type generation id session instance watermark" :
         (!strcmp(type, "dictate_done") || !strcmp(type, "dictate_cancel")) ?
             "type generation capture" :
         !strcmp(type, "draft_get") ? "type generation route" :
@@ -1497,6 +1562,11 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             json_decref(capabilities);
             return -1;
         }
+        if (server->relay && server->callbacks.prepare_shutdown &&
+            json_array_append_new(features, json_string("prepare_shutdown")) < 0) {
+            json_decref(capabilities);
+            return -1;
+        }
         if (!capabilities || json_array_append_new(features,
             json_string(server->relay ? "detach" : "direct")) < 0 ||
             (server->relay &&
@@ -1528,6 +1598,7 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         return read_goals(server, peer, message, !strcmp(type, "goal_field"));
     if (!strcmp(type, "goal_replace"))
         return scoped_control(server, peer, message, SNAG_TERM_GOAL_REPLACE);
+    if (!strcmp(type, "prepare_shutdown")) return prepare_shutdown(server, peer, message);
     if (!strcmp(type, "submit_direct")) return submit_direct(server, peer, message);
     if (!strcmp(type, "send")) return submit(server, peer, message);
     if (!strcmp(type, "reserve")) {

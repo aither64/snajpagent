@@ -142,6 +142,16 @@ struct snag_journal_cursor {
     char prev_sha256[SNAG_SHA256_HEX_LEN + 1u];
 };
 
+/* Private supervised-resume custody. The caller supplies identities captured
+ * while the stopped session is exclusively held. */
+struct snag_managed_resume_cut {
+    uint64_t directory_dev, directory_ino;
+    uint64_t lock_dev, lock_ino;
+    uint64_t journal_dev, journal_ino;
+    uint64_t seq, end;
+    char sha256[SNAG_SHA256_HEX_LEN + 1u];
+};
+
 struct snag_voice_history_root {
     char transfer_id[SNAG_ID_HEX_LEN + 1u];
     struct snag_journal_cursor begin;
@@ -344,6 +354,9 @@ const char *snag_goal_wait_for(const struct snag_session *session);
 void snag_store_init(struct snag_store *store);
 void snag_store_close(struct snag_store *store);
 int snag_store_open(struct snag_store *store, const char *dotdir, char *error, size_t error_size);
+/* Open every existing private root needed by an owner without creating state. */
+int snag_store_open_existing(
+    struct snag_store *, const char *dotdir, char *error, size_t error_size);
 /* Open an existing private root and sessions directory for passive history. */
 int snag_store_open_history(struct snag_store *, const char *dotdir, char *, size_t);
 
@@ -360,6 +373,8 @@ int snag_session_create(struct snag_store *store, struct snag_session *session, 
     const char *provider, const char *model, const char *effort, char *error, size_t error_size);
 int snag_session_open(struct snag_store *store, struct snag_session *session, const char *prefix,
     char *error, size_t error_size);
+int snag_session_open_managed_resume(struct snag_store *, struct snag_session *, const char *,
+    const struct snag_managed_resume_cut *, char *, size_t);
 int snag_session_open_last(
     struct snag_store *store, struct snag_session *session, char *error, size_t error_size);
 int snag_store_find_last(

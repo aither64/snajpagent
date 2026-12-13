@@ -135,6 +135,7 @@ response lifecycle and wire digest without storing this observation.
 | `submit` with `generation`, 32-character lowercase hexadecimal `id`, and `text` | `result` with that ID and `pending`, followed by `committed` or `rejected`. Input without `route` addresses the rollout, including when the previous terminal showed IRC. A query route addresses that exact operator conversation. Active work uses existing steering/queue admission. Slash commands use the separate `command` exchange; `/ro` retains the ordinary read-only prompt syntax. |
 | `direct_tail` with `session`, `instance`, and `watermark` | With the optional `direct_tail` capability, read the current protected direct prompt and eligible committed reply preview. The peer can remain passive. |
 | `submit_direct` with `generation`, `id`, `session`, `instance`, `watermark`, `text`, and optional `protected_direct_revision` | With the optional `submit_direct` capability, accept one plain rollout input only if the named owner is idle at the specified journal boundary. A guarded request also requires the exact protected-history and settings observation. |
+| `prepare_shutdown` with `generation`, `id`, `session`, `instance`, and `watermark` | With the optional `prepare_shutdown` capability, seal a fully idle managed owner at the exact durable journal boundary. The owner retains passive state and receipt lookup until its supervisor stops it. |
 | `send` with `id` and `text` | Uses the same rollout input admission and receipts as `submit`, independently of the controlling attachment. Requires hello and the advertised capability; accepts no generation, route, command or draft revision. The existing controller and draft remain unchanged. |
 | `queue` with the same fields as `submit` | Retains the draft as a future rollout turn through ordinary queue admission. Only the rollout route is accepted. The capability is required; older owners retain `/queue TEXT`. Receipt identity includes queued versus immediate intent. |
 | `command` with `generation`, `id`, `text`, `route`, and optional `draft_revision` | `pending`, then `completed` with an immutable report or `terminal` before executing any effect. Uses the same mailbox, receipt and draft-revision rules as submission. |
@@ -386,6 +387,66 @@ authorization and a distinct ID to try a fresh frontier. Keep an uncertain
 attempt for reconciliation. Clients without the capability leave conditional
 submission unavailable. Ordinary input and existing journal formats are
 unchanged.
+
+### Managed shutdown and resume
+
+A managed owner can advertise `prepare_shutdown` after it has consumed its
+initial input. The request names the bound controller generation, the live
+session and instance, and an exact idle `watermark` with `seq`, `end`, and
+`sha256`. The owner refuses preparation while any turn, input, queue, timer,
+goal, draft, compaction, transfer, recovery, effect, or option change remains
+unsettled. It also checks the binary checkpoint at the same durable boundary.
+
+Admission first returns a scoped `pending` result. A successful terminal result
+has `status: "prepared"`, `operation: "prepare_shutdown"`, the original
+`expected` object, `draft_cleared: 0`, the prepared `watermark`,
+`direct_covered`, `initial_seq`, and `initial_request_id`. A selectable mixed
+subscription owner also includes `auth_revision`. The presenter installs this
+preallocated result and seals the relay in one step. The seal rejects new
+controllers, terminal attachments, direct input, independent input, commands,
+and draft mutation. Passive state and receipt requests remain available. A
+lost reply is recovered by looking up the original ID before the supervisor
+drains the owner. EOF does not unseal the owner, and normal teardown does not
+append session options after preparation.
+
+The private managed restart replaces the fresh-name arguments with:
+
+```text
+--internal-managed-new-v1 --dotdir D --config F --auth-dir A --resume ID --config-sha256 H --resume-cut CUT [--allow-primary-selection]
+```
+
+`ID` is the full native session ID. `CUT` is
+`Ddev:Dino:Ldev:Lino:Jdev:Jino:seq:end:sha256:initial_seq:initial_request_id`,
+with an additional final `auth_revision` field for the mixed subscription form.
+The numeric fields use canonical unsigned decimal strings. The hash and IDs use
+lowercase hexadecimal. The owner opens only the existing directory, lock, and
+binary journal, matches all three file identities, takes the writer lock, and
+requires exact EOF and the supplied boundary with strict tail rejection. It
+does not repair storage, restore saved hooks, append options, repeat the initial
+input, or start automatic work.
+
+Before READY, the owner scans protected history from the original Submit
+through the supplied boundary. Every completed direct turn needs its adjacent
+masked projection and close, matching serving credentials and continuation
+scope. The scan rebuilds transient protection state but persists no new secret
+or digest. A resumed owner starts idle with automatic work held. It publishes
+the current input guard only after the scan succeeds and accepts one guarded
+explicit input before releasing the hold.
+
+On Linux, mixed subscription restart also requires the exact stored-login
+revision sampled with the credential. Native ChatGPT writes set
+`user.snajpagent.auth-revision` on the temporary credential inode before its
+atomic rename. The private revision combines that random tag with the file
+device, inode, and ctime. Missing attribute support, a legacy writer, tag loss,
+or a replacement login leaves ordinary authentication usable but prevents this
+mixed restart.
+
+Repeated protected pages can add one `sealed` watermark. The helper verifies
+that it is an exact closed predecessor. Receipts through that cut must carry the
+original instance; every later pair must carry the fresh writer instance, and
+no pair can straddle the cut. The helper echoes the sealed request and returns
+the actual receipt instance in every proof. Existing requests without `sealed`
+retain their original single-instance behavior.
 
 ### Primary settings selection
 

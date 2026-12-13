@@ -394,6 +394,12 @@ candidate_message(struct snag_session_relay *relay, enum snag_session_message *e
         return snag_session_packet_set(&relay->rejection, SNAG_SESSION_STATUS, &attached, 1u);
     }
     if (type != SNAG_SESSION_RESERVE) return snag_errno(EPROTO);
+    if (relay->sealed) {
+        static const char sealed[] = SNAG_SESSION_BUSY;
+        relay->reject_reply = true;
+        return snag_session_packet_set(
+            &relay->rejection, SNAG_SESSION_ERROR, sealed, sizeof(sealed) - 1u);
+    }
     /* Explicit replacement retires only a classic frontend. Keep an active
      * workspace controller and input or commands still awaiting admission. */
     if (replace && relay->peer >= 0 && !relay->view_reserved && !relay->input_pending &&
@@ -564,7 +570,7 @@ int
 snag_session_relay_view_reserve(struct snag_session_relay *relay, uint64_t *generation)
 {
     if (relay->master < 0) return snag_errno(ENOTSUP);
-    if (relay->peer >= 0 || relay->view_reserved) return snag_errno(EBUSY);
+    if (relay->sealed || relay->peer >= 0 || relay->view_reserved) return snag_errno(EBUSY);
     relay->view_reserved = true;
     relay->view_attached = false;
     *generation = ++relay->generation;
@@ -584,4 +590,15 @@ snag_session_relay_view_release(struct snag_session_relay *relay, uint64_t gener
 {
     if (!relay->view_reserved || relay->generation != generation) return;
     relay->view_reserved = relay->view_attached = false;
+}
+
+int
+snag_session_relay_seal(struct snag_session_relay *relay, uint64_t generation)
+{
+    if (!relay || relay->sealed || !relay->view_reserved || !relay->view_attached ||
+        relay->generation != generation || relay->peer >= 0 || relay->input_pending ||
+        relay->command_reply)
+        return snag_errno(ESTALE);
+    relay->sealed = true;
+    return 0;
 }

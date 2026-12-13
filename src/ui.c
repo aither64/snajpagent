@@ -1246,6 +1246,8 @@ view_draft_history(void *opaque, const json_t *route, const char *text, size_t c
 static int
 view_draft(void *opaque, const json_t *route, const char *text, size_t cursor)
 {
+    struct snag_ui_display *display = opaque;
+    if (display->input_closed) return snag_errno(ESTALE);
     return view_draft_history(opaque, route, text, cursor, NULL);
 }
 
@@ -1719,7 +1721,8 @@ view_turn_input(void *opaque, enum snag_term_action action, uint64_t generation,
     memcpy(item->view_request, id, sizeof(item->view_request));
     if (turn_id) memcpy(item->turn_id, turn_id, sizeof(item->turn_id));
     if (action == SNAG_TERM_PAUSE_ACTIVE_GOALS || action == SNAG_TERM_SELECT_PRIMARY ||
-        action == SNAG_TERM_SUBMIT_DIRECT || action == SNAG_TERM_GOAL_REPLACE)
+        action == SNAG_TERM_SUBMIT_DIRECT || action == SNAG_TERM_GOAL_REPLACE ||
+        action == SNAG_TERM_PREPARE_SHUTDOWN)
         item->frontend_message = json_incref((json_t *)request);
     item->received_ms = snag_time_ms();
     item->attachment = generation;
@@ -1732,6 +1735,50 @@ view_turn_input(void *opaque, enum snag_term_action action, uint64_t generation,
     free(item->text);
     free(item);
     return snag_errno(EAGAIN);
+}
+
+static bool
+prepare_shutdown_drafts_empty(struct snag_ui_display *display)
+{
+    int synced = view_sync_drafts(display, true, NULL);
+    if (synced != 0) return false;
+    json_t *snapshot = snag_view_server_drafts(display->view);
+    json_t *rows = json_object_get(snapshot, "drafts");
+    bool empty = snapshot && json_is_array(rows);
+    for (size_t i = 0u; empty && i < json_array_size(rows); ++i) {
+        const json_t *text = json_object_get(json_array_get(rows, i), "text");
+        empty = json_is_string(text) && json_string_length(text) == 0u;
+    }
+    json_decref(snapshot);
+    return empty;
+}
+
+static int
+prepare_shutdown_display(struct snag_ui_display *display, uint64_t generation,
+    const json_t *result, bool *accepted)
+{
+    struct snag_ui_runtime *runtime = display->runtime;
+    *accepted = false;
+    if (!display->native || display->direct || !display->view || !display->relay ||
+        display->suspended || display->input_closed || display->native_barrier ||
+        display->view_repainting || display->painting_feedback || display->local ||
+        display->checkpoint_reply.len || atomic_load(&runtime->session_attachment) != generation ||
+        atomic_load(&runtime->session_pending) || atomic_load(&runtime->exit_requested) ||
+        atomic_load(&runtime->cancel) || atomic_load(&runtime->interrupt) ||
+        atomic_load(&runtime->yield_requested) || atomic_load(&runtime->dictation_control) ||
+        atomic_load(&runtime->steering_pending) ||
+        atomic_load_explicit(&runtime->actions.head, memory_order_acquire) !=
+            atomic_load_explicit(&runtime->actions.tail, memory_order_acquire))
+        return 0;
+    (void)pthread_mutex_lock(&runtime->input.lock);
+    bool input_empty = !runtime->input.len && !runtime->input.overflow;
+    (void)pthread_mutex_unlock(&runtime->input.lock);
+    if (!input_empty || !prepare_shutdown_drafts_empty(display)) return 0;
+    if (snag_view_server_prepare_shutdown(display->view, generation, result) < 0) return 0;
+    close_direct_tail(runtime);
+    display->input_closed = true;
+    *accepted = true;
+    return 0;
 }
 
 static int
@@ -1997,7 +2044,7 @@ apply_session(struct snag_ui_display *display, const struct snag_ui_command *com
         struct snag_view_callbacks callbacks = {
             view_bound, view_submit, view_control, display, view_feedback, view_draft,
             view_input_control, view_presented, view_turn_input,
-            command->data.listen.submit_direct};
+            command->data.listen.submit_direct, command->data.listen.prepare_shutdown};
         display->view =
             display->direct
                 ? snag_view_server_direct(display->direct_channel, session->id, callbacks)
@@ -3338,6 +3385,13 @@ apply_display(struct snag_ui_display *display, struct ui_message *message)
     struct snag_ui_runtime *runtime = display->runtime;
     size_t offset = 0u;
     bool raw = message->command.kind == SNAG_UI_RAW;
+#if SNAJPAGENT_VM
+    if (message->command.kind == SNAG_UI_PREPARE_SHUTDOWN)
+        return prepare_shutdown_display(display,
+            message->command.data.prepare_shutdown.generation,
+            message->command.data.prepare_shutdown.result,
+            message->command.data.prepare_shutdown.accepted);
+#endif
     if (message->public_continuation) {
         /* History already retained this item's begin. Restore only the classic
          * renderer so the canonical presentation has no duplicate operation. */
@@ -3757,9 +3811,11 @@ int
 snag_ui_session_listen(struct snag_ui *ui, const struct snag_session *session)
 {
     bool goal_directory = ui->native && !ui->direct && (ui->goal_access || ui->managed_new_off);
+    bool prepare_shutdown = ui->native && !ui->direct &&
+        (ui->managed_new_off || ui->managed_new_select);
     int rc = snag_ui_send(ui, (struct snag_ui_command){.kind = SNAG_UI_SESSION_LISTEN,
         .data.listen = {session, ui->view_instance, ui->submit_direct, goal_directory,
-            ui->goal_access, ui->direct_tail_access}});
+            ui->goal_access, ui->direct_tail_access, prepare_shutdown}});
     if (!rc) {
         ui->view_listening = SNAJPAGENT_VM && session != NULL;
         ui->view_goal_directory = ui->view_listening && goal_directory;
@@ -4075,6 +4131,16 @@ snag_ui_view_control_result(struct snag_ui *ui, const json_t *result)
         (struct snag_ui_command){.kind = SNAG_UI_VIEW_CONTROL_RESULT, .data.voice = result});
     ui->view_request[0] = '\0';
     return rc;
+}
+
+int
+snag_ui_prepare_shutdown(struct snag_ui *ui, uint64_t generation, const json_t *result)
+{
+    bool accepted = false;
+    int rc = snag_ui_send(ui, (struct snag_ui_command){.kind = SNAG_UI_PREPARE_SHUTDOWN,
+        .data.prepare_shutdown = {generation, &accepted, result}});
+    if (rc == 0 && accepted) ui->view_request[0] = '\0';
+    return rc < 0 ? -1 : accepted ? 1 : 0;
 }
 
 int
@@ -4661,7 +4727,8 @@ poll_action(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, c
     }
     /* Nested pumps have no idle admission boundary. */
     bool idle_only = item->action == SNAG_TERM_SELECT_PRIMARY ||
-        item->action == SNAG_TERM_SUBMIT_DIRECT || item->action == SNAG_TERM_GOAL_REPLACE;
+        item->action == SNAG_TERM_SUBMIT_DIRECT || item->action == SNAG_TERM_GOAL_REPLACE ||
+        item->action == SNAG_TERM_PREPARE_SHUTDOWN;
     if (idle_only && !owner_loop) {
         int rc = snag_ui_view_result(ui, item->view_request, "rejected", 0u,
             "owner is busy with foreground work");
