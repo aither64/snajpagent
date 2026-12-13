@@ -557,7 +557,7 @@ bool
 snag_app_hold_lost_goal_lease(struct app_state *app)
 {
     if (managed_goal_turn_authorized(app)) return false;
-    app->interrupt_requested = true;
+    app->interrupt_requested = SNAG_INTERRUPT_REQUESTED;
     return true;
 }
 
@@ -776,6 +776,9 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     }
     snag_app_preview_boundary(app);
 #endif
+    if (app->interrupt_requested == SNAG_INTERRUPT_CANCEL_PENDING &&
+        (committed < 0 || !strcmp(type, "turn_recovery")))
+        app->interrupt_requested = SNAG_INTERRUPT_REQUESTED;
     if (admission) {
         admission->committed = committed == 0;
         if (!committed) admission->sequence = seq;
@@ -1687,7 +1690,7 @@ snag_app_voice_interrupt(
     if (!app->session.cancel_requested && commit_event(app, "turn_cancel_requested",
                                               json_pack("{s:s}", "turn_id", turn), error, size) < 0)
         return -1;
-    app->interrupt_requested = true;
+    app->interrupt_requested = SNAG_INTERRUPT_REQUESTED;
     *result = snag_tool_result_terminal(true, "Turn cancellation requested.");
     return *result ? 0 : -1;
 }
@@ -2242,7 +2245,7 @@ refresh_model_cache(struct app_state *app, const struct snag_provider_config *on
     if (!providers) return snag_errno(ENOMEM);
     app->applying_controls = true;
     if (!app->session.active_turn && !app->input_closed) {
-        app->interrupt_requested = false;
+        app->interrupt_requested = SNAG_INTERRUPT_NONE;
         app->steering_requested = false;
     }
     if (app->ui.opened && set_input_prompt(app, true) < 0) goto out;
@@ -2543,7 +2546,7 @@ page_local_file(struct app_state *app, const char *argument)
     }
 #if SNAJPAGENT_VM
     if (view) {
-        if (!app->session.active_turn) app->interrupt_requested = false;
+        if (!app->session.active_turn) app->interrupt_requested = SNAG_INTERRUPT_NONE;
         view->snapshot = snag_vm_report_file(app->session.dir_fd, view->line,
             app->command_report->data, app->command_report->len, fd, view_file_cancel, app);
         saved = errno;
@@ -2821,7 +2824,7 @@ commit_model_selection(struct app_state *app, const struct snag_provider_config 
             persist_session(app, error, sizeof(error)) < 0)
             return app_error(app, error), -1;
         snag_app_irc_summary_close(app);
-        app->interrupt_requested = current_turn;
+        app->interrupt_requested = current_turn ? SNAG_INTERRUPT_REQUESTED : SNAG_INTERRUPT_NONE;
         app->model_switch_requested = false;
         app->goal_armed = false;
         if (save) {
@@ -3531,12 +3534,13 @@ service_external(void *opaque)
     /* Do not apply ordinary audio prompts while an external program owns input.
      * A lost native controller must close audio before replacement activates. */
     if (app->ui.native && !snag_ui_session_attachment(&app->ui) && snag_app_audio_service(app) < 0)
-        app->interrupt_requested = true;
-    if (service_attachment(app, true) < 0) app->interrupt_requested = true;
+        app->interrupt_requested = SNAG_INTERRUPT_REQUESTED;
+    if (service_attachment(app, true) < 0) app->interrupt_requested = SNAG_INTERRUPT_REQUESTED;
     /* The editor owns terminal input; the engine still owns live jobs and IRC. */
     if (snag_tools_service(0, snag_ui_wake_fd(&app->ui), error, sizeof(error)) < 0)
-        app->interrupt_requested = true;
-    if (app->networked && tick_irc(app, error, sizeof(error)) < 0) app->interrupt_requested = true;
+        app->interrupt_requested = SNAG_INTERRUPT_REQUESTED;
+    if (app->networked && tick_irc(app, error, sizeof(error)) < 0)
+        app->interrupt_requested = SNAG_INTERRUPT_REQUESTED;
     (void)snag_app_shutdown(app);
 }
 
@@ -4448,7 +4452,7 @@ handle_common_command(
     }
     if (active && strcmp(line, "/exit") == 0) {
         app->input_closed = true;
-        app->interrupt_requested = true;
+        app->interrupt_requested = SNAG_INTERRUPT_REQUESTED;
         return 0;
     }
     if (strcmp(line, "/yield") == 0) {
@@ -5216,7 +5220,8 @@ exact_turn_input(struct app_state *app, enum snag_term_action action, const char
             error[0] ? error : "exact turn input could not be retained");
     }
     if (cancel) {
-        app->interrupt_requested = true;
+        app->interrupt_requested = !app->interrupt_requested && !app->input_closed
+            ? SNAG_INTERRUPT_CANCEL_PENDING : SNAG_INTERRUPT_REQUESTED;
         return 2;
     }
     (void)snag_ui_submitted(&app->ui, "Steer › ", text, false);
@@ -5266,10 +5271,10 @@ again:;
     if (service_pager(app) < 0 || service_attachment(app, app->pager != NULL) < 0) return -1;
     if (app->pager && timeout_ms > 25u) timeout_ms = 25u;
     if (snag_mcp_watching(app->mcp) && timeout_ms > 100u) timeout_ms = 100u;
-    if (snag_app_shutdown(app) || snag_app_hold_lost_goal_lease(app) ||
-        (app->interrupt_requested && !leaving)) {
+    bool stopping = snag_app_shutdown(app) || snag_app_hold_lost_goal_lease(app);
+    if (stopping || (app->interrupt_requested && !leaving)) {
         snag_app_audio_close(app);
-        app->interrupt_requested = true;
+        if (stopping) app->interrupt_requested = SNAG_INTERRUPT_REQUESTED;
         return 2;
     }
     if (!leaving &&
@@ -5308,7 +5313,7 @@ again:;
     if (rc < 0) {
         int input_errno = errno;
         if (snag_app_shutdown(app)) {
-            app->interrupt_requested = true;
+            app->interrupt_requested = SNAG_INTERRUPT_REQUESTED;
             free(line);
             return 2;
         }
@@ -5352,7 +5357,7 @@ again:;
     if (action == SNAG_TERM_EXIT) {
         snag_app_audio_close(app);
         app->input_closed = true;
-        app->interrupt_requested = true;
+        app->interrupt_requested = SNAG_INTERRUPT_REQUESTED;
         free(line);
         return 2;
     }
@@ -5371,7 +5376,7 @@ again:;
             free(line);
             return -1;
         }
-        app->interrupt_requested = true;
+        app->interrupt_requested = SNAG_INTERRUPT_REQUESTED;
         free(line);
         return 2;
     }
@@ -5582,16 +5587,28 @@ interrupt_turn(struct app_state *app, const char *turn_id, const char *cause, bo
     char id[SNAG_ID_HEX_LEN + 1u];
     snag_app_irc_summary_close(app);
     memcpy(id, turn_id, sizeof(id));
-    if (snag_app_close_active_processes(app, id, cause, user_interrupt, error, error_size) < 0)
-        return -1;
+    int rc = snag_app_close_active_processes(app, id, cause, user_interrupt, error, error_size);
+    bool scoped = app->interrupt_requested == SNAG_INTERRUPT_CANCEL_PENDING;
+    /* Capture the live intent before turn_interrupted clears it. Any failed
+     * close leaves only ordinary interrupt deferral. */
+    bool reentry = !rc && scoped && user_interrupt && !app->input_closed &&
+        !atomic_load(&pending_shutdown_signal) && app->session.cancel_requested &&
+        app->session.active_turn && !strcmp(id, app->session.active_turn_id) &&
+        !strcmp(origin, "user") && !strcmp(reason, "cancelled");
+    if (scoped) app->interrupt_requested = SNAG_INTERRUPT_REQUESTED;
+    if (rc < 0) return -1;
     if (app->input_closed && !app->session.cancel_requested)
         return commit_event(app, "turn_recovery",
             snag_app_turn_failed_data(
                 id, "internal", "Session closed; unfinished turn retained for resume."),
             error, error_size);
-    return commit_event(app, "turn_interrupted",
+    rc = commit_event(app, "turn_interrupted",
         json_pack("{s:s,s:s,s:s}", "origin", origin, "reason", reason, "turn_id", id), error,
         error_size);
+    if (!rc && reentry && !app->session.active_turn && !app->input_closed &&
+        !atomic_load(&pending_shutdown_signal))
+        app->interrupt_requested = SNAG_INTERRUPT_CANCEL_CLOSED;
+    return rc;
 }
 
 static int
@@ -6039,7 +6056,7 @@ handoff:
         calls[i].insertion = NULL;
     }
     if (!strcmp(handoff, "turn_cancelled")) {
-        app->interrupt_requested = true;
+        if (!app->interrupt_requested) app->interrupt_requested = SNAG_INTERRUPT_REQUESTED;
         if (interrupt_turn(
                 app, turn_id, "user_interrupt", true, "user", "cancelled", error, error_size) < 0)
             return -1;
@@ -7737,7 +7754,7 @@ run_tracked_turn(struct app_state *app, const char *prompt, const struct snag_qu
         queued_copy.content = retained_content;
         queued = &queued_copy;
     }
-    if (!app->input_closed) app->interrupt_requested = false;
+    if (!app->input_closed) app->interrupt_requested = SNAG_INTERRUPT_NONE;
     if (!app->input_received_ms) app->input_received_ms = snag_time_ms();
     app->ui.input_received_ms = 0u;
     /* A later command can grant a new turn, but cannot change this turn's lease. */
@@ -8372,7 +8389,7 @@ submit_idle(
     /* A non-blank user submission ends post-cancel deferral: the user is
      * present, so subsequent ready chains (queue/timer/goal) may run. The
      * direct turn itself also clears interrupt_requested on entry. */
-    app->interrupt_requested = false;
+    app->interrupt_requested = SNAG_INTERRUPT_NONE;
     if (single_line && snag_prompt_command(prompt))
         starts_ready_chain = command_starts_ready_chain(prompt);
     if (starts_ready_chain || !snag_prompt_command(prompt))
@@ -8477,8 +8494,12 @@ direct_input_refusal(const struct app_state *app)
     const char *hash = snag_json_string(bound, "sha256");
     if (!ui->submit_direct || app->managed_initial_sha256 || !snag_app_model_enabled(app))
         return "direct submission unavailable";
-    if (!primary_selection_idle(app) || app->interrupt_requested || app->recovery_wait ||
-        session->last_turn_failed || session->policy_stopped || session->response_open ||
+    if (!primary_selection_idle(app) ||
+        (app->interrupt_requested &&
+            (app->interrupt_requested != SNAG_INTERRUPT_CANCEL_CLOSED ||
+                atomic_load(&pending_shutdown_signal))) ||
+        app->recovery_wait || session->last_turn_failed || session->policy_stopped ||
+        session->response_open ||
         session->pending_queue_count || session->pending_steering_count ||
         session->pending_call_count || session->process_count || session->timer_id[0] ||
         app->queue_edit_id[0] || app->draft_content || snag_ui_active_goal_count(session))
@@ -8938,6 +8959,8 @@ interactive_loop(struct app_state *app, const char *initial)
             }
             if (action == SNAG_TERM_CANCEL || action == SNAG_TERM_INTERRUPT) {
                 char error[256] = {0};
+                if (action == SNAG_TERM_INTERRUPT && app->interrupt_requested)
+                    app->interrupt_requested = SNAG_INTERRUPT_REQUESTED;
                 if (action == SNAG_TERM_INTERRUPT && app->session.active_turn &&
                     !app->queue_edit_id[0]) {
                     char turn_id[SNAG_ID_HEX_LEN + 1u];

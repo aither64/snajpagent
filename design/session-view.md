@@ -289,6 +289,13 @@ Existing checkpoint upkeep may advance the frontier before staging the input.
 In that case the attempt is stale and the checkpoint alone remains committed.
 The operation preserves drafts and never falls through to steering or queueing.
 
+With the same capability, once the owner commits the cancellation and records
+the matching turn interruption, a controller can submit new input to that same
+live owner. Use a new request ID and the current idle watermark. Cancellation
+defers retries, timers and goal continuation. An armed user queue or incoming
+IRC work can still advance the journal. Check the idle watermark again before
+submitting.
+
 A protocol `error` before admission creates no scoped receipt for the
 incoming request. This includes an invalid request, an unsupported
 operation, a different owner, a stale controller or an occupied admission
