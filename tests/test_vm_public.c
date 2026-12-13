@@ -133,10 +133,32 @@ test_stream_preview(void)
     snag_vm_preview_close(&preview);
 }
 
+static void
+test_stream_rescan(void)
+{
+    struct snag_vm_preview preview = {0};
+    const char *values[] = {"?guard", "fixture-key", "<redacted:secret>"};
+    struct snag_wire_secrets literals = {.values = values, .count = 3u};
+    uint64_t deadline = snag_monotonic_ms() + 5000u;
+    assert(!snag_vm_preview_append(&preview, "\033gua", 4u, &literals, deadline));
+    assert(!snag_vm_preview_rescan(&preview.text, &literals, deadline));
+    assert(!snag_vm_preview_append(&preview, "rd", 2u, &literals, deadline));
+    assert(snag_vm_preview_rescan(&preview.text, &literals, deadline) < 0 && errno == EINVAL);
+    snag_vm_preview_close(&preview);
+
+    assert(!snag_vm_preview_append(&preview, "fixture-key ", 12u, &literals, deadline));
+    assert(snag_vm_preview_rescan(&preview.text, &literals, deadline) < 0 && errno == EINVAL);
+    snag_vm_preview_close(&preview);
+
+    assert(snag_vm_preview_rescan(&preview.text, &literals, snag_monotonic_ms()) < 0 &&
+        errno == ETIMEDOUT);
+}
+
 int
 main(void)
 {
     test_stream_preview();
+    test_stream_rescan();
     test_terminal_protection_group();
     json_t *events = json_array();
     assert(events);

@@ -21,6 +21,9 @@
 #include "term.h"
 #include "ui.h"
 #include "turn.h"
+#if SNAJPAGENT_VM
+#include "vm_public.h"
+#endif
 
 #include "snag_jansson.h"
 #include <stdbool.h>
@@ -80,6 +83,16 @@ struct app_state {
         char request[SNAG_ID_HEX_LEN + 1u], turn[SNAG_ID_HEX_LEN + 1u];
         bool ineligible, armed, terminal_input;
     } direct_history;
+    struct {
+        struct snag_vm_preview projection;
+        const struct snag_responses_stream *stream;
+        const struct snag_secret_set *secrets;
+        char id[SNAG_ID_HEX_LEN + sizeof("/0")];
+        char turn[SNAG_ID_HEX_LEN + 1u], local_item[SNAG_ID_HEX_LEN + 1u];
+        uint64_t input_seq, cycle, projection_ms, frame_cut, stopped_at;
+        size_t raw_end;
+        bool in_frame;
+    } assistant_preview;
     struct snag_buf view_control_reports[7];
     unsigned int view_controls, view_control_errors;
     struct app_view_command *view_command;
@@ -375,6 +388,12 @@ int snag_app_recover_cwd(struct app_state *, char *, size_t);
 int snag_app_skills_begin(struct app_state *, const char *, bool, bool, char *, size_t);
 int snag_app_skills_tool(struct app_state *, const struct snag_response_item *, json_t **,
     char *, size_t);
+#if SNAJPAGENT_VM
+void snag_app_preview_clear(struct app_state *);
+void snag_app_preview_boundary(struct app_state *);
+void snag_app_preview_observe(void *, enum snag_provider_preview_event,
+    const struct snag_responses_stream *, const struct snag_secret_set *);
+#endif
 int snag_app_commit_event(
     struct app_state *app, const char *type, json_t *data, char *error, size_t error_size);
 bool snag_app_measured_input(struct app_state *app, uint64_t *tokens);

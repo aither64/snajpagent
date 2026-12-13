@@ -96,6 +96,8 @@ struct provider_ctx {
     bool (*retry_allowed)(const void *opaque);
     void *pump_opaque;
     snag_provider_ready_fn ready;
+    snag_provider_preview_fn preview;
+    bool preview_bound;
     void *ready_opaque;
     bool ready_announced;
     const char *accept;
@@ -628,6 +630,45 @@ low_speed_seconds(uint32_t idle_timeout_ms)
 }
 
 static void
+observe_preview(struct provider_ctx *ctx, enum snag_provider_preview_event event)
+{
+    int saved = errno;
+    ctx->preview(ctx->pump_opaque, event, &ctx->stream, &ctx->secrets);
+    errno = saved;
+}
+
+static void
+unbind_preview(struct provider_ctx *ctx)
+{
+    if (!ctx->preview_bound) return;
+    observe_preview(ctx, SNAG_PROVIDER_PREVIEW_UNBIND);
+    ctx->preview_bound = false;
+}
+
+static void
+bind_first_preview(struct provider_ctx *ctx)
+{
+#if LIBCURL_VERSION_NUM >= 0x075000
+    const struct snag_secret_source *key = &ctx->provider->api_key;
+    if (!ctx->preview || ctx->provider->auth != SNAG_AUTH_API_KEY || !key->retained ||
+        !key->snapshot || !ctx->credential.len ||
+        strcmp(key->snapshot, ctx->credential.value) ||
+        !ctx->secrets.checked_config || ctx->secrets.unresolved_sources)
+        return;
+    for (size_t i = 0u; i < ctx->secrets.wire.count; ++i) {
+        const unsigned char *secret = (const unsigned char *)ctx->secrets.wire.values[i];
+        if (!snag_utf8_valid(secret, strlen((const char *)secret), true)) return;
+    }
+    ctx->stream.preview_stage = SNAG_PREVIEW_AWAIT_CREATED;
+    ctx->preview_bound = true;
+    observe_preview(ctx, SNAG_PROVIDER_PREVIEW_BIND);
+#else
+    /* Older curl cannot rule out internal retry of a reused connection. */
+    (void)ctx;
+#endif
+}
+
+static void
 begin_attempt(struct provider_ctx *ctx)
 {
     ctx->attempt_started_ms = snag_monotonic_ms();
@@ -785,6 +826,7 @@ perform_with_retry(
     for (;;) {
         long request_size = 0;
         begin_attempt(ctx);
+        bind_first_preview(ctx);
         code = perform_request(curl, process_controls, ctx, snag_ui_wake_fd(ctx->render), 25,
             ctx->transport);
         /* Re-enter through the normal retry policy after a reused connection
@@ -808,6 +850,9 @@ perform_with_retry(
                 code = CURLE_PARTIAL_FILE;
             }
         }
+        /* Drop the borrow before any retry wait, refresh or decoder reset. */
+        unbind_preview(ctx);
+        ctx->preview = NULL;
         if (curl_easy_getinfo(curl, CURLINFO_REQUEST_SIZE, &request_size) == CURLE_OK &&
             request_size > 0)
             ctx->request_may_have_been_sent = true;
@@ -1430,6 +1475,7 @@ static int
 provider_ctx_finish(struct provider_ctx *ctx, int rc, char *error, size_t error_size)
 {
     if (ctx->cancel_code == 1 || ctx->cancel_code == 2) rc = ctx->cancel_code;
+    unbind_preview(ctx);
     if (rc != 0) redact_diagnostic(&ctx->secrets, error, error_size);
     if (ctx->curl) curl_easy_cleanup(ctx->curl);
     curl_slist_free_all(ctx->headers);
@@ -2111,20 +2157,25 @@ static int
 response_record(void *opaque, const struct snag_sse_record *record)
 {
     struct provider_ctx *ctx = opaque;
+    if (ctx->preview_bound) observe_preview(ctx, SNAG_PROVIDER_PREVIEW_FRAME_BEGIN);
     int rc = snag_responses_sse_record(&ctx->stream, record);
 
     if (rc == 0 && ctx->stream.created && !ctx->ready_announced) {
         ctx->ready_announced = true;
         if (ctx->ready && ctx->ready(ctx->ready_opaque) < 0) {
             ctx_error(ctx, "cannot report provider request readiness");
-            return -1;
+            rc = -1;
         }
     }
     /* Encrypted continuation size does not measure newly generated tokens. */
     if (rc == 0 && ctx->progress &&
         ctx->progress(ctx->pump_opaque, ctx->stream.text_bytes) < 0) {
         ctx_error(ctx, "cannot report provider context growth");
-        return -1;
+        rc = -1;
+    }
+    if (ctx->preview_bound) {
+        if (rc != 0) ctx->stream.preview_stage = SNAG_PREVIEW_STOPPED;
+        observe_preview(ctx, SNAG_PROVIDER_PREVIEW_FRAME_END);
     }
     return rc;
 }
@@ -2136,6 +2187,19 @@ snag_provider_responses_create(const struct snag_provider_connection *connection
     void *ready_opaque, struct snag_response_graph *graph, struct snag_provider_failure *failure,
     struct snag_secret_set *protection, char *error, size_t error_size, unsigned int *retry_count)
 {
+    return snag_provider_responses_create_observed(connection, create_request, emit, emit_opaque,
+        hosted, hosted_opaque, ready, ready_opaque, graph, failure, protection, NULL, error,
+        error_size, retry_count);
+}
+
+int
+snag_provider_responses_create_observed(const struct snag_provider_connection *connection,
+    const json_t *create_request, snag_responses_emit_fn emit, void *emit_opaque,
+    snag_responses_hosted_fn hosted, void *hosted_opaque, snag_provider_ready_fn ready,
+    void *ready_opaque, struct snag_response_graph *graph, struct snag_provider_failure *failure,
+    struct snag_secret_set *protection, snag_provider_preview_fn preview, char *error,
+    size_t error_size, unsigned int *retry_count)
+{
     struct provider_ctx ctx;
     char diagnostic[sizeof(ctx.stream.diagnostic)] = {0};
     int rc = -1;
@@ -2146,6 +2210,7 @@ snag_provider_responses_create(const struct snag_provider_connection *connection
         return snag_fail(error, error_size, EINVAL, "invalid provider request");
     provider_ctx_init(&ctx, connection, SNAG_CONTEXT_MAX_REQUEST, SNAG_WIRE_BODY_MAX);
     ctx.ready = ready;
+    ctx.preview = preview;
     ctx.protection_out = protection;
     ctx.ready_opaque = ready_opaque;
     snag_responses_stream_init(&ctx.stream, emit, emit_opaque);

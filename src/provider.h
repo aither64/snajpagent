@@ -167,6 +167,25 @@ int snag_provider_responses_create(const struct snag_provider_connection *connec
     void *ready_opaque, struct snag_response_graph *graph, struct snag_provider_failure *failure,
     struct snag_secret_set *protection, char *error, size_t error_size, unsigned int *retry_count);
 
+enum snag_provider_preview_event {
+    SNAG_PROVIDER_PREVIEW_BIND,
+    SNAG_PROVIDER_PREVIEW_FRAME_BEGIN,
+    SNAG_PROVIDER_PREVIEW_FRAME_END,
+    SNAG_PROVIDER_PREVIEW_UNBIND
+};
+
+/* A private synchronous observer. BIND borrows the first attempt's decoder
+ * and literal set until UNBIND. No preview decision changes the request. */
+typedef void (*snag_provider_preview_fn)(void *, enum snag_provider_preview_event,
+    const struct snag_responses_stream *, const struct snag_secret_set *);
+
+int snag_provider_responses_create_observed(const struct snag_provider_connection *connection,
+    const json_t *request, snag_responses_emit_fn emit, void *emit_opaque,
+    snag_responses_hosted_fn hosted, void *hosted_opaque, snag_provider_ready_fn ready,
+    void *ready_opaque, struct snag_response_graph *graph, struct snag_provider_failure *failure,
+    struct snag_secret_set *protection, snag_provider_preview_fn preview, char *error,
+    size_t error_size, unsigned int *retry_count);
+
 int snag_provider_models_list(const struct snag_provider_connection *connection, json_t **models,
     char *error, size_t error_size);
 
