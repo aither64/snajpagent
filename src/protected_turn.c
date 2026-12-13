@@ -2,6 +2,7 @@
 #include "protected_turn.h"
 #include "base.h"
 #include "context.h"
+#include "irc.h"
 #include "json.h"
 #include "secret_source.h"
 #include "turn.h"
@@ -193,12 +194,57 @@ consume_steers(struct snag_protected_turn *turn, uint64_t seq, const json_t *dat
 }
 
 static int
+remember_irc_source(struct snag_protected_turn *turn, uint64_t seq, const char *type,
+    const json_t *data)
+{
+    struct snag_irc_event event;
+    if (snag_irc_event_record_read(type, data, &event) < 0) return -1;
+    if (!event.input) return 0;
+    if (seq <= turn->last_irc_input || !snag_irc_event_model_visible(&event) ||
+        (event.routed && event.route.kind != SNAG_IRC_CHANNEL))
+        return snag_errno(ENOTSUP);
+    turn->last_irc_input = seq;
+    turn->irc_sources.max = SNAG_MAX_IRC_SNAPSHOT;
+    return snag_buf_append(&turn->irc_sources, &seq, sizeof(seq));
+}
+
+static int
+admit_irc_sources(struct snag_protected_turn *turn, const json_t *data)
+{
+    const json_t *sequences = json_object_get(data, "sequences");
+    size_t count = json_array_size(sequences);
+    if (!count) return snag_errno(ENOTSUP);
+    uint64_t *sources = (uint64_t *)turn->irc_sources.data;
+    size_t verified = 0u, kept = 0u;
+    size_t length = turn->irc_sources.len / sizeof(*sources);
+    for (size_t i = 0u; i < length; ++i) {
+        uint64_t seq = sources[i];
+        if (verified < count) {
+            json_int_t next = json_integer_value(json_array_get(sequences, verified));
+            if (next <= 0 || seq > (uint64_t)next) return snag_errno(ENOTSUP);
+            if (seq == (uint64_t)next) {
+                ++verified;
+                continue;
+            }
+        }
+        sources[kept++] = seq;
+    }
+    if (verified != count) return snag_errno(ENOTSUP);
+    turn->irc_sources.len = kept * sizeof(*sources);
+    return 0;
+}
+
+static int
 start_response(struct snag_protected_turn *turn, uint64_t seq, const json_t *data)
 {
     const char *id = event_id(data, "response_id");
     const char *hash = snag_json_string(data, "request_sha256");
     uint64_t cycle;
     const char *summary = snag_json_string(data, "compact_id");
+    uint64_t irc = 0u;
+    if (json_object_get(data, "irc_seq") &&
+        (snag_json_integer_u64(data, "irc_seq", &irc) < 0 || irc > turn->last_irc_input))
+        return snag_errno(ENOTSUP);
     if (!turn->start || turn->response_open || turn->cancelled || json_object_size(turn->calls) ||
         turn->compact[0] || strcmp(summary ? summary : "", turn->summary) ||
         !id || json_object_get(turn->responses, id) || !same(data, "turn_id", turn->turn) ||
@@ -430,7 +476,11 @@ snag_protected_turn_event(struct snag_protected_turn *turn, uint64_t seq, const 
     }
     if (snag_string_in(type, "future_turn_queued future_turn_edited future_turn_cancelled"))
         return track_queue(turn, seq, type, data);
-    const json_t *input = !strcmp(type, "irc_admitted") ? json_object_get(data, "input") :
+    if (snag_string_in(type, "irc_event irc_event_v2"))
+        return remember_irc_source(turn, seq, type, data);
+    bool irc = !strcmp(type, "irc_admitted");
+    if (irc && admit_irc_sources(turn, data) < 0) return -1;
+    const json_t *input = irc ? json_object_get(data, "input") :
         !strcmp(type, "input_received") ? data : NULL;
     if (input) {
         if (turn->input || turn->start || !plain_source(input) ||
@@ -441,7 +491,6 @@ snag_protected_turn_event(struct snag_protected_turn *turn, uint64_t seq, const 
         turn->input_seq = seq;
         return 0;
     }
-    bool irc = !strcmp(type, "irc_admitted");
     const json_t *steer = irc ? json_object_get(data, "steering") :
         !strcmp(type, "steering_added") ? data : NULL;
     if (steer || !strcmp(type, "irc_reply_reminder")) {
@@ -482,8 +531,8 @@ snag_protected_turn_event(struct snag_protected_turn *turn, uint64_t seq, const 
             "goal_started goal_replaced goal_reworded goal_locked goal_paused goal_blocked "
             "goal_completed goal_resumed goal_cancelled goal_blocked_wait_for retry_auto_changed "
             "turn_yield_requested turn_recovery turn_fallback_started process_output "
-            "process_closed irc_event irc_event_v2 "
-            "irc_snapshot irc_admitted irc_sleep_set irc_sleep_woke rule_log rule_transform"))
+            "process_closed irc_snapshot irc_admitted irc_sleep_set irc_sleep_woke rule_log "
+            "rule_transform"))
         return 0;
     return snag_errno(ENOTSUP);
 }
@@ -498,6 +547,7 @@ snag_protected_turn_close(struct snag_protected_turn *turn)
     json_decref(turn->fragments);
     json_decref(turn->input);
     json_decref(turn->responses);
+    snag_buf_free(&turn->irc_sources);
     *turn = (struct snag_protected_turn){0};
 }
 
@@ -520,10 +570,15 @@ snag_protected_turn_advance(struct snag_protected_turn *turn)
     memcpy(summary, turn->summary, sizeof(summary));
     uint64_t last_close = turn->last_close;
     json_t *queue = turn->queue;
+    struct snag_buf irc_sources = turn->irc_sources;
+    uint64_t last_irc_input = turn->last_irc_input;
     turn->queue = turn->steers = NULL;
+    turn->irc_sources = (struct snag_buf){0};
     snag_protected_turn_close(turn);
     turn->queue = queue;
     turn->steers = steers;
+    turn->irc_sources = irc_sources;
+    turn->last_irc_input = last_irc_input;
     turn->last_close = last_close;
     memcpy(turn->summary, summary, sizeof(turn->summary));
 }

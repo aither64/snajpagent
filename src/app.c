@@ -1063,7 +1063,9 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     bool turn_close = app->protected_turn.enabled &&
         snag_string_in(type, "turn_completed turn_completed_silent turn_interrupted");
     json_t *turn_receipt = turn_close ? protected_turn_stage(app, type, data) : NULL;
-    if (private_chat && app->protected_turn.enabled) protected_turn_hold(app);
+    if (private_chat && (!app->irc_supervised || json_is_true(json_object_get(data, "input"))) &&
+        app->protected_turn.enabled)
+        protected_turn_hold(app);
     json_t *turn_data = app->protected_turn.enabled && !turn_close ? json_incref(data) : NULL;
     bool fallback_transition = app->managed_subscription_transition &&
         snag_string_in(type, "response_failed turn_fallback_started");
@@ -6828,7 +6830,8 @@ direct_public_response(const struct app_state *app,
         !session->process_count && !json_array_size(session->active_skills) &&
         !app->turn_instructions.count &&
         (!session->turn_fallback_active || fallback_candidate) && !app->networked &&
-        !projection->uncovered_auxiliary_input && !projection->irc_seq && !projection->irc_count &&
+        !app->host_tool && !projection->uncovered_auxiliary_input &&
+        !projection->irc_seq && !projection->irc_count &&
         !json_array_size(steering) &&
         !json_object_get(projection->create_request.value, "previous_response_id") &&
         !json_object_size(app->config->mcp_servers) && !app->audio && !app->voice &&
