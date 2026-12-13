@@ -178,6 +178,8 @@ struct snag_irc_core {
     bool hosting;
     bool connected_streams;
     bool streams_closed;
+    int streams_control;
+    atomic_bool *streams_retired;
     char listen[SNAG_CONFIG_IRC_ENDPOINT_MAX + 1u];
     char server_name[SNAG_CONFIG_IRC_NICK_MAX + 1u];
     char room[SNAG_CONFIG_IRC_ROOM_MAX + 2u];
@@ -199,6 +201,7 @@ struct snag_irc_core {
 };
 
 static size_t utf8_chunk(const char *text, size_t len, size_t max);
+static void close_streams(struct snag_irc_core *, const char *);
 static void format_time(uint64_t timestamp_ms, char out[32u]);
 static size_t chat_chunk(const char *text, size_t len);
 static int trace_wire(struct irc_conn *, char, const char *, size_t);
@@ -434,8 +437,8 @@ tcp_endpoint_valid(const char *endpoint)
     return split_endpoint(endpoint, host, sizeof(host), port, sizeof(port)) == 0;
 }
 
-static bool
-stream_endpoint_valid(const char *endpoint)
+bool
+snag_irc_stream_endpoint_valid(const char *endpoint)
 {
     size_t len;
     size_t namespace_len;
@@ -461,7 +464,7 @@ stream_endpoint_valid(const char *endpoint)
 static bool
 endpoint_valid(const char *endpoint)
 {
-    return stream_endpoint_valid(endpoint) || tcp_endpoint_valid(endpoint);
+    return snag_irc_stream_endpoint_valid(endpoint) || tcp_endpoint_valid(endpoint);
 }
 
 bool
@@ -472,7 +475,7 @@ snag_irc_endpoint_equal(const char *a, const char *b)
     char aport[6u];
     char bport[6u];
 
-    if (stream_endpoint_valid(a)) return b && strcmp(a, b) == 0;
+    if (snag_irc_stream_endpoint_valid(a)) return b && strcmp(a, b) == 0;
     return split_endpoint(a, ahost, sizeof(ahost), aport, sizeof(aport)) == 0 &&
            split_endpoint(b, bhost, sizeof(bhost), bport, sizeof(bport)) == 0 &&
            strcasecmp(ahost, bhost) == 0 && strcmp(aport, bport) == 0;
@@ -695,6 +698,33 @@ queue_line(struct irc_conn *conn, const char *fmt, ...)
     return 0;
 }
 
+static bool
+stream_control_pending(const struct snag_irc_core *irc)
+{
+    if (irc->streams_control < 0 || irc->streams_closed) return false;
+    snag_socket_event control = {.fd = (snag_socket)irc->streams_control, .events = SNAG_NET_READ};
+    int rc;
+    do {
+        rc = snag_socket_poll(&control, 1u, 0);
+    } while (rc < 0 && errno == EINTR);
+    return rc != 0;
+}
+
+void
+snag_irc_core_watch_streams(struct snag_irc_core *irc, int control, atomic_bool *retired)
+{
+    irc->streams_control = control;
+    irc->streams_retired = retired;
+}
+
+bool
+snag_irc_core_stop_if_control_ready(struct snag_irc_core *irc)
+{
+    if (stream_control_pending(irc))
+        close_streams(irc, "The managed IRC connection is unavailable.");
+    return irc->streams_closed;
+}
+
 static int
 flush_conn(struct irc_conn *conn)
 {
@@ -703,6 +733,7 @@ flush_conn(struct irc_conn *conn)
         if (conn->private_active) return 0;
     }
     while (conn->output_offset < conn->output.len) {
+        if (stream_control_pending(conn->owner)) return snag_errno(ECANCELED);
         ssize_t written = snag_socket_send(conn->fd, conn->output.data + conn->output_offset,
             conn->output.len - conn->output_offset);
 
@@ -985,6 +1016,7 @@ private_flush(struct irc_conn *conn)
             continue;
         }
         conn->private_active = send;
+        if (stream_control_pending(conn->owner)) return snag_errno(ECANCELED);
         ssize_t written =
             snag_socket_send(conn->fd, send->wire + send->offset, send->length - send->offset);
         if (written < 0 && errno == EINTR) continue;
@@ -1585,7 +1617,6 @@ server_peer_by_nick(const struct snag_irc_core *irc, const char *nick)
 }
 
 static void server_drop_peer(struct snag_irc_core *irc, struct irc_conn *peer, const char *reason);
-static void close_streams(struct snag_irc_core *irc, const char *reason);
 
 static int
 server_event_line(struct snag_irc_core *irc, struct irc_conn *peer,
@@ -1753,7 +1784,9 @@ server_send_history(struct snag_irc_core *irc, struct irc_conn *peer)
         after = !strcmp(peer->since_stream, irc->stream) ? peer->since_sequence : 0u;
         uint64_t oldest =
             irc->history_count ? irc->history[irc->history_start].sequence : irc->sequence + 1u;
-        bool gap = after && (after < oldest - 1u || after > irc->sequence);
+        bool gap = (after && (after < oldest - 1u || after > irc->sequence)) ||
+            (irc->connected_streams && peer->since_stream[0] &&
+                strcmp(peer->since_stream, irc->stream));
         if (after > irc->sequence) after = 0u;
         if (queue_line(peer, ":%s BATCH +%s chathistory %s %s %u", irc->server_name, batch_id,
                 irc->room, irc->stream, gap ? 1u : 0u) < 0)
@@ -3493,6 +3526,7 @@ close_streams(struct snag_irc_core *irc, const char *reason)
 {
     if (irc->streams_closed) return;
     irc->streams_closed = true;
+    if (irc->streams_retired) atomic_store(irc->streams_retired, true);
     ++irc->route_revision;
     /* Close both ends before any delivery or disconnect callbacks can block. */
     close_stream_fds(irc);
@@ -3558,7 +3592,7 @@ read_conn(struct snag_irc_core *irc, struct irc_conn *conn)
         ssize_t got;
         size_t available = sizeof(conn->input) - conn->input_len;
 
-        if (!available) return 1;
+        if (!available || stream_control_pending(irc)) return 1;
         got = snag_socket_recv(conn->fd, conn->input + conn->input_len, available);
         if (got > 0) {
             conn->input_len += (size_t)got;
@@ -3588,6 +3622,7 @@ read_conn(struct snag_irc_core *irc, struct irc_conn *conn)
             memmove(conn->input, conn->input + wire_len, conn->input_len - wire_len);
             conn->input_len -= wire_len;
             if (trace_wire(conn, '<', line, len) < 0) return -1;
+            if (stream_control_pending(irc)) return 1;
             rc = conn->outgoing ? client_dispatch(irc, conn, line)
                                 : server_dispatch(irc, conn, line);
             if (rc != 0) return rc;
@@ -3706,8 +3741,8 @@ core_open(struct snag_irc_core **out, const struct snag_config *config, const ch
     }
     *out = NULL;
     if (streams && (!config->irc.room_name[0] ||
-            !stream_endpoint_valid(config->irc.listen_explicit ? config->irc.listen
-                                                              : config->irc.clients[0]) ||
+            !snag_irc_stream_endpoint_valid(config->irc.listen_explicit ? config->irc.listen
+                                                                       : config->irc.clients[0]) ||
             !nick_valid(config->irc.model_nick) || !nick_valid(config->irc.operator_nick) ||
             !irc_casecmp(config->irc.model_nick, config->irc.operator_nick)))
         return snag_fail(error, error_size, EINVAL, "invalid managed IRC endpoint, room or nicks");
@@ -3726,6 +3761,7 @@ core_open(struct snag_irc_core **out, const struct snag_config *config, const ch
     irc->listener = SNAG_SOCKET_INVALID;
     irc->hosting = config->irc.listen_explicit;
     irc->connected_streams = streams != NULL;
+    irc->streams_control = -1;
     irc->event_fn = event_fn;
     irc->trace_fn = trace_fn;
     irc->event_opaque = event_opaque;
@@ -4001,13 +4037,16 @@ int
 snag_irc_core_tick(
     struct snag_irc_core *irc, int timeout_ms, snag_wake_fd wake_fd, char *error, size_t error_size)
 {
-    snag_socket_event fds[4u + IRC_SERVER_PEERS];
+    snag_socket_event fds[5u + IRC_SERVER_PEERS];
     struct irc_conn *owners[sizeof(fds) / sizeof(fds[0])];
     size_t count = 1u;
     int polled;
 
     if (!irc) return snag_errno(EINVAL);
-    if (irc->connection[0] && !irc->connections_announced) {
+    if (!irc->streams_closed && snag_irc_core_stop_if_control_ready(irc)) {
+        return irc->callback_failed ? -1 : 0;
+    }
+    if (!irc->streams_closed && irc->connection[0] && !irc->connections_announced) {
         if (irc->hosting) {
             for (size_t role = 0u; role < 2u; ++role) {
                 struct irc_conn *link = &irc->conns[role];
@@ -4041,6 +4080,10 @@ snag_irc_core_tick(
         if (timeout_ms < 0 || retry < timeout_ms) timeout_ms = retry;
     }
     fds[0] = (snag_socket_event){wake_fd, SNAG_NET_READ, 0};
+    if (!irc->streams_closed && irc->streams_control >= 0) {
+        fds[count++] = (snag_socket_event){(snag_socket)irc->streams_control, SNAG_NET_READ, 0};
+    }
+    size_t first_io = count;
     if (irc->listener != SNAG_SOCKET_INVALID) {
         fds[count].fd = irc->listener;
         fds[count].events = SNAG_NET_READ;
@@ -4079,11 +4122,24 @@ snag_irc_core_tick(
         polled = snag_socket_poll(fds, count, timeout_ms);
     } while (polled < 0 && errno == EINTR);
     if (polled < 0) goto fail;
-    for (size_t i = 1u; i < count; ++i) {
+    if (first_io > 1u && fds[1].revents) {
+        close_streams(irc, "The managed IRC connection is unavailable.");
+        return irc->callback_failed ? -1 : 0;
+    }
+    for (size_t i = first_io; irc->connected_streams && i < count; ++i) {
+        if (fds[i].revents & (SNAG_NET_ERROR | SNAG_NET_HUP | SNAG_NET_INVALID)) {
+            close_streams(irc, "The managed IRC connection is unavailable.");
+            return irc->callback_failed ? -1 : 0;
+        }
+    }
+    for (size_t i = first_io; i < count; ++i) {
         struct irc_conn *conn = owners[i];
         int rc = 0;
 
         if (!fds[i].revents) continue;
+        if (snag_irc_core_stop_if_control_ready(irc)) {
+            return irc->callback_failed ? -1 : 0;
+        }
         if (!conn) {
             if (accept_peers(irc) < 0) goto fail;
             continue;
@@ -4274,6 +4330,8 @@ set_nick_as(struct snag_irc_core *irc, const char *nick, enum link_role role, ch
 
     if (!irc || !nick || !nick_valid(nick))
         return snag_fail(error, error_size, EINVAL, "IRC nick is invalid");
+    if (irc->connected_streams)
+        return snag_fail(error, error_size, EPERM, "Managed IRC nicknames are fixed.");
     if (!snag_strcpy(clean, sizeof(clean), nick))
         return snag_errorf(error, error_size, "IRC nick is invalid");
     identity = &irc->conns[role];
@@ -4519,6 +4577,11 @@ snag_irc_core_view(const struct snag_irc_core *irc, struct snag_irc_view *view)
     (void)snag_strcpy(view->model, sizeof(view->model), snag_irc_core_model_nick(irc));
     (void)snag_strcpy(view->operator, sizeof(view->operator), snag_irc_core_operator_nick(irc));
     view->joined = !irc->streams_closed && (irc->hosting || irc->conns[LINK_AGENT].joined);
+    if (irc->streams_control >= 0) {
+        size_t first = irc->hosting ? 2u : 0u;
+        view->joined = !irc->streams_closed && irc->conn_count >= first + 2u &&
+            irc->conns[first].joined && irc->conns[first + 1u].joined;
+    }
     view->connecting = !irc->hosting && !view->joined &&
                        irc->conns[LINK_AGENT].fd != SNAG_SOCKET_INVALID;
     if (irc->hosting || irc->conns[LINK_AGENT].outgoing)

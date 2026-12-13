@@ -5,6 +5,8 @@
 
 #include "irc.h"
 
+#include <stdatomic.h>
+
 /* One server, or one endpoint's paired agent/operator connections. No history. */
 struct snag_irc_view {
     char model[SNAG_CONFIG_IRC_NICK_MAX + 1u];
@@ -29,6 +31,8 @@ int snag_irc_core_open_streams(struct snag_irc_core **, const struct snag_config
     struct snag_irc_streams *, snag_irc_event_fn, snag_irc_trace_fn, void *, char *, size_t);
 void snag_irc_core_close(struct snag_irc_core *irc);
 int snag_irc_core_retire(struct snag_irc_core *irc);
+void snag_irc_core_watch_streams(struct snag_irc_core *, int, atomic_bool *);
+bool snag_irc_core_stop_if_control_ready(struct snag_irc_core *);
 int snag_irc_core_bind(
     struct snag_irc_core *, const char *connection, const char *endpoint, uint64_t generation);
 int snag_irc_core_restore_channels(struct snag_irc_core *, const json_t *);

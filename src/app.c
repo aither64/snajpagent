@@ -61,6 +61,10 @@
 static const char managed_provider_settings[] =
     "You can't change provider settings in this managed session.";
 
+#if defined(__linux__) && SNAJPAGENT_VM
+static int service_managed_irc(void *, bool);
+#endif
+
 #if SNAJPAGENT_VM
 struct snag_app_direct {
     pthread_mutex_t lock;
@@ -3809,6 +3813,9 @@ apply_network(struct app_state *app, struct snag_config *candidate, char *error,
 
     if (snag_irc_normalize(candidate, error, error_size) < 0) return 1;
     if (irc_config_equal(app->config, candidate)) return 0;
+    if (app->irc_supervised) {
+        return snag_fail(error, error_size, EPERM, "The supervisor controls IRC connections.");
+    }
     if (snag_irc_configure(app->irc, candidate, app->session.cwd, error, error_size) < 0) {
         char original[256], rollback[256] = {0};
 
@@ -4301,8 +4308,10 @@ network_command(struct app_state *app, const char *line, bool *handled)
         strncmp(line, "/disconnect", 11u) == 0 && (!line[11] || isspace((unsigned char)line[11]));
     *handled = server || connect || disconnect;
     if (!*handled) return 0;
-    if (app->managed_config_sha256)
-        return app_error(app, "IRC is disabled for this managed session.");
+    if (app->managed_config_sha256) {
+        return app_error(app, app->irc_supervised ? "The supervisor controls IRC connections." :
+            "IRC is disabled for this managed session.");
+    }
     /* Model tools mutate live owners directly. Start terminal commands from
      * those authoritative roles so /disconnect also sees tool-created clients. */
     if (app->irc) snag_irc_roles(app->irc, &candidate);
@@ -4508,6 +4517,7 @@ change_nick(struct app_state *app, const char *line)
             model_nick && *model_nick ? model_nick : "<none>",
             operator_nick && *operator_nick ? operator_nick : "<none>");
     }
+    if (app->irc_supervised) return app_error(app, "Managed IRC nicknames are fixed.");
     if (snag_buf_printf(&nick, "%.*s", (int)(end - start), start) < 0 ||
         snag_buf_terminate(&nick) < 0) {
         snag_buf_free(&nick);
@@ -5746,6 +5756,9 @@ snag_app_active_input_pump(void *opaque, unsigned int timeout_ms)
 {
     struct app_state *app = opaque;
 again:;
+#if defined(__linux__) && SNAJPAGENT_VM
+    if (service_managed_irc(app, false) < 0) return -1;
+#endif
     (void)refresh_metrics(app, false);
     bool leaving = snag_ui_leaving(&app->ui);
     enum snag_term_action action = SNAG_TERM_NONE;
@@ -9811,6 +9824,38 @@ owner_idle(const struct app_state *app, bool allow_automatic_hold)
         !(app->irc_background.len && goal != SNAG_GOAL_PAUSED && goal != SNAG_GOAL_BLOCKED);
 }
 
+#if defined(__linux__) && SNAJPAGENT_VM
+static int
+service_managed_irc(void *opaque, bool idle)
+{
+    struct app_state *app = opaque;
+    struct snag_irc_custody *custody = app->irc_custody;
+    if (snag_irc_custody_fd(custody) < 0) return 0;
+
+    bool previously_attached = app->networked;
+    if (previously_attached && !snag_irc_custody_live(custody, app->irc))
+        snag_app_irc_fence(app);
+    int rc = snag_irc_custody_service(custody, app->irc, app->config, app->session.cwd,
+        idle && !app->managed_initial_sha256 && app->managed_original_input_sequence &&
+            !app->shutdown_prepared && owner_idle(app, false));
+    if (rc < 0 && snag_irc_custody_fd(custody) >= 0) {
+        /* Fatal runtime retirement: join before closing the borrowed control. */
+        snag_irc_close(app->irc);
+        app->irc = NULL;
+        app->irc_destinations_ready = false;
+        snag_irc_custody_retire(custody);
+    }
+    app->ui.irc_control_fd = snag_irc_custody_fd(custody);
+    app->networked = snag_irc_custody_live(custody, app->irc);
+    if (previously_attached && !app->networked)
+        snag_app_irc_fence(app);
+    if (previously_attached == app->networked) return 0;
+    if (snag_app_sync_destinations(app) < 0 || set_input_prompt(app, app->ui.active) < 0)
+        return -1;
+    return 1;
+}
+#endif
+
 static bool
 primary_selection_idle(const struct app_state *app)
 {
@@ -9851,7 +9896,8 @@ prepare_shutdown_refusal(struct app_state *app)
         app->managed_initial_sha256 || !app->managed_original_input_sequence ||
         !snag_hex_is_lower(app->managed_original_input_request, SNAG_ID_HEX_LEN))
         return "shutdown preparation unavailable";
-    if (!primary_selection_idle(app) || app->interrupt_requested || app->recovery_wait ||
+    if (!primary_selection_idle(app) || (app->irc_supervised && app->networked) ||
+        app->interrupt_requested || app->recovery_wait ||
         session->last_turn_failed || session->policy_stopped || session->response_open ||
         session->pending_queue_count || session->pending_steering_count ||
         session->pending_call_count || session->process_count || session->timer_id[0] ||
@@ -10446,6 +10492,9 @@ interactive_loop(struct app_state *app, const char *initial)
         free(owned);
         owned = NULL;
         (void)refresh_metrics(app, false);
+#if defined(__linux__) && SNAJPAGENT_VM
+        if (service_managed_irc(app, true) < 0) goto ui_failed;
+#endif
         if (!app->automatic_work_held && service_pager(app) < 0) goto ui_failed;
         if (service_attachment(app, app->pager != NULL) < 0) {
             if (!app->automatic_work_held)
@@ -10563,7 +10612,7 @@ interactive_loop(struct app_state *app, const char *initial)
                     goto ui_failed;
                 continue;
             }
-            if (!app->automatic_work_held && app->networked) {
+            if (app->networked && (!app->automatic_work_held || app->irc_supervised)) {
                 char error[256] = {0};
                 if (tick_irc(app, error, sizeof(error)) < 0) {
                     (void)app_error(app, error[0] ? error : "IRC event loop failed");
@@ -10816,6 +10865,7 @@ struct managed_new {
     const struct managed_resume *resume;
     const json_t *fork;
     bool allow_primary_selection;
+    int *irc_control;
 };
 
 #if SNAJPAGENT_VM
@@ -11192,6 +11242,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     if (managed) {
         app.managed_config_sha256 = managed->config_sha256;
         app.managed_initial_sha256 = managed->initial_sha256;
+        app.irc_supervised = managed->irc_control != NULL;
         app.managed_resume = managed->resume != NULL;
         app.managed_primary_selection = managed->allow_primary_selection;
     }
@@ -11377,6 +11428,11 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     snag_ui_send(&app.ui, (struct snag_ui_command){.kind = SNAG_UI_MARKDOWN,
                               .data.value = snag_cli_markdown(cli, config.markdown)});
     if (!cli->list && snag_irc_apply_cli(&config, cli, error, sizeof(error)) < 0) goto invalid;
+    if (app.irc_supervised && (!config.irc.room_name[0] || !config.irc.model_nick[0] ||
+            !config.irc.operator_nick[0] || config.irc.model_nick_implicit ||
+            config.irc.operator_nick_implicit || snag_irc_enabled(&config))) {
+        goto invalid;
+    }
     app.networked = !cli->execute && !cli->list && snag_irc_enabled(&config);
     snag_ui_send(&app.ui, (struct snag_ui_command){.kind = SNAG_UI_COMMANDS,
                               .data.commands = {snag_commands, snag_command_count()}});
@@ -11571,6 +11627,14 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
             goto out;
         }
     }
+#if defined(__linux__) && SNAJPAGENT_VM
+    if (app.irc_supervised &&
+        (snag_irc_open_managed(&app.irc, &config, app.session.cwd, snag_app_irc_event,
+                snag_app_irc_trace, &app, error, sizeof(error)) < 0 ||
+            snag_irc_bind_conversations(app.irc, app.session.irc_conversations) < 0)) {
+        goto fail;
+    }
+#endif
     if (cli->execute) {
         rc = 0;
         if (cli->prompt) {
@@ -11619,6 +11683,21 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         goto out;
     }
     owner_report(&report_fd, app.session.id, NULL);
+#if defined(__linux__) && SNAJPAGENT_VM
+    if (app.irc_supervised) {
+        int fd = *managed->irc_control;
+        if (snag_irc_custody_open(&app.irc_custody, fd, app.session.lock_fd,
+                app.session.id, app.ui.view_instance) == 0) {
+            *managed->irc_control = -1;
+            app.ui.irc_control_fd = fd;
+            app.ui.irc_control_service = service_managed_irc;
+            app.ui.irc_control_opaque = &app;
+        } else {
+            (void)close(fd);
+            *managed->irc_control = -1;
+        }
+    }
+#endif
 #if SNAJPAGENT_VM
     direct_report(direct, app.session.id, NULL);
 #endif
@@ -11671,6 +11750,9 @@ out:
     (void)snag_history_merge(&app.ui.history);
     history_warning(&app);
     snag_irc_close(app.irc);
+#if defined(__linux__) && SNAJPAGENT_VM
+    snag_irc_custody_retire(app.irc_custody);
+#endif
     write_resume_command(&app, program, dotdir);
     if (signal_handlers_installed) snag_shutdown_detach(&signal_handlers);
     atomic_store(&shutdown_ui, NULL);
@@ -11721,6 +11803,9 @@ out:
     json_decref(app.draft_content);
     snag_mcp_close(app.mcp);
     snag_session_close(&app.session);
+#if defined(__linux__) && SNAJPAGENT_VM
+    snag_irc_custody_free_after_unlock(app.irc_custody);
+#endif
     snag_store_close(&app.store);
     snag_auth_config_close(&config);
     if (app.auth_directory.fd >= 0) (void)close(app.auth_directory.fd);
@@ -12248,6 +12333,9 @@ snag_app_managed_new_main(int argc, char **argv)
 #if SNAJPAGENT_VM
     struct managed_resume resume = {0};
     json_t *fork = NULL;
+    bool supervised_irc = argc >= 15 && !strcmp(argv[argc - 1], "--irc-control-v1");
+    int irc_control = supervised_irc ? 5 : -1;
+    if (supervised_irc) --argc;
     bool selection = argc == 15 && !strcmp(argv[14], "--allow-primary-selection");
     bool resuming = (argc == 14 || selection) && !strcmp(argv[8], "--resume") &&
         !strcmp(argv[12], "--resume-cut") && snag_hex_is_lower(argv[9], SNAG_ID_HEX_LEN) &&
@@ -12256,13 +12344,14 @@ snag_app_managed_new_main(int argc, char **argv)
         !strcmp(argv[12], "--initial-sha256") && snag_session_name_valid(argv[9]) &&
         snag_hex_is_lower(argv[13], SNAG_SHA256_HEX_LEN);
     bool fork_input = argc == 14 && !strcmp(argv[12], "--fork-sha256");
-    bool forking = fork_input && !strcmp(argv[8], "--name") &&
+    bool forking = fork_input && !supervised_irc && !strcmp(argv[8], "--name") &&
         snag_session_name_valid(argv[9]) &&
         snag_hex_is_lower(argv[13], SNAG_SHA256_HEX_LEN) &&
         (fork = managed_fork_read(4, argv[13])) != NULL;
     if ((argc == 14 || selection) && !strcmp(argv[2], "--dotdir") &&
         !strcmp(argv[4], "--config") &&
         !strcmp(argv[6], "--auth-dir") && (creating || resuming || forking) &&
+        (!supervised_irc || (creating && snag_irc_custody_prepare(irc_control) == 0)) &&
         !strcmp(argv[10], "--config-sha256") &&
         managed_report_socket(report_fd) && snag_session_host_supported() &&
         snag_term_host_capable() && snag_isatty(STDIN_FILENO) == 1 &&
@@ -12284,13 +12373,20 @@ snag_app_managed_new_main(int argc, char **argv)
             cli.resume = resuming;
             cli.resume_id = resuming ? argv[9] : NULL;
             const struct managed_new managed = {
-                argv[11], creating ? argv[13] : NULL, resuming ? &resume : NULL, fork, selection};
+                .config_sha256 = argv[11], .initial_sha256 = creating ? argv[13] : NULL,
+                .resume = resuming ? &resume : NULL, .fork = fork,
+                .allow_primary_selection = selection,
+                .irc_control = supervised_irc ? &irc_control : NULL};
             struct snag_session_process process;
             int rc = snag_session_process_start(&process);
             if (rc == 0) {
                 rc = run_owner(&cli, argv[0], &process, report_fd, NULL, &managed);
             } else {
                 (void)close(report_fd);
+                if (irc_control >= 0) {
+                    (void)close(irc_control);
+                    irc_control = -1;
+                }
                 if (rc > 0) {
                     char error[128] = {0};
                     rc = snag_session_client_terminal(process.peer, true, process.child,
@@ -12302,10 +12398,12 @@ snag_app_managed_new_main(int argc, char **argv)
             snag_cli_free(&cli);
             json_decref(fork);
             if (fork_input) (void)close(4);
+            if (irc_control >= 0) (void)close(irc_control);
             return rc < 0 ? 3 : rc;
         }
     }
     json_decref(fork);
+    if (irc_control >= 0) (void)close(irc_control);
 #else
     (void)argc;
     (void)argv;

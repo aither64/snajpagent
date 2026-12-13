@@ -961,6 +961,10 @@ snag_app_tool_run(struct app_state *app, const struct snag_response_item *call,
         int rc;
 
         *result = NULL;
+        if (app->irc_supervised) {
+            *result = snag_tool_result_terminal(false, "The supervisor controls IRC connections.");
+            return *result ? 0 : -1;
+        }
         if (!app->irc)
             return (*result = snag_tool_result_terminal(
                         false, "IRC runtime is not available in this one-shot process."))
@@ -1041,6 +1045,11 @@ snag_app_tool_run(struct app_state *app, const struct snag_response_item *call,
         int rc;
 
         *result = NULL;
+        if (app->irc_supervised && (nick || !snag_app_irc_admitting(app))) {
+            *result = snag_tool_result_terminal(false, nick ? "Managed IRC nicknames are fixed." :
+                "The managed IRC connection is unavailable.");
+            return *result ? 0 : -1;
+        }
         bool notice = false;
         bool action = false;
         if (!snag_json_arg_keys(call->arguments, field,

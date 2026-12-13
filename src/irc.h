@@ -256,6 +256,7 @@ int snag_irc_apply_cli(
     struct snag_config *config, const struct snag_cli *cli, char *error, size_t error_size);
 int snag_irc_normalize(struct snag_config *config, char *error, size_t error_size);
 bool snag_irc_endpoint_equal(const char *a, const char *b);
+bool snag_irc_stream_endpoint_valid(const char *);
 bool snag_irc_enabled(const struct snag_config *config);
 int snag_irc_open(struct snag_irc **out, const struct snag_config *config, const char *cwd,
     snag_irc_event_fn event_fn, snag_irc_trace_fn trace_fn, void *event_opaque, char *error,
@@ -272,6 +273,52 @@ int snag_irc_open_managed(struct snag_irc **, const struct snag_config *, const 
 /* Consumes both FDs on every return. Locally remove an old owner before attaching again. */
 int snag_irc_attach_streams(struct snag_irc *, const struct snag_config *, const char *,
     enum snag_irc_stream_side, const char *endpoint, struct snag_irc_streams, char *, size_t);
+
+#define SNAG_IRC_CUSTODY_VERSION 1u
+enum snag_irc_custody_operation {
+    SNAG_IRC_CUSTODY_REGISTER = 1u,
+    SNAG_IRC_CUSTODY_OFFER,
+    SNAG_IRC_CUSTODY_RELEASE,
+    SNAG_IRC_CUSTODY_ACCEPTED,
+    SNAG_IRC_CUSTODY_RELEASED,
+    SNAG_IRC_CUSTODY_ACTIVATE,
+    SNAG_IRC_CUSTODY_ACTIVATED
+};
+
+struct snag_irc_custody_identity {
+    unsigned char device[8u];
+    unsigned char inode[8u];
+};
+
+/* One complete local record. Numeric arrays are little-endian. */
+struct snag_irc_custody_record {
+    unsigned char version;
+    unsigned char operation;
+    unsigned char side;
+    char session[SNAG_ID_HEX_LEN];
+    char instance[SNAG_ID_HEX_LEN];
+    unsigned char transfer[8u];
+    char endpoint[SNAG_CONFIG_IRC_ENDPOINT_MAX + 1u];
+    struct snag_irc_custody_identity streams[2u]; /* Agent, then operator. */
+};
+
+struct snag_irc_custody;
+int snag_irc_custody_prepare(int control_fd);
+/* Register on an inherited socketpair with SO_PASSCRED on both ends. On
+ * success takes the control fd and borrows the live POSIX writer lock.
+ * The caller owns its fd after failure; a failed registration shuts it down. */
+int snag_irc_custody_open(
+    struct snag_irc_custody **, int control_fd, int writer_lock_fd, const char *, const char *);
+/* One nonblocking dispatch. Returns 1 on receipt, 0 when idle, -1 on retirement. */
+int snag_irc_custody_dispatch(struct snag_irc_custody *);
+int snag_irc_custody_fd(const struct snag_irc_custody *);
+bool snag_irc_custody_live(const struct snag_irc_custody *, const struct snag_irc *);
+int snag_irc_custody_service(struct snag_irc_custody *, struct snag_irc *,
+    const struct snag_config *, const char *cwd, bool idle);
+/* Shut down the control and inert streams. Call after_unlock to finish. */
+void snag_irc_custody_retire(struct snag_irc_custody *);
+/* Dispose of any deferred descriptors only after releasing the writer lock. */
+void snag_irc_custody_free_after_unlock(struct snag_irc_custody *);
 #endif
 void snag_irc_close(struct snag_irc *irc);
 /* Engine-owned transitions; unrelated endpoint owners remain running. */

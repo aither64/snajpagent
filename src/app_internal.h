@@ -198,6 +198,10 @@ struct app_state {
     bool remote_available;
     bool remote_verified;
     struct snag_irc *irc;
+#if defined(__linux__) && SNAJPAGENT_VM
+    struct snag_irc_custody *irc_custody;
+#endif
+    bool irc_supervised;
     struct snag_irc_destinations irc_destinations;
     struct snag_irc_destinations irc_request_destinations;
     struct snag_irc_route irc_request_route;
@@ -617,6 +621,8 @@ bool snag_app_provider_retry_allowed(const void *opaque);
 bool snag_app_hold_lost_goal_lease(struct app_state *app);
 int snag_app_provider_activity(struct app_state *app, bool active);
 int snag_app_irc_event(void *opaque, const struct snag_irc_event *event);
+bool snag_app_irc_admitting(const struct app_state *);
+void snag_app_irc_fence(struct app_state *);
 int snag_app_irc_trace(void *opaque, unsigned int level, char direction, const char *endpoint,
     const char *text, size_t len);
 int snag_app_irc_command(struct app_state *, const char *, bool *);

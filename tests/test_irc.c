@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "base.h"
 #include "cli.h"
 #include "config.h"
+#include "fs.h"
 #include "irc.h"
 #include "irc_internal.h"
 #include "json.h"
@@ -19,8 +23,11 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <dirent.h>
+#include <endian.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #endif
 #ifndef _WIN32
 #include <sys/resource.h>
@@ -2999,6 +3006,389 @@ test_replay_checkpoint(void)
 static const char managed_endpoint[] = "team/00112233445566778899aabbccddeeff";
 static const char opaque_endpoint[] = "local-stream/ffeeddccbbaa99887766554433221100";
 
+enum custody_case {
+    CUSTODY_HOST, CUSTODY_CLIENT, CUSTODY_CROSSED, CUSTODY_REVERSED, CUSTODY_SAME_STREAM,
+    CUSTODY_OTHER_SENDER, CUSTODY_OTHER_SESSION, CUSTODY_OTHER_INSTANCE,
+    CUSTODY_STALE_RELEASE, CUSTODY_DUPLICATE, CUSTODY_ALIAS_STREAM,
+    CUSTODY_LOCK_ON_RELEASE, CUSTODY_TRUNCATED, CUSTODY_LOST_REPLY, CUSTODY_CANCEL, CUSTODY_EOF
+};
+
+static const char custody_session[] = "00112233445566778899aabbccddeeff";
+static const char custody_instance[] = "11223344556677889900aabbccddeeff";
+
+static size_t
+custody_open_fds(void)
+{
+    DIR *dir = opendir("/proc/self/fd");
+    struct dirent *entry;
+    size_t count = 0u;
+
+    assert(dir);
+    while ((entry = readdir(dir))) {
+        if (entry->d_name[0] == '.') continue;
+        ++count;
+    }
+    assert(closedir(dir) == 0);
+    return count;
+}
+
+static void
+custody_wait_input(int fd)
+{
+    struct pollfd ready = {.fd = fd, .events = POLLIN};
+    assert(poll(&ready, 1u, 3000) == 1 && (ready.revents & (POLLIN | POLLHUP)));
+}
+
+static void
+custody_number_set(unsigned char bytes[8u], uint64_t value)
+{
+    value = htole64(value);
+    memcpy(bytes, &value, sizeof(value));
+}
+
+static struct snag_irc_custody_record
+custody_test_record(unsigned int side, uint64_t transfer)
+{
+    struct snag_irc_custody_record record = {.version = SNAG_IRC_CUSTODY_VERSION,
+        .operation = SNAG_IRC_CUSTODY_OFFER, .side = (unsigned char)side};
+    memcpy(record.session, custody_session, sizeof(record.session));
+    memcpy(record.instance, custody_instance, sizeof(record.instance));
+    memcpy(record.endpoint, opaque_endpoint, sizeof(opaque_endpoint));
+    custody_number_set(record.transfer, transfer);
+    return record;
+}
+
+static struct snag_irc_custody_identity
+custody_test_identity(int fd)
+{
+    struct stat identity;
+    struct snag_irc_custody_identity result;
+    assert(fstat(fd, &identity) == 0);
+    custody_number_set(result.device, (uint64_t)identity.st_dev);
+    custody_number_set(result.inode, (uint64_t)identity.st_ino);
+    return result;
+}
+
+static void
+custody_test_send(int fd, struct snag_irc_custody_record *record, const int *fds, size_t count)
+{
+    union {
+        struct cmsghdr align;
+        unsigned char bytes[CMSG_SPACE(8u * sizeof(int))];
+    } control = {0};
+    struct iovec data = {.iov_base = record, .iov_len = sizeof(*record)};
+    struct msghdr msg = {.msg_iov = &data, .msg_iovlen = 1u};
+    assert(count <= 8u);
+    if (count) {
+        size_t length = count * sizeof(int);
+        msg.msg_control = control.bytes;
+        msg.msg_controllen = CMSG_SPACE(length);
+        struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+        assert(cmsg);
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        cmsg->cmsg_len = CMSG_LEN(length);
+        memcpy(CMSG_DATA(cmsg), fds, length);
+    }
+    assert(sendmsg(fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)sizeof(*record));
+}
+
+static struct snag_irc_custody_record
+custody_test_reply(int fd, pid_t pid)
+{
+    struct snag_irc_custody_record record;
+    union {
+        struct cmsghdr align;
+        unsigned char bytes[CMSG_SPACE(sizeof(struct ucred))];
+    } control;
+    struct iovec data = {.iov_base = &record, .iov_len = sizeof(record)};
+    struct msghdr msg = {.msg_iov = &data, .msg_iovlen = 1u, .msg_control = control.bytes,
+        .msg_controllen = sizeof(control.bytes)};
+    custody_wait_input(fd);
+    assert(recvmsg(fd, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC) == (ssize_t)sizeof(record));
+    assert(!(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)));
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    assert(cmsg && cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_CREDENTIALS);
+    assert(cmsg->cmsg_len == CMSG_LEN(sizeof(struct ucred)) && !CMSG_NXTHDR(&msg, cmsg));
+    struct ucred sender;
+    memcpy(&sender, CMSG_DATA(cmsg), sizeof(sender));
+    assert(sender.pid == pid && sender.uid == getuid() && sender.gid == getgid());
+    return record;
+}
+
+static void
+custody_test_empty(int fd, bool closed)
+{
+    char byte;
+    if (closed) custody_wait_input(fd);
+    ssize_t count = recv(fd, &byte, 1u, MSG_DONTWAIT);
+    if (closed)
+        assert(count == 0);
+    else
+        assert(count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+}
+
+static void
+custody_test_recipient(int control, int lock, int report, int release)
+{
+    size_t before = custody_open_fds();
+    struct snag_irc_custody *custody = NULL;
+    assert(snag_lock_file(lock, false) == 0);
+    assert(snag_irc_custody_open(&custody, control, lock, custody_session, custody_instance) == 0);
+    assert(fcntl(control, F_GETFD) & FD_CLOEXEC);
+    assert(snag_irc_custody_dispatch(custody) == 0);
+    assert(write(report, "R", 1u) == 1);
+    char byte;
+    for (;;) {
+        struct pollfd ready[2u] = {{control, POLLIN, 0}, {release, POLLIN, 0}};
+        assert(poll(ready, 2u, 3000) > 0);
+        if (ready[1].revents) {
+            assert(read(release, &byte, 1u) == 1 && byte == 'C');
+            snag_irc_custody_retire(custody);
+            break;
+        }
+        if (snag_irc_custody_dispatch(custody) < 0) break;
+    }
+    assert(write(report, "D", 1u) == 1);
+    custody_wait_input(release);
+    assert(read(release, &byte, 1u) == 1 && byte == 'U');
+    assert(close(lock) == 0);
+    snag_irc_custody_free_after_unlock(custody);
+    assert(custody_open_fds() == before - 2u);
+    _exit(0);
+}
+
+static void
+custody_test_join(pid_t pid)
+{
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void
+custody_test_pair(int control, int lock, int cancel, pid_t child, enum custody_case which,
+    unsigned int side, uint64_t transfer)
+{
+    int agent[2u];
+    int operator[2u];
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, agent) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, operator) == 0);
+    size_t end = side == SNAG_IRC_STREAM_HOST ? 0u : 1u;
+    const struct snag_irc_custody_identity creation[2u] = {
+        custody_test_identity(agent[end]), custody_test_identity(operator[end])};
+    int rights[8u] = {agent[end], operator[end]};
+    size_t count = 2u;
+    struct snag_irc_custody_record offer = custody_test_record(side, transfer);
+
+    switch (which) {
+    case CUSTODY_CROSSED:
+        rights[0] = agent[1u - end];
+        rights[1] = operator[1u - end];
+        break;
+    case CUSTODY_REVERSED:
+        rights[0] = operator[end];
+        rights[1] = agent[end];
+        break;
+    case CUSTODY_SAME_STREAM:
+        rights[0] = agent[0];
+        rights[1] = agent[1];
+        break;
+    case CUSTODY_OTHER_SESSION:
+        offer.session[0] = 'a';
+        break;
+    case CUSTODY_OTHER_INSTANCE:
+        offer.instance[0] = 'a';
+        break;
+    case CUSTODY_ALIAS_STREAM:
+        rights[1] = rights[0];
+        break;
+    case CUSTODY_TRUNCATED:
+        for (size_t i = 0u; i < 8u; ++i) rights[i] = lock;
+        count = 8u;
+        break;
+    case CUSTODY_LOST_REPLY:
+        assert(shutdown(control, SHUT_RD) == 0);
+        break;
+    default:
+        break;
+    }
+    if (which == CUSTODY_OTHER_SENDER) {
+        pid_t substitute = fork();
+        assert(substitute >= 0);
+        if (!substitute) {
+            custody_test_send(control, &offer, rights, count);
+            _exit(0);
+        }
+        custody_test_join(substitute);
+    } else {
+        custody_test_send(control, &offer, rights, count);
+    }
+
+    switch (which) {
+    case CUSTODY_OTHER_SENDER:
+    case CUSTODY_OTHER_SESSION:
+    case CUSTODY_OTHER_INSTANCE:
+    case CUSTODY_ALIAS_STREAM:
+    case CUSTODY_TRUNCATED:
+        custody_test_empty(control, true);
+        break;
+    case CUSTODY_LOST_REPLY:
+        custody_test_empty(agent[1u - end], true);
+        custody_test_empty(operator[1u - end], true);
+        break;
+    default: {
+        struct snag_irc_custody_record reply = custody_test_reply(control, child);
+        struct snag_irc_custody_record expected = offer;
+        expected.operation = SNAG_IRC_CUSTODY_ACCEPTED;
+        memcpy(expected.streams, reply.streams, sizeof(expected.streams));
+        assert(!memcmp(&expected, &reply, sizeof(reply)));
+        const struct snag_irc_custody_identity handed[2u] = {
+            custody_test_identity(rights[0]), custody_test_identity(rights[1])};
+        assert(!memcmp(reply.streams, handed, sizeof(handed)));
+        bool matches = !memcmp(reply.streams, creation, sizeof(creation));
+        bool misrouted = which == CUSTODY_CROSSED || which == CUSTODY_REVERSED ||
+            which == CUSTODY_SAME_STREAM;
+        assert(matches == !misrouted);
+        custody_test_empty(agent[0], false);
+        custody_test_empty(agent[1], false);
+        custody_test_empty(operator[0], false);
+        custody_test_empty(operator[1], false);
+        if (which == CUSTODY_CANCEL) {
+            assert(write(cancel, "C", 1u) == 1);
+        } else if (which == CUSTODY_EOF || !matches) {
+            if (!matches) {
+                assert(shutdown(agent[0], SHUT_RDWR) == 0);
+                assert(shutdown(operator[0], SHUT_RDWR) == 0);
+            }
+            assert(shutdown(control, SHUT_WR) == 0);
+        } else {
+            struct snag_irc_custody_record release = offer;
+            release.operation = SNAG_IRC_CUSTODY_RELEASE;
+            if (which == CUSTODY_STALE_RELEASE)
+                custody_number_set(release.transfer, transfer - 1u);
+            size_t extra = which == CUSTODY_LOCK_ON_RELEASE ? 1u : 0u;
+            custody_test_send(control, &release, &lock, extra);
+            if (which == CUSTODY_STALE_RELEASE || which == CUSTODY_LOCK_ON_RELEASE) {
+                custody_test_empty(control, true);
+            } else {
+                expected = release;
+                expected.operation = SNAG_IRC_CUSTODY_RELEASED;
+                reply = custody_test_reply(control, child);
+                assert(!memcmp(&expected, &reply, sizeof(reply)));
+                if (which == CUSTODY_DUPLICATE) {
+                    custody_test_send(control, &offer, rights, count);
+                    custody_test_empty(control, true);
+                }
+            }
+        }
+        custody_test_empty(agent[1u - end], true);
+        custody_test_empty(operator[1u - end], true);
+        break;
+    }
+    }
+    for (size_t i = 0u; i < 2u; ++i) {
+        assert(close(agent[i]) == 0);
+        assert(close(operator[i]) == 0);
+    }
+}
+
+static void
+test_private_custody(enum custody_case which)
+{
+    size_t before = custody_open_fds();
+    int control[2u];
+    int report[2u];
+    int release[2u];
+    char path[] = "/tmp/snag-irc-lock-XXXXXX";
+    int lock = mkstemp(path);
+    assert(lock >= 0 && unlink(path) == 0);
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, control) == 0);
+    assert(pipe2(report, O_CLOEXEC) == 0 && pipe2(release, O_CLOEXEC) == 0);
+    int passcred = 1;
+    for (size_t i = 0u; i < 2u; ++i)
+        assert(setsockopt(control[i], SOL_SOCKET, SO_PASSCRED, &passcred, sizeof(passcred)) == 0);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        assert(close(control[0]) == 0 && close(report[0]) == 0 && close(release[1]) == 0);
+        custody_test_recipient(control[1], lock, report[1], release[0]);
+    }
+    assert(close(control[1]) == 0 && close(report[1]) == 0 && close(release[0]) == 0);
+    struct snag_irc_custody_record expected = {.version = SNAG_IRC_CUSTODY_VERSION,
+        .operation = SNAG_IRC_CUSTODY_REGISTER};
+    memcpy(expected.session, custody_session, sizeof(expected.session));
+    memcpy(expected.instance, custody_instance, sizeof(expected.instance));
+    struct snag_irc_custody_record registration = custody_test_reply(control[0], child);
+    assert(!memcmp(&registration, &expected, sizeof(registration)));
+    char byte;
+    custody_wait_input(report[0]);
+    assert(read(report[0], &byte, 1u) == 1 && byte == 'R');
+
+    unsigned int side = which == CUSTODY_CLIENT || which == CUSTODY_REVERSED ?
+        SNAG_IRC_STREAM_CLIENT : SNAG_IRC_STREAM_HOST;
+    custody_test_pair(control[0], lock, release[1], child, which, side, 2u);
+    if (which == CUSTODY_HOST || which == CUSTODY_CLIENT)
+        custody_test_pair(control[0], lock, release[1], child, which, side, 3u);
+    assert(close(control[0]) == 0);
+    custody_wait_input(report[0]);
+    assert(read(report[0], &byte, 1u) == 1 && byte == 'D');
+    /* Query beyond byte zero to distinguish a whole-file writer hold. */
+    struct flock writer = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 4096, .l_len = 1};
+    assert(fcntl(lock, F_GETLK, &writer) == 0 && writer.l_type == F_WRLCK && writer.l_pid == child);
+    assert(snag_lock_file(lock, false) < 0 && errno == EAGAIN);
+    assert(write(release[1], "U", 1u) == 1);
+    custody_test_join(child);
+    assert(snag_lock_file(lock, false) == 0);
+    assert(close(lock) == 0 && close(report[0]) == 0 && close(release[1]) == 0);
+    assert(custody_open_fds() == before);
+}
+
+static void
+test_private_custody_cases(void)
+{
+    for (enum custody_case which = CUSTODY_HOST; which <= CUSTODY_EOF; ++which)
+        test_private_custody(which);
+}
+
+static void
+test_managed_control_priority(void)
+{
+    struct snag_config config;
+    snag_config_init(&config);
+    strcpy(config.irc.room_name, "#private");
+    strcpy(config.irc.model_nick, "fixture_agent");
+    strcpy(config.irc.operator_nick, "fixture_operator");
+    strcpy(config.irc.clients[0], "fixture/0123456789abcdef0123456789abcdef");
+    config.irc.client_count = 1u;
+    int agent[2], operator[2], control[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, agent) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, operator) == 0);
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, control) == 0);
+    struct snag_irc_streams streams = {agent[0], operator[0]};
+    struct snag_irc_core *core = NULL;
+    char error[128] = {0};
+    assert(snag_irc_core_open_streams(&core, &config, "/fixture", &streams, NULL, NULL, NULL,
+               error, sizeof(error)) == 0);
+    atomic_bool retired = false;
+    snag_irc_core_watch_streams(core, control[0], &retired);
+    assert(snag_irc_core_pending(core) > 0u);
+    const char message[] = "PING :stale\r\n";
+    assert(send(agent[1], message, sizeof(message) - 1u, 0) == (ssize_t)sizeof(message) - 1);
+    assert(send(control[1], "r", 1u, 0) == 1);
+    assert(snag_irc_core_tick(core, 0, SNAG_WAKE_INVALID, error, sizeof(error)) == 0);
+    assert(atomic_load(&retired));
+    assert(snag_irc_core_pending(core) == 0u);
+    char byte;
+    ssize_t ended = recv(agent[1], &byte, 1u, 0);
+    assert(ended == 0 || (ended < 0 && errno == ECONNRESET));
+    assert(recv(operator[1], &byte, 1u, 0) == 0);
+    assert(recv(control[0], &byte, 1u, 0) == 1 && byte == 'r');
+    snag_irc_core_close(core);
+    snag_config_free(&config);
+    assert(close(agent[1]) == 0 && close(operator[1]) == 0);
+    assert(close(control[0]) == 0 && close(control[1]) == 0);
+}
+
 static size_t
 test_socket_count(void)
 {
@@ -3444,6 +3834,12 @@ main(int argc, char **argv)
         return 0;
     }
 #ifdef __linux__
+    if (argc == 2 && !strcmp(argv[1], "--private-custody")) {
+        test_private_custody_cases();
+        snag_network_free();
+        puts("test_irc private custody: ok");
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--managed-join-refusal")) {
         test_managed_irc_join_refusal("403");
         test_managed_irc_join_refusal("471");
@@ -3457,6 +3853,7 @@ main(int argc, char **argv)
         puts("test_irc managed room scope: ok");
         return 0;
     }
+    test_managed_control_priority();
     test_managed_irc(managed_endpoint);
     test_managed_irc_rejection();
     test_managed_irc_host_roles();
@@ -3469,6 +3866,7 @@ main(int argc, char **argv)
         puts("test_irc managed streams: ok");
         return 0;
     }
+    test_private_custody_cases();
 #endif
     test_validation();
     test_replay_membership_boundaries();
