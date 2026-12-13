@@ -1579,18 +1579,32 @@ protected_snapshot_hash(const char *user, const char *assistant,
 }
 
 static bool
+protected_fork_goals(const json_t *fork)
+{
+    return json_object_get(fork, "seed_sha256") != NULL;
+}
+
+static bool
+protected_fork_kind(uint16_t kind, const json_t *fork)
+{
+    return kind == (protected_fork_goals(fork) ?
+        SNAG_BINARY_SESSION_FORKED_GOALS : SNAG_BINARY_SESSION_FORKED);
+}
+
+static bool
 protected_fork_matches(const char *child, const json_t *event, const json_t *fork)
 {
     const char *user = snag_json_string(event, "user");
     const char *assistant = snag_json_string(event, "assistant");
     char digest[SNAG_SHA256_HEX_LEN + 1u];
-    if (!snag_json_exact_keys(fork, "source watermark operation snapshot_sha256") ||
-        !snag_session_fork_valid(event, child) || !user || !assistant ||
+    bool goals = protected_fork_goals(fork);
+    const char *commitment = goals ? "seed_sha256" : "snapshot_sha256";
+    if (!snag_session_fork_valid(event, child) || !user || !assistant ||
+        (json_object_get(event, "goals") != NULL) != goals ||
         !json_equal(json_object_get(event, "source"), json_object_get(fork, "source")) ||
         !json_equal(json_object_get(event, "watermark"), json_object_get(fork, "watermark")) ||
         !json_equal(json_object_get(event, "operation"), json_object_get(fork, "operation")) ||
-        !json_equal(json_object_get(event, "snapshot_sha256"),
-            json_object_get(fork, "snapshot_sha256")))
+        !json_equal(json_object_get(event, commitment), json_object_get(fork, commitment)))
         return false;
     protected_snapshot_hash(user, assistant, digest);
     return !strcmp(digest, snag_json_string(event, "snapshot_sha256"));
@@ -1700,7 +1714,10 @@ protected_fork_record(struct protected_pager *pager, const struct snag_binary_re
     }
     if (sequence == 2u) {
         if (pager->fork_seen || strcmp(type ? type : "", "session_forked") ||
-            record->kind != SNAG_BINARY_SESSION_FORKED || record->flags ||
+            !protected_fork_kind(record->kind, pager->fork) || record->flags ||
+            (protected_fork_goals(pager->fork) &&
+                (!(pager->read.identity.required_read & SNAG_BINARY_FEATURE_GOAL_WORK) ||
+                    !(pager->read.identity.required_write & SNAG_BINARY_FEATURE_GOAL_WORK))) ||
             !protected_fork_matches(pager->view.id, data, pager->fork) ||
             remember_protected_id(pager->requests, protected_id(data, "request_id")) < 0 ||
             remember_protected_id(pager->turns, protected_id(data, "turn_id")) < 0 ||
@@ -1962,7 +1979,7 @@ protected_page_pair(struct protected_pager *pager, const struct protected_pair *
         if (pair->receipt != 2u || pair->close != 2u ||
             snag_history_scan_record(pager->scan, 2u, scratch, &record, &before, &after) < 0 ||
             before.next_seq > 2u || after.next_seq <= 2u ||
-            record.kind != SNAG_BINARY_SESSION_FORKED || record.flags)
+            !protected_fork_kind(record.kind, pager->fork) || record.flags)
             return snag_errno(EBADMSG);
         const char *type = NULL;
         json_t *data = NULL;
@@ -2310,6 +2327,9 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
     bool has_sealed = sealed_bound != NULL, has_fork = fork != NULL;
     bool turns = json_object_get(request, "turns") != NULL;
     bool final = json_object_get(request, "final") != NULL;
+    bool fork_goals = protected_fork_goals(fork);
+    const char *fork_digest = snag_json_bounded_string(
+        json_object_get(fork, fork_goals ? "seed_sha256" : "snapshot_sha256"), SNAG_SHA256_HEX_LEN);
     const char *fields = has_fork ? "watermark instance fork directory journal through before" :
         has_sealed ? "watermark instance initial directory journal through before sealed" :
         "watermark instance initial directory journal through before";
@@ -2322,7 +2342,8 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
         (!has_fork && (!snag_json_exact_keys(input, "seq id") ||
             snag_json_integer_u64(input, "seq", &initial.seq) < 0 || !initial.seq ||
             !(initial.request = protected_id(input, "id")))) ||
-        (has_fork && (!snag_json_exact_keys(fork,
+        (has_fork && (!snag_json_exact_keys(fork, fork_goals ?
+            "source watermark operation seed_sha256" :
             "source watermark operation snapshot_sha256") ||
             !protected_id(fork, "source") || !protected_id(fork, "operation") ||
             !snag_json_exact_keys(json_object_get(fork, "watermark"), "seq end sha256") ||
@@ -2332,9 +2353,8 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
             fork_end < SNAG_BINARY_HEADER_SIZE || fork_end > INT64_MAX ||
             !snag_json_string(json_object_get(fork, "watermark"), "sha256") ||
             !snag_hex_is_lower(snag_json_string(json_object_get(fork, "watermark"), "sha256"),
-                SNAG_SHA256_HEX_LEN) || !snag_json_string(fork, "snapshot_sha256") ||
-            !snag_hex_is_lower(
-                snag_json_string(fork, "snapshot_sha256"), SNAG_SHA256_HEX_LEN))) ||
+                SNAG_SHA256_HEX_LEN) || !fork_digest ||
+            !snag_hex_is_lower(fork_digest, SNAG_SHA256_HEX_LEN))) ||
         !read_protected_file(json_object_get(request, "directory"), &initial.directory) ||
         !read_protected_file(json_object_get(request, "journal"), &initial.journal) ||
         snag_json_integer_u64(request, "through", &through) < 0 ||

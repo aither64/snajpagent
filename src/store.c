@@ -1446,13 +1446,80 @@ download_queue_clear(struct snag_session *session, const json_t *data)
 }
 
 bool
+snag_fork_goals_valid(const json_t *rows, bool mapped)
+{
+    if (!json_array_size(rows)) return false;
+    json_t *originals = json_object();
+    json_t *children = mapped ? json_object() : NULL;
+    bool valid = originals && (!mapped || children);
+    const char *fields = mapped
+        ? "id status revision locked parent replaced_by objective token_budget child_id"
+        : "id status revision locked parent replaced_by objective token_budget";
+    size_t i;
+    const json_t *row;
+    json_array_foreach((json_t *)rows, i, row) {
+        const char *id = snag_json_bounded_string(json_object_get(row, "id"), SNAG_ID_HEX_LEN);
+        const char *status = snag_json_bounded_string(json_object_get(row, "status"), 16u);
+        const char *text = snag_json_bounded_string(json_object_get(row, "objective"),
+            SNAG_MAX_GOAL_PROMPT);
+        const json_t *budget = json_object_get(row, "token_budget");
+        const json_t *parent = json_object_get(row, "parent");
+        const json_t *replaced = json_object_get(row, "replaced_by");
+        const char *parent_id = snag_json_bounded_string(parent, SNAG_ID_HEX_LEN);
+        const char *replacement = snag_json_bounded_string(replaced, SNAG_ID_HEX_LEN);
+        const char *child = snag_json_bounded_string(json_object_get(row, "child_id"),
+            SNAG_ID_HEX_LEN);
+        uint64_t revision;
+        const json_t *earlier = parent_id ? json_object_get(originals, parent_id) : NULL;
+        const char *parent_replacement = snag_json_string(earlier, "replaced_by");
+        if (!valid || !snag_json_exact_keys(row, fields) || !id ||
+            !snag_hex_is_lower(id, SNAG_ID_HEX_LEN) || json_object_get(originals, id) ||
+            !snag_string_in(status, "active paused blocked completed cancelled replaced "
+                "usage_limited budget_limited") ||
+            !snag_text_valid(text, 1u, SNAG_MAX_GOAL_PROMPT) || snag_text_blank(text) ||
+            !json_is_boolean(json_object_get(row, "locked")) ||
+            snag_json_integer_u64(row, "revision", &revision) < 0 || !revision ||
+            (!json_is_null(budget) && (!json_is_integer(budget) ||
+                json_integer_value(budget) <= 0)) ||
+            (!json_is_null(parent) && (!parent_replacement || strcmp(parent_replacement, id))) ||
+            (!json_is_null(replaced) && (!replacement ||
+                !snag_hex_is_lower(replacement, SNAG_ID_HEX_LEN))) ||
+            (!strcmp(status, "replaced") != (replacement != NULL)) ||
+            json_object_set(originals, id, (json_t *)row) < 0 ||
+            (mapped && (!child || !snag_hex_is_lower(child, SNAG_ID_HEX_LEN) ||
+                json_object_get(children, child) || json_object_set_new(children, child,
+                    json_true()) < 0))) {
+            valid = false;
+            break;
+        }
+    }
+    if (valid) json_array_foreach((json_t *)rows, i, row) {
+        const char *id = snag_json_string(row, "id");
+        const char *next = snag_json_string(row, "replaced_by");
+        const char *previous = next ?
+            snag_json_string(json_object_get(originals, next), "parent") : NULL;
+        if ((next && (!previous || strcmp(previous, id))) ||
+            (mapped && json_object_get(children, id))) {
+            valid = false;
+            break;
+        }
+    }
+    json_decref(originals);
+    json_decref(children);
+    return valid;
+}
+
+bool
 snag_session_fork_valid(const json_t *data, const char *child)
 {
-    if (!snag_json_exact_keys(data,
-            "version child source watermark operation user assistant snapshot_sha256 "
-            "request_id turn_id response_id item_id") ||
-        !json_is_integer(json_object_get(data, "version")) ||
-        json_integer_value(json_object_get(data, "version")) != 1)
+    uint64_t version;
+    const char *fields = "version child source watermark operation user assistant snapshot_sha256 "
+        "request_id turn_id response_id item_id";
+    const char *goal_fields = "version child source watermark operation user assistant "
+        "snapshot_sha256 request_id turn_id response_id item_id goal_set_revision goals "
+        "seed_sha256";
+    if (snag_json_integer_u64(data, "version", &version) < 0 || (version != 1u && version != 2u) ||
+        !snag_json_exact_keys(data, version == 2u ? goal_fields : fields))
         return false;
     const char *names[] = {"child", "source", "operation", "request_id", "turn_id",
         "response_id", "item_id"};
@@ -1475,12 +1542,80 @@ snag_session_fork_valid(const json_t *data, const char *child)
         !source_sha256 || !snag_hex_is_lower(source_sha256, SNAG_SHA256_HEX_LEN) ||
         !snapshot_sha256 || !snag_hex_is_lower(snapshot_sha256, SNAG_SHA256_HEX_LEN))
         return false;
+    if (version == 2u) {
+        uint64_t revision;
+        const json_t *goals = json_object_get(data, "goals");
+        const char *seed = snag_json_bounded_string(json_object_get(data, "seed_sha256"),
+            SNAG_SHA256_HEX_LEN);
+        if (!seed || !snag_hex_is_lower(seed, SNAG_SHA256_HEX_LEN) ||
+            snag_json_integer_u64(data, "goal_set_revision", &revision) < 0 ||
+            !revision || revision > seq || !snag_fork_goals_valid(goals, true))
+            return false;
+        size_t i;
+        const json_t *row;
+        json_array_foreach((json_t *)goals, i, row) {
+            const char *child_id = snag_json_string(row, "child_id");
+            for (size_t j = 0u; j < sizeof(names) / sizeof(*names); ++j)
+                if (!strcmp(child_id, ids[j])) return false;
+        }
+    }
     const char *user = snag_json_string(data, "user");
     const char *assistant = snag_json_string(data, "assistant");
     return user && assistant && snag_text_valid(user, 1u, 16u * 1024u) &&
         snag_text_valid(assistant, 1u, 16u * 1024u) &&
         strlen(user) == json_string_length(json_object_get(data, "user")) &&
         strlen(assistant) == json_string_length(json_object_get(data, "assistant"));
+}
+
+static int
+restore_fork_goals(struct snag_session *s, const json_t *event)
+{
+    const json_t *rows = json_object_get(event, "goals");
+    json_t *ids = json_object();
+    json_t *goals = json_object();
+    int rc = -1;
+    if (!ids || !goals) goto done;
+    size_t i;
+    const json_t *row;
+    json_array_foreach((json_t *)rows, i, row) {
+        if (json_object_set(ids, snag_json_string(row, "id"), json_object_get(row, "child_id")) < 0)
+            goto done;
+    }
+    size_t offset = SNAG_BINARY_FORK_GOALS_OFFSET +
+        json_string_length(json_object_get(event, "user")) +
+        json_string_length(json_object_get(event, "assistant"));
+    json_array_foreach((json_t *)rows, i, row) {
+        const char *child_id = snag_json_string(row, "child_id");
+        const char *status = snag_json_string(row, "status");
+        const char *parent = json_string_value(
+            json_object_get(ids, snag_json_string(row, "parent")));
+        const char *replacement = json_string_value(
+            json_object_get(ids, snag_json_string(row, "replaced_by")));
+        enum snag_goal_status copied = !strcmp(status, "completed") ? SNAG_GOAL_COMPLETED :
+            snag_string_in(status, "replaced cancelled") ? SNAG_GOAL_CANCELLED : SNAG_GOAL_PAUSED;
+        json_t *objective = json_object_get(row, "objective");
+        offset += SNAG_BINARY_FORK_GOAL_OBJECTIVE_OFFSET;
+        json_t *goal = json_pack("{s:s,s:s,s:O,s:i,s:O,s:O,s:i,s:s,s:s,s:i,s:I,s:i}",
+            "id", child_id, "parent", parent ? parent : "", "prompt", objective,
+            "status", (int)copied, "locked", json_object_get(row, "locked"),
+            "revision", json_object_get(row, "revision"), "turns", 0,
+            "blocker", "", "wait_for", "", "prompt_seq", 2,
+            "prompt_offset", (json_int_t)offset, "blocker_seq", 0);
+        if (!goal || (replacement && snag_json_set_new(goal, "replaced_by",
+                json_string(replacement)) < 0)) {
+            json_decref(goal);
+            goto done;
+        }
+        if (json_object_set_new(goals, child_id, goal) < 0) goto done;
+        offset += json_string_length(objective);
+    }
+    s->goals = goals;
+    goals = NULL;
+    rc = 0;
+done:
+    json_decref(goals);
+    json_decref(ids);
+    return rc;
 }
 
 static int
@@ -1566,6 +1701,10 @@ apply_event_one(struct snag_session *session, const char *type, const json_t *da
     } else if (!strcmp(type, "session_forked")) {
         if (seq != 2u || session->fork || session->turn_count || session->active_turn ||
             session->pending_input || !snag_session_fork_valid(data, session->id)) goto invalid;
+        if (json_object_get(data, "goals")) {
+            if (!session->goal_work_enabled || session->goals) goto invalid;
+            if (restore_fork_goals(session, data) < 0) return -1;
+        }
         session->fork = json_deep_copy(data);
         if (!session->fork) return -1;
     } else if (session->delete_requested) {
@@ -3838,6 +3977,36 @@ reduce_goal_work(struct snag_session *s, const char *type, const json_t *data,
             "goals", "members");
         return s->goal_work ? 0 : -1;
     }
+    if (!strcmp(type, "session_forked") && json_object_get(data, "goals")) {
+        if (!s->goal_work || json_object_size(json_object_get(s->goal_work, "goals")))
+            return snag_errno(EINVAL);
+        json_t *accounts = json_object();
+        json_t *copy = json_copy(s->goal_work);
+        if (!accounts || !copy || json_object_set(copy, "goals", accounts) < 0) {
+            json_decref(accounts);
+            json_decref(copy);
+            return -1;
+        }
+        size_t i;
+        const json_t *row;
+        int rc = 0;
+        json_array_foreach(json_object_get(data, "goals"), i, row) {
+            json_t *account = empty_goal_account();
+            rc = !account || json_object_set(account, "token_budget",
+                json_object_get(row, "token_budget")) < 0 ? -1 :
+                json_object_set(accounts, snag_json_string(row, "child_id"), account);
+            json_decref(account);
+            if (rc < 0) break;
+        }
+        json_decref(accounts);
+        if (rc < 0) {
+            json_decref(copy);
+            return -1;
+        }
+        json_decref(s->goal_work);
+        s->goal_work = copy;
+        return 0;
+    }
 
     bool turn = !strcmp(type, "turn_started");
     bool started = !strcmp(type, "response_started");
@@ -5210,6 +5379,8 @@ snag_session_each_event(struct snag_session *session, snag_session_event_fn fn, 
     }
     if (session->binary) return native_history_each(session, fn, opaque, error, error_size);
     snag_session_init(&verifier);
+    /* Only in-memory preparation already knows its future required header. */
+    verifier.goal_work_enabled = session->pending_log && session->goal_work_enabled;
     memcpy(verifier.id, session->id, sizeof(verifier.id));
     int rc = read_event_log(session, &verifier, session->log_end, SNAG_TAIL_REJECT, fn, opaque,
         NULL, false, NULL, NULL, NULL, error, error_size);
@@ -7408,10 +7579,8 @@ report_goal_started(struct goal_work_replay *replay, const char *id)
 }
 
 static int
-report_goal_replaced(struct snag_goal_work *work, const json_t *data)
+report_goal_replaced(struct snag_goal_work *work, const char *id, const char *replacement)
 {
-    const char *id = snag_json_string(data, "goal_id");
-    const char *replacement = snag_json_string(data, "new_goal_id");
     for (size_t i = 0u; i < work->goal_count; ++i) {
         if (strcmp(work->goals[i].latest_id, id)) continue;
         strcpy(work->goals[i].latest_id, replacement);
@@ -7473,8 +7642,18 @@ report_work_event(void *opaque, const struct snag_session *state, uint64_t seq,
     if (!strcmp(type, "goal_started"))
         rc = report_goal_started(replay, snag_json_string(data, "goal_id"));
     else if (!strcmp(type, "goal_replaced"))
-        rc = report_goal_replaced(&replay->result, data);
-    else if (!strcmp(type, "turn_started"))
+        rc = report_goal_replaced(&replay->result, snag_json_string(data, "goal_id"),
+            snag_json_string(data, "new_goal_id"));
+    else if (!strcmp(type, "session_forked") && json_object_get(data, "goals")) {
+        const char *id;
+        const json_t *row;
+        json_object_foreach(state->goals, id, row) {
+            const char *parent = snag_json_string(row, "parent");
+            rc = parent && *parent ? report_goal_replaced(&replay->result, parent, id) :
+                report_goal_started(replay, id);
+            if (rc < 0) break;
+        }
+    } else if (!strcmp(type, "turn_started"))
         rc = report_turn_started(replay, state);
     else if (!strcmp(type, "response_started"))
         rc = add_reported_count(&replay->turn.response_starts, 1u);

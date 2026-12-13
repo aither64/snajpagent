@@ -103,7 +103,7 @@ int snag_view_server_control_result(struct snag_view_server *, const json_t *);
  * receipt lookup remain available until ordinary owner shutdown. */
 int snag_view_server_prepare_shutdown(
     struct snag_view_server *, uint64_t generation, const json_t *);
-int snag_view_server_snapshot_result(struct snag_view_server *, const json_t *);
+int snag_view_server_read_result(struct snag_view_server *, const json_t *);
 int snag_view_server_command_result(struct snag_view_server *, const json_t *);
 int snag_view_server_report(struct snag_view_server *, const json_t *, const char *error);
 bool snag_view_server_attached(const struct snag_view_server *);

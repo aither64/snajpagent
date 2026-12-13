@@ -510,23 +510,29 @@ exact_token_count = false
                 self.assert_no_effect()
                 self.stop_managed(self.owner)
 
-    def test_goal_snapshot_samples_post_close_metadata(self):
-        self.exchange(policy=True)
-        pair, = self.replies(dict(self.scope, snapshot=1))
+    def source_goals(self, chain):
         self.owner.close()
         terminal = self.managed_attach(self.configuration, self.journal)
         terminal.until(b"READY>", 8)
-        objective = "Synthetic private Fork objective"
-        os.write(terminal.master, f"/goal add {objective}; /goal pause\r".encode())
+        os.write(terminal.master, (chain + "\r").encode())
         paused = self.wait_event(self.journal, "goal_paused")
         terminal.until(b"READY>", 8)
         os.close(terminal.master)
         terminal.master = None
         terminal.process.wait(timeout=8)
 
-        observer = history.View(self.journal.parent)
-        self.addCleanup(observer.close)
-        state = observer.until("state", lambda row: row["state"]["seq"] >= paused["seq"])["state"]
+        self.owner = history.View(self.journal.parent)
+        self.addCleanup(self.owner.close)
+        state = self.owner.until(
+            "state", lambda row: row["state"]["seq"] >= paused["seq"])["state"]
+        return state
+
+    def test_goal_snapshot_samples_post_close_metadata(self):
+        self.exchange(policy=True)
+        pair, = self.replies(dict(self.scope, snapshot=1))
+        objective = "Synthetic private Fork objective"
+        state = self.source_goals(f"/goal add {objective}; /goal pause")
+        observer = self.owner
         self.assertFalse(state["active"])
         self.assertEqual(state["active_goal_count"], 0)
         bound = read_boundary(self.journal)
@@ -573,22 +579,76 @@ exact_token_count = false
         self.stop_managed(self.owner)
 
     def test_fork_seed_and_first_child_turn(self):
-        self.exchange()
+        self.fork_seed_and_first_child_turn(False)
+
+    def test_goal_fork_seed_and_first_child_turn(self):
+        self.fork_seed_and_first_child_turn(True)
+
+    def fork_seed_and_first_child_turn(self, with_goals):
+        self.exchange(policy=with_goals)
+        goals = None
+        if with_goals:
+            state = self.source_goals("/goal add Finish fixture goal; /goal complete; "
+                                      "/goal add Original wording; /goal set Copy this goal; "
+                                      "/goal pause")
+            self.owner.bind()
+            self.owner.send(type="goal_read", after=None, accounting=True,
+                            **self.owner.goal_scope(state))
+            rows = self.owner.until("goal_page")["goals"]
+            self.assertEqual([row["status"] for row in rows], ["completed", "replaced", "paused"])
+            target = rows[-1]["id"]
+            edit = dict(type="goal_mutate", action="edit", id=uuid.uuid4().hex,
+                        generation=self.owner.generation,
+                        policy_generation=state["managed_goal_policy_v1"]["policy_generation"],
+                        goal_id=target, token_budget=90, **self.owner.goal_scope(state))
+            self.owner.send(**edit)
+            result = self.owner.result(edit["id"])
+            self.assertEqual(result["status"], "committed", result)
+            state = self.owner.until("state",
+                lambda row: row["state"]["seq"] >= result["seq"])["state"]
+            for objective in ("Withheld wording " + SECRET, "Copy this goal"):
+                scoped = dict(edit, id=uuid.uuid4().hex, objective=objective)
+                scoped["goal_set_revision"] = state["goal_set_revision"]
+                self.owner.send(**scoped)
+                changed = self.owner.result(scoped["id"])
+                self.assertEqual(changed["status"], "committed", changed)
+                state = self.owner.until("state",
+                    lambda row: row["state"]["seq"] >= changed["seq"])["state"]
+                if SECRET in objective:
+                    self.owner.send(type="goal_field", goal_id=target, field="objective",
+                                    **self.owner.goal_scope(state))
+                    masked = self.owner.until("goal_field")
+                    self.assertEqual(masked["status"], "unavailable")
+                    self.assertNotIn(SECRET, json.dumps(masked))
+            self.owner.send(type="goal_read", after=None, accounting=True,
+                            **self.owner.goal_scope(state))
+            goals = []
+            for row in self.owner.until("goal_page")["goals"]:
+                self.owner.send(type="goal_field", goal_id=row["id"], field="objective",
+                                **self.owner.goal_scope(state))
+                wording = self.owner.until("goal_field")
+                self.assertEqual(wording["status"], "ok", wording)
+                goals.append({key: row[key] for key in ("id", "status", "revision", "locked",
+                    "parent", "replaced_by", "token_budget")} | {"objective": wording["value"]})
+            bound = read_boundary(self.journal)
+            self.scope.update(watermark=bound, last=bound["seq"])
+            self.before = self.inventory()
         passive = history.View(self.journal.parent)
         self.addCleanup(passive.close)
         self.assertIn("snapshot_ready", passive.capabilities["features"])
         scope = {key: self.scope[key] for key in ("watermark", "instance")}
+        if with_goals:
+            scope["goal_set_revision"] = state["goal_set_revision"]
         passive.send(type="snapshot_ready", session=self.session, **scope)
         ready = passive.until("snapshot_ready")
         self.assertEqual(ready, {"type": "snapshot_ready", "status": "ok",
                                 "session": self.session, **scope})
         passive.send(type="snapshot_ready", session=self.session,
-                     instance=self.scope["instance"],
-                     watermark=dict(self.scope["watermark"], sha256="0" * 64))
+                     **dict(scope, watermark=dict(scope["watermark"], sha256="0" * 64)))
         self.assertEqual(passive.until("snapshot_ready"),
                          {"type": "snapshot_ready", "status": "conflict"})
 
-        snapshot, = self.replies(dict(self.scope, snapshot=1))
+        snapshot, = self.replies(dict(self.scope, snapshot=2 if with_goals else 1))
         self.assertEqual(snapshot["rows"], [
             {"id": f"event/{self.scope['initial']['seq']}/input_received",
              "role": "user", "text": PROMPT},
@@ -601,6 +661,8 @@ exact_token_count = false
                 "watermark": self.scope["watermark"], "operation": operation,
                 "user": snapshot["rows"][0]["text"],
                 "assistant": snapshot["rows"][1]["text"]}
+        if with_goals:
+            seed.update(version=2, goal_set_revision=scope["goal_set_revision"], goals=goals)
         child_dotdir = self.root / "child"
         child_dotdir.mkdir(mode=0o700)
 
@@ -620,12 +682,18 @@ exact_token_count = false
                     str(self.configuration), "--auth-dir", str(self.authdir),
                     "--name", "Fork child", "--config-sha256", digest(self.configuration_text),
                     "--fork-sha256", fork_sha256,
+                    *(["--goal-policy-v1"] if with_goals else []),
                 ], auxiliary_fd=seed_fd, expected_failure=rejected)
             finally:
                 os.close(seed_fd)
 
-        for payload, options in ((seed, {"unsealed": True}), (seed, {"substituted": True}),
-                                 (dict(seed, assistant=SECRET), {})):
+        denials = [(seed, {"unsealed": True}), (seed, {"substituted": True}),
+                   (dict(seed, assistant=SECRET), {})]
+        if with_goals:
+            denials += [(dict(seed, goals=[dict(goals[0], objective=SECRET), *goals[1:]]), {}),
+                        (dict(seed, goals=[*goals[:-1],
+                                          dict(goals[-1], parent=uuid.uuid4().hex)]), {})]
+        for payload, options in denials:
             self.assertIsNone(launch(payload, rejected=True, **options))
             self.assertFalse((child_dotdir / "sessions" / child_id).exists())
         self.assert_no_effect()
@@ -653,18 +721,56 @@ exact_token_count = false
                          ["session_created", "session_forked", "session_named"])
         forked = events[1]
         self.assertEqual(forked["seq"], 2)
-        self.assertEqual({key: forked["data"][key] for key in seed}, seed)
+        self.assertEqual({key: forked["data"][key] for key in seed if key != "goals"},
+                         {key: value for key, value in seed.items() if key != "goals"})
+        if with_goals:
+            original = json.dumps(seed, ensure_ascii=False, separators=(",", ":")).encode()
+            self.assertEqual(forked["data"]["seed_sha256"], hashlib.sha256(original).hexdigest())
+            inherited = forked["data"]["goals"]
+            self.assertEqual([{key: value for key, value in row.items() if key != "child_id"}
+                              for row in inherited], goals)
+            ids = {row["id"]: row["child_id"] for row in inherited}
+            self.assertEqual(len(set(ids) | set(ids.values())), 2 * len(goals))
+            first_state = child.states[-1] if child.states else child.until("state")["state"]
+            self.assertEqual(first_state["active_goal_count"], 0)
+            policy = first_state["managed_goal_policy_v1"]
+            self.assertEqual((policy["enabled"], policy["phase"]), (False, "held"))
+            child.send(type="goal_read", after=None, accounting=True,
+                       **child.goal_scope(first_state))
+            copied = child.until("goal_page")["goals"]
+            self.assertEqual([row["status"] for row in copied], ["completed", "replaced", "paused"])
+            for before, after in zip(goals, copied, strict=True):
+                self.assertEqual(after["id"], ids[before["id"]])
+                self.assertEqual(after["parent"], ids.get(before["parent"]))
+                self.assertEqual(after["replaced_by"], ids.get(before["replaced_by"]))
+                self.assertEqual((after["turns"], after["tokens_used"], after["active_ms"]),
+                                 (0, 0, 0))
+                self.assertEqual(after["token_budget"], before["token_budget"])
+            for action in ("install", "activate"):
+                update = dict(type="goal_policy", action=action, enabled=False, id=uuid.uuid4().hex,
+                              generation=child.generation,
+                              policy_generation=policy["policy_generation"],
+                              **child.goal_scope(first_state))
+                child.send(**update)
+                self.assertEqual(child.result(update["id"])["status"], "committed")
+            self.assertEqual(read_boundary(journal),
+                             {key: first_state[key] for key in ("seq", "end", "sha256")})
         framed = b"".join(len(value.encode()).to_bytes(8, "big") + value.encode()
                           for value in ("user", PROMPT, "assistant", ANSWER))
         self.assertEqual(forked["data"]["snapshot_sha256"], hashlib.sha256(framed).hexdigest())
+        fork_digest_key = "seed_sha256" if with_goals else "snapshot_sha256"
         fork_scope = {key: forked["data"][key]
-                      for key in ("source", "watermark", "operation", "snapshot_sha256")}
+                      for key in ("source", "watermark", "operation", fork_digest_key)}
         bound = read_boundary(journal)
         request = {"watermark": bound, "instance": child.capabilities["instance"],
                    "fork": fork_scope, "directory": self.file_identity(directory),
                    "journal": self.file_identity(journal), "through": bound["seq"], "before": 0}
         seed_page, = self.replies(request, session=sid, dotdir=child_dotdir)
         cold_seed_page, = self.replies(request, session=sid, dotdir=child_dotdir)
+        if with_goals:
+            wrong = dict(request, fork=dict(fork_scope, seed_sha256="0" * 64))
+            wrong_page, = self.replies(wrong, session=sid, dotdir=child_dotdir)
+            self.assertEqual(wrong_page["type"], "coverage_hold")
         self.assertEqual(cold_seed_page, seed_page)
         self.assertEqual(seed_page["type"], "protected_pairs_page", seed_page.get("reason"))
         self.assertEqual(seed_page["request"], request)

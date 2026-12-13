@@ -101,7 +101,7 @@ enum snag_ui_operation {
     SNAG_UI_INPUT, SNAG_UI_VOICE_EVENT, SNAG_UI_VIEW_STATE, SNAG_UI_VIEW_RESULT,
     SNAG_UI_VIEW_CONTROL_RESULT, SNAG_UI_DIRECT_TAIL_REVOKE,
     SNAG_UI_COMMAND_RESULT, SNAG_UI_COMMAND_REPORT, SNAG_UI_PREPARE_SHUTDOWN,
-    SNAG_UI_SNAPSHOT_READY,
+    SNAG_UI_VIEW_READ,
     SNAG_UI_IRC_READ_RESULT,
     SNAG_UI_STOP, SNAG_UI_NOTICE,
     SNAG_UI_PRESENTATION_REPLAY, SNAG_UI_EDITORS, SNAG_UI_FRONTEND, SNAG_UI_FRONTEND_VISIBLE
@@ -197,7 +197,7 @@ int snag_ui_view_control_result(struct snag_ui *, const json_t *);
  * one when sealed, zero on a preserved refusal and -1 on presentation failure. */
 int snag_ui_prepare_shutdown(struct snag_ui *, uint64_t generation, const json_t *result);
 json_t *snag_ui_goal_policy_state(const struct snag_view_goal_policy *);
-int snag_ui_snapshot_ready_result(struct snag_ui *, const json_t *result);
+int snag_ui_view_read_result(struct snag_ui *, const json_t *result);
 size_t snag_ui_active_goal_count(const struct snag_session *);
 int snag_ui_goal_pause_result(struct snag_ui *, const json_t *);
 /* Serialize the exact-turn journal commit with semantic controller release.

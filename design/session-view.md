@@ -449,7 +449,10 @@ Committed replies include `goal_id`, `goal_set_revision` and `watermark`.
 A no-op keeps its revision and uses sequence zero and an empty event. An
 explicit scoped create or resume can arm work after the controller detaches.
 Policy hold revokes that arm. Passive directory reads and safety pause remain
-available during the hold.
+available during the hold. A qualified `goal_field` read checks that the
+full field is unchanged by the owner's protection at the current revision.
+It returns unavailable if the mask set is incomplete, work is in flight,
+or the field would need masking or clipping.
 
 An opted-in `goal_read` with `accounting: true` adds `token_budget`,
 `tokens_used` and `active_ms` for goals with managed accounting. Unavailable
