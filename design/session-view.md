@@ -390,6 +390,23 @@ attempt for reconciliation. Clients without the capability leave conditional
 submission unavailable. Ordinary input and existing journal formats are
 unchanged.
 
+### Managed goal policy
+
+A qualified owner starts a new session with generation zero, disabled, and
+active. A resumed or forked owner starts held. The qualified state carries
+`managed_goal_policy_v1` with `selectable`, `policy_generation`, `enabled`
+and `phase`. Passive directory access is independent of the policy phase.
+
+A bound controller can submit `goal_policy` with the session and instance,
+controller generation, request ID, goal set revision, policy generation,
+action and desired `enabled` boolean. `hold` advances the policy generation
+and revokes automatic arming. `install` acknowledges the held choice while
+the active set is empty. `activate` publishes that same installation. Each
+acknowledgement includes the current watermark and goal revision. It uses
+zero event sequence because the policy is local to the live owner. The
+private receipt binds the request before checks against mutable state.
+Reconnecting cannot activate a held policy without an explicit request.
+
 ### Completed response route
 
 A managed relay can include `last_completed_response` in its inner state
