@@ -413,8 +413,14 @@ snag_vm_terminal_preview(struct snag_buf *preview, const char *text, size_t leng
             at += (size_t)bytes;
         }
     }
-    /* Reject a literal recreated by control replacement, clipping or the marker. */
-    for (size_t i = 0; i < preview->len; ++i) {
+    return snag_vm_preview_rescan(preview, literals, deadline);
+}
+
+int
+snag_vm_preview_rescan(const struct snag_buf *preview, const struct snag_wire_secrets *literals,
+    uint64_t deadline)
+{
+    for (size_t i = 0u; i < preview->len; ++i) {
         if (snag_monotonic_ms() >= deadline) return snag_errno(ETIMEDOUT);
         if (snag_wire_secret_match(preview->data + i, preview->len - i, literals))
             return snag_errno(EINVAL);
@@ -560,6 +566,7 @@ snag_vm_preview_close(struct snag_vm_preview *preview)
 {
     snag_secret_clear(preview->carry.data, preview->carry.len);
     snag_buf_free(&preview->carry);
+    snag_secret_clear(preview->text.data, preview->text.len);
     snag_buf_free(&preview->text);
     *preview = (struct snag_vm_preview){0};
 }

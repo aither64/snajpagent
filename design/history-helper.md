@@ -149,6 +149,13 @@ verification can read additional bytes, including walking the prefix on
 cold open. The read uses the five-second cooperative deadline and the
 caller's enclosing process deadline.
 
+The owner can keep one preview in memory for a verified direct response on the
+first transport attempt. It borrows the transport's complete set of literals.
+The preview advances only where accepted live deltas match acknowledged journal
+appends. The owner withholds unresolved literal prefixes and checks the rendered
+text for literals that formatting could recreate. The preview stays out of the
+journal and protocol replies.
+
 ## Protected completed ranges
 
 Invoke `--internal-history-v1 ABS_DOTDIR FULL_NATIVE_ID protected` on a private

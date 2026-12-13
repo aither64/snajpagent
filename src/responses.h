@@ -94,6 +94,15 @@ struct snag_wire_item {
     json_t *hosted_sources;
 };
 
+enum snag_responses_preview_stage {
+    SNAG_PREVIEW_OFF,
+    SNAG_PREVIEW_AWAIT_CREATED,
+    SNAG_PREVIEW_AWAIT_MESSAGE,
+    SNAG_PREVIEW_AWAIT_PART,
+    SNAG_PREVIEW_DELTAS,
+    SNAG_PREVIEW_STOPPED
+};
+
 struct snag_responses_stream {
     struct snag_wire_item *items;
     size_t item_count, item_capacity;
@@ -112,6 +121,10 @@ struct snag_responses_stream {
     bool failed;
     bool retry_unsafe;
     bool observed_auxiliary_output;
+    /* Opt-in source evidence, independent of ordinary decoding and emission. */
+    enum snag_responses_preview_stage preview_stage;
+    size_t preview_end;
+    json_int_t preview_sequence; /* -1 when the stream omits sequence_number. */
     char clarification_skipped[128];
     enum snag_output_correction output_correction;
     struct snag_provider_failure provider_failure;

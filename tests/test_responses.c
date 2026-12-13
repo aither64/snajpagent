@@ -146,6 +146,136 @@ parse_stream(const char *wire, size_t chunk, struct parsed_stream *emitted)
 }
 
 static void
+test_preview_created_context(void)
+{
+    static const struct {
+        const char *metadata;
+        bool eligible;
+    } cases[] = {
+        {",\"model\":\"fixture\"", true},
+        {",\"previous_response_id\":null", true},
+        {",\"conversation\":null", true},
+        {",\"previous_response_id\":null,\"conversation\":null", true},
+        {",\"previous_response_id\":\"earlier\",\"conversation\":null", false},
+        {",\"previous_response_id\":null,\"conversation\":{\"id\":\"room\"}", false},
+        {",\"previous_response_id\":false", false},
+        {",\"conversation\":\"\"", false},
+    };
+    bool matched = true;
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        char payload[256];
+        int n = snprintf(payload, sizeof(payload),
+            "{\"type\":\"response.created\",\"response\":{\"id\":\"r\","
+            "\"status\":\"in_progress\",\"output\":[]%s}}", cases[i].metadata);
+        assert(n > 0 && (size_t)n < sizeof(payload));
+        const struct snag_sse_record record = {.kind = SNAG_SSE_EVENT,
+            .data = (const unsigned char *)payload, .data_len = (size_t)n};
+        struct snag_responses_stream stream;
+        snag_responses_stream_init(&stream, NULL, NULL);
+        stream.preview_stage = SNAG_PREVIEW_AWAIT_CREATED;
+        assert(!snag_responses_sse_record(&stream, &record));
+        assert(stream.created && !stream.failed && !stream.observed_auxiliary_output);
+        enum snag_responses_preview_stage expected = cases[i].eligible
+            ? SNAG_PREVIEW_AWAIT_MESSAGE : SNAG_PREVIEW_STOPPED;
+        if (stream.preview_stage != expected) {
+            fprintf(stderr, "response.created preview eligibility case %zu disagrees\n", i);
+            matched = false;
+        }
+        snag_responses_stream_free(&stream);
+    }
+    assert(matched);
+}
+
+static void
+test_preview_source(void)
+{
+    static const char created[] =
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"status\":"
+        "\"in_progress\","
+        "\"output\":[]}}\n\n";
+    static const char message[] =
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"m\","
+        "\"type\":\"message\",\"role\":\"assistant\",\"status\":\"in_progress\","
+        "\"content\":[]}}\n\n";
+    static const char position[] = "\"item_id\":\"m\",\"output_index\":0,\"content_index\":0";
+    static const struct {
+        const char *part, *delta, *extra, *later;
+        bool eligible;
+    } cases[] = {
+        {"\"type\":\"output_text\",\"text\":\"\"", "output_text.delta", "", NULL, true},
+        {"\"type\":\"refusal\",\"refusal\":\"\"", "refusal.delta", "", NULL, true},
+        {"\"type\":\"output_text\",\"text\":\"\",\"annotations\":[{}]", "output_text.delta", "",
+            NULL, false},
+        {"\"type\":\"output_text\",\"text\":\"snapshot \"", "output_text.delta", "", NULL, false},
+        {"\"type\":\"output_text\",\"text\":\"\"", "output_text.delta", ",\"unknown\":\"canary\"",
+            NULL, false},
+        {"\"type\":\"output_text\",\"text\":\"\"", "output_text.delta", ",\"sequence_number\":4",
+            NULL, false},
+        {"\"type\":\"output_text\",\"text\":\"\"", "malformed-type", "", NULL, false},
+        {"\"type\":\"output_text\",\"text\":\"\"", "output_text.done", "", NULL, false},
+        {"\"type\":\"output_text\",\"text\":\"\"", "output_text.delta", "",
+            "{\"type\":\"response.output_text.annotation.added\"}", true},
+        {"\"type\":\"output_text\",\"text\":\"\"", "output_text.delta", "",
+            "{\"type\":\"response.content_part.added\",\"item_id\":\"m\",\"output_index\":0,"
+            "\"content_index\":1,\"part\":{\"type\":\"refusal\",\"refusal\":\"\"}}", true},
+        {"\"type\":\"output_text\",\"text\":\"\"", "output_text.delta", "",
+            "{\"type\":\"response.output_item.added\",\"output_index\":1,"
+            "\"item\":{\"type\":\"reasoning\",\"id\":\"aux\",\"summary\":[]}}", true},
+        {"\"type\":\"output_text\",\"text\":\"\"", "output_text.delta", "",
+            "{\"type\":\"response.output_text.done\",\"item_id\":\"m\",\"output_index\":0,"
+            "\"content_index\":0,\"text\":\"corrected\"}", true},
+    };
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        struct snag_responses_stream stream;
+        struct snag_sse_parser sse;
+        char frame[512], error[256] = "";
+        snag_responses_stream_init(&stream, NULL, NULL);
+        stream.preview_stage = SNAG_PREVIEW_AWAIT_CREATED;
+        snag_sse_init(&sse, snag_responses_sse_record, &stream);
+        assert(!snag_sse_feed(&sse, created, sizeof(created) - 1u, error, sizeof(error)));
+        assert(!snag_sse_feed(&sse, message, sizeof(message) - 1u, error, sizeof(error)));
+        int n = snprintf(frame, sizeof(frame),
+            "data: {\"type\":\"response.content_part.added\",%s,\"part\":{%s}}\n\n",
+            position, cases[i].part);
+        assert(n > 0 && (size_t)n < sizeof(frame));
+        assert(!snag_sse_feed(&sse, frame, (size_t)n, error, sizeof(error)));
+        bool snapshot = !strcmp(cases[i].delta, "output_text.done");
+        if (!strcmp(cases[i].delta, "malformed-type")) {
+            n = snprintf(frame, sizeof(frame), "event: response.output_text.delta\n"
+                "data: {\"type\":false,%s,\"delta\":\"a✓\"}\n\n", position);
+        } else {
+            n = snprintf(frame, sizeof(frame),
+                "data: {\"type\":\"response.%s\",%s,\"%s\":\"a✓\"%s}\n\n",
+                cases[i].delta, position, snapshot ? "text" : "delta", cases[i].extra);
+        }
+        assert(n > 0 && (size_t)n < sizeof(frame));
+        const char *scalar = strstr(frame, "✓");
+        assert(scalar);
+        size_t split = (size_t)(scalar - frame) + 1u;
+        assert(!snag_sse_feed(&sse, frame, split, error, sizeof(error)));
+        assert(!snag_sse_feed(&sse, frame + split, (size_t)n - split - 1u, error, sizeof(error)));
+        assert(!stream.preview_end);
+        assert(!snag_sse_feed(&sse, frame + n - 1, 1u, error, sizeof(error)));
+        size_t eligible_end = cases[i].eligible ? strlen("a✓") : 0u;
+        assert(stream.preview_end == eligible_end);
+        assert((stream.preview_stage == SNAG_PREVIEW_DELTAS) == cases[i].eligible);
+        if (cases[i].later) {
+            char later[256];
+            int len = snprintf(later, sizeof(later), "data: %s\n\n", cases[i].later);
+            assert(len > 0 && (size_t)len < sizeof(later));
+            (void)snag_sse_feed(&sse, later, (size_t)len, error, sizeof(error));
+            assert(stream.preview_stage == SNAG_PREVIEW_STOPPED);
+            if (!stream.failed) {
+                assert(!snag_sse_feed(&sse, frame, (size_t)n, error, sizeof(error)));
+            }
+            assert(stream.preview_end == eligible_end);
+        }
+        snag_sse_free(&sse);
+        snag_responses_stream_free(&stream);
+    }
+}
+
+static void
 test_deltas_survive_empty_terminal_output(void)
 {
     static const char wire[] =
@@ -2454,6 +2584,8 @@ main(void)
     test_message_completion_finalizes_phase();
     test_sparse_output_identities();
     test_failed_function_clarification_boundaries();
+    test_preview_created_context();
+    test_preview_source();
     test_deltas_survive_empty_terminal_output();
     test_llamacpp_stream_without_indexes();
     test_reasoning_content_parts();

@@ -13,6 +13,7 @@
 #include "provider.h"
 #include "provider_retry.h"
 #include "session_client.h"
+#include "secret.h"
 #include "sse.h"
 #include "tools.h"
 #include "convert.h"
@@ -179,7 +180,8 @@ enum model_fixture {
     MODEL_META_DENIED,
     MODEL_META_EXPIRED,
     MODEL_META_REFRESH,
-    MODEL_META_REFRESH_FAILURE
+    MODEL_META_REFRESH_FAILURE,
+    MODEL_CREATE_PREVIEW
 };
 
 static bool authentication_fixture;
@@ -989,10 +991,84 @@ audio_server_child(int listen_fd, enum model_fixture mode)
     _exit(0);
 }
 
+#if SNAJPAGENT_VM && LIBCURL_VERSION_NUM >= 0x075000
+static int preview_release[2];
+static bool preview_with_annotation, preview_after_retry;
+
+static void
+await_preview_release(void)
+{
+    char release;
+    if (read(preview_release[0], &release, 1u) != 1)
+        server_fail("preview fixture release disappeared");
+    if (release == 'C') _exit(0);
+    assert(release == 'R');
+}
+
+static void
+serve_assistant_preview(int listener)
+{
+    static const char header[] = "HTTP/1.1 200 Test\r\nContent-Type: text/event-stream\r\n"
+                                 "Connection: close\r\n\r\n";
+    static const char first[] =
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"status\":"
+        "\"in_progress\","
+        "\"output\":[]}}\n\n"
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"m\","
+        "\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\","
+        "\"phase\":\"final_answer\",\"content\":[]}}\n\n"
+        "data: {\"type\":\"response.content_part.added\",\"item_id\":\"m\",\"output_index\":0,"
+        "\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\n"
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"m\",\"output_index\":0,"
+        "\"content_index\":0,\"delta\":\"answer transport-\"}\n\n";
+    static const char second[] =
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"m\",\"output_index\":0,"
+        "\"content_index\":0,\"delta\":\"secret ✓\"}\n\n";
+    static const char annotation[] =
+        "data: {\"type\":\"response.output_text.annotation.added\","
+        "\"private\":\"side-channel\"}\n\n"
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"m\",\"output_index\":0,"
+        "\"content_index\":0,\"delta\":\" later\"}\n\n";
+    static const char done[] =
+        "data: {\"type\":\"response.output_text.done\",\"item_id\":\"m\",\"output_index\":0,"
+        "\"content_index\":0,\"text\":\"answer transport-secret ✓%s\"}\n\n"
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\","
+        "\"status\":\"completed\",\"output\":[]}}\n\n";
+
+    assert(!close(preview_release[1]));
+    if (preview_after_retry)
+        serve_one(listener, 503u, "POST", "/v1/responses", NULL, "application/json",
+            "{\"error\":{\"code\":\"server_error\"}}");
+    int fd = accept(listener, NULL, NULL);
+    struct http_request request;
+    if (fd < 0) server_fail("preview request missing");
+    read_request(fd, &request);
+    assert(!strcmp(request.method, "POST") && !strcmp(request.path, "/v1/responses"));
+    write_all_or_die(fd, header, sizeof(header) - 1u);
+    write_all_or_die(fd, first, sizeof(first) - 1u);
+    await_preview_release();
+    write_all_or_die(fd, second, sizeof(second) - 1u);
+    await_preview_release();
+    if (preview_with_annotation) {
+        write_all_or_die(fd, annotation, sizeof(annotation) - 1u);
+        await_preview_release();
+    }
+    char final[sizeof(done) + 10u];
+    int n = snprintf(final, sizeof(final), done, preview_with_annotation ? " later" : "");
+    assert(n > 0 && (size_t)n < sizeof(final));
+    write_all_or_die(fd, final, (size_t)n);
+    close(fd);
+    _exit(0);
+}
+#endif
+
 static void
 server_child(int listen_fd, enum model_fixture models, bool transport)
 {
     (void)signal(SIGTERM, fixture_stop);
+#if SNAJPAGENT_VM && LIBCURL_VERSION_NUM >= 0x075000
+    if (models == MODEL_CREATE_PREVIEW) serve_assistant_preview(listen_fd);
+#endif
     if (models >= MODEL_NATIVE_TRANSCRIBE && models <= MODEL_NATIVE_CALL_PARTIAL) {
         struct http_request request;
         int fd = accept(listen_fd, NULL, NULL);
@@ -8791,6 +8867,214 @@ voice_direct_turn(struct app_state *app, unsigned int number)
     json_decref(started);
 }
 
+#if SNAJPAGENT_VM && LIBCURL_VERSION_NUM >= 0x075000
+struct preview_probe {
+    struct app_state app;
+    int release;
+    unsigned int observed, binds, unbinds;
+    bool lost_scope, reject_append;
+};
+
+static void
+check_preview_text(const struct snag_buf *text, const char *want)
+{
+    assert(text->len == strlen(want));
+    assert(!text->len || !memcmp(text->data, want, text->len));
+}
+
+static int
+emit_preview_fixture(void *opaque, size_t index, enum snag_item_kind kind,
+    enum snag_item_phase phase, const char *item, const char *text, size_t length)
+{
+    struct preview_probe *probe = opaque;
+    struct app_state *app = &probe->app;
+    /* Hold the second append for the explicit pump flush, independent of
+     * scheduling against the batching clock. The first takes the normal path. */
+    app->public_flushing = text && probe->observed == 1u;
+    int rc = snag_app_stream_public(app, index, kind, phase, item, text, length);
+    app->public_flushing = false;
+    return rc;
+}
+
+static void
+observe_preview_fixture(void *opaque, enum snag_provider_preview_event event,
+    const struct snag_responses_stream *stream, const struct snag_secret_set *secrets)
+{
+    struct preview_probe *probe = opaque;
+    struct app_state *app = &probe->app;
+    if (event == SNAG_PROVIDER_PREVIEW_BIND) ++probe->binds;
+    if (event == SNAG_PROVIDER_PREVIEW_UNBIND) ++probe->unbinds;
+    if (event == SNAG_PROVIDER_PREVIEW_FRAME_END && stream->preview_end && !probe->observed) {
+        /* Commit came from within ordinary decoding. It conferred no preview
+         * until response_record acknowledged the entire delta frame. */
+        assert(app->partial[0].committed == strlen("answer transport-"));
+        check_preview_text(&app->assistant_preview.projection.text, "");
+    }
+    snag_app_preview_observe(app, event, stream, secrets);
+}
+
+static int
+pump_preview_fixture(void *opaque, unsigned int timeout_ms)
+{
+    struct preview_probe *probe = opaque;
+    struct app_state *app = &probe->app;
+    const struct snag_buf *text = &app->assistant_preview.projection.text;
+    (void)timeout_ms;
+    if (!app->partial_count) return 0;
+    struct partial_public_item *item = &app->partial[0];
+    if (!probe->observed && item->text.len == strlen("answer transport-")) {
+        check_preview_text(text, preview_after_retry ? "" : "answer ");
+        if (!preview_after_retry) {
+            assert(app->assistant_preview.projection.carry.len == strlen("transport-"));
+            assert(!strncmp(app->assistant_preview.id, app->session.active_response_id, 32u));
+            assert(!strcmp(app->assistant_preview.id + 32u, "/0"));
+        }
+        if (probe->lost_scope) app->direct_history.ineligible = true;
+    } else if (probe->observed == 1u && item->text.len == strlen("answer transport-secret ✓")) {
+        assert(item->committed == strlen("answer transport-"));
+        check_preview_text(text, preview_after_retry || probe->lost_scope ? "" : "answer ");
+        uint64_t cut = app->session.next_seq;
+        app->session.snapshot_read_only = probe->reject_append;
+        int rc = snag_app_flush_public(app, true);
+        app->session.snapshot_read_only = false;
+        if (probe->reject_append) {
+            assert(rc < 0 && app->stream_errno == EROFS && app->session.next_seq == cut);
+            assert(item->committed == strlen("answer transport-"));
+            check_preview_text(text, "");
+            ++probe->observed;
+            assert(write(probe->release, "C", 1u) == 1);
+            return 2;
+        }
+        assert(!rc);
+        check_preview_text(text, preview_after_retry || probe->lost_scope
+                                    ? "" : "answer <redacted:secret> ✓");
+        assert(!app->assistant_preview.projection.carry.len);
+    } else if (probe->observed == 2u && preview_with_annotation) {
+        if (item->text.len != strlen("answer transport-secret ✓ later")) return 0;
+        assert(!snag_app_flush_public(app, true));
+        check_preview_text(text, "");
+        assert(!app->assistant_preview.stream && !app->assistant_preview.secrets);
+    } else {
+        return 0;
+    }
+    ++probe->observed;
+    assert(write(probe->release, "R", 1u) == 1);
+    return 0;
+}
+
+static void
+test_assistant_preview(void)
+{
+    for (unsigned int pass = 0u; pass < 5u; ++pass) {
+        char path[4096], error[512] = "";
+        const char *tmp = getenv("TMPDIR");
+        assert(snprintf(path, sizeof(path), "%s/snajpagent-preview-XXXXXX",
+                   tmp ? tmp : "/tmp") > 0 && mkdtemp(path));
+        struct local_server server;
+        assert(!pipe(preview_release));
+        preview_with_annotation = pass == 1u;
+        preview_after_retry = pass == 2u;
+        start_server(&server, MODEL_CREATE_PREVIEW, false, "/v1");
+        assert(!close(preview_release[0]));
+        struct snag_config config;
+        struct snag_credential credential;
+        struct snag_provider_connection connection =
+            transport_connection(&config, &credential, server.endpoint);
+        config.retry_auto = preview_after_retry;
+        struct snag_provider_config *provider = &config.providers[0];
+        provider->auth = SNAG_AUTH_API_KEY;
+        snag_secret_source_free(&provider->api_key);
+        assert(!snag_secret_source_parse(&provider->api_key, "\"transport-secret\"", NULL,
+            error, sizeof(error)));
+        assert(!snag_auth_config_open(-1, NULL, &config, error, sizeof(error)));
+        assert(!snag_auth_config_check(provider, error, sizeof(error)));
+
+        struct preview_probe probe = {
+            .app = {.config = &config, .execute = true},
+            .release = preview_release[1], .lost_scope = pass == 3u,
+            .reject_append = pass == 4u};
+        struct app_state *app = &probe.app;
+        assert(!snag_ui_init(&app->ui));
+        snag_store_init(&app->store);
+        snag_session_init(&app->session);
+        assert(!snag_store_open(&app->store, path, error, sizeof(error)));
+        assert(!snag_session_create(&app->store, &app->session, path, provider->name, "fixture",
+            "medium", error, sizeof(error)));
+        voice_direct_turn(app, 1u);
+        const char *turn = app->session.active_turn_id;
+        const char *response = "22222222222222222222222222222222";
+        app->turn_provider = provider;
+        app->turn_model = "fixture";
+        app->turn_effort = "medium";
+        struct snag_instruction_set instructions = {0};
+        struct snag_context_projection projection = {0};
+        json_t *steering = json_array();
+        assert(!snag_context_build(&app->session, "fixture", "medium", 1u, steering, 0u,
+            false, &config, NULL, &instructions, NULL, &projection, error, sizeof(error), NULL));
+        char hash[65];
+        snag_sha256_hex("preview", 7u, hash);
+        assert(!snag_session_commit(&app->session, "response_started",
+            snag_app_response_started_data(app, turn, response, 1u, &projection, "unknown", hash,
+                steering), NULL, error, sizeof(error)));
+        /* This seam supplies the already admitted input binding. The real
+         * transport and journal still have to prove and join both byte ends. */
+        app->initial_input.sequence = app->session.next_seq - 2u;
+        app->assistant_preview.input_seq = app->initial_input.sequence;
+        app->assistant_preview.cycle = app->session.active_cycle;
+        memcpy(app->assistant_preview.turn, turn, sizeof(app->assistant_preview.turn));
+        assert(snprintf(app->assistant_preview.id, sizeof(app->assistant_preview.id),
+            "%s/0", response) == 34);
+        connection.pump = pump_preview_fixture;
+        connection.pump_opaque = &probe;
+        struct snag_response_graph graph = {0};
+        struct snag_secret_set protection = {0};
+        unsigned int retries = 99u;
+        json_t *request = request_with_marker("Existing work");
+        int rc = snag_provider_responses_create_observed(&connection,
+            request, emit_preview_fixture, &probe, NULL, NULL, NULL, NULL,
+            &graph, NULL, &protection, observe_preview_fixture, error, sizeof(error), &retries);
+        json_decref(request);
+        if (rc != (probe.reject_append ? 2 : 0))
+            fprintf(stderr, "preview case %u: %s\n", pass, error);
+        assert(rc == (probe.reject_append ? 2 : 0));
+        assert(retries == (preview_after_retry ? 1u : 0u));
+        assert(probe.binds == 1u && probe.unbinds == 1u);
+        assert(probe.observed == (preview_with_annotation ? 3u : 2u));
+        assert(!app->assistant_preview.secrets && !app->assistant_preview.stream);
+        assert(graph.count == (probe.reject_append ? 0u : 1u) &&
+            graph.observed_auxiliary_output == preview_with_annotation);
+        if (!pass) {
+            json_t *final = json_pack("{s:s,s:o}", "response_id", response,
+                "items", snag_response_graph_json(&graph));
+            json_t *rows = snag_vm_terminal_rows(final, &protection.wire,
+                snag_monotonic_ms() + 5000u);
+            const json_t *row = json_array_get(rows, 0u);
+            assert(json_array_size(rows) == 1u);
+            assert(!strcmp(snag_json_string(row, "id"), app->assistant_preview.id));
+            check_preview_text(&app->assistant_preview.projection.text,
+                snag_json_string(row, "text"));
+            json_decref(rows);
+            json_decref(final);
+        }
+        assert(!close(preview_release[1]));
+        stop_server(&server);
+        snag_response_graph_free(&graph);
+        snag_secret_set_free(&protection);
+        snag_context_projection_free(&projection);
+        json_decref(steering);
+        snag_app_clear_partial_public(app);
+        assert(!app->assistant_preview.projection.text.data);
+        free(app->partial);
+        snag_ui_free(&app->ui);
+        snag_session_close(&app->session);
+        snag_store_close(&app->store);
+        snag_auth_config_close(&config);
+        snag_config_free(&config);
+        snag_credential_clear(&credential);
+    }
+}
+#endif
+
 static void
 voice_direct_complete(struct app_state *app, bool apply, bool duplicate, const char *answer)
 {
@@ -13320,6 +13604,13 @@ main(int argc, char **argv)
         puts("test_provider_transport Codex compaction: ok");
         return 0;
     }
+#if SNAJPAGENT_VM && LIBCURL_VERSION_NUM >= 0x075000
+    test_assistant_preview();
+    if (argc == 2 && !strcmp(argv[1], "--assistant-preview")) {
+        puts("test_provider_transport assistant preview: ok");
+        return 0;
+    }
+#endif
     test_output_commit_survives_presentation_failure();
     if (argc == 2 && !strcmp(argv[1], "--output-recovery")) {
         puts("test_provider_transport output recovery: ok");

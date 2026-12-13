@@ -2,6 +2,7 @@
 #include "app_internal.h"
 
 #include "render.h"
+#include "secret.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -13,15 +14,144 @@ static int
 stream_fail(struct app_state *app, int error_number, const char *message)
 {
     app->stream_failed = true;
+#if SNAJPAGENT_VM
+    snag_app_preview_clear(app);
+#endif
     app->stream_errno = error_number ? error_number : EIO;
     (void)snprintf(app->stream_error, sizeof(app->stream_error), "%s", message);
     errno = app->stream_errno;
     return -1;
 }
 
+#if SNAJPAGENT_VM
+void
+snag_app_preview_clear(struct app_state *app)
+{
+    snag_vm_preview_close(&app->assistant_preview.projection);
+    memset(&app->assistant_preview, 0, sizeof(app->assistant_preview));
+}
+
+void
+snag_app_preview_boundary(struct app_state *app)
+{
+    if (!app->assistant_preview.input_seq) return;
+    uint64_t input_seq = app->session.turn_count == 1u ? app->initial_input.sequence
+                                                      : app->direct_history.sequence;
+    if (input_seq != app->assistant_preview.input_seq ||
+        strcmp(app->assistant_preview.turn, app->session.active_turn_id) ||
+        memcmp(app->assistant_preview.id, app->session.active_response_id, SNAG_ID_HEX_LEN) ||
+        app->assistant_preview.cycle != app->session.active_cycle ||
+        app->direct_history.ineligible || !app->session.response_open || app->stream_failed ||
+        app->steering_requested || app->interrupt_requested || app->control_requested ||
+        app->model_switch_requested ||
+        (app->assistant_preview.stopped_at &&
+            app->session.next_seq != app->assistant_preview.stopped_at))
+        snag_app_preview_clear(app);
+}
+
+static void
+join_assistant_preview(struct app_state *app)
+{
+    const struct snag_responses_stream *stream = app->assistant_preview.stream;
+    if (!stream || app->assistant_preview.in_frame || !stream->preview_end ||
+        stream->preview_stage != SNAG_PREVIEW_DELTAS)
+        return;
+
+    const struct snag_wire_item *source = &stream->items[0];
+    const struct snag_wire_part *part = source->parts;
+    struct partial_public_item *item = app->partial;
+    enum snag_item_kind kind = part->kind == SNAG_WIRE_PART_REFUSAL ? SNAG_ITEM_REFUSAL
+                                                                  : SNAG_ITEM_ASSISTANT;
+    size_t before = app->assistant_preview.raw_end;
+    const char *phase = source->phase ? source->phase
+                        : kind == SNAG_ITEM_REFUSAL ? "final_answer" : "commentary";
+    if (app->partial_count != 1u || item->graph_index != 0u || item->kind != kind ||
+        strcmp(snag_item_phase_name(item->phase), phase) ||
+        strcmp(item->provider_item_id, source->id) || item->text.len != stream->preview_end ||
+        (app->assistant_preview.local_item[0] &&
+            strcmp(app->assistant_preview.local_item, item->local_item_id)) ||
+        item->committed < before || item->committed > stream->preview_end) {
+        snag_app_preview_clear(app);
+        return;
+    }
+    memcpy(app->assistant_preview.local_item, item->local_item_id, sizeof(item->local_item_id));
+    size_t bytes = item->committed - before;
+    if (!bytes) return;
+
+    struct snag_vm_preview *projection = &app->assistant_preview.projection;
+    const struct snag_wire_secrets *literals = &app->assistant_preview.secrets->wire;
+    const uint64_t limit_ms = 5000u;
+    uint64_t start = snag_monotonic_ms();
+    uint64_t deadline = start + limit_ms - app->assistant_preview.projection_ms;
+    size_t old_length = projection->text.len;
+    /* Reserve before writing so failed rescans can erase the whole candidate. */
+    projection->text.max = SNAG_VM_PREVIEW_BYTES;
+    if (!start || start >= deadline || memcmp(item->text.data + before, part->text.data + before,
+            bytes) ||
+        (!projection->text.data && snag_buf_reserve(&projection->text, projection->text.max) < 0) ||
+        snag_vm_preview_append(projection, (const char *)item->text.data + before, bytes,
+            literals, deadline) < 0 ||
+        (projection->text.len != old_length &&
+            snag_vm_preview_rescan(&projection->text, literals, deadline) < 0)) {
+        snag_app_preview_clear(app);
+        return;
+    }
+    uint64_t end = snag_monotonic_ms();
+    if (end < start || end >= deadline) {
+        snag_app_preview_clear(app);
+        return;
+    }
+    /* Round up each projection to the owner clock's millisecond resolution. */
+    app->assistant_preview.projection_ms += end - start + 1u;
+    app->assistant_preview.raw_end = item->committed;
+}
+
+void
+snag_app_preview_observe(void *opaque, enum snag_provider_preview_event event,
+    const struct snag_responses_stream *stream, const struct snag_secret_set *secrets)
+{
+    struct app_state *app = opaque;
+    snag_app_preview_boundary(app);
+    if (!app->assistant_preview.input_seq) return;
+    if (event == SNAG_PROVIDER_PREVIEW_BIND) {
+        app->assistant_preview.stream = stream;
+        app->assistant_preview.secrets = secrets;
+        return;
+    }
+    if (app->assistant_preview.stream != stream) return;
+    if (event == SNAG_PROVIDER_PREVIEW_FRAME_BEGIN) {
+        app->assistant_preview.in_frame = true;
+        app->assistant_preview.frame_cut = app->session.next_seq;
+        return;
+    }
+    app->assistant_preview.in_frame = false;
+    if (event == SNAG_PROVIDER_PREVIEW_FRAME_END &&
+        stream->preview_stage != SNAG_PREVIEW_STOPPED) {
+        join_assistant_preview(app);
+        return;
+    }
+    uint64_t cut = event == SNAG_PROVIDER_PREVIEW_FRAME_END ? app->assistant_preview.frame_cut
+                                                           : app->session.next_seq;
+    if (app->session.next_seq != cut || !app->assistant_preview.projection.text.len) {
+        snag_app_preview_clear(app);
+        return;
+    }
+    /* Keep only settled text until the next acknowledged boundary. */
+    struct snag_buf *carry = &app->assistant_preview.projection.carry;
+    snag_secret_clear(carry->data, carry->len);
+    snag_buf_free(carry);
+    app->assistant_preview.stream = NULL;
+    app->assistant_preview.secrets = NULL;
+    app->assistant_preview.stopped_at = cut;
+}
+#endif
+
 void
 snag_app_clear_partial_public(struct app_state *app)
 {
+#if SNAJPAGENT_VM
+    snag_app_preview_clear(app);
+#endif
     for (size_t i = 0; i < app->partial_count; ++i) snag_buf_free(&app->partial[i].text);
     app->partial_count = 0;
     app->partial_bytes = 0;
@@ -93,6 +223,9 @@ snag_app_partial_public_json(const struct app_state *app)
 int
 snag_app_flush_public(struct app_state *app, bool force)
 {
+#if SNAJPAGENT_VM
+    snag_app_preview_boundary(app);
+#endif
     if (app->public_flushing || !app->session.response_open || !app->partial_count) return 0;
     struct partial_public_item *item = &app->partial[app->partial_count - 1u];
     size_t end = item->committed;
@@ -125,6 +258,11 @@ snag_app_flush_public(struct app_state *app, bool force)
     if (rc == 0) {
         size_t begin = item->committed;
         item->committed = end;
+#if SNAJPAGENT_VM
+        int saved = errno;
+        join_assistant_preview(app);
+        errno = saved;
+#endif
         app->public_flush_ms = now;
         if (!app->stream_item_hidden)
             rc = snag_ui_public(&app->ui, (char *)item->text.data + begin, end - begin, NULL);
