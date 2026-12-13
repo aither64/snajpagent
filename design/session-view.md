@@ -896,6 +896,43 @@ API-key provider and a concrete model. Exact token counting, fallback,
 Daybreak and IRC must be off, with an empty MCP server list. The launcher
 chooses the profile it authorizes. This entry creates a new named session.
 
+For one supervisor-provided tool, append `--host-tool-v1 SHA256` after the
+initial-input commitment. Place it before a trailing `--irc-control-v1`
+when using both options. Pass a same-user Unix seqpacket socket on FD 4 and
+leave FD 3's READY report unchanged. Use FD 4 only for this fresh named
+launch. The supervisor enables credential passing on both ends and queues
+one JSON packet before launch. The digest covers its exact bytes.
+
+```json
+{"v":1,"type":"host_tool","instructions":"Use host_record_result to report the outcome.","tool":{"name":"record_result","description":"Report the outcome.","parameters":{"type":"object"}}}
+```
+
+The definition fits in 32 KiB. Instructions are at most 16 KiB, the
+description at most 4096 bytes, and the name has 1–58 ASCII letters, digits,
+underscores or hyphens. The native owner refuses built-in names and its
+reserved host namespace. The model and journal use `host_` followed by the
+declared name. Use that spelling in the bound instructions. The private
+socket always uses the name in the definition. The owner checks creator
+credentials and rejects extra fields, descriptors and truncated packets.
+The frontend closes its copy after the fork. The owner keeps its copy
+close-on-exec.
+
+An eligible writable engine call sends one JSON packet with exactly
+`v`, `type`, `session`, `instance`, `turn`, `call_id`, `name` and
+`arguments`. Version is 1, type is `call`, arguments is an object and the
+journal-local call ID is 32 lowercase hex characters. The packet limit
+is 128 KiB. Authenticate the sending writer before applying the tool and
+return one packet of at most 1 KiB with `v:1`, `type:"result"`, the
+same `call_id` and `status` of `committed`, `rejected` or `unknown`.
+The owner permits one outstanding call and allows five seconds for each
+exchange. Loss, expiry or an invalid reply after send leaves the result
+unknown and retires the channel. Reconcile the original operation with
+the supervisor. The owner never resends it.
+
+The definition belongs to the original owner. A retained function-call
+record conveys no execution permission. Readers that predate the reserved
+namespace can refuse a journal containing one of these calls.
+
 With the optional final argument, the launcher supplies exactly two profiles.
 They are either two API-key profiles, or an initial API-key profile followed by
 the literal `codex` ChatGPT profile at its standard endpoint. The mixed form

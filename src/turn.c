@@ -332,9 +332,20 @@ snag_response_graph_set_provider_id(
 }
 
 bool
+snag_host_tool_name_valid(const char *name)
+{
+    static const char alphabet[] =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
+    return name && *name && strlen(name) <= SNAG_HOST_TOOL_NAME_MAX &&
+        strspn(name, alphabet) == strlen(name);
+}
+
+bool
 snag_tool_name_valid(const char *name)
 {
-    return mcp_name(name, 'w') || snag_read_only_tool(name) ||
+    return (name && !strncmp(name, SNAG_HOST_TOOL_PREFIX, sizeof(SNAG_HOST_TOOL_PREFIX) - 1u) &&
+               snag_host_tool_name_valid(name + sizeof(SNAG_HOST_TOOL_PREFIX) - 1u)) ||
+           mcp_name(name, 'w') || snag_read_only_tool(name) ||
            snag_string_in(name,
                "exec_command write_stdin speak_text apply_patch write_file edit_file cd "
                "select_model send_file inspect_session read_voice_history read_working_history "

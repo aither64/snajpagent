@@ -200,6 +200,7 @@ struct app_state {
     struct snag_irc *irc;
 #if defined(__linux__) && SNAJPAGENT_VM
     struct snag_irc_custody *irc_custody;
+    struct snag_host_tool *host_tool;
 #endif
     bool irc_supervised;
     struct snag_irc_destinations irc_destinations;

@@ -2,6 +2,7 @@
 #include "app_internal.h"
 #include "context.h"
 #include "history_view.h"
+#include "host_tool.h"
 #include "json.h"
 #include "media.h"
 #include "secret.h"
@@ -1078,6 +1079,9 @@ snag_app_request_build(struct app_state *app, const json_t *steering, unsigned i
             snag_app_active_input_pump, app) < 0)
         return snag_errorf(error, error_size, "cannot freeze MCP catalog");
     control.mcp_tools = snag_mcp_tools(app->mcp);
+#if defined(__linux__) && SNAJPAGENT_VM
+    if (app->host_tool) snag_host_tool_context(app->host_tool, &control);
+#endif
     app->request_networked = app->networked && !app->session.active_read_only;
     snag_irc_capture_route(app->irc, &app->irc_request_route);
     snag_irc_destinations(app->irc, &app->irc_request_destinations);

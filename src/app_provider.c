@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "app_internal.h"
+#include "host_tool.h"
 #include "context.h"
 #include "irc_address.h"
 #include "json.h"
@@ -779,6 +780,10 @@ int
 snag_app_tool_run(struct app_state *app, const struct snag_response_item *call,
     const struct snag_credential *credential, json_t **result, char *error, size_t error_size)
 {
+#if defined(__linux__) && SNAJPAGENT_VM
+    if (app->host_tool && call && snag_host_tool_named(app->host_tool, call->name))
+        return snag_host_tool_run(app, call, result);
+#endif
     if (call && call->name && !strncmp(call->name, "mcp_", 4u))
         return snag_mcp_call(app->mcp, call, snag_app_active_input_pump, app, result);
     if (call && call->name && !strcmp(call->name, "read_tool_output"))
