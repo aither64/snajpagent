@@ -16,6 +16,7 @@
 #include "snajpagent.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -5407,6 +5408,297 @@ test_cache_accounting(struct snag_store *store, const char *cwd)
 }
 
 static void
+start_work_turn(struct snag_session *session, const char *cwd, const char *id,
+    unsigned int number, bool goal)
+{
+    json_t *event = turn_started(id, number,
+        goal ? SNAG_GOAL_CONTINUATION_TEXT : "direct fixture work", cwd, NULL);
+    if (goal) assert(!json_object_set_new(event, "input_kind", json_string("goal")));
+    commit_event(session, "turn_started", event);
+}
+
+static json_t *
+reported_tokens(json_int_t input, json_int_t cached, json_int_t output)
+{
+    return checked_json(json_pack("{s:I,s:I,s:I,s:i,s:I}", "input_tokens", input,
+        "cached_tokens", cached, "output_tokens", output, "reasoning_tokens", 0,
+        "total_tokens", input + output));
+}
+
+static void
+finish_work_turn(struct snag_session *session, const char *turn, const char *response,
+    json_t *tokens)
+{
+    commit_event(session, "response_completed",
+        response_completed_with_usage(turn, response, "done", tokens));
+    commit_event(session, "turn_completed", turn_completed(turn, response));
+}
+
+static struct snag_journal_cursor
+work_cut(const struct snag_session *session)
+{
+    struct snag_journal_cursor cut = {.offset = session->log_end, .next_seq = session->next_seq};
+    strcpy(cut.prev_sha256, session->prev_sha256);
+    return cut;
+}
+
+static struct snag_goal_work
+read_reported_work(struct snag_session *session)
+{
+    struct snag_journal_cursor cut = work_cut(session);
+    struct snag_goal_work out = {0};
+    snag_file_info before, after;
+    unsigned char owner[sizeof(*session)];
+    char error[256] = {0};
+    memcpy(owner, session, sizeof(owner));
+    assert(!snag_fstat(session->log_fd, &before));
+    int rc = snag_session_goal_work(session, session->id, &cut, &out, error, sizeof(error));
+    if (rc) fprintf(stderr, "reported work: %s\n", error);
+    assert(!rc);
+    assert(!memcmp(owner, session, sizeof(owner)));
+    assert(!snag_fstat(session->log_fd, &after) && snag_file_unchanged(&before, &after));
+    return out;
+}
+
+static void
+refuse_reported_work(struct snag_session *session, const char *id,
+    const struct snag_journal_cursor *cut, int code)
+{
+    struct snag_goal_work result = {.session = {.turns = 41u}, .goal_count = 73u};
+    unsigned char sentinel[sizeof(result)];
+    char error[256];
+    memcpy(sentinel, &result, sizeof(sentinel));
+    assert(snag_session_goal_work(session, id, cut, &result, error, sizeof(error)) < 0);
+    if (code) assert(errno == code);
+    assert(!memcmp(sentinel, &result, sizeof(result)));
+}
+
+static void
+assert_reported_measure(const struct snag_work_totals *work, enum snag_work_field field,
+    uint64_t sum, uint64_t known)
+{
+    assert(work->tokens[field].sum == sum && work->tokens[field].known == known);
+}
+
+static void
+test_shared_reported_goal_work(struct snag_store *store, const char *cwd)
+{
+    static const char a[] = "a0000000000000000000000000000001";
+    static const char b[] = "a0000000000000000000000000000002";
+    static const char replacement[] = "a0000000000000000000000000000003";
+    static const char *const turns[] = {"a0000000000000000000000000000011",
+        "a0000000000000000000000000000012", "a0000000000000000000000000000013",
+        "a0000000000000000000000000000014"};
+    static const char *const responses[] = {"a0000000000000000000000000000021",
+        "a0000000000000000000000000000022", "a0000000000000000000000000000023",
+        "a0000000000000000000000000000024"};
+    struct snag_session session;
+    char id[SNAG_ID_HEX_LEN + 1u], error[256];
+    create_session(store, &session, cwd, "medium");
+    strcpy(id, session.id);
+    commit_event(&session, "goal_started", goal_started_data(a, "first objective"));
+    commit_event(&session, "goal_started", goal_started_data(b, "second objective"));
+    start_work_turn(&session, cwd, turns[0], 1u, true);
+    struct snag_context_projection projection = {0};
+    struct snag_instruction_set instructions = {0};
+    json_t *empty = checked_json(json_array());
+    build_context_cached(&session, 1u, empty, &instructions, &projection);
+    snag_context_projection_free(&projection);
+    json_decref(empty);
+
+    commit_event(&session, "response_started", response_started(turns[0], responses[0], NULL));
+    commit_event(&session, "goal_blocked",
+        checked_json(json_pack("{s:s,s:s,s:s,s:s}", "goal_id", a, "actor", "model", "reason",
+            "waiting for operator", "wait_for", "operator")));
+    commit_event(&session, "goal_replaced",
+        checked_json(json_pack("{s:s,s:s,s:s,s:s}", "goal_id", a, "new_goal_id", replacement,
+            "actor", "user", "prompt", "revised first objective")));
+    const json_t *replaced = snag_goal_find(&session, replacement);
+    assert(replaced && json_integer_value(json_object_get(replaced, "turns")) == 0);
+    struct snag_journal_cursor before_checkpoint = work_cut(&session);
+    assert(!snag_session_checkpoint(&session, error, sizeof(error)));
+    snag_session_close(&session);
+    assert(!snag_session_open(store, &session, id, error, sizeof(error)));
+    refuse_reported_work(&session, id, &before_checkpoint, ESTALE);
+    struct snag_goal_work open = read_reported_work(&session);
+    assert(open.goal_count == 2u && open.session.open_turn && open.session.turns == 1u);
+    assert(open.session.response_starts == 1u && open.session.response_completions == 0u);
+    assert(open.goals[0].work.open_turn && open.goals[1].work.open_turn);
+    assert(!strcmp(open.goals[0].original_id, a) && !strcmp(open.goals[0].latest_id, replacement));
+    assert_reported_measure(&open.session, SNAG_WORK_UNCACHED_PLUS_OUTPUT, 0u, 0u);
+    snag_goal_work_free(&open);
+
+    finish_work_turn(&session, turns[0], responses[0], reported_tokens(45, 10, 5));
+    commit_event(&session, "goal_reworded",
+        checked_json(json_pack("{s:s,s:s,s:s}", "goal_id", b, "actor", "user", "prompt",
+            "revised second objective")));
+    start_work_turn(&session, cwd, turns[1], 2u, true);
+    commit_event(&session, "response_started", response_started(turns[1], responses[1], NULL));
+    finish_work_turn(&session, turns[1], responses[1], reported_tokens(8, 2, 1));
+    start_work_turn(&session, cwd, turns[2], 3u, false);
+    commit_event(&session, "response_started", response_started(turns[2], responses[2], NULL));
+    finish_work_turn(&session, turns[2], responses[2], reported_tokens(2, 0, 1));
+    commit_event(&session, "goal_resumed",
+        checked_json(json_pack("{s:s}", "goal_id", replacement)));
+    start_work_turn(&session, cwd, turns[3], 4u, true);
+    commit_event(&session, "response_started", response_started(turns[3], responses[3], NULL));
+    finish_work_turn(&session, turns[3], responses[3], reported_tokens(1, 0, 1));
+
+    for (unsigned int replay = 0u; replay < 2u; ++replay) {
+        struct snag_goal_work result = read_reported_work(&session);
+        assert(result.goal_count == 2u && result.session.turns == 4u);
+        const struct snag_goal_work_row *first = &result.goals[0], *second = &result.goals[1];
+        assert(!strcmp(first->original_id, a) && !strcmp(first->latest_id, replacement));
+        assert(!strcmp(second->original_id, b) && !strcmp(second->latest_id, b));
+        assert(first->work.turns == 2u && second->work.turns == 3u);
+        assert(!result.session.open_turn && !first->work.open_turn && !second->work.open_turn);
+        assert(result.session.response_starts == 4u && result.session.response_completions == 4u);
+        assert_reported_measure(&result.session, SNAG_WORK_UNCACHED_PLUS_OUTPUT, 52u, 4u);
+        assert_reported_measure(&first->work, SNAG_WORK_UNCACHED_PLUS_OUTPUT, 42u, 2u);
+        assert_reported_measure(&second->work, SNAG_WORK_UNCACHED_PLUS_OUTPUT, 49u, 3u);
+        assert_reported_measure(&result.session, SNAG_WORK_CACHE, 12u, 4u);
+        assert(session.usage_totals.uncached_input_tokens + session.usage_totals.output_tokens ==
+            52u);
+        replaced = snag_goal_find(&session, replacement);
+        assert(replaced && json_integer_value(json_object_get(replaced, "turns")) == 1);
+        snag_goal_work_free(&result);
+    }
+
+    struct snag_journal_cursor cut = work_cut(&session);
+    refuse_reported_work(&session, a, &cut, ESTALE);
+    struct snag_journal_cursor stale = cut;
+    stale.prev_sha256[0] = stale.prev_sha256[0] == '0' ? '1' : '0';
+    refuse_reported_work(&session, id, &stale, ESTALE);
+    stale = cut;
+    --stale.next_seq;
+    refuse_reported_work(&session, id, &stale, ESTALE);
+    stale = cut;
+    --stale.offset;
+    refuse_reported_work(&session, id, &stale, ESTALE);
+
+    int writer = openat(session.dir_fd, "journal.bin", O_RDWR | O_CLOEXEC);
+    unsigned char last;
+    assert(writer >= 0 && pread(writer, &last, 1u, cut.offset - 1) == 1);
+    unsigned char damaged = last ^ 1u;
+    assert(pwrite(writer, &damaged, 1u, cut.offset - 1) == 1);
+    refuse_reported_work(&session, id, &cut, 0);
+    assert(pwrite(writer, &last, 1u, cut.offset - 1) == 1);
+    assert(pwrite(writer, &last, 1u, cut.offset) == 1);
+    refuse_reported_work(&session, id, &cut, ESTALE);
+    assert(!snag_truncate(writer, cut.offset) && !close(writer));
+    struct snag_goal_work restored = read_reported_work(&session);
+    assert_reported_measure(&restored.session, SNAG_WORK_UNCACHED_PLUS_OUTPUT, 52u, 4u);
+    snag_goal_work_free(&restored);
+    snag_session_close(&session);
+}
+
+static void
+test_reported_work_gaps(struct snag_store *store, const char *cwd)
+{
+    const char *goal = "b0000000000000000000000000000001";
+    const char *late = "b0000000000000000000000000000002";
+    const char *turn = "b0000000000000000000000000000011";
+    const char *direct = "b0000000000000000000000000000012";
+    const char *failed = "b0000000000000000000000000000021";
+    const char *first = "b0000000000000000000000000000022";
+    const char *second = "b0000000000000000000000000000023";
+    const char *unmeasured = "b0000000000000000000000000000024";
+    const char *call = "b0000000000000000000000000000031";
+    struct snag_session session;
+    create_session(store, &session, cwd, "medium");
+    commit_event(&session, "goal_started", goal_started_data(goal, "existing goal"));
+    start_work_turn(&session, cwd, turn, 1u, true);
+    commit_event(&session, "response_started", response_started(turn, failed, NULL));
+    commit_event(&session, "response_failed", checked_json(json_pack(
+        "{s:s,s:i,s:s,s:[],s:s,s:i,s:s}", "class", "provider", "cycle", 1, "message",
+        "fixture failure", "partial_public", "response_id", failed, "retry_count", 0,
+        "turn_id", turn)));
+    commit_event(&session, "turn_recovery", checked_json(json_pack("{s:s,s:s,s:s}", "class",
+        "provider", "message", "fixture retry", "turn_id", turn)));
+    commit_event(&session, "goal_started", goal_started_data(late, "late goal"));
+    json_t *event = response_started(turn, first, NULL);
+    assert(!json_object_set_new(event, "cycle", json_integer(2u)));
+    commit_event(&session, "response_started", event);
+    event = edit_file_response_completed(turn, first, call);
+    assert(!json_object_set_new(event, "cycle", json_integer(2u)));
+    assert(!json_object_set_new(event, "provider_response_id", json_string("resp_1")));
+    commit_event(&session, "response_completed", event);
+    commit_event(&session, "tool_started",
+        tool_started_data(turn, call, session.pending_calls[0].action_sha256, cwd));
+    commit_event(&session, "tool_finished", tool_finished_data(turn, call,
+        snag_tool_result("not_run", "invalid_arguments", "fixture found no match", -1, 0u)));
+
+    event = response_started(turn, second, NULL);
+    assert(!json_object_set_new(event, "cycle", json_integer(3u)));
+    commit_event(&session, "response_started", event);
+    event = response_completed_with_usage(turn, second, "done", reported_tokens(2, 3, 0));
+    assert(!json_object_set_new(event, "cycle", json_integer(3u)));
+    commit_event(&session, "response_completed", event);
+    commit_event(&session, "turn_completed", turn_completed(turn, second));
+    start_work_turn(&session, cwd, direct, 2u, false);
+    commit_event(&session, "response_started", response_started(direct, unmeasured, NULL));
+    struct snag_goal_work open = read_reported_work(&session);
+    assert(open.session.open_turn && open.session.response_starts == 4u &&
+        open.session.response_completions == 2u);
+    assert(open.goal_count == 2u && !open.goals[0].work.open_turn && !open.goals[1].work.open_turn);
+    snag_goal_work_free(&open);
+    finish_work_turn(&session, direct, unmeasured,
+        checked_json(json_pack("{s:n,s:n,s:n,s:n,s:n}", "input_tokens", "cached_tokens",
+            "output_tokens", "reasoning_tokens", "total_tokens")));
+
+    struct snag_goal_work result = read_reported_work(&session);
+    assert(result.session.turns == 2u && !result.session.open_turn);
+    assert(result.session.response_starts == 4u && result.session.response_completions == 3u);
+    assert(result.goal_count == 2u && result.goals[0].work.turns == 1u);
+    assert(result.goals[0].work.response_starts == 3u &&
+        result.goals[0].work.response_completions == 2u);
+    assert(result.goals[1].work.turns == 0u && result.goals[1].work.response_starts == 0u);
+    assert(result.session.impossible_cache == 1u && result.goals[0].work.impossible_cache == 1u);
+    assert_reported_measure(&result.session, SNAG_WORK_INPUT, 12u, 2u);
+    assert_reported_measure(&result.session, SNAG_WORK_OUTPUT, 1u, 2u);
+    assert_reported_measure(&result.session, SNAG_WORK_REASONING, 0u, 1u);
+    assert_reported_measure(&result.session, SNAG_WORK_TOTAL, 13u, 2u);
+    assert_reported_measure(&result.session, SNAG_WORK_CACHE, 0u, 0u);
+    assert_reported_measure(&result.session, SNAG_WORK_UNCACHED_INPUT, 0u, 0u);
+    assert_reported_measure(&result.session, SNAG_WORK_UNCACHED_PLUS_OUTPUT, 0u, 0u);
+    assert(session.usage_totals.responses == 2u &&
+        session.usage_totals.uncached_input_tokens == 12u);
+    snag_goal_work_free(&result);
+    snag_session_close(&session);
+}
+
+static void
+test_reported_work_refusals(struct snag_store *store, const char *cwd)
+{
+    struct snag_session session;
+    char error[256];
+    create_legacy_session(store, &session, cwd, "medium");
+    struct snag_journal_cursor cut = work_cut(&session);
+    refuse_reported_work(&session, session.id, &cut, ENOTSUP);
+    snag_session_close(&session);
+    snag_session_init(&session);
+    assert(!snag_session_prepare(&session, cwd, "default", SNAJPAGENT_MODEL, "medium",
+        error, sizeof(error)));
+    cut = work_cut(&session);
+    refuse_reported_work(&session, session.id, &cut, EBUSY);
+    assert(!snag_session_persist(store, &session, error, sizeof(error)));
+    for (unsigned int i = 1u; i <= 3u; ++i) {
+        char turn[SNAG_ID_HEX_LEN + 1u], response[SNAG_ID_HEX_LEN + 1u];
+        snprintf(turn, sizeof(turn), "%032x", i);
+        snprintf(response, sizeof(response), "%032x", i + 3u);
+        start_work_turn(&session, cwd, turn, i, false);
+        commit_event(&session, "response_started", response_started(turn, response, NULL));
+        finish_work_turn(&session, turn, response, checked_json(json_pack("{s:n,s:n,s:n,s:I}",
+            "input_tokens", "output_tokens", "reasoning_tokens", "total_tokens",
+            (json_int_t)INT64_MAX)));
+    }
+    cut = work_cut(&session);
+    refuse_reported_work(&session, session.id, &cut, EOVERFLOW);
+    assert(session.usage_totals.total_tokens == UINT64_MAX - 1u);
+    snag_session_close(&session);
+}
+
+static void
 test_prompt_cache_key(struct snag_store *store, const char *cwd)
 {
     struct snag_session session, other;
@@ -6678,6 +6970,9 @@ main(int argc, char **argv)
     test_public_phase_compaction(&store, cwd);
     test_context_meter_usage(&store, cwd);
     test_cache_accounting(&store, cwd);
+    test_shared_reported_goal_work(&store, cwd);
+    test_reported_work_gaps(&store, cwd);
+    test_reported_work_refusals(&store, cwd);
     test_prompt_cache_key(&store, cwd);
     test_history_orientation(&store, cwd);
     test_saved_metadata(&store, cwd);

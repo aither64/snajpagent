@@ -148,6 +148,48 @@ unfinished, including across restart and fork. Creating or replacing a goal
 leaves existing bindings alone. Activate the skill again with the same arguments
 to include the new ID. See [Skill lifetimes](skills.md#skill-lifetimes).
 
+## Reported goal work
+
+The private store query `snag_session_goal_work` borrows the serialized native
+writer at an exact session ID and acknowledged journal offset, next sequence
+and digest. It replays the binary journal from creation and publishes the
+result after the cut and file have been checked again. Stale cuts, pending or
+faulted writes, unsupported sources, damaged history and overflow leave the
+output untouched. Checkpoints retain their existing format. JSONL sessions
+continue to use their existing readers.
+
+The session counts each local turn once. The query tallies `response_started`
+and `response_completed` events separately. Those events cannot account for
+every voice request, compaction or transport attempt. A goal turn also counts
+the same work for every goal active at its start. The next turn uses the new
+membership after a block, resume or other state change. Each original goal
+has one accounting row. A verified replacement moves its latest ID and
+carries the row's totals and any current membership forward.
+Rewording keeps the ID. The ordinary goal turn counter keeps its existing
+replacement reset. Direct, queued and timer turns affect the session only.
+Recovery, checkpoint records and inert copied history add no local work.
+
+Every token measure has a known sum and a count of the response completions
+that reported it. A known zero counts toward coverage. A cached count greater
+than known input contributes only to the impossible-cache count. The other
+fields of that response keep their reported values.
+Uncached input is measured only when the same response supplies input and
+a valid cached count. The uncached-input-plus-output measure also requires
+output on that response. Reasoning is included in output when reported.
+The current open turn is marked provisional for the session and its
+participating goals.
+Unmatched starts, null fields and unrecorded transport attempts leave gaps in
+reported cost. Elapsed active time is unmeasured for every turn.
+
+The query holds one turn's totals and one row per goal lineage while the
+existing replay validates the journal. Resolving references can require
+another read of earlier batches while the caller holds the writer. The query
+folds a response into the turn once and distributes accumulated totals when
+the turn closes or at the open cut. Goal turns scan the directory to verify
+membership. Startup, append, dispatch and goal paging perform no additional
+work. These are overlapping per-goal observations. The session row is the
+independent session total.
+
 ## Independent model timers
 
 The `timer` tool schedules a new ID when `id` is omitted, replaces a named armed

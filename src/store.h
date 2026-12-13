@@ -430,6 +430,46 @@ typedef int (*snag_session_event_fn)(void *opaque, const struct snag_session *st
     const char *type, const json_t *data, char *error, size_t error_size);
 int snag_session_each_event(struct snag_session *session, snag_session_event_fn fn, void *opaque,
     char *error, size_t error_size);
+
+enum snag_work_field {
+    SNAG_WORK_INPUT,
+    SNAG_WORK_CACHE,
+    SNAG_WORK_OUTPUT,
+    SNAG_WORK_REASONING,
+    SNAG_WORK_TOTAL,
+    SNAG_WORK_UNCACHED_INPUT,
+    SNAG_WORK_UNCACHED_PLUS_OUTPUT,
+    SNAG_WORK_FIELDS
+};
+
+struct snag_work_measure {
+    uint64_t sum, known; /* Number of completions contributing to the sum. */
+};
+
+struct snag_work_totals {
+    uint64_t turns, response_starts, response_completions, impossible_cache;
+    struct snag_work_measure tokens[SNAG_WORK_FIELDS];
+    bool open_turn;
+};
+
+struct snag_goal_work_row {
+    char original_id[SNAG_ID_HEX_LEN + 1u], latest_id[SNAG_ID_HEX_LEN + 1u];
+    struct snag_work_totals work;
+};
+
+struct snag_goal_work {
+    struct snag_work_totals session;
+    struct snag_goal_work_row *goals;
+    size_t goal_count;
+};
+
+/* Private query under the caller's serialized native owner. The cursor is the
+ * exact acknowledged end. Success assigns a new owned result, failure leaves
+ * out untouched. Release a successful result before passing it again. */
+int snag_session_goal_work(struct snag_session *, const char *session_id,
+    const struct snag_journal_cursor *, struct snag_goal_work *, char *, size_t);
+void snag_goal_work_free(struct snag_goal_work *);
+
 struct snag_process_state *snag_session_process(struct snag_session *, const char *handle);
 bool snag_session_pending_steering_unadmitted(const struct snag_session *);
 int snag_process_output_decode(const json_t *data, struct snag_buf *bytes);

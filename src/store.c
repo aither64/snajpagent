@@ -6917,6 +6917,244 @@ snag_session_commit_input_at(struct snag_session *session, json_t *data,
         error_size);
 }
 
+struct goal_work_replay {
+    struct snag_goal_work result;
+    struct snag_work_totals turn;
+    size_t capacity;
+    bool goal_turn;
+};
+
+static int
+add_reported_count(uint64_t *total, uint64_t value)
+{
+    if (value > UINT64_MAX - *total) return snag_errno(EOVERFLOW);
+    *total += value;
+    return 0;
+}
+
+static int
+add_reported_work(struct snag_work_totals *total, const struct snag_work_totals *value)
+{
+    if (add_reported_count(&total->turns, value->turns) < 0 ||
+        add_reported_count(&total->response_starts, value->response_starts) < 0 ||
+        add_reported_count(&total->response_completions, value->response_completions) < 0 ||
+        add_reported_count(&total->impossible_cache, value->impossible_cache) < 0) {
+        return -1;
+    }
+    for (size_t i = 0u; i < SNAG_WORK_FIELDS; ++i) {
+        if (add_reported_count(&total->tokens[i].sum, value->tokens[i].sum) < 0 ||
+            add_reported_count(&total->tokens[i].known, value->tokens[i].known) < 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int
+report_response_work(struct snag_work_totals *turn, const json_t *data)
+{
+    struct snag_response_usage usage;
+    if (snag_response_usage_from_json(json_object_get(data, "usage"), &usage) < 0) return -1;
+
+    bool impossible = usage.cached_known && usage.input_known &&
+        usage.cached_input_tokens > usage.input_tokens;
+    struct snag_work_totals report = {.response_completions = 1u, .impossible_cache = impossible,
+        .tokens = {
+            [SNAG_WORK_INPUT] = {usage.input_tokens, usage.input_known},
+            [SNAG_WORK_CACHE] = {impossible ? 0u : usage.cached_input_tokens,
+                usage.cached_known && !impossible},
+            [SNAG_WORK_OUTPUT] = {usage.output_tokens, usage.output_known},
+            [SNAG_WORK_REASONING] = {usage.reasoning_tokens, usage.reasoning_known},
+            [SNAG_WORK_TOTAL] = {usage.total_tokens, usage.total_known},
+        }};
+    if (usage.input_known && usage.cached_known && !impossible) {
+        uint64_t uncached = usage.input_tokens - usage.cached_input_tokens;
+        report.tokens[SNAG_WORK_UNCACHED_INPUT] = (struct snag_work_measure){uncached, 1u};
+        if (usage.output_known) {
+            if (add_reported_count(&uncached, usage.output_tokens) < 0) return -1;
+            report.tokens[SNAG_WORK_UNCACHED_PLUS_OUTPUT] =
+                (struct snag_work_measure){uncached, 1u};
+        }
+    }
+    return add_reported_work(turn, &report);
+}
+
+static int
+report_goal_started(struct goal_work_replay *replay, const char *id)
+{
+    struct snag_goal_work *result = &replay->result;
+    if (result->goal_count == replay->capacity) {
+        size_t capacity = replay->capacity ? replay->capacity * 2u : 8u;
+        if (capacity < replay->capacity || capacity > SIZE_MAX / sizeof(*result->goals)) {
+            return snag_errno(EOVERFLOW);
+        }
+        struct snag_goal_work_row *goals = realloc(result->goals, capacity * sizeof(*goals));
+        if (!goals) return snag_errno(ENOMEM);
+        result->goals = goals;
+        replay->capacity = capacity;
+    }
+    struct snag_goal_work_row *row = &result->goals[result->goal_count++];
+    *row = (struct snag_goal_work_row){0};
+    strcpy(row->original_id, id);
+    strcpy(row->latest_id, id);
+    return 0;
+}
+
+static int
+report_goal_replaced(struct snag_goal_work *work, const json_t *data)
+{
+    const char *id = snag_json_string(data, "goal_id");
+    const char *replacement = snag_json_string(data, "new_goal_id");
+    for (size_t i = 0u; i < work->goal_count; ++i) {
+        if (strcmp(work->goals[i].latest_id, id)) continue;
+        strcpy(work->goals[i].latest_id, replacement);
+        return 0;
+    }
+    return snag_errno(ENOTSUP);
+}
+
+static int
+report_turn_started(struct goal_work_replay *replay, const struct snag_session *state)
+{
+    replay->turn.turns = 1u;
+    replay->goal_turn = state->active_goal;
+    if (!replay->goal_turn) return 0;
+
+    /* Post-start status is the set the reducer just counted. Keep membership
+     * on the accounting row so moves of its native ID cannot change it. */
+    size_t active = 0u, matched = 0u;
+    const char *id;
+    const json_t *goal;
+    json_object_foreach(state->goals, id, goal) {
+        (void)id;
+        if (json_integer_value(json_object_get(goal, "status")) == SNAG_GOAL_ACTIVE) ++active;
+    }
+    for (size_t i = 0u; i < replay->result.goal_count; ++i) {
+        struct snag_goal_work_row *row = &replay->result.goals[i];
+        goal = snag_goal_find(state, row->latest_id);
+        row->work.open_turn = json_integer_value(json_object_get(goal, "status")) ==
+            SNAG_GOAL_ACTIVE;
+        if (row->work.open_turn) ++matched;
+    }
+    return active && active == matched ? 0 : snag_errno(ENOTSUP);
+}
+
+static int
+report_turn_work(struct goal_work_replay *replay, bool open)
+{
+    if (!replay->turn.turns) return 0;
+    if (add_reported_work(&replay->result.session, &replay->turn) < 0) return -1;
+    replay->result.session.open_turn = open;
+    if (replay->goal_turn) {
+        for (size_t i = 0u; i < replay->result.goal_count; ++i) {
+            struct snag_work_totals *work = &replay->result.goals[i].work;
+            if (!work->open_turn) continue;
+            if (add_reported_work(work, &replay->turn) < 0) return -1;
+            work->open_turn = open;
+        }
+    }
+    replay->turn = (struct snag_work_totals){0};
+    return 0;
+}
+
+static int
+report_work_event(void *opaque, const struct snag_session *state, uint64_t seq,
+    const char *type, const json_t *data, char *error, size_t error_size)
+{
+    struct goal_work_replay *replay = opaque;
+    int rc = 0;
+    if (!strcmp(type, "goal_started"))
+        rc = report_goal_started(replay, snag_json_string(data, "goal_id"));
+    else if (!strcmp(type, "goal_replaced"))
+        rc = report_goal_replaced(&replay->result, data);
+    else if (!strcmp(type, "turn_started"))
+        rc = report_turn_started(replay, state);
+    else if (!strcmp(type, "response_started"))
+        rc = add_reported_count(&replay->turn.response_starts, 1u);
+    else if (!strcmp(type, "response_completed"))
+        rc = report_response_work(&replay->turn, data);
+    else if (replay->turn.turns && !state->active_turn)
+        rc = report_turn_work(replay, false);
+    if (rc < 0) {
+        return snag_fail(error, error_size, errno, "cannot reconstruct reported work at event %llu",
+            (unsigned long long)seq);
+    }
+    return 0;
+}
+
+static int
+reported_work_cut(const struct snag_session *session, const char *id,
+    const struct snag_journal_cursor *cut, snag_file_info *info, char *error, size_t size)
+{
+    const struct snag_binary_session *binary = session->binary;
+    if (session->pending_log)
+        return snag_fail(error, size, EBUSY, "session creation is not durable");
+    if (!binary || session->snapshot_read_only || session->lock_fd < 0 || session->log_fd < 0) {
+        return snag_fail(error, size, ENOTSUP, "reported work requires the native writer");
+    }
+    if (binary->faulted)
+        return snag_fail(error, size, ESTALE, "native writer requires fresh recovery");
+    if (binary->candidate || binary->io_pending || binary->checkpoint_pending ||
+        binary->checkpoint_failed || binary->checkpoint_published) {
+        return snag_fail(error, size, EBUSY, "native write is not acknowledged");
+    }
+    char digest[SNAG_SHA256_HEX_LEN + 1u];
+    binary_hex(digest, binary->boundary.digest, sizeof(binary->boundary.digest));
+    if (strcmp(id, session->id) || commit_cursor_changed(session, cut) ||
+        binary->boundary.end != (uint64_t)cut->offset ||
+        binary->boundary.next_seq != cut->next_seq || strcmp(digest, cut->prev_sha256)) {
+        return snag_fail(error, size, ESTALE, "reported work boundary changed");
+    }
+    if (snag_fstat(session->log_fd, info) < 0 || !S_ISREG(info->st_mode) ||
+        info->st_size != cut->offset) {
+        return snag_fail(error, size, ESTALE, "reported work requires the acknowledged end");
+    }
+    return 0;
+}
+
+void
+snag_goal_work_free(struct snag_goal_work *work)
+{
+    free(work->goals);
+    *work = (struct snag_goal_work){0};
+}
+
+int
+snag_session_goal_work(struct snag_session *session, const char *session_id,
+    const struct snag_journal_cursor *expected, struct snag_goal_work *out,
+    char *error, size_t error_size)
+{
+    if (!session || !session_id || !expected || !out || expected->offset <= 0 ||
+        expected->next_seq < 2u || !snag_hex_is_lower(session_id, SNAG_ID_HEX_LEN) ||
+        !snag_hex_is_lower(expected->prev_sha256, SNAG_SHA256_HEX_LEN)) {
+        return snag_fail(error, error_size, EINVAL, "invalid reported work request");
+    }
+    char id[SNAG_ID_HEX_LEN + 1u];
+    strcpy(id, session_id);
+    struct snag_journal_cursor cut = *expected;
+    snag_file_info before, after;
+    if (reported_work_cut(session, id, &cut, &before, error, error_size) < 0) return -1;
+
+    struct goal_work_replay replay = {0};
+    int rc = snag_session_each_event(session, report_work_event, &replay, error, error_size);
+    if (rc == 0 && report_turn_work(&replay, true) < 0) {
+        rc = snag_fail(error, error_size, errno, "cannot publish reported work for the open turn");
+    }
+    if (rc == 0) rc = reported_work_cut(session, id, &cut, &after, error, error_size);
+    if (rc == 0 && (!snag_file_unchanged(&before, &after) ||
+            replay.result.session.turns != session->turn_count ||
+            replay.result.session.open_turn != session->active_turn)) {
+        rc = snag_fail(error, error_size, ESTALE, "reported work source changed during replay");
+    }
+    if (rc < 0) {
+        int saved = errno;
+        snag_goal_work_free(&replay.result);
+        return snag_errno(saved);
+    }
+    *out = replay.result;
+    return 0;
+}
+
 struct voice_queue_lookup {
     const json_t *source;
     const char *queue_id;
