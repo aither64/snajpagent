@@ -7,8 +7,8 @@
 #      tracked config.mk byte-identical, so a rejected invocation cannot turn a
 #      hard failure into a silently lean artifact;
 #   2. the GNU-standard packaging set a distro recipe passes is accepted, with
-#      --mandir mapping onto MANPREFIX, while the all-off run clears the
-#      enabled features and stays idempotent.
+#      --mandir mapping onto MANPREFIX. The all-off case records the expected
+#      defaults and disabled features, preserves other lines, and is idempotent.
 # Skips cleanly when ./configure is absent, like tools/check_portability.py.
 
 set -u
@@ -48,16 +48,17 @@ fails=0
 fail() { printf 'test_configure: FAIL %s\n' "$1"; fails=$((fails + 1)); }
 note() { printf 'test_configure: skip %s\n' "$1"; }
 
+check_input="$tmp/pristine.mk"
 # check DESCRIPTION EXPECTED_RC unchanged|changed|either [options...]
 check() {
 	desc=$1
 	want_rc=$2
 	want_file=$3
 	shift 3
-	cp "$tmp/pristine.mk" "$tmp/config.mk"
+	cp "$check_input" "$tmp/config.mk"
 	(cd "$tmp" && sh ./configure "$@" >"$tmp/out" 2>&1)
 	rc=$?
-	cmp -s "$tmp/pristine.mk" "$tmp/config.mk" && file=unchanged || file=changed
+	cmp -s "$check_input" "$tmp/config.mk" && file=unchanged || file=changed
 	if [ "$rc" != "$want_rc" ]; then
 		fail "$desc: exit $rc, expected $want_rc"
 		cat "$tmp/out"
@@ -69,12 +70,19 @@ check() {
 check 'unknown option is rejected' 2 unchanged --frobnicate
 check 'unknown modality spelling is rejected' 2 unchanged --enable-pdf
 check 'unsupported modality spelling is rejected' 2 unchanged --disable-av
+sed -e 's|^PREFIX = .*|PREFIX = /fixture-prefix|' \
+	-e 's|^MANPREFIX = .*|MANPREFIX = /fixture-man|' \
+	"$tmp/pristine.mk" > "$tmp/packaging.mk" || exit 1
+check_input="$tmp/packaging.mk"
 check 'packaging set is accepted' 0 changed \
 	--prefix=/usr --bindir=/usr/bin --sbindir=/usr/sbin --libdir=/usr/lib \
 	--sysconfdir=/etc --mandir=/usr/share/man --build=x86_64-linux-gnu \
 	--disable-dependency-tracking
-grep -q '^MANPREFIX = /usr/share/man$' "$tmp/config.mk" ||
+grep -Fqx 'PREFIX = /usr' "$tmp/config.mk" ||
+	fail '--prefix was not recorded as PREFIX'
+grep -Fqx 'MANPREFIX = /usr/share/man' "$tmp/config.mk" ||
 	fail '--mandir was not recorded as MANPREFIX'
+check_input="$tmp/pristine.mk"
 
 triple=$(cc -dumpmachine 2>/dev/null) || triple=
 if [ -n "$triple" ]; then
@@ -94,20 +102,61 @@ for abi in 0 2; do
 	grep -q 'patched snajpagent-vterm dependency is required' "$tmp/out" ||
 		fail "terminal ABI $abi failed outside the dependency probe"
 done
-check 'all-off run' 0 changed \
-	--without-vm --without-av --without-pdf --without-audio-device \
+# POSIX shells can retain assignments made before a shell function call.
+VTERM_CFLAGS=$saved_vterm_cflags
+
+check 'all-off run' 0 either \
+	--without-av --without-pdf --without-audio-device \
 	--without-office --without-office-commands
+if ! awk '
+	BEGIN {
+		expected["PREFIX"] = "/usr/local"
+		expected["CC"] = "cc"
+		expected["CXX"] = "c++"
+		expected["DEBUG"] = "0"
+		expected["WITH_VM"] = "1"
+		expected["WITH_AV"] = "0"
+		expected["WITH_PDF"] = "0"
+		expected["HAVE_POPPLER_NEW_API"] = "0"
+		expected["HAVE_POPPLER_SUBSTREAM_UNIQUE_PTR"] = "0"
+		expected["WITH_AUDIO_DEVICE"] = "0"
+		expected["WITH_OFFICE"] = "0"
+		expected["WITH_OFFICE_COMMANDS"] = "0"
+	}
+	/^[A-Z_]+ (\?=|=) / && ($1 in expected) {
+		seen[$1]++
+		print $1, $2, expected[$1]
+		next
+	}
+	{ print }
+	END {
+		for (key in expected)
+			if (seen[key] != 1) exit 1
+	}
+' "$tmp/pristine.mk" > "$tmp/all-off.mk"; then
+	fail 'all-off run: expected one input assignment per configure key'
+elif ! cmp -s "$tmp/all-off.mk" "$tmp/config.mk"; then
+	fail 'all-off run: config.mk differs from the expected output'
+fi
 
 cp "$tmp/config.mk" "$tmp/once.mk"
-(cd "$tmp" && sh ./configure --without-vm --without-av --without-pdf --without-audio-device \
-	--without-office --without-office-commands >"$tmp/out2" 2>&1) || fail 'all-off rerun failed'
+(cd "$tmp" && sh ./configure --without-av --without-pdf --without-audio-device \
+	--without-office --without-office-commands >"$tmp/out2" 2>&1)
+rc=$?
+[ "$rc" = 0 ] || fail "second all-off run: exit $rc, expected 0"
 cmp -s "$tmp/once.mk" "$tmp/config.mk" || fail 'all-off run is not idempotent'
-grep -q '^WITH_VM ?= 0$' "$tmp/config.mk" || fail '--without-vm was not recorded'
 
-printf '#define SNAJPAGENT_VTERM_ABI 1\n' > "$tmp/vterm-include/vterm.h"
-check 'workspace is included explicitly' 0 either --with-vm --without-av --without-pdf \
+# Exercise both VM transitions from the same all-off modality profile.
+check_input="$tmp/once.mk"
+check 'workspace can be omitted' 0 changed --without-vm --without-av --without-pdf \
+	--without-audio-device --without-office --without-office-commands
+grep -q '^WITH_VM ?= 0$' "$tmp/config.mk" || fail '--without-vm was not recorded'
+cp "$tmp/config.mk" "$tmp/vm-off.mk" || exit 1
+check_input="$tmp/vm-off.mk"
+check 'workspace is included explicitly' 0 changed --with-vm --without-av --without-pdf \
 	--without-audio-device --without-office --without-office-commands
 grep -q '^WITH_VM ?= 1$' "$tmp/config.mk" || fail '--with-vm was not recorded'
+check_input="$tmp/pristine.mk"
 
 check 'minimal profile resets even preceding requirements' 0 changed \
 	--with-vm --with-av --with-pdf --with-audio-device --with-office --minimal
