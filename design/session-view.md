@@ -390,6 +390,20 @@ attempt for reconciliation. Clients without the capability leave conditional
 submission unavailable. Ordinary input and existing journal formats are
 unchanged.
 
+### Completed response route
+
+A managed relay can include `last_completed_response` in its inner state
+after an acknowledged rollout `response_completed`. The object carries
+`turn_id`, `response_id`, `seq`, `provider`, `model`, `effort`, and boolean
+`fallback` from the matched native dispatch. The sequence identifies the
+completed cycle and lies within the state's journal watermark. A tool cycle
+can supply the observation. The primary tuple continues to describe the next
+turn. Daybreak progress retains its separate status.
+
+This observation belongs to the live owner. It remains available on
+reconnect, including after a later unsuccessful attempt. Replacement
+owners begin with the field absent.
+
 ### Private Submit annotation
 
 A private client can send `private_input: {visible_bytes, literals}` with the
