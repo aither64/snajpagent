@@ -1548,7 +1548,11 @@ test_retry_and_service_tier(struct snag_store *store, const char *cwd)
     assert(snag_session_commit(&session, "service_tier_changed",
                json_pack("{s:s}", "value", "unknown"), NULL, error, sizeof(error)) < 0);
     assert(session.log_end == end && !strcmp(session.service_tier, "priority"));
+    commit_event(&session, "service_tier_changed", json_pack("{s:s}", "value", "ultrafast"));
     state = snag_checkpoint_state_encode(&session);
+    assert(state && snag_checkpoint_state_decode(state, &restored) == 0);
+    assert(!strcmp(restored.service_tier, "ultrafast"));
+    snag_session_close(&restored);
     assert(state && json_object_set_new(
                         state, "strings", json_copy(json_object_get(state, "strings"))) == 0);
     assert(
@@ -1556,7 +1560,7 @@ test_retry_and_service_tier(struct snag_store *store, const char *cwd)
     assert(snag_checkpoint_state_decode(state, &restored) < 0);
     snag_session_close(&restored);
     assert(json_object_set_new(
-               json_object_get(state, "strings"), "service_tier", json_string("priority")) == 0);
+               json_object_get(state, "strings"), "service_tier", json_string("ultrafast")) == 0);
     assert(json_object_set_new(json_object_get(state, "strings"), "retry_auto", json_true()) == 0);
     assert(snag_checkpoint_state_decode(state, &restored) < 0);
     snag_session_close(&restored);

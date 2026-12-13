@@ -3758,37 +3758,45 @@ def run_fast_case(binary, root, provider, environment):
             ask(terminal, "fast-initial", None)
             screen = acknowledge(terminal, "/fast on", "Fast mode: ON")
             assert len(re.findall(r"^.*› /fast on$", screen, re.MULTILINE)) == 1, screen
-            acknowledge(terminal, "/fast invalid", "usage: /fast [on|off|status]")
             acknowledge(terminal, "/configure", "configuration reloaded:")
             acknowledge(terminal, "/status", "fast: ON (priority requested)")
             ask(terminal, "fast-enabled", "priority")
             terminal.submit("fast-held")
             assert held.wait(10), terminal.capture()
             acknowledge(terminal, "/fast", "Fast mode: ON")
-            acknowledge(terminal, "/fast off", "Fast mode: OFF")
+            acknowledge(terminal, "/fast ultra", "Fast mode: ULTRA")
             assert seen[-1]["service_tier"] == "priority"
             assert len(seen) == 3, seen
             release.set()
             terminal.wait("done fast-held")
+            acknowledge(terminal, "/fast", "Fast mode: ULTRA")
+            acknowledge(terminal, "/fast ultra", "Fast mode: ULTRA")
+            acknowledge(terminal, "/fast invalid", "usage: /fast [on|ultra|off|status]")
+            acknowledge(terminal, "/configure", "configuration reloaded:")
+            acknowledge(terminal, "/status", "fast: ULTRA (ultrafast requested)")
+            ask(terminal, "fast-ultra", "ultrafast")
+            acknowledge(terminal, "/fast off", "Fast mode: OFF")
             ask(terminal, "fast-disabled", "default")
-            acknowledge(terminal, "/fast on", "Fast mode: ON")
+            acknowledge(terminal, "/fast ultra", "Fast mode: ULTRA")
             terminal.exit()
         path, events = read_events(state)
         assert [e["data"]["value"] for e in event_list(events, "service_tier_changed")] == [
-            "priority", "default", "priority"]
-        for index, tier in enumerate(("priority", "default")):
+            "priority", "ultrafast", "default", "ultrafast"]
+        resumed_modes = (("ultrafast", "ULTRA"), ("priority", "ON"), ("default", "OFF"))
+        for index, (tier, mode) in enumerate(resumed_modes):
             with fixture_terminal(TmuxTerminal(case / f"resume-{index}", binary, workspace,
                     state, None, 140, 12, args=("--resume", path.parent.name),
                     environment=environment), case / f"resume-{index}.txt") as terminal:
                 terminal.wait("fake/host-model/medium")
-                acknowledge(terminal, "/fast status", "Fast mode: " +
-                            ("ON" if tier == "priority" else "OFF"))
+                acknowledge(terminal, "/fast status", "Fast mode: " + mode)
                 ask(terminal, f"fast-resumed-{index}", tier)
                 if index == 0:
                     acknowledge(terminal, "/compact", "Compacted")
-                    assert seen[-1]["service_tier"] == "priority", seen[-1]
+                    assert seen[-1]["service_tier"] == "ultrafast", seen[-1]
                     assert seen[-1]["input"][-1]["role"] == "developer", seen[-1]
-                acknowledge(terminal, "/fast off", "Fast mode: OFF")
+                    acknowledge(terminal, "/fast on", "Fast mode: ON")
+                elif index == 1:
+                    acknowledge(terminal, "/fast off", "Fast mode: OFF")
                 terminal.exit()
         assert len({request["prompt_cache_key"] for request in seen}) == 1
         _, events = read_events(state)
