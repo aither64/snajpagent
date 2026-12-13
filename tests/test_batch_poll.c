@@ -68,6 +68,32 @@ static int probe_ui_submitted(struct snag_ui *, const char *, const char *, bool
 static struct snag_ui *tail_ui;
 static json_t *published_tail;
 static unsigned int tail_publications;
+static const json_t *proof_events;
+static size_t proof_reads, proof_expire;
+
+static int
+capture_proof_events(
+    const struct snag_session *session, const json_t **recent, const json_t **history)
+{
+    if (!proof_events) return snag_context_capture_seam(session, recent, history);
+    *recent = proof_events;
+    *history = NULL;
+    return 0;
+}
+
+static json_t *
+read_proof_event(const json_t *array, size_t index)
+{
+    if (proof_events && proof_events == array) ++proof_reads;
+    return json_array_get(array, index);
+}
+
+static uint64_t
+proof_clock(void)
+{
+    if (!proof_events) return snag_monotonic_ms();
+    return proof_reads >= proof_expire ? 5000u : 0u;
+}
 
 static int
 capture_tail_state(struct snag_ui *ui, const struct snag_session *session, const json_t *tail)
@@ -80,6 +106,9 @@ capture_tail_state(struct snag_ui *ui, const struct snag_session *session, const
     return 0;
 }
 #define snag_ui_view_state_tail capture_tail_state
+#define snag_context_capture_seam capture_proof_events
+#define json_array_get read_proof_event
+#define snag_monotonic_ms proof_clock
 #endif
 
 static int
@@ -114,6 +143,9 @@ cancelled_request_build(struct app_state *app, const json_t *steering, unsigned 
 #undef snag_ui_direct_tail_revoke
 #undef snag_ui_submitted
 #undef snag_ui_view_state_tail
+#undef snag_context_capture_seam
+#undef json_array_get
+#undef snag_monotonic_ms
 
 static int
 probe_view_admission_acquire(struct snag_ui *ui, uint64_t generation)
@@ -228,25 +260,129 @@ test_direct_protection_sources(void)
     assert(!snag_auth_config_open(-1, NULL, &config, error, sizeof(error)));
     assert(!snag_auth_config_check(provider, error, sizeof(error)));
     assert(!snag_auth_config_check(other, error, sizeof(error)));
-    app.turn_provider = provider;
-    assert(direct_protection_sources(&app));
-    app.turn_provider = other;
-    assert(!direct_protection_sources(&app));
+    assert(snag_strcpy(app.session.default_provider, sizeof(app.session.default_provider),
+        provider->name));
+    assert(direct_protection_sources(&app, provider, UINT64_MAX, false));
+    assert(!direct_protection_sources(&app, other, UINT64_MAX, false));
 
-    assert(snag_strcpy(config.provider, sizeof(config.provider), other->name));
-    assert(direct_protection_sources(&app));
+    assert(snag_strcpy(app.session.default_provider, sizeof(app.session.default_provider),
+        other->name));
+    assert(direct_protection_sources(&app, other, UINT64_MAX, false));
     char *snapshot = other->api_key.snapshot;
     other->api_key.snapshot = NULL;
-    assert(!direct_protection_sources(&app));
+    assert(!direct_protection_sources(&app, other, UINT64_MAX, false));
     other->api_key.snapshot = snapshot;
     provider->api_key.retained = false;
-    assert(!direct_protection_sources(&app));
+    assert(!direct_protection_sources(&app, other, UINT64_MAX, false));
     provider->api_key.retained = true;
     app.direct_history.ineligible = true;
-    assert(!direct_protection_sources(&app));
+    assert(!direct_protection_sources(&app, other, UINT64_MAX, false));
 
     snag_auth_config_close(&config);
     snag_config_free(&config);
+}
+
+static void
+append_proof_event(json_t *recent, const char *type, json_t *data)
+{
+    assert(data);
+    assert(json_array_append_new(recent, json_pack("{s:s,s:o}", "type", type, "data", data)) == 0);
+}
+
+static void
+test_structured_direct_proof_walk(void)
+{
+    const unsigned int groups = 32u;
+    const char scope[] = "fixture-scope";
+    struct app_state app = {.session.turn_count = groups + 1u, .session.active_prompt = "user"};
+    json_t *recent = json_array(), *input = json_array();
+    json_t *request = json_pack("{s:o}", "input", input), *first_close = NULL;
+    size_t first_close_index = 0u;
+    assert(recent && input && request);
+    for (unsigned int i = 1u; i <= groups + 1u; ++i) {
+        char turn[33], response[33], item[33];
+        assert(snprintf(turn, sizeof(turn), "%032x", i) == 32);
+        assert(snprintf(response, sizeof(response), "%032x", groups + 1u + i) == 32);
+        assert(snprintf(item, sizeof(item), "%032x", 2u * (groups + 1u) + i) == 32);
+        const char *provider = i % 2u ? "codex" : "gateway";
+        assert(json_array_append_new(input, json_pack("{s:s,s:s}",
+            "role", "user", "content", SNAG_INPUT_METADATA_PREFIX)) == 0);
+        assert(json_array_append_new(input, json_pack("{s:s,s:s}",
+            "role", "user", "content", "user")) == 0);
+        append_proof_event(recent, "turn_started", json_pack("{s:i,s:s,s:{s:s,s:s,s:s}}",
+            "turn_number", (int)i, "turn_id", turn, "config",
+            "provider", provider, "model", "model", "effort", "low"));
+        if (i > groups) break;
+        if (i == 1u)
+            for (size_t j = 0u; j < 128u; ++j)
+                append_proof_event(recent, "input_admitted", json_object());
+        append_proof_event(recent, "response_started", json_pack("{s:i,s:s,s:s,s:s,s:s,s:s}",
+            "cycle", 1, "turn_id", turn, "response_id", response,
+            "provider", provider, "model", "model", "effort", "low"));
+        json_t *items = json_pack("[{s:s,s:s,s:s,s:s,s:s}]", "kind", "assistant", "phase",
+            "final_answer", "local_item_id", item, "provider_item_id", item, "text", "answer");
+        json_t *continuation = json_array();
+        assert(items && continuation);
+        if (i % 2u) {
+            for (int before = 0; before <= 1; ++before) {
+                json_t *reasoning = json_pack("{s:s,s:s}", "type", "reasoning", "id",
+                    before == 0 ? "fixture-before" : "fixture-after");
+                assert(reasoning);
+                assert(json_array_append_new(continuation,
+                    json_pack("{s:i,s:O}", "before", before, "item", reasoning)) == 0);
+                assert(json_array_append_new(input, reasoning) == 0);
+                if (!before)
+                    assert(json_array_append_new(input,
+                        json_pack("{s:s,s:s,s:s,s:s,s:[{s:s,s:s}],s:s}",
+                        "type", "message", "id", item, "role", "assistant", "status", "completed",
+                        "content", "type", "output_text", "text", "answer", "phase",
+                        "final_answer")) == 0);
+            }
+        } else {
+            assert(json_array_append_new(input, json_pack("{s:s,s:s,s:s}",
+                "role", "assistant", "content", "answer", "phase", "final_answer")) == 0);
+        }
+        append_proof_event(recent, "response_completed", json_pack("{s:s,s:s,s:s,s:o,s:o}",
+            "turn_id", turn, "response_id", response, "continuation_scope", scope,
+            "items", items, "continuation", continuation));
+        json_t *close = json_pack("{s:s,s:s,s:s}",
+            "turn_id", turn, "final_response_id", response, "final_item_id", item);
+        if (i == 1u) {
+            first_close = close;
+            first_close_index = json_array_size(recent);
+        }
+        append_proof_event(recent, "turn_completed", close);
+        direct_protection_pair(app.direct_history.covered_pairs, "user", "answer");
+    }
+
+    proof_events = recent;
+    proof_reads = 0u;
+    proof_expire = SIZE_MAX;
+    assert(direct_protection_request(&app, request, scope, 5000u));
+    size_t complete_reads = proof_reads;
+    proof_reads = 0u;
+    proof_expire = 48u;
+    assert(!direct_protection_request(&app, request, scope, 5000u));
+    size_t expired_reads = proof_reads;
+    proof_expire = SIZE_MAX;
+    assert(!direct_protection_request(&app, request, "different-scope", 5000u));
+    json_t *item = json_incref(json_object_get(first_close, "final_item_id"));
+    assert(item);
+    assert(json_object_set_new(first_close, "final_item_id", json_string("wrong")) == 0);
+    assert(!direct_protection_request(&app, request, scope, 5000u));
+    assert(json_object_set_new(first_close, "final_item_id", item) == 0);
+    /* A close after the next turn starts cannot complete the earlier proof. */
+    assert(json_array_insert(recent, first_close_index + 2u,
+        json_array_get(recent, first_close_index)) == 0);
+    assert(json_array_remove(recent, first_close_index) == 0);
+    assert(!direct_protection_request(&app, request, scope, 5000u));
+    proof_events = NULL;
+    printf("structured proof: %zu reads for %zu events, %zu reads at deadline\n",
+        complete_reads, json_array_size(recent), expired_reads);
+    fflush(stdout);
+    assert(complete_reads <= json_array_size(recent) + groups / 2u && expired_reads == 48u);
+    json_decref(request);
+    json_decref(recent);
 }
 #endif
 
@@ -753,6 +889,7 @@ main(void)
     test_process_poll_and_projection_shutdown(true);
 #if SNAJPAGENT_VM
     test_direct_protection_sources();
+    test_structured_direct_proof_walk();
     test_pending_direct_tail();
     bool clean = test_direct_tail_frame(false, false, true);
     bool disqualified = test_direct_tail_frame(true, false, false);
