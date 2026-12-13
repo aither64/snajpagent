@@ -726,6 +726,67 @@ fork_fixture(const char *child)
         "66666666666666666666666666666666"));
 }
 
+static int
+test_fork_goal_checkpoint(void)
+{
+    const char *root = getenv("TMPDIR");
+    char *dir = snag_path_join(root ? root : "/tmp", "snajpagent-fork-goals-XXXXXX");
+    const char *child = "77777777777777777777777777777777";
+    const char *first = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const char *second = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const char *first_child = "cccccccccccccccccccccccccccccccc";
+    const char *second_child = "dddddddddddddddddddddddddddddddd";
+    char error[256] = {0};
+    struct snag_store store;
+    struct snag_session session;
+    assert(dir && mkdtemp(dir));
+    snag_store_init(&store);
+    snag_session_init(&session);
+    assert(!snag_store_open(&store, dir, error, sizeof(error)));
+
+    json_t *fork = fork_fixture(child);
+    assert(!json_object_set_new(fork, "version", json_integer(2)));
+    assert(!json_object_set_new(fork, "goal_set_revision", json_integer(10)));
+    assert(!json_object_set_new(fork, "seed_sha256",
+        json_string("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")));
+    json_t *rows = json_pack("[{s:s,s:s,s:s,s:s,s:n,s:s,s:b,s:i,s:n},"
+                             "{s:s,s:s,s:s,s:s,s:s,s:n,s:b,s:i,s:i}]",
+        "id", first, "child_id", first_child, "status", "replaced", "objective", "Original",
+        "parent", "replaced_by", second, "locked", 0, "revision", 2, "token_budget",
+        "id", second, "child_id", second_child, "status", "blocked", "objective", "Replacement",
+        "parent", first, "replaced_by", "locked", 1, "revision", 3, "token_budget", 90);
+    assert(rows && !json_object_set_new(fork, "goals", rows));
+    session.goal_work_enabled = true;
+    assert(!snag_session_prepare_fork(&session, child, dir, "default", "model", "high", fork,
+        error, sizeof(error)));
+    int persisted = snag_session_persist(&store, &session, error, sizeof(error));
+    if (persisted < 0) fprintf(stderr, "goal-bearing Fork persistence: %s\n", error);
+    assert(!persisted);
+    assert(!session.turn_count && !session.pending_input &&
+        snag_goals_status(&session) == SNAG_GOAL_PAUSED);
+    commit_event(&session, "goal_resumed", json_pack("{s:s}", "goal_id", second_child));
+    assert(!snag_session_checkpoint(&session, error, sizeof(error)));
+    snag_session_close(&session);
+    int opened = snag_session_open(&store, &session, child, error, sizeof(error));
+    if (opened < 0) fprintf(stderr, "goal-bearing Fork checkpoint: %s\n", error);
+    assert(!opened);
+    assert(!session.turn_count && session.goal_work_enabled && json_equal(session.fork, fork));
+    assert(!strcmp(session.goal_prompt, "Replacement") && !strcmp(session.goal_id, second_child));
+    const json_t *copied = snag_goal_find(&session, second_child);
+    assert(!strcmp(snag_json_string(copied, "parent"), first_child));
+    assert(json_is_true(json_object_get(copied, "locked")));
+    assert(json_integer_value(json_object_get(copied, "turns")) == 0);
+    assert(json_integer_value(json_object_get(snag_goal_account(&session, second_child),
+        "token_budget")) == 90);
+    assert(snag_goal_work_valid(&session, session.goal_work));
+    snag_session_close(&session);
+    snag_store_close(&store);
+    json_decref(fork);
+    free(dir);
+    puts("goal-bearing Fork checkpoint: ok");
+    return 0;
+}
+
 static void
 test_fork_session(struct snag_store *store, const char *cwd)
 {
@@ -3718,6 +3779,8 @@ main(int argc, char **argv)
         return 0;
     }
 #endif
+    if (argc == 2 && !strcmp(argv[1], "--fork-goal-checkpoint"))
+        return test_fork_goal_checkpoint();
     if (argc == 4 && !strcmp(argv[1], "--append-pager-fixture"))
         return fixture_pager_append(argv[2], argv[3]);
     if (argc == 3 && (!strcmp(argv[1], "--storage-records") ||
@@ -3793,6 +3856,7 @@ main(int argc, char **argv)
     test_reverse_history(&store, cwd);
     test_forward_history(&store, cwd);
     test_fork_session(&store, cwd);
+    assert(!test_fork_goal_checkpoint());
     test_history_prefix(&store, cwd);
     test_history_snapshot_refresh(&store, cwd);
     test_native_history_observe(&store, cwd);

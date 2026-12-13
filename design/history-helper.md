@@ -265,6 +265,11 @@ The helper binds that complete fork object into its retained key and echoes it
 unchanged. It requires the fork feature in the binary header, the unique
 sequence-2 `session_forked` event and a recomputed matching role-text digest.
 
+A goal-bearing child's request uses `seed_sha256` in place of
+`snapshot_sha256`. The helper checks the sequence-2 event against the seed
+commitment and recomputes the role-text digest. Both child forms return the
+same inherited rows and proof.
+
 The inherited exchange is one indivisible oldest pair. It has rows
 `fork/<request_id>/user` and `fork/<item_id>/assistant` and one proof with
 exactly `fork: 1`, `seq: 2`, `request_id`, `turn_id`, `response_id` and

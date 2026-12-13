@@ -104,7 +104,7 @@ metadata_kind(enum snag_binary_kind kind)
     return (kind >= SNAG_BINARY_SESSION_CREATED && kind <= SNAG_BINARY_SERVICE_TIER_CHANGED) ||
         (kind == SNAG_BINARY_RETRY_AUTO_CHANGED ||
         kind == SNAG_BINARY_FALLBACK_CHANGED || kind == SNAG_BINARY_TURN_FALLBACK_STARTED ||
-        kind == SNAG_BINARY_SESSION_FORKED);
+        kind == SNAG_BINARY_SESSION_FORKED || kind == SNAG_BINARY_SESSION_FORKED_GOALS);
 }
 
 static bool
@@ -296,6 +296,41 @@ read_created(const json_t *data, struct snag_binary_event *event)
     return 0;
 }
 
+static const char *const fork_goal_statuses[] = {
+    "active", "paused", "blocked", "completed", "cancelled", "replaced",
+    "usage_limited", "budget_limited"
+};
+
+static int
+read_fork_goals(const json_t *rows, struct snag_buf *scratch)
+{
+    size_t index;
+    const json_t *row;
+    json_array_foreach((json_t *)rows, index, row) {
+        struct snag_binary_fork_goal goal = {0};
+        int status = read_name(row, "status", fork_goal_statuses,
+            sizeof(fork_goal_statuses) / sizeof(*fork_goal_statuses));
+        if (status < 0 || read_id(row, "id", goal.id) < 0 ||
+            read_id(row, "child_id", goal.child) < 0 ||
+            read_text(row, "objective", &goal.objective) < 0 ||
+            snag_json_integer_u64(row, "revision", &goal.revision) < 0)
+            return -1;
+        goal.status = (unsigned int)status;
+        goal.budget = (uint64_t)json_integer_value(json_object_get(row, "token_budget"));
+        if (json_is_true(json_object_get(row, "locked"))) goal.flags |= SNAG_FORK_GOAL_LOCKED;
+        if (!json_is_null(json_object_get(row, "parent"))) {
+            if (read_id(row, "parent", goal.parent) < 0) return -1;
+            goal.flags |= SNAG_FORK_GOAL_PARENT;
+        }
+        if (!json_is_null(json_object_get(row, "replaced_by"))) {
+            if (read_id(row, "replaced_by", goal.replacement) < 0) return -1;
+            goal.flags |= SNAG_FORK_GOAL_REPLACED;
+        }
+        if (snag_binary_fork_goal_append(scratch, &goal) < 0) return -1;
+    }
+    return 0;
+}
+
 static int
 read_metadata(const json_t *data, struct snag_binary_event *event, struct snag_buf *scratch)
 {
@@ -304,13 +339,8 @@ read_metadata(const json_t *data, struct snag_binary_event *event, struct snag_b
         return read_created(data, event);
     case SNAG_BINARY_SESSION_FORKED: {
         const json_t *watermark = json_object_get(data, "watermark");
-        uint64_t version;
         struct snag_binary_session_fork *fork = &event->data.fork;
-        if (!snag_json_exact_keys(data,
-                "version child source watermark operation user assistant snapshot_sha256 "
-                "request_id turn_id response_id item_id") ||
-            snag_json_integer_u64(data, "version", &version) < 0 || version != 1u ||
-            !snag_json_exact_keys(watermark, "seq end sha256") ||
+        if (!snag_session_fork_valid(data, NULL) ||
             read_id(data, "child", fork->child) < 0 ||
             read_id(data, "source", fork->source) < 0 ||
             read_id(data, "operation", fork->operation) < 0 ||
@@ -325,6 +355,14 @@ read_metadata(const json_t *data, struct snag_binary_event *event, struct snag_b
             read_text(data, "user", &fork->user) < 0 ||
             read_text(data, "assistant", &fork->assistant) < 0)
             return -1;
+        if (json_integer_value(json_object_get(data, "version")) == 2) {
+            event->kind = SNAG_BINARY_SESSION_FORKED_GOALS;
+            if (read_digest(data, "seed_sha256", fork->seed_sha256) < 0 ||
+                snag_json_integer_u64(data, "goal_set_revision", &fork->goal_revision) < 0 ||
+                read_fork_goals(json_object_get(data, "goals"), scratch) < 0)
+                return -1;
+            fork->goals = (struct snag_binary_text){scratch->data, scratch->len};
+        }
         return 0;
     }
     case SNAG_BINARY_CWD_CHANGED:
@@ -2339,17 +2377,50 @@ put_created(json_t *data, const struct snag_binary_event *event)
 }
 
 static int
+put_fork_goals(json_t *data, const struct snag_binary_session_fork *fork)
+{
+    json_t *rows = json_array();
+    if (!rows) return -1;
+    struct snag_binary_fork_goal goal;
+    size_t offset = 0u;
+    int rc;
+    while ((rc = snag_binary_fork_goal_next(fork->goals, &offset, &goal)) == 0) {
+        json_t *row = json_pack("{s:s,s:I,s:b,s:I}", "status", fork_goal_statuses[goal.status],
+            "revision", (json_int_t)goal.revision,
+            "locked", (goal.flags & SNAG_FORK_GOAL_LOCKED) != 0,
+            "token_budget", (json_int_t)goal.budget);
+        if (!row || put_id(row, "id", goal.id) < 0 || put_id(row, "child_id", goal.child) < 0 ||
+            put_text(row, "objective", goal.objective) < 0 ||
+            (!goal.budget && json_object_set_new(row, "token_budget", json_null()) < 0) ||
+            ((goal.flags & SNAG_FORK_GOAL_PARENT) ? put_id(row, "parent", goal.parent) :
+                json_object_set_new(row, "parent", json_null())) < 0 ||
+            ((goal.flags & SNAG_FORK_GOAL_REPLACED) ? put_id(row, "replaced_by", goal.replacement) :
+                json_object_set_new(row, "replaced_by", json_null())) < 0) {
+            json_decref(row);
+            rc = -1;
+            break;
+        }
+        if (json_array_append_new(rows, row) < 0) { rc = -1; break; }
+    }
+    if (rc > 0) rc = json_object_set(data, "goals", rows);
+    json_decref(rows);
+    return rc;
+}
+
+static int
 put_metadata(json_t *data, const struct snag_binary_event *event)
 {
     switch (event->kind) {
     case SNAG_BINARY_SESSION_CREATED:
         return put_created(data, event);
-    case SNAG_BINARY_SESSION_FORKED: {
+    case SNAG_BINARY_SESSION_FORKED:
+    case SNAG_BINARY_SESSION_FORKED_GOALS: {
+        bool goals = event->kind == SNAG_BINARY_SESSION_FORKED_GOALS;
         const struct snag_binary_session_fork *fork = &event->data.fork;
         json_t *watermark = json_pack("{s:I,s:I}", "seq", (json_int_t)fork->source_seq,
             "end", (json_int_t)fork->source_end);
         int rc = (!watermark || put_digest(watermark, "sha256", fork->source_sha256) < 0 ||
-            snag_json_set_new(data, "version", json_integer(1)) < 0 ||
+            snag_json_set_new(data, "version", json_integer(goals ? 2 : 1)) < 0 ||
             put_id(data, "child", fork->child) < 0 || put_id(data, "source", fork->source) < 0 ||
             put_id(data, "operation", fork->operation) < 0 ||
             put_text(data, "user", fork->user) < 0 ||
@@ -2361,6 +2432,11 @@ put_metadata(json_t *data, const struct snag_binary_event *event)
             put_id(data, "item_id", fork->item) < 0 ||
             json_object_set(data, "watermark", watermark) < 0) ? -1 : 0;
         json_decref(watermark);
+        if (!rc && goals && (put_digest(data, "seed_sha256", fork->seed_sha256) < 0 ||
+                snag_json_set_new(data, "goal_set_revision",
+                    json_integer((json_int_t)fork->goal_revision)) < 0 ||
+                put_fork_goals(data, fork) < 0 || !snag_session_fork_valid(data, NULL)))
+            rc = -1;
         return rc;
     }
     case SNAG_BINARY_CWD_CHANGED:

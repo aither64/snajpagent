@@ -121,6 +121,7 @@ static bool managed_fixed_fallback(const struct snag_config *,
 static const char *direct_input_refusal(struct app_state *, bool);
 #if SNAJPAGENT_VM
 static void refresh_protected_direct(struct app_state *);
+static int view_goal_field(struct app_state *);
 #endif
 static int refresh_metrics(struct app_state *, bool);
 
@@ -5804,6 +5805,7 @@ poll_input(struct app_state *app, int timeout_ms, enum snag_term_action *action,
     char error[256] = {0};
     if (rc >= 0 && *action != SNAG_TERM_SUBMIT_DIRECT && *action != SNAG_TERM_GOAL_REPLACE &&
         *action != SNAG_TERM_GOAL_POLICY && *action != SNAG_TERM_GOAL_MUTATE &&
+        *action != SNAG_TERM_GOAL_FIELD && *action != SNAG_TERM_SNAPSHOT_READY &&
         !app->managed_initial_sha256 && !app->shutdown_prepared &&
         snag_app_save_resume_options(app, error, sizeof(error)) < 0) {
         (void)app_error(app, error);
@@ -5904,6 +5906,12 @@ again:;
         }
         return 0;
     }
+#if SNAJPAGENT_VM
+    if (action == SNAG_TERM_GOAL_FIELD) {
+        free(line);
+        return view_goal_field(app);
+    }
+#endif
     if (action == SNAG_TERM_PAUSE_ACTIVE_GOALS) {
         rc = snag_app_view_goal_pause(app);
         app->ui.input_received_ms = 0u;
@@ -7806,6 +7814,19 @@ snag_app_protected_compact_capture(struct app_state *app,
 }
 
 static bool
+protected_literal_unchanged(const struct snag_secret_set *protection, const char *value,
+    uint64_t deadline)
+{
+    size_t bytes = strlen(value);
+    struct snag_buf preview = {.max = SNAG_VM_PREVIEW_BYTES};
+    bool safe = snag_vm_terminal_preview(&preview, value, bytes, &protection->wire,
+        deadline) == 0 &&
+        preview.len == bytes && !memcmp(preview.data, value, bytes);
+    snag_buf_free(&preview);
+    return safe;
+}
+
+static bool
 managed_fork_fields_safe(const struct snag_config *config, const json_t *fork)
 {
     struct snag_secret_set protection = {0};
@@ -7815,13 +7836,17 @@ managed_fork_fields_safe(const struct snag_config *config, const json_t *fork)
         checked_direct_literals(&protection, deadline);
     const char *const fields[] = {"user", "assistant"};
 
-    for (size_t i = 0u; safe && i < sizeof(fields) / sizeof(*fields); ++i) {
-        const char *value = snag_json_string(fork, fields[i]);
-        struct snag_buf preview = {.max = SNAG_VM_PREVIEW_BYTES};
-        size_t bytes = strlen(value);
-        safe = snag_vm_terminal_preview(&preview, value, bytes, &protection.wire, deadline) == 0 &&
-            preview.len == bytes && !memcmp(preview.data, value, bytes);
-        snag_buf_free(&preview);
+    for (size_t i = 0u; safe && i < sizeof(fields) / sizeof(*fields); ++i)
+        safe = protected_literal_unchanged(
+            &protection, snag_json_string(fork, fields[i]), deadline);
+    size_t i;
+    const json_t *row;
+    if (safe) json_array_foreach(json_object_get(fork, "goals"), i, row) {
+        if (!protected_literal_unchanged(
+                &protection, snag_json_string(row, "objective"), deadline)) {
+            safe = false;
+            break;
+        }
     }
     snag_secret_set_free(&protection);
     return safe;
@@ -10503,6 +10528,51 @@ snapshot_ready_refusal(struct app_state *app)
 }
 
 static int
+view_goal_field(struct app_state *app)
+{
+    const struct snag_ui *ui = &app->ui;
+    const struct snag_session *session = &app->session;
+    const json_t *request = ui->frontend_message;
+    const char *id = snag_json_string(request, "goal_id");
+    const char *field = snag_json_string(request, "field");
+    const json_t *goal = snag_goal_find(session, id);
+    const char *value = snag_json_string(goal, !strcmp(field, "objective") ? "prompt" : field);
+    if (value && (!*value || (!strcmp(field, "wait_for") &&
+            !strcmp(value, "unspecified (older goal record)"))))
+        value = NULL;
+    const char *status = "ok";
+    const struct snag_secret_set *protection = &app->protected_turn.secrets;
+    uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
+    if (strcmp(snag_json_string(request, "session"), session->id) ||
+        strcmp(snag_json_string(request, "instance"), ui->view_instance) ||
+        (uint64_t)json_integer_value(json_object_get(request, "goal_set_revision")) !=
+            ui->goal_set_revision)
+        status = "conflict";
+    else if (!app->managed_owner || ui->goal_policy.phase == SNAG_GOAL_POLICY_ABSENT ||
+        app->provider_active || session->response_open || !app->protected_turn.enabled ||
+        !checked_direct_literals(protection, deadline) ||
+        (value && !protected_literal_unchanged(protection, value, deadline)))
+        status = "unavailable";
+    else if (!goal)
+        status = "missing";
+
+    json_t *result = json_pack("{s:s,s:s,s:s,s:s,s:I}", "type", "goal_field", "status", status,
+        "session", session->id, "instance", ui->view_instance,
+        "goal_set_revision", (json_int_t)ui->goal_set_revision);
+    if (!result || (!strcmp(status, "ok") &&
+            (snag_json_set_new(result, "goal_id", json_string(id)) < 0 ||
+                snag_json_set_new(result, "field", json_string(field)) < 0 ||
+                snag_json_set_new(result, "value",
+                    value ? json_string(value) : json_null()) < 0))) {
+        json_decref(result);
+        return -1;
+    }
+    int rc = snag_ui_view_read_result(&app->ui, result);
+    json_decref(result);
+    return rc;
+}
+
+static int
 snapshot_ready_action(struct app_state *app)
 {
     const char *status = snapshot_ready_refusal(app);
@@ -10517,7 +10587,7 @@ snapshot_ready_action(struct app_state *app)
         json_decref(result);
         return -1;
     }
-    int rc = snag_ui_snapshot_ready_result(&app->ui, result);
+    int rc = snag_ui_view_read_result(&app->ui, result);
     json_decref(result);
     return rc;
 }
@@ -11420,6 +11490,14 @@ interactive_loop(struct app_state *app, const char *initial)
                 if (rc < 0) goto ui_failed;
                 continue;
             }
+#if SNAJPAGENT_VM
+            if (action == SNAG_TERM_GOAL_FIELD) {
+                rc = view_goal_field(app);
+                app->ui.input_received_ms = 0u;
+                if (rc < 0) goto ui_failed;
+                continue;
+            }
+#endif
             if (action == SNAG_TERM_SNAPSHOT_READY) {
                 rc = snapshot_ready_action(app);
                 app->ui.input_received_ms = 0u;
@@ -13018,8 +13096,8 @@ static json_t *
 managed_fork_read(int fd, const char *expected_sha256)
 {
     struct stat st;
-    struct snag_buf bytes = {.max = 512u * 1024u};
-    json_t *seed = NULL, *fork = NULL;
+    struct snag_buf bytes = {.max = SNAG_FORK_SEED_BYTES};
+    json_t *seed = NULL, *fork = NULL, *goals = NULL;
     char actual[SNAG_SHA256_HEX_LEN + 1u], snapshot[SNAG_SHA256_HEX_LEN + 1u];
     char request[SNAG_ID_HEX_LEN + 1u], turn[SNAG_ID_HEX_LEN + 1u];
     char response[SNAG_ID_HEX_LEN + 1u], item[SNAG_ID_HEX_LEN + 1u];
@@ -13033,7 +13111,7 @@ managed_fork_read(int fd, const char *expected_sha256)
     int seals = fcntl(fd, F_GET_SEALS);
     int required = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
     if (seals < 0 || (seals & required) != required) goto out;
-    if (snag_buf_reserve(&bytes, (size_t)st.st_size + 1u) < 0) goto out;
+    if (snag_buf_reserve(&bytes, (size_t)st.st_size) < 0) goto out;
     while (bytes.len < (size_t)st.st_size) {
         ssize_t got = snag_pread(fd, bytes.data + bytes.len,
             (size_t)st.st_size - bytes.len, (int64_t)bytes.len);
@@ -13053,10 +13131,11 @@ managed_fork_read(int fd, const char *expected_sha256)
     const char *assistant = snag_json_string(seed, "assistant");
     const json_t *watermark = json_object_get(seed, "watermark");
     const char *source_sha256 = snag_json_string(watermark, "sha256");
-    uint64_t seq, end;
-    if (!snag_json_exact_keys(seed,
-            "version child source watermark operation user assistant") ||
-        json_integer_value(json_object_get(seed, "version")) != 1 ||
+    uint64_t seq, end, version, revision;
+    if (snag_json_integer_u64(seed, "version", &version) < 0 || (version != 1u && version != 2u) ||
+        !snag_json_exact_keys(seed, version == 2u
+            ? "version child source watermark operation user assistant goal_set_revision goals"
+            : "version child source watermark operation user assistant") ||
         !managed_fork_id(child) || !managed_fork_id(source) || !managed_fork_id(operation) ||
         !strcmp(child, source) || !strcmp(child, operation) || !strcmp(source, operation) ||
         !snag_json_exact_keys(watermark, "seq end sha256") ||
@@ -13069,6 +13148,22 @@ managed_fork_read(int fd, const char *expected_sha256)
         strlen(user) != json_string_length(json_object_get(seed, "user")) ||
         strlen(assistant) != json_string_length(json_object_get(seed, "assistant")))
         goto out;
+    if (version == 2u) {
+        const json_t *seed_goals = json_object_get(seed, "goals");
+        if (snag_json_integer_u64(seed, "goal_set_revision", &revision) < 0 || !revision ||
+            revision > seq || !snag_fork_goals_valid(seed_goals, false))
+            goto out;
+        goals = json_deep_copy(seed_goals);
+        if (!goals) goto out;
+        size_t i;
+        json_t *row;
+        json_array_foreach(goals, i, row) {
+            char child_id[SNAG_ID_HEX_LEN + 1u];
+            if (snag_random_id(child_id) < 0 ||
+                snag_json_set_new(row, "child_id", json_string(child_id)) < 0)
+                goto out;
+        }
+    }
     do {
         if (snag_random_id(request) < 0 || snag_random_id(turn) < 0 ||
             snag_random_id(response) < 0 || snag_random_id(item) < 0)
@@ -13082,15 +13177,20 @@ managed_fork_read(int fd, const char *expected_sha256)
         !strcmp(item, response));
     managed_snapshot_hash(user, assistant, snapshot);
     fork = json_pack("{s:i,s:s,s:s,s:O,s:s,s:s,s:s,s:s,s:s,s:s,s:s,s:s}",
-        "version", 1, "child", child, "source", source, "watermark", watermark,
+        "version", (int)version, "child", child, "source", source, "watermark", watermark,
         "operation", operation, "user", user, "assistant", assistant,
         "snapshot_sha256", snapshot, "request_id", request, "turn_id", turn,
         "response_id", response, "item_id", item);
-    if (!snag_session_fork_valid(fork, child)) {
+    if ((goals && (json_object_set(fork, "goals", goals) < 0 ||
+            snag_json_set_new(fork, "seed_sha256", json_string(actual)) < 0 ||
+            snag_json_set_new(fork, "goal_set_revision",
+                json_integer((json_int_t)revision)) < 0)) ||
+        !snag_session_fork_valid(fork, child)) {
         json_decref(fork);
         fork = NULL;
     }
 out:
+    json_decref(goals);
     json_decref(seed);
     snag_buf_free(&bytes);
     return fork;
@@ -13127,7 +13227,8 @@ snag_app_managed_new_main(int argc, char **argv)
         !strcmp(argv[8], "--name") &&
         snag_session_name_valid(argv[9]) &&
         snag_hex_is_lower(argv[13], SNAG_SHA256_HEX_LEN) &&
-        (fork = managed_fork_read(4, argv[13])) != NULL;
+        (fork = managed_fork_read(4, argv[13])) != NULL &&
+        (goal_policy || !json_object_get(fork, "goals"));
     if ((argc == 14 || selection) && !strcmp(argv[2], "--dotdir") &&
         !strcmp(argv[4], "--config") &&
         !strcmp(argv[6], "--auth-dir") && (creating || resuming || forking) &&

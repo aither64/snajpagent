@@ -325,9 +325,25 @@ goals_read(int fd, const struct snag_binary_anchor *through,
     uint64_t count = get_number(block->data);
     if (count != (block->size - 8u) / GOAL_RECORD_BYTES ||
         (block->size - 8u) % GOAL_RECORD_BYTES) return snag_errno(EINVAL);
+    const json_t *rows = json_object_get(s->fork, "goals");
     json_t *goals = json_object();
-    if (!goals) return -1;
-    for (size_t i = 0u; i < count; ++i) {
+    json_t *seed_sources = rows ? json_object() : NULL;
+    if (!goals || (rows && !seed_sources)) goto invalid;
+    size_t i;
+    const json_t *row;
+    size_t offset = SNAG_BINARY_FORK_GOALS_OFFSET +
+        json_string_length(json_object_get(s->fork, "user")) +
+        json_string_length(json_object_get(s->fork, "assistant"));
+    json_array_foreach((json_t *)rows, i, row) {
+        json_t *objective = json_object_get(row, "objective");
+        offset += SNAG_BINARY_FORK_GOAL_OBJECTIVE_OFFSET;
+        json_t *source = json_pack("[I,O]", (json_int_t)offset, objective);
+        if (!source || json_object_set_new(seed_sources, snag_json_string(row, "child_id"),
+                source) < 0)
+            goto invalid;
+        offset += json_string_length(objective);
+    }
+    for (i = 0u; i < count; ++i) {
         const unsigned char *record = block->data + 8u + i * GOAL_RECORD_BYTES;
         char id[33], parent[33], replacement[33];
         bytes_hex(id, record, 16u);
@@ -344,19 +360,28 @@ goals_read(int fd, const struct snag_binary_anchor *through,
             status < SNAG_GOAL_ACTIVE || status > SNAG_GOAL_CANCELLED ||
             !get_number(record + 64u) || !prompt_seq || prompt_seq >= through->next_seq ||
             blocker_seq >= through->next_seq) goto invalid;
-        const char *type;
+        const char *type, *prompt;
         json_t *data = NULL;
-        if (snag_binary_checkpoint_projection_read(fd, through, access, prompt_seq,
-                &type, &data) < 0) goto invalid;
-        const char *source_id = snag_json_string(data,
-            !strcmp(type, "goal_replaced") ? "new_goal_id" : "goal_id");
-        uint64_t expected_offset = !strcmp(type, "goal_started") ? 20u :
-            !strcmp(type, "goal_replaced") ? 37u : 21u;
-        const char *prompt = snag_json_string(data, "prompt");
-        if (!snag_string_in(type, "goal_started goal_replaced goal_reworded") ||
-            !source_id || strcmp(source_id, id) || !prompt || prompt_offset != expected_offset) {
-            json_decref(data);
-            goto invalid;
+        if (prompt_seq == 2u && rows) {
+            const json_t *source = json_object_get(seed_sources, id);
+            prompt = json_string_value(json_array_get(source, 1u));
+            if (!prompt ||
+                prompt_offset != (uint64_t)json_integer_value(json_array_get(source, 0u)))
+                goto invalid;
+        } else {
+            if (snag_binary_checkpoint_projection_read(fd, through, access, prompt_seq,
+                    &type, &data) < 0) goto invalid;
+            const char *source_id = snag_json_string(data,
+                !strcmp(type, "goal_replaced") ? "new_goal_id" : "goal_id");
+            uint64_t expected_offset = !strcmp(type, "goal_started") ? 20u :
+                !strcmp(type, "goal_replaced") ? 37u : 21u;
+            prompt = snag_json_string(data, "prompt");
+            if (!snag_string_in(type, "goal_started goal_replaced goal_reworded") ||
+                !source_id || strcmp(source_id, id) || !prompt ||
+                prompt_offset != expected_offset) {
+                json_decref(data);
+                goto invalid;
+            }
         }
         json_t *goal = json_pack("{s:s,s:s,s:s,s:b,s:s,s:s}", "id", id, "parent", parent,
             "prompt", prompt, "locked", get_number(record + 48u) != 0u,
@@ -390,8 +415,10 @@ goals_read(int fd, const struct snag_binary_anchor *through,
     }
     json_decref(s->goals);
     s->goals = goals;
+    json_decref(seed_sources);
     return 0;
 invalid:
+    json_decref(seed_sources);
     json_decref(goals);
     return snag_errno(EINVAL);
 }
@@ -853,10 +880,10 @@ snag_binary_checkpoint_core_read(int fd, const struct snag_binary_checkpoint_fra
         irc_read(fd, anchor, access, &blocks[IRC], &state->irc_conversations) < 0) ||
         (blocks[ACTIVITY].size && activity_read(&blocks[ACTIVITY], state) < 0) ||
         goal_wait_read(fd, anchor, access, &blocks[GOAL_WAIT], &sources, state) < 0 ||
-        goals_read(fd, anchor, access, &blocks[GOALS], state) < 0 ||
-        timers_read(fd, anchor, access, &blocks[TIMERS], state) < 0 ||
         fork_read(fd, anchor, access, &blocks[FORK], state,
             (frame->identity.required_read & SNAG_BINARY_FEATURE_FORK) != 0u) < 0 ||
+        goals_read(fd, anchor, access, &blocks[GOALS], state) < 0 ||
+        timers_read(fd, anchor, access, &blocks[TIMERS], state) < 0 ||
         snag_timers_restore(state, sources.texts.slots[SNAG_BINARY_TEXT_TIMER].declaration,
             sources.texts.slots[SNAG_BINARY_TEXT_TIMER].original.target.offset) < 0 ||
         snag_goals_restore(state, sources.texts.slots[SNAG_BINARY_TEXT_GOAL_PROMPT].declaration,

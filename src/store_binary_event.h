@@ -32,6 +32,7 @@ enum snag_binary_kind {
     SNAG_BINARY_FALLBACK_CHANGED = 19,
     SNAG_BINARY_TURN_FALLBACK_STARTED = 20,
     SNAG_BINARY_SESSION_FORKED = 21,
+    SNAG_BINARY_SESSION_FORKED_GOALS = 22,
     SNAG_BINARY_TIMER_SCHEDULED = 32,
     SNAG_BINARY_TIMER_FIRED = 33,
     SNAG_BINARY_TIMER_CANCELLED = 34,
@@ -137,10 +138,28 @@ struct snag_binary_text {
 struct snag_binary_session_fork {
     unsigned char child[16], source[16], operation[16];
     unsigned char request[16], turn[16], response[16], item[16];
-    uint64_t source_seq, source_end;
-    unsigned char source_sha256[32], snapshot_sha256[32];
-    struct snag_binary_text user, assistant;
+    uint64_t source_seq, source_end, goal_revision;
+    unsigned char source_sha256[32], snapshot_sha256[32], seed_sha256[32];
+    struct snag_binary_text user, assistant, goals;
 };
+
+enum snag_binary_fork_goal_flags {
+    SNAG_FORK_GOAL_LOCKED = 1u, SNAG_FORK_GOAL_PARENT = 2u, SNAG_FORK_GOAL_REPLACED = 4u,
+};
+
+struct snag_binary_fork_goal {
+    unsigned char id[16], child[16], parent[16], replacement[16];
+    uint64_t revision, budget;
+    unsigned int flags, status;
+    struct snag_binary_text objective;
+};
+
+/* Field offsets for the goal-bearing record's literal objective references. */
+#define SNAG_BINARY_FORK_GOALS_OFFSET (7u * 16u + 2u * 8u + 3u * 32u + 2u * 4u + 8u)
+#define SNAG_BINARY_FORK_GOAL_OBJECTIVE_OFFSET (4u * 16u + 2u * 8u + 2u + 4u)
+
+int snag_binary_fork_goal_append(struct snag_buf *, const struct snag_binary_fork_goal *);
+int snag_binary_fork_goal_next(struct snag_binary_text, size_t *, struct snag_binary_fork_goal *);
 
 struct snag_binary_asset {
     unsigned char id[16], sha256[32];

@@ -406,6 +406,24 @@ snag_binary_checkpoint_texts_read(int fd, const struct snag_binary_anchor *throu
             if (decoded > 0) errno = EINVAL;
             goto done;
         }
+        if (i == SNAG_BINARY_TEXT_GOAL_PROMPT && event.kind == SNAG_BINARY_SESSION_FORKED_GOALS &&
+            source->declaration == 2u) {
+            size_t offset = 0u;
+            struct snag_binary_fork_goal goal;
+            json_t *objective = NULL;
+            while (snag_binary_fork_goal_next(event.data.fork.goals, &offset, &goal) == 0) {
+                if ((size_t)(goal.objective.data - record.payload) ==
+                        source->original.target.offset &&
+                    goal.objective.size == source->original.target.size) {
+                    objective = json_stringn((const char *)goal.objective.data,
+                        goal.objective.size);
+                    break;
+                }
+            }
+            if (!objective || snag_json_set_new(strings, text_slots[i].name, objective) < 0)
+                goto done;
+            continue;
+        }
         bool empty_snapshot = i == SNAG_BINARY_TEXT_IRC_SNAPSHOT &&
             event.kind == SNAG_BINARY_SESSION_CREATED;
         if (empty_snapshot) {

@@ -22,6 +22,7 @@
     "Use irc_send to reply to the originating conversation before ending this turn. "              \
     "For a private query select query:CONVERSATION_ID; keep private replies in that query."
 #define SNAG_MAX_GOAL_PROMPT (1024u * 1024u)
+#define SNAG_FORK_SEED_BYTES (512u * 1024u)
 #define SNAG_BANNER_MAX (4u * 1024u)
 #define SNAG_MAX_GOAL_BLOCKER (64u * 1024u)
 #define SNAG_GOAL_CONTINUATION_TEXT "Continue the active goal from its durable state."
@@ -348,6 +349,7 @@ struct snag_session {
 const char *snag_goal_status_name(enum snag_goal_status status);
 bool snag_goal_unfinished(enum snag_goal_status status);
 bool snag_goal_work_valid(const struct snag_session *, const json_t *);
+bool snag_fork_goals_valid(const json_t *rows, bool mapped);
 const json_t *snag_goal_account(const struct snag_session *, const char *);
 const char *snag_goal_limit(const json_t *account);
 bool snag_goal_turn_budgeted(const struct snag_session *);

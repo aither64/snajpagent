@@ -212,6 +212,13 @@ charges the same frozen membership. A route that strips the limit ends the turn
 without a summary. Ordinary authorization and budget checks apply again to the
 next turn. Editing a budget never reactivates a paused goal.
 
+A goal-bearing Fork stores the protected pair and the ordered goal directory
+in one sequence-2 seed event. The child allocates new goal IDs and remaps
+replacement links. Completed and cancelled goals keep their state, and
+unfinished goals start paused. Wording, revision, lock and budget carry
+forward. Goal turn counts, usage, active time and live waits start empty.
+The child installs its own policy before resuming goal work.
+
 ## Independent model timers
 
 The `timer` tool schedules a new ID when `id` is omitted, replaces a named armed
