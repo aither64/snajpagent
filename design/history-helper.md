@@ -251,6 +251,11 @@ user text, `assistant` and the assistant text, in that order. Each string is
 prefixed by its unsigned 64-bit big-endian byte length. There is no text
 normalization.
 
+A qualified goal directory uses `snapshot: 2`. The same exchange may be
+followed by verified goal metadata through the exact watermark. This reply
+adds `snapshot: 2` and contains only the two protected conversation rows.
+Read the directory and its fields separately at a matching revision.
+
 A forked child uses the ordinary protected pairs reader with a request of at
 most 768 bytes including its newline.
 The request replaces `initial` with

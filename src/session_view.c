@@ -1694,7 +1694,8 @@ snapshot_ready(struct snag_view_server *server, struct view_peer *peer, const js
     const json_t *bound = json_object_get(message, "watermark");
     const char *hash = snag_json_bounded_string(json_object_get(bound, "sha256"),
         SNAG_SHA256_HEX_LEN);
-    uint64_t seq, end;
+    uint64_t seq, end, revision;
+    const json_t *goals = json_object_get(message, "goal_set_revision");
     if (!server->callbacks.snapshot_ready)
         return reply(peer,
             json_pack("{s:s,s:s}", "type", "snapshot_ready", "status", "unavailable"));
@@ -1702,7 +1703,9 @@ snapshot_ready(struct snag_view_server *server, struct view_peer *peer, const js
         !snag_json_exact_keys(bound, "seq end sha256") ||
         snag_json_integer_u64(bound, "seq", &seq) < 0 || !seq ||
         snag_json_integer_u64(bound, "end", &end) < 0 || !end ||
-        !hash || !snag_hex_is_lower(hash, SNAG_SHA256_HEX_LEN))
+        !hash || !snag_hex_is_lower(hash, SNAG_SHA256_HEX_LEN) ||
+        (goals && (snag_json_integer_u64(message, "goal_set_revision", &revision) < 0 ||
+            revision > seq)))
         return reply(peer,
             json_pack("{s:s,s:s}", "type", "snapshot_ready", "status", "invalid"));
     if (strcmp(session, server->session) || strcmp(instance, server->instance))
@@ -1779,6 +1782,8 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         !strcmp(type, "goal_mutate") ?
         snag_json_arg_keys(message, fields, "goal_id objective token_budget", NULL, 0u) :
         !strcmp(type, "goal_read") ? snag_json_arg_keys(message, fields, "accounting", NULL, 0u) :
+        !strcmp(type, "snapshot_ready") ?
+        snag_json_arg_keys(message, fields, "goal_set_revision", NULL, 0u) :
         !strcmp(type, "queue") ?
         snag_json_arg_keys(message, fields, "echoed capture", NULL, 0u) :
         snag_json_exact_keys(message, fields);
@@ -2090,8 +2095,9 @@ snag_view_server_snapshot_result(struct snag_view_server *server, const json_t *
 {
     const char *type = snag_json_string(result, "type");
     const char *status = snag_json_string(result, "status");
-    bool ok = type && status && !strcmp(status, "ok") && snag_json_exact_keys(result,
-        "type status session instance watermark") && !strcmp(type, "snapshot_ready");
+    bool ok = type && status && !strcmp(status, "ok") && snag_json_arg_keys(result,
+        "type status session instance watermark", "goal_set_revision", NULL, 0u) &&
+        !strcmp(type, "snapshot_ready");
     bool refused = status && snag_string_in(status, "invalid conflict busy unavailable") &&
         type && snag_json_exact_keys(result, "type status") && !strcmp(type, "snapshot_ready");
     if (!server || (!ok && !refused)) return snag_errno(EINVAL);
