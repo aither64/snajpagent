@@ -1239,14 +1239,14 @@ admit_scoped_action(struct snag_view_server *server, struct view_peer *peer,
     bool direct = action == SNAG_TERM_SUBMIT_DIRECT;
     bool goal = action == SNAG_TERM_GOAL_REPLACE;
     bool shutdown = action == SNAG_TERM_PREPARE_SHUTDOWN;
-    bool policy = action == SNAG_TERM_GOAL_POLICY;
+    bool policy = action == SNAG_TERM_GOAL_POLICY || action == SNAG_TERM_GOAL_MUTATE;
     if (!server->callbacks.turn_input || (direct && !direct_supported(server)) ||
         (goal && !server->goal_access) ||
         (policy && (!server->relay || !server->callbacks.goal_policy)) ||
         (shutdown && (!server->relay || !server->callbacks.prepare_shutdown))) {
         return refuse_request(peer, message, direct ? "direct submission unavailable" :
             pause ? "goal pause unavailable" : goal ? "goal replacement unavailable" : shutdown ?
-            "shutdown preparation unavailable" : policy ? "goal policy unavailable" :
+            "shutdown preparation unavailable" : policy ? "managed goal control unavailable" :
             "primary selection unavailable");
     }
     if (strcmp(snag_json_string(expected, "session"), server->session) ||
@@ -1255,7 +1255,7 @@ admit_scoped_action(struct snag_view_server *server, struct view_peer *peer,
             pause ? "goal pause targets another owner" :
             goal ? "goal replacement targets another owner" : shutdown ?
             "shutdown preparation targets another owner" :
-            policy ? "goal policy targets another owner" :
+            policy ? "managed goal control targets another owner" :
             "primary selection targets another owner");
     }
     if (!peer->bound || generation != peer->generation)
@@ -1305,6 +1305,54 @@ goal_policy(struct snag_view_server *server, struct view_peer *peer, const json_
     if (!expected) return -1;
     int rc = admit_scoped_action(
         server, peer, message, generation, expected, SNAG_TERM_GOAL_POLICY);
+    json_decref(expected);
+    return rc;
+}
+
+static int
+goal_mutate(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
+{
+    uint64_t generation, revision;
+    const char *action = snag_json_string(message, "action");
+    const char *id = snag_json_bounded_string(json_object_get(message, "id"), SNAG_ID_HEX_LEN);
+    const char *session = snag_json_bounded_string(
+        json_object_get(message, "session"), SNAG_ID_HEX_LEN);
+    const char *instance = snag_json_bounded_string(
+        json_object_get(message, "instance"), SNAG_ID_HEX_LEN);
+    const json_t *goal = json_object_get(message, "goal_id");
+    const json_t *text = json_object_get(message, "objective");
+    const json_t *budget = json_object_get(message, "token_budget");
+    const char *objective = snag_json_bounded_string(text, SNAG_MAX_GOAL_PROMPT);
+    bool create = snag_string_in(action, "create");
+    bool edit = snag_string_in(action, "edit");
+    if (!request_id(id) || !request_id(session) || !request_id(instance) ||
+        !snag_string_in(action, "create edit pause resume clear") ||
+        (create ? goal != NULL : !request_id(snag_json_bounded_string(goal, SNAG_ID_HEX_LEN))) ||
+        (create && !text) || (edit && !text && !budget) ||
+        (!create && !edit && (text || budget)) ||
+        (text && (!objective || snag_text_blank(objective))) ||
+        (budget && !json_is_null(budget) &&
+            (!json_is_integer(budget) || json_integer_value(budget) <= 0)) ||
+        snag_json_integer_u64(message, "generation", &generation) < 0 || !generation ||
+        snag_json_integer_u64(message, "goal_set_revision", &revision) < 0 ||
+        snag_json_integer_u64(message, "policy_generation", &revision) < 0)
+        return refuse_request(peer, message, "invalid managed goal mutation");
+    json_t *expected = json_copy((json_t *)message);
+    if (!expected) return -1;
+    json_object_del(expected, "type");
+    json_object_del(expected, "generation");
+    json_object_del(expected, "id");
+    if (text) {
+        char digest[SNAG_SHA256_HEX_LEN + 1u];
+        snag_sha256_hex(objective, strlen(objective), digest);
+        json_object_del(expected, "objective");
+        if (json_object_set_new(expected, "objective_sha256", json_string(digest)) < 0) {
+            json_decref(expected);
+            return -1;
+        }
+    }
+    int rc = admit_scoped_action(
+        server, peer, message, generation, expected, SNAG_TERM_GOAL_MUTATE);
     json_decref(expected);
     return rc;
 }
@@ -1675,6 +1723,8 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         !strcmp(type, "goal_field") ? "type session instance goal_set_revision goal_id field" :
         !strcmp(type, "goal_replace") ?
             "type generation id session instance goal_set_revision goal_id objective" :
+        !strcmp(type, "goal_mutate") ?
+            "type generation id session instance goal_set_revision policy_generation action" :
         !strcmp(type, "goal_policy") ?
             "type generation id session instance goal_set_revision policy_generation "
             "action enabled" :
@@ -1700,6 +1750,8 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         snag_json_arg_keys(message, fields, "echoed capture private_input", NULL, 0u) :
         !strcmp(type, "submit_direct") ?
         snag_json_arg_keys(message, fields, "private_input", NULL, 0u) :
+        !strcmp(type, "goal_mutate") ?
+        snag_json_arg_keys(message, fields, "goal_id objective token_budget", NULL, 0u) :
         !strcmp(type, "queue") ?
         snag_json_arg_keys(message, fields, "echoed capture", NULL, 0u) :
         snag_json_exact_keys(message, fields);
@@ -1777,7 +1829,8 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             return -1;
         }
         if (server->relay && server->callbacks.goal_policy &&
-            json_array_append_new(features, json_string("goal_policy")) < 0) {
+            (json_array_append_new(features, json_string("goal_policy")) < 0 ||
+                json_array_append_new(features, json_string("goal_mutate")) < 0)) {
             json_decref(capabilities);
             return -1;
         }
@@ -1829,6 +1882,7 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
     if (!strcmp(type, "goal_replace"))
         return scoped_control(server, peer, message, SNAG_TERM_GOAL_REPLACE);
     if (!strcmp(type, "goal_policy")) return goal_policy(server, peer, message);
+    if (!strcmp(type, "goal_mutate")) return goal_mutate(server, peer, message);
     if (!strcmp(type, "prepare_shutdown")) return prepare_shutdown(server, peer, message);
     if (!strcmp(type, "submit_direct")) return submit_direct(server, peer, message);
     if (!strcmp(type, "send")) return submit(server, peer, message);
