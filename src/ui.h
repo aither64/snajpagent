@@ -24,8 +24,8 @@ struct snag_ui {
     /* Engine-local capture for the duration of semantic command dispatch. */
     struct snag_buf *command_report;
     bool command_error, command_report_passthrough;
-    bool view_listening, submit_direct, managed_new_off, managed_new_select;
-    bool goal_access, direct_tail_access;
+    bool view_listening, view_goal_directory, submit_direct, managed_new_off;
+    bool managed_new_select, goal_access, direct_tail_access;
     /* Fixed for this managed owner; a zero inode leaves the evidence absent. */
     uint64_t managed_auth_dev, managed_auth_ino;
     char view_request[SNAG_ID_HEX_LEN + 1u];
@@ -98,7 +98,7 @@ struct snag_ui_command {
         struct { uint64_t generation; unsigned char *bytes; bool *present;
             unsigned int mode; } session_voice;
         struct { const struct snag_session *session; char *instance;
-                 bool submit_direct, goal_access, direct_tail_access; } listen;
+                 bool submit_direct, goal_directory, goal_access, direct_tail_access; } listen;
         struct snag_term_prompt prompt;
         struct { uint32_t typing_pause_ms, tool_spinner_off_delay_ms; } timing;
         struct { int fd; enum snag_presentation kind; } public;

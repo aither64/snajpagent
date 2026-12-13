@@ -2548,7 +2548,11 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             root, args, write_fault=second in (
                 "direct", "repeat", "live-tail", "selection", "selection-fault"))
         journal = dotdir / "sessions" / sid / "journal.bin"
-        observer = self.managed_new_observer(journal.parent, front)
+        goal_fixture = goals or bool(goal_failure)
+        observer = self.managed_new_observer(journal.parent, front, goal_fixture=goal_fixture)
+        if goal_fixture:
+            self.addCleanup(self.close_new_frontend, front)
+            self.addCleanup(master.close)
         seen = observer.until("state")["state"]
         marker = "managed_new_select_v1" if selection else "managed_new_off_v1"
         self.assertEqual(seen[marker], 1)
@@ -2631,12 +2635,37 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             refused = owner.result(mutation)
             self.assertEqual(refused["status"], "rejected")
             self.assertEqual(refused["event"], "managed provider settings are fixed")
-            self.managed_goal_controls(configuration, journal, owner, observer, provider)
+            self.managed_goal_controls(configuration, journal, owner, observer, provider,
+                                       result, completed["state"])
             return
         if goal_failure:
+            bound = read_boundary(journal)
+            raw = journal.read_bytes()
+            state = observer.until("state", lambda msg: msg["state"]["seq"] >= bound["seq"])["state"]
+            values = [secret, other]
+            peer = self.open_protected(root, dotdir, sid, values)
+            scope = {"direct": 2, "watermark": bound, "first": 1, "last": bound["seq"],
+                     "instance": observer.capabilities["instance"],
+                     "initial": {"seq": result["seq"], "id": request_id},
+                     "directory": self.file_identity(journal.parent),
+                     "journal": self.file_identity(journal)}
+            first = self.protected_reply(peer, values, scope)
+            self.assertEqual(first["type"], "protected_direct_page")
+            self.assertEqual([(row["role"], row["text"]) for row in first["rows"]], [
+                ("user", "question <redacted:secret> then <redacted:secret>"),
+                ("assistant", "answer <redacted:secret> then <redacted:secret>"),
+            ])
+            self.managed_goal_page(journal, observer, state, [], result, provider)
+            self.assertTrue(journal.read_bytes() == raw)
+            self.assertEqual(read_boundary(journal), bound)
             self.managed_goal_detach(configuration, journal, owner, observer, provider,
                                      entered, release, replied, resumed,
                                      replace=goal_failure == 400)
+            current = read_boundary(journal)
+            held = self.protected_reply(peer, values, dict(scope, watermark=current,
+                                                           last=current["seq"]))
+            self.assertEqual((held["type"], held["rows"]), ("coverage_hold", []))
+            self.assertEqual(self.protected_reply(peer, values, scope), first)
             return
         terminal = self.wait_event(journal, "response_completed")
         self.assertEqual(len(provider.requests), 1)
@@ -4021,10 +4050,46 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         self.assertEqual(len(provider.requests), 5)
         self.assertEqual(provider.requests[2]["body"], provider.requests[3]["body"])
         self.assertIsNone(provider.failure)
-        os.write(replacement.master, b"/exit\r")
-        replacement.wait(0)
 
-    def managed_goal_controls(self, configuration, journal, owner, observer, provider):
+    def managed_goal_page(self, journal, observer, state, rows, receipt, provider, stale=None):
+        scope = observer.goal_scope(state)
+        self.assertEqual(observer.generation, 0)
+        self.assertEqual(state["active_goal_count"], 0)
+        self.assertNotIn("goals", state)
+        saved = journal.read_bytes()
+        counts = len(provider.requests), len(provider.catalog_requests)
+        page = observer.goal_page(scope)
+        self.assertEqual(page["status"], "ok")
+        self.assertIn("goal_read", observer.capabilities["features"])
+        self.assertNotIn("goal_replace", observer.capabilities["features"])
+        self.assertEqual(page, dict(scope, type="goal_page", status="ok", goals=rows, next=None))
+        unavailable = dict(scope, type="goal_field", status="unavailable")
+        if rows:
+            goal = rows[0]["id"]
+            for field in ("objective", "blocker", "wait_for"):
+                self.assertTrue(observer.goal_field(scope, goal, field) == unavailable,
+                                "managed goal field returned more than unavailability")
+            self.assertEqual(observer.goal_field(scope, uuid.uuid4().hex, "objective"), unavailable)
+        if stale:
+            self.assertEqual(observer.goal_page(stale),
+                             dict(scope, type="goal_page", status="conflict"))
+            self.assertTrue(observer.goal_field(stale, rows[0]["id"], "objective") == unavailable,
+                            "stale managed goal field returned more than unavailability")
+        self.assertEqual(observer.receipt(receipt["id"]), receipt)
+        fresh = View(journal.parent)
+        try:
+            current = fresh.until("state")["state"]
+            self.assertEqual(fresh.goal_scope(current), scope)
+            self.assertEqual(current["active_goal_count"], 0)
+            self.assertEqual(current["seq"], state["seq"])
+        finally:
+            fresh.close()
+        self.assertTrue(journal.read_bytes() == saved)
+        self.assertEqual((len(provider.requests), len(provider.catalog_requests)), counts)
+        return scope
+
+    def managed_goal_controls(self, configuration, journal, owner, observer, provider,
+                              receipt, idle):
         events = read_events(journal)
         self.assertEqual(sum(row["type"] == "turn_started" for row in events), 1)
         self.assertFalse(any(row["type"].startswith("goal_") for row in events))
@@ -4032,6 +4097,16 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         denied = owner.result(owner.command("/goal portal mutation"))
         self.assertNotEqual(denied["status"], "committed")
         self.assertFalse(any(row["type"].startswith("goal_") for row in read_events(journal)))
+        saved = journal.read_bytes()
+        request = owner.replace_goal(owner.goal_scope(idle), uuid.uuid4().hex, "fixture edit")
+        owner.send(**request)
+        refusal = owner.until("error", lambda msg: msg.get("id") == request["id"])
+        self.assertEqual(refusal["message"], "goal replacement unavailable")
+        self.assertEqual(owner.receipt(request["id"]),
+                         {"type": "result", "id": request["id"], "status": "unknown"})
+        self.assertEqual(owner.receipt(receipt["id"]), receipt)
+        self.assertTrue(journal.read_bytes() == saved)
+        self.assertEqual(len(provider.requests), 4)
         owner.close()
         terminal = self.managed_attach(configuration, journal)
         terminal.until(b"READY>", 8)
@@ -4049,20 +4124,29 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         self.assertEqual(len(provider.requests), 4)
         os.write(terminal.master, b"/state goal add explicit fixture goal\r")
         blocked = self.wait_event(journal, "goal_blocked")
-        self.wait_event(journal, "turn_completed", blocked["seq"])
+        finished = self.wait_event(journal, "turn_completed", blocked["seq"])
         terminal.until_after(b"idle: goal blocked", b"READY>", 8)
         self.assertEqual(len(provider.requests), 6)
+        state = observer.until("state", lambda msg: not msg["state"]["active"] and
+                               msg["state"]["seq"] >= finished["seq"])["state"]
+        row = dict(id=blocked["data"]["goal_id"], status="blocked", revision=1,
+                   locked=False, turns=1, parent=None, replaced_by=None)
+        scope = self.managed_goal_page(journal, observer, state, [row], receipt, provider)
+        self.assertIsNone(terminal.process.poll())
         os.write(terminal.master, b"/goal resume\r")
         complete = self.wait_event(journal, "goal_completed")
+        self.assertEqual(complete["data"]["goal_id"], row["id"])
         finished = self.wait_event(journal, "turn_completed", complete["seq"])
-        observer.until("state", lambda msg: not msg["state"]["active"] and
-                       msg["state"]["seq"] >= finished["seq"])
+        state = observer.until("state", lambda msg: not msg["state"]["active"] and
+                               msg["state"]["seq"] >= finished["seq"])["state"]
+        completed = dict(row, status="completed", turns=2)
+        self.managed_goal_page(journal, observer, state, [completed], receipt, provider, stale=scope)
+        self.assertIsNone(terminal.process.poll())
         self.assertEqual(len(provider.requests), 8)
+        self.assertEqual(provider.catalog_requests, [])
         turns = [row["data"]["input_kind"] for row in read_events(journal)
                  if row["type"] == "turn_started"]
         self.assertEqual(turns, ["direct", "goal", "goal"])
-        os.write(terminal.master, b"/exit\r")
-        terminal.wait(0)
 
     def managed_new_frontend(self, root, args, digest=None, report=True, packet=False,
                              cwd=None, write_fault=False, binary=BINARY, environment=None,
@@ -4160,7 +4244,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             receiver.close()
             sender.close()
 
-    def managed_new_observer(self, session, front):
+    def managed_new_observer(self, session, front, *, goal_fixture=False):
         view = View(session)
         self.addCleanup(view.close)
         pid, uid, _ = struct.unpack("3i", view.peer.getsockopt(socket.SOL_SOCKET,
@@ -4172,7 +4256,21 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         view.fixture_pidfd = pidfd
         self.addCleanup(os.close, pidfd)
         self.addCleanup(self.terminate_fixture_owner, pidfd)
+        if goal_fixture:
+            self.addCleanup(self.quit_goal_fixture_owner, session, view.capabilities["instance"],
+                            pidfd)
         return view
+
+    def quit_goal_fixture_owner(self, session, instance, pidfd):
+        self.assertFalse(select.select([pidfd], [], [], 0)[0], "goal fixture owner exited early")
+        peer = View(session)
+        try:
+            self.assertEqual(peer.capabilities["instance"], instance)
+            peer.bind()
+            self.stop_managed(peer)
+        finally:
+            peer.close()
+        self.assertTrue(select.select([pidfd], [], [], 5)[0], "goal fixture owner did not exit")
 
     @staticmethod
     def close_new_frontend(proc):
