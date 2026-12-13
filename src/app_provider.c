@@ -133,8 +133,8 @@ snag_app_prepare_daybreak(struct app_state *app, const struct snag_credential *c
         return snag_fail(error, error_size, EACCES, "Fallback Daybreak was disabled during setup");
 
     int rc = snag_provider_daybreak_program(&connection,
-        snag_config_model_upstream(provider, app->turn_model), app->turn_effort, protection, program,
-        error, error_size);
+        snag_config_model_upstream(provider, app->turn_model), app->turn_effort, protection,
+        program, error, error_size);
     if (rc != 0) return rc;
     if (snag_json_set_new(
             request->value, "access_programs", json_pack("{s:s}", "cyber", *program)) < 0 ||

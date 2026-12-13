@@ -11,6 +11,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/xattr.h>
+#endif
 
 #define AUTH_FILE_MAX (96u * 1024u)
 #define AUTH_PATH_MAX (SNAG_CONFIG_PROVIDER_NAME_MAX + 32u)
@@ -22,6 +25,39 @@ struct snag_auth_state {
     int result;
     char error[256];
 };
+
+bool
+snag_auth_revision_valid(const char *revision)
+{
+    char copy[SNAG_AUTH_REVISION_MAX + 1u];
+    if (!revision || !snag_strcpy(copy, sizeof(copy), revision)) return false;
+    char *fields[5];
+    char *next = copy;
+    for (size_t i = 0u; i < 5u; ++i) {
+        fields[i] = next;
+        char *dot = strchr(next, '.');
+        if (i == 4u) {
+            if (dot) return false;
+        } else {
+            if (!dot) return false;
+            *dot = '\0';
+            next = dot + 1u;
+        }
+    }
+    if (!snag_hex_is_lower(fields[0], SNAG_ID_HEX_LEN)) return false;
+    for (size_t i = 1u; i < 5u; ++i) {
+        uint64_t value = 0u;
+        if (!*fields[i] || (fields[i][0] == '0' && fields[i][1])) return false;
+        for (const unsigned char *p = (const unsigned char *)fields[i]; *p; ++p) {
+            if (*p < '0' || *p > '9') return false;
+            unsigned int digit = (unsigned int)(*p - '0');
+            if (value > (UINT64_MAX - digit) / 10u) return false;
+            value = value * 10u + digit;
+        }
+        if (i == 4u && value >= 1000000000u) return false;
+    }
+    return true;
+}
 
 void
 snag_auth_clear(struct snag_auth_tokens *tokens)
@@ -305,6 +341,8 @@ read_tokens(int dir, const struct snag_provider_config *provider, struct snag_au
 }
 
 #ifdef __linux__
+#define AUTH_REVISION_XATTR "user.snajpagent.auth-revision"
+
 static bool
 enrollment_file_unchanged(int dir, const struct snag_provider_config *provider,
     const struct auth_sample *sample)
@@ -323,6 +361,40 @@ enrollment_file_unchanged(int dir, const struct snag_provider_config *provider,
         opened.st_uid == geteuid() && !(opened.st_mode & 077u) && opened.st_nlink == 1u &&
         snag_file_unchanged(&sample->stat, &opened) &&
         snag_file_unchanged(&opened, &named);
+}
+
+int
+snag_auth_sample_revision(int dir, const struct snag_provider_config *provider,
+    struct snag_auth_tokens *tokens, char revision[SNAG_AUTH_REVISION_MAX + 1u])
+{
+    struct auth_sample sample = {.fd = -1};
+    char tag[SNAG_ID_HEX_LEN + 1u];
+    revision[0] = '\0';
+    if (!provider || provider->auth != SNAG_AUTH_CHATGPT) return snag_errno(EINVAL);
+    int rc = read_tokens_sample(dir, provider, tokens, &sample);
+    if (rc != 0) return rc;
+    ssize_t length = fgetxattr(sample.fd, AUTH_REVISION_XATTR, tag, SNAG_ID_HEX_LEN);
+    if (length != SNAG_ID_HEX_LEN || !enrollment_file_unchanged(dir, provider, &sample)) {
+        rc = snag_errno(ESTALE);
+        goto out;
+    }
+    tag[SNAG_ID_HEX_LEN] = '\0';
+    int written = snprintf(revision, SNAG_AUTH_REVISION_MAX + 1u, "%s.%llu.%llu.%lld.%ld", tag,
+            (unsigned long long)sample.stat.st_dev, (unsigned long long)sample.stat.st_ino,
+            (long long)sample.stat.st_ctim.tv_sec, sample.stat.st_ctim.tv_nsec);
+    if (!snag_hex_is_lower(tag, SNAG_ID_HEX_LEN) || written <= 0 ||
+        written > (int)SNAG_AUTH_REVISION_MAX || !snag_auth_revision_valid(revision)) {
+        rc = snag_errno(EINVAL);
+        goto out;
+    }
+    rc = 0;
+out:
+    (void)close(sample.fd);
+    if (rc != 0) {
+        snag_auth_clear(tokens);
+        revision[0] = '\0';
+    }
+    return rc;
 }
 
 static const char *
@@ -394,7 +466,15 @@ write_tokens(
     if (auth_path(dir, provider, path) < 0) goto out;
     (void)snprintf(temp, sizeof(temp), "%s.tmp", id);
     fd = snag_create_private_at(dir, temp, true);
-    if (fd < 0 || snag_write_full(fd, text.data, text.len) < 0 || snag_fsync(fd) < 0 ||
+    if (fd < 0 || snag_write_full(fd, text.data, text.len) < 0)
+        goto out;
+#ifdef __linux__
+    /* Unsupported attributes retain ordinary login behavior. Managed mixed
+     * continuity will remain unavailable until a tagged atomic write succeeds. */
+    if (provider->auth == SNAG_AUTH_CHATGPT)
+        (void)fsetxattr(fd, AUTH_REVISION_XATTR, id, SNAG_ID_HEX_LEN, 0);
+#endif
+    if (snag_fsync(fd) < 0 ||
         snag_rename_at(dir, temp, dir, path) < 0)
         goto out;
     temp[0] = '\0';

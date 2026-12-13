@@ -23,6 +23,7 @@
 #include "tools.h"
 #if SNAJPAGENT_VM
 #include "session_view.h"
+#include "store_binary.h"
 #include "vm_public.h"
 #include "vm_report.h"
 #endif
@@ -105,7 +106,9 @@ static int managed_primary_command(
 static bool managed_fixed_fallback(const struct snag_config *,
     struct snag_model_selection *);
 static const char *direct_input_refusal(struct app_state *, bool);
+#if SNAJPAGENT_VM
 static void refresh_protected_direct(struct app_state *);
+#endif
 static int refresh_metrics(struct app_state *, bool);
 
 static int
@@ -1051,6 +1054,8 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
                 app->initial_input.sequence = seq;
                 memcpy(app->initial_input.request, view_request, sizeof(view_request));
                 memcpy(app->initial_input.session, session->id, sizeof(session->id));
+                app->managed_original_input_sequence = seq;
+                memcpy(app->managed_original_input_request, view_request, sizeof(view_request));
                 if (app->ui.direct_tail_access && managed_first && !app->direct_history.ineligible)
                     begin_direct_tail(app, NULL, seq, view_request);
             }
@@ -5548,7 +5553,7 @@ poll_input(struct app_state *app, int timeout_ms, enum snag_term_action *action,
         snag_ui_poll(&app->ui, timeout_ms, action, line);
     char error[256] = {0};
     if (rc >= 0 && *action != SNAG_TERM_SUBMIT_DIRECT && *action != SNAG_TERM_GOAL_REPLACE &&
-        !app->managed_initial_sha256 &&
+        !app->managed_initial_sha256 && !app->shutdown_prepared &&
         snag_app_save_resume_options(app, error, sizeof(error)) < 0) {
         (void)app_error(app, error);
     }
@@ -6588,6 +6593,13 @@ next_ready_goal(const struct snag_session *session)
     return selected;
 }
 
+struct managed_resume {
+    struct snag_managed_resume_cut cut;
+    uint64_t initial_seq;
+    char initial_request[SNAG_ID_HEX_LEN + 1u];
+    char auth_revision[SNAG_AUTH_REVISION_MAX + 1u];
+};
+
 #if SNAJPAGENT_VM
 static bool
 direct_public_response(const struct app_state *app,
@@ -6596,7 +6608,7 @@ direct_public_response(const struct app_state *app,
 {
     const struct snag_session *session = &app->session;
     return app->managed_owner && app->ui.view_listening && app->auth_directory.fd >= 0 &&
-        !app->cli->resume && session->binary &&
+        (!app->cli->resume || app->managed_resume) && session->binary &&
         (fallback_candidate ? session->active_cycle == 1u : !session->active_cycle) &&
         !session->active_goal && !session->active_queued &&
         !session->context_rebase_seq && !session->compact_id[0] &&
@@ -6833,6 +6845,278 @@ direct_protection_request(const struct app_state *app, const json_t *request, co
         (!assistants || !memcmp(pairs, app->direct_history.covered_pairs, sizeof(pairs)));
 }
 
+struct managed_resume_scan {
+    struct app_state *app;
+    const struct managed_resume *resume;
+    uint64_t expected, input_seq, completed_seq, turns;
+    char turn[SNAG_ID_HEX_LEN + 1u], response[SNAG_ID_HEX_LEN + 1u];
+    char provider[SNAG_CONFIG_PROVIDER_NAME_MAX + 1u];
+    char model[SNAG_MODEL_MAX_BYTES];
+    char *prompt, *final;
+    unsigned char pairs[32];
+    bool admitted, failed, completed, projected, gateway_covered;
+};
+
+static bool
+managed_resume_string(const json_t *value, const char *key, const char *expected)
+{
+    const char *actual = snag_json_string(value, key);
+    return actual && expected && !strcmp(actual, expected);
+}
+
+static void
+managed_resume_scan_reset(struct managed_resume_scan *scan)
+{
+    snag_secret_bytes_free(scan->prompt);
+    snag_secret_bytes_free(scan->final);
+    scan->prompt = scan->final = NULL;
+    scan->input_seq = scan->completed_seq = 0u;
+    scan->turn[0] = scan->response[0] = scan->provider[0] = scan->model[0] = '\0';
+    scan->admitted = scan->failed = scan->completed = scan->projected = false;
+}
+
+static bool
+managed_resume_masked(struct app_state *app, const char *text, const char *expected)
+{
+    struct snag_secret_set local = {0};
+    const struct snag_secret_set *secrets = &app->managed_subscription_secrets;
+    if (!app->managed_subscription_primary) {
+        if (snag_secret_set_build_retained_until(
+                &local, app->config, NULL, UINT64_MAX, NULL, 0u) < 0)
+            return false;
+        secrets = &local;
+    }
+    struct snag_buf preview = {.max = SNAG_VM_PREVIEW_BYTES};
+    bool valid = expected && snag_vm_terminal_preview(&preview, text, strlen(text),
+        &secrets->wire, UINT64_MAX) == 0 && preview.len == strlen(expected) &&
+        (!preview.len || !memcmp(preview.data, expected, preview.len));
+    snag_buf_free(&preview);
+    snag_secret_set_free(&local);
+    return valid;
+}
+
+static bool
+managed_resume_scope(struct app_state *app, const char *provider_name, const char *model,
+    const char *expected)
+{
+    const struct snag_provider_config *provider = snag_config_provider(app->config, provider_name);
+    struct snag_credential credential;
+    snag_credential_clear(&credential);
+    bool valid = false;
+    if (provider && provider->auth == SNAG_AUTH_API_KEY) {
+        valid = snag_credential_resolve(&credential, &provider->api_key, NULL, 0u) == 0;
+    } else if (provider && provider->auth == SNAG_AUTH_CHATGPT) {
+        struct snag_auth_tokens tokens;
+        snag_auth_clear(&tokens);
+        if (snag_auth_load(app->store.root_fd, provider, &tokens, NULL, 0u) == 0) {
+            credential = tokens.credential;
+            tokens.credential = (struct snag_credential){.root_fd = -1};
+            valid = true;
+        }
+        snag_auth_clear(&tokens);
+    }
+    char actual[SNAG_SHA256_HEX_LEN + 1u];
+    valid = valid && expected && snag_context_continuation_scope(
+        provider, model, &credential, actual) == 0 && !strcmp(actual, expected);
+    snag_credential_clear(&credential);
+    return valid;
+}
+
+static int
+managed_resume_projection(struct managed_resume_scan *scan,
+    const struct snag_binary_record *record, uint64_t sequence)
+{
+    unsigned int version = scan->turns ? SNAG_BINARY_DIRECT_PROJECTION_VERSION :
+        SNAG_BINARY_INITIAL_PROJECTION_VERSION;
+    if (!scan->completed || scan->projected || sequence != scan->completed_seq + 1u ||
+        record->kind != SNAG_BINARY_PUBLIC_PROJECTION || record->version != version ||
+        record->flags != SNAG_BINARY_RECORD_OPTIONAL ||
+        record->size > SNAG_BINARY_PUBLIC_PROJECTION_BYTES)
+        return snag_errno(ENOTSUP);
+    json_t *projection = json_loadb((const char *)record->payload, record->size,
+        JSON_REJECT_DUPLICATES, NULL);
+    if (!projection) return snag_errno(ENOTSUP);
+    const json_t *input = json_object_get(projection, "input");
+    const json_t *rows = json_object_get(projection, "rows");
+    const json_t *row = json_array_get(rows, 0u);
+    const char *request = snag_json_string(input, "request");
+    const char *source = snag_json_string(input, "source");
+    uint64_t input_seq = 0u, terminal_seq = 0u;
+    bool request_ok = scan->turns ?
+        ((source && !strcmp(source, "submit") && request &&
+             strcmp(request, scan->resume->initial_request)) ||
+            (source && !strcmp(source, "terminal") && !request)) :
+        request && !strcmp(request, scan->resume->initial_request);
+    bool valid = projection && managed_resume_string(projection, "session",
+            scan->app->session.id) && managed_resume_string(projection, "turn", scan->turn) &&
+        managed_resume_string(projection, "response", scan->response) && request_ok &&
+        snag_json_integer_u64(input, "seq", &input_seq) == 0 && input_seq == scan->input_seq &&
+        managed_resume_masked(scan->app, scan->prompt, snag_json_string(input, "text")) &&
+        json_array_size(rows) == 1u &&
+        managed_resume_masked(scan->app, scan->final, snag_json_string(row, "text")) &&
+        snag_json_integer_u64(json_object_get(projection, "terminal"), "seq", &terminal_seq) == 0 &&
+        terminal_seq == scan->completed_seq;
+    json_decref(projection);
+    if (!valid) return snag_errno(ENOTSUP);
+    scan->projected = true;
+    return 0;
+}
+
+static int
+managed_resume_record(void *opaque, const struct snag_binary_record *record, uint64_t sequence,
+    const struct snag_binary_cursor *before, const struct snag_binary_cursor *after,
+    const char *type, json_t *data)
+{
+    (void)before;
+    (void)after;
+    struct managed_resume_scan *scan = opaque;
+    if (sequence != scan->expected++) return snag_errno(ENOTSUP);
+    if (!type) return managed_resume_projection(scan, record, sequence);
+    if (!strcmp(type, "session_created") || !strcmp(type, "session_named") ||
+        !strcmp(type, "session_options"))
+        return scan->prompt || scan->turns ? snag_errno(ENOTSUP) : 0;
+    if (!strcmp(type, "session_checkpoint") || !strcmp(type, "model_selection_changed"))
+        return scan->prompt ? snag_errno(ENOTSUP) : 0;
+    if (!strcmp(type, "input_received")) {
+        const char *text = snag_json_string(data, "text");
+        if (scan->prompt || !text || !*text || json_object_get(data, "origin") ||
+            json_object_get(data, "content") ||
+            (!scan->turns && sequence != scan->resume->initial_seq))
+            return snag_errno(ENOTSUP);
+        scan->prompt = snag_strdup_checked(text, SNAG_MAX_DIRECT_PROMPT);
+        scan->input_seq = sequence;
+        return scan->prompt ? 0 : -1;
+    }
+    if (!strcmp(type, "turn_started")) {
+        const char *turn = snag_json_string(data, "turn_id");
+        const json_t *config = json_object_get(data, "config");
+        if (!scan->prompt || scan->turn[0] || !turn ||
+            json_integer_value(json_object_get(data, "turn_number")) !=
+                (json_int_t)(scan->turns + 1u) ||
+            !managed_resume_string(data, "input_kind", "direct") ||
+            !snag_strcpy(scan->turn, sizeof(scan->turn), turn) ||
+            !snag_strcpy(scan->provider, sizeof(scan->provider),
+                snag_json_string(config, "provider")) ||
+            !snag_strcpy(scan->model, sizeof(scan->model), snag_json_string(config, "model")))
+            return snag_errno(ENOTSUP);
+        return 0;
+    }
+    if (!strcmp(type, "input_admitted")) {
+        if (!scan->turn[0] || scan->admitted ||
+            !managed_resume_string(data, "turn_id", scan->turn) ||
+            json_array_size(json_object_get(data, "steering_ids")))
+            return snag_errno(ENOTSUP);
+        scan->admitted = true;
+        return 0;
+    }
+    if (!strcmp(type, "response_started")) {
+        const char *response = snag_json_string(data, "response_id");
+        if (!scan->admitted || scan->response[0] || !response ||
+            !managed_resume_string(data, "turn_id", scan->turn) ||
+            !snag_strcpy(scan->response, sizeof(scan->response), response) ||
+            !snag_strcpy(scan->provider, sizeof(scan->provider),
+                snag_json_string(data, "provider")) ||
+            !snag_strcpy(scan->model, sizeof(scan->model), snag_json_string(data, "model")))
+            return snag_errno(ENOTSUP);
+        return 0;
+    }
+    if (!strcmp(type, "response_output"))
+        return scan->response[0] ? 0 : snag_errno(ENOTSUP);
+    if (!strcmp(type, "response_failed")) {
+        if (!scan->response[0] || scan->completed) return snag_errno(ENOTSUP);
+        scan->response[0] = '\0';
+        scan->failed = true;
+        return 0;
+    }
+    if (!strcmp(type, "turn_fallback_started"))
+        return scan->failed && !scan->response[0] ? 0 : snag_errno(ENOTSUP);
+    if (!strcmp(type, "response_completed")) {
+        struct snag_response_graph graph = {.items = json_object_get(data, "items"),
+            .count = json_array_size(json_object_get(data, "items"))};
+        struct snag_response_item final = snag_response_graph_item(&graph, 0u);
+        const char *scope = snag_json_string(data, "continuation_scope");
+        if (!scan->response[0] || scan->completed || graph.count != 1u ||
+            !managed_resume_string(data, "response_id", scan->response) ||
+            !managed_resume_string(data, "turn_id", scan->turn) ||
+            final.kind != SNAG_ITEM_ASSISTANT || final.phase != SNAG_PHASE_FINAL_ANSWER ||
+            !final.text || !final.provider_item_id ||
+            !managed_resume_scope(scan->app, scan->provider, scan->model, scope))
+            return snag_errno(ENOTSUP);
+        scan->final = snag_strdup_checked(final.text, SNAG_MAX_PUBLIC_ITEM);
+        if (!scan->final) return -1;
+        scan->completed = true;
+        scan->completed_seq = sequence;
+        return 0;
+    }
+    if (!strcmp(type, "turn_completed")) {
+        if (!scan->completed || !scan->projected ||
+            !managed_resume_string(data, "turn_id", scan->turn) ||
+            !managed_resume_string(data, "final_response_id", scan->response))
+            return snag_errno(ENOTSUP);
+        direct_protection_pair(scan->pairs, scan->prompt, scan->final);
+        if (!strcmp(scan->provider, scan->app->config->providers[0].name))
+            scan->gateway_covered = true;
+        ++scan->turns;
+        managed_resume_scan_reset(scan);
+        return 0;
+    }
+    return snag_errno(ENOTSUP);
+}
+
+static int
+managed_resume_restore_protection(struct app_state *app, const struct managed_resume *resume,
+    char *error, size_t error_size)
+{
+    struct snag_session view;
+    struct snag_binary_identity identity;
+    struct snag_binary_identity current_identity;
+    struct snag_binary_anchor current_anchor;
+    unsigned char header[SNAG_BINARY_HEADER_SIZE];
+    snag_session_init(&view);
+    struct snag_history_scan *history = snag_history_scan_open(
+        &app->store, &view, app->session.id, &identity);
+    if (!history) goto failed;
+    if (snag_pread(app->session.log_fd, header, sizeof(header), 0) != (ssize_t)sizeof(header) ||
+        snag_binary_header_decode(header, sizeof(header), &current_identity, &current_anchor) < 0 ||
+        identity.created_ms != current_identity.created_ms ||
+        memcmp(identity.id, current_identity.id, sizeof(identity.id)))
+        goto failed;
+    struct snag_journal_cursor tail = {.offset = (int64_t)resume->cut.end,
+        .next_seq = resume->cut.seq + 1u};
+    memcpy(tail.prev_sha256, resume->cut.sha256, sizeof(tail.prev_sha256));
+    uint64_t checked = 0u;
+    int rc = 1;
+    for (unsigned int pass = 0u; rc == 1 && pass < 4u; ++pass)
+        rc = snag_history_scan_stage(history, &tail, 32u * 1024u * 1024u, &checked);
+    struct managed_resume_scan scan = {.app = app, .resume = resume, .expected = 1u};
+    for (unsigned int pass = 0u; rc >= 0 && pass < 4u; ++pass) {
+        rc = snag_history_scan_records(
+            history, 32u * 1024u * 1024u, managed_resume_record, &scan, &checked);
+        if (rc == 0) break;
+    }
+    bool valid = rc == 0 && checked == resume->cut.seq && scan.expected == resume->cut.seq + 1u &&
+        !scan.prompt && scan.turns && scan.turns == app->session.turn_count &&
+        (!app->managed_subscription_primary || scan.gateway_covered);
+    if (valid) {
+        app->direct_history.armed = true;
+        app->direct_history.ineligible = false;
+        app->direct_history.covered_turns = scan.turns;
+        memcpy(app->direct_history.covered_pairs, scan.pairs, sizeof(scan.pairs));
+        app->managed_subscription_gateway_covered = scan.gateway_covered;
+    }
+    managed_resume_scan_reset(&scan);
+    snag_history_scan_close(history);
+    snag_session_close(&view);
+    if (valid) return 0;
+    return snag_fail(error, error_size, ENOTSUP,
+        "managed resume protected history could not be verified");
+failed:
+    snag_history_scan_close(history);
+    snag_session_close(&view);
+    return snag_fail(error, error_size, ENOTSUP,
+        "managed resume protected history could not be verified");
+}
+
 static void
 arm_assistant_preview(struct app_state *app, const char *turn, const char *response, bool later)
 {
@@ -6971,6 +7255,9 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
     bool fallback_daybreak = false;
     bool fallback_history_only = false;
     bool fallback_protected = false;
+#if SNAJPAGENT_VM
+    bool direct = false;
+#endif
     unsigned int next_cycle = continuing ? app->session.active_cycle + 1u : 1u;
     struct snag_credential credential;
     struct snag_response_graph graph;
@@ -7533,7 +7820,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             app, app->turn_provider, protection_deadline, fallback_candidate);
         bool direct_request = direct_sources && direct_protection_request(app,
             projection.create_request.value, projection.continuation_scope, protection_deadline);
-        bool direct = direct_request;
+        direct = direct_request;
         if (app->managed_subscription_primary &&
             !managed_subscription_charge(app, protection_started))
             direct = false;
@@ -8105,6 +8392,9 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             if (app->direct_history.armed) {
                 memcpy(app->direct_history.covered_pairs, covered_pairs, sizeof(covered_pairs));
                 app->direct_history.covered_turns = app->session.turn_count;
+                if (app->managed_subscription_primary &&
+                    app->turn_provider == &app->config->providers[0])
+                    app->managed_subscription_gateway_covered = true;
             }
 #endif
             if (app_textf(app, SNAG_UI_RUNTIME, "turn › %s completed · response=%s · item=%s",
@@ -9135,13 +9425,14 @@ snag_app_hold_work(struct app_state *app)
 }
 
 static bool
-primary_selection_idle(const struct app_state *app)
+owner_idle(const struct app_state *app, bool allow_automatic_hold)
 {
     const struct snag_session *session = &app->session;
     enum snag_goal_status goal = snag_goals_status(session);
     return !session->active_turn && !session->pending_input &&
         !session->pending_log && !session->snapshot_read_only &&
-        !session->append_rollback_pending && !app->automatic_work_held &&
+        !session->append_rollback_pending &&
+        (!app->automatic_work_held || allow_automatic_hold) &&
         !app->input_closed && !snag_ui_leaving(&app->ui) &&
         !session->pending_controls && !app->control_requested && !app->applying_controls &&
         !app->provider_active && !app->pager && !app->tool_waiting && !app->transfer &&
@@ -9155,6 +9446,125 @@ primary_selection_idle(const struct app_state *app)
 }
 
 static bool
+primary_selection_idle(const struct app_state *app)
+{
+    return owner_idle(app, false);
+}
+
+#if SNAJPAGENT_VM
+static bool
+prepare_shutdown_binary_settled(const struct snag_session *session)
+{
+    struct snag_binary_anchor boundary;
+    if (session->log_end < 0 ||
+        snag_session_binary_checkpoint_capture(session, &boundary, NULL, NULL, NULL, 0u) < 0 ||
+        boundary.next_seq != session->next_seq || boundary.end != (uint64_t)session->log_end)
+        return false;
+    static const char hex[] = "0123456789abcdef";
+    char digest[SNAG_SHA256_HEX_LEN + 1u];
+    for (size_t i = 0u; i < sizeof(boundary.digest); ++i) {
+        digest[2u * i] = hex[boundary.digest[i] >> 4u];
+        digest[2u * i + 1u] = hex[boundary.digest[i] & 15u];
+    }
+    digest[SNAG_SHA256_HEX_LEN] = '\0';
+    return !strcmp(digest, session->prev_sha256);
+}
+
+static bool managed_subscription_prepare_revision(
+    struct app_state *, char[SNAG_AUTH_REVISION_MAX + 1u]);
+
+static const char *
+prepare_shutdown_refusal(struct app_state *app)
+{
+    const struct snag_ui *ui = &app->ui;
+    const struct snag_session *session = &app->session;
+    const json_t *request = ui->frontend_message;
+    const json_t *watermark = json_object_get(request, "watermark");
+    const char *hash = snag_json_string(watermark, "sha256");
+    if (!app->managed_owner || (!ui->managed_new_off && !ui->managed_new_select) ||
+        app->managed_initial_sha256 || !app->managed_original_input_sequence ||
+        !snag_hex_is_lower(app->managed_original_input_request, SNAG_ID_HEX_LEN))
+        return "shutdown preparation unavailable";
+    if (!primary_selection_idle(app) || app->interrupt_requested || app->recovery_wait ||
+        session->last_turn_failed || session->policy_stopped || session->response_open ||
+        session->pending_queue_count || session->pending_steering_count ||
+        session->pending_call_count || session->process_count || session->timer_id[0] ||
+        json_object_size(session->timers) || app->queue_edit_id[0] ||
+        json_array_size(app->draft_content) || snag_ui_active_goal_count(session) ||
+        app->attaching || app->transfer || app->tool_active || app->provider_request_ready)
+        return "owner is not fully idle";
+    if (strcmp(snag_json_string(request, "session"), session->id) ||
+        strcmp(snag_json_string(request, "instance"), ui->view_instance) ||
+        (uint64_t)json_integer_value(json_object_get(request, "generation")) !=
+            ui->input_attachment ||
+        (uint64_t)json_integer_value(json_object_get(watermark, "seq")) !=
+            session->next_seq - 1u ||
+        json_integer_value(json_object_get(watermark, "end")) != session->log_end ||
+        !hash || strcmp(hash, session->prev_sha256))
+        return "shutdown frontier is stale";
+    bool clean = false;
+    char ignored[256] = {0};
+    if (snag_app_resume_options_clean(app, &clean, ignored, sizeof(ignored)) < 0 || !clean)
+        return "session options are not durably settled";
+    if (!prepare_shutdown_binary_settled(session)) return "native journal is not settled";
+    return NULL;
+}
+
+static int
+prepare_shutdown_action(struct app_state *app)
+{
+    struct snag_ui *ui = &app->ui;
+    if (snag_ui_view_admission_acquire(ui, ui->input_attachment) < 0)
+        return snag_ui_view_result(
+            ui, ui->view_request, "rejected", 0u, "originating controller detached") < 0 ? -1 : 0;
+    const char *detail = prepare_shutdown_refusal(app);
+    json_t *proof = NULL;
+    char auth_revision[SNAG_AUTH_REVISION_MAX + 1u] = {0};
+    if (!detail && app->managed_subscription_primary &&
+        !managed_subscription_prepare_revision(app, auth_revision))
+        detail = "subscription credential protection is unavailable";
+    if (!detail) {
+        bool direct_covered = app->direct_history.armed && !app->direct_history.ineligible &&
+            app->direct_history.covered_turns == app->session.turn_count;
+        proof = json_pack("{s:s,s:s,s:O,s:b,s:I,s:s}", "id", ui->view_request,
+            "status", "prepared", "watermark",
+            json_object_get(ui->frontend_message, "watermark"), "direct_covered", direct_covered,
+            "initial_seq", (json_int_t)app->managed_original_input_sequence,
+            "initial_request_id", app->managed_original_input_request);
+        if (!proof) detail = "shutdown proof could not be allocated";
+        if (proof && auth_revision[0] && json_object_set_new(proof, "auth_revision",
+                json_string(auth_revision)) < 0) {
+            json_decref(proof);
+            proof = NULL;
+            detail = "shutdown proof could not be allocated";
+        }
+    }
+    int prepared = 0;
+    if (!detail) {
+        prepared = snag_ui_prepare_shutdown(ui, ui->input_attachment, proof);
+        if (prepared == 0) detail = "presentation has pending input or drafts";
+    }
+    if (prepared == 1) {
+        app->shutdown_prepared = true;
+    }
+    snag_ui_view_admission_release(ui);
+    int rc = prepared == 1 ? 0 : snag_ui_view_result(ui, ui->view_request, "rejected", 0u,
+        detail ? detail : "shutdown preparation unavailable");
+    json_decref(proof);
+    /* A sealed owner stays alive for passive receipt recovery until the host
+     * performs the ordinary supervised drain. */
+    return rc < 0 ? -1 : 0;
+}
+#else
+static int
+prepare_shutdown_action(struct app_state *app)
+{
+    return snag_ui_view_result(&app->ui, app->ui.view_request, "rejected", 0u,
+        "shutdown preparation unavailable");
+}
+#endif
+
+static bool
 protected_direct_available(struct app_state *app)
 {
 #if SNAJPAGENT_VM
@@ -9165,7 +9575,7 @@ protected_direct_available(struct app_state *app)
         app->direct_history.armed && !app->direct_history.ineligible &&
         app->direct_history.covered_turns &&
         app->direct_history.covered_turns == session->turn_count &&
-        primary_selection_idle(app) &&
+        owner_idle(app, app->managed_resume) &&
         direct_protection_sources(app, next_provider(app), UINT64_MAX, false) &&
         (!app->managed_subscription_primary ||
             managed_subscription_account_valid(
@@ -9176,6 +9586,7 @@ protected_direct_available(struct app_state *app)
 #endif
 }
 
+#if SNAJPAGENT_VM
 static void
 refresh_protected_direct(struct app_state *app)
 {
@@ -9184,6 +9595,7 @@ refresh_protected_direct(struct app_state *app)
     app->ui.protected_direct = available;
     app->ui.view_state_seq = UINT64_MAX;
 }
+#endif
 
 static const char *
 direct_input_refusal(struct app_state *app, bool submit_origin)
@@ -9197,7 +9609,8 @@ direct_input_refusal(struct app_state *app, bool submit_origin)
         snag_json_string(request, "protected_direct_revision");
     if (!ui->submit_direct || app->managed_initial_sha256 || !snag_app_model_enabled(app))
         return "direct submission unavailable";
-    if (!primary_selection_idle(app) ||
+    bool resume_guard = app->managed_resume && protected_revision;
+    if (!owner_idle(app, resume_guard) ||
         (app->interrupt_requested &&
             (app->interrupt_requested != SNAG_INTERRUPT_CANCEL_CLOSED ||
                 atomic_load(&pending_shutdown_signal))) ||
@@ -9245,6 +9658,9 @@ admit_direct_input(struct app_state *app)
             error[0] ? error : "direct input could not be staged") < 0 ? 6 : 0;
     }
     if (rc < 0) return 3;
+    if (app->managed_resume && json_object_get(ui->frontend_message,
+            "protected_direct_revision"))
+        app->automatic_work_held = false;
     app->compaction_failures = 0u;
     app->compaction_bounded = false;
     /* The ordinary engine consumes the pending input already accepted here. */
@@ -9623,6 +10039,21 @@ interactive_loop(struct app_state *app, const char *initial)
             rc = 0;
             break;
         }
+        if (app->shutdown_prepared) {
+            /* Preparation seals both input paths in presentation. Keep the
+             * engine and writer lock alive only to service passive SV/1 state
+             * and receipt recovery until the supervisor performs the real
+             * shutdown. Nothing below this boundary may produce new work. */
+            int poll_rc = poll_input(app, -1, &action, &owned, true);
+            free(owned);
+            owned = NULL;
+            if (snag_app_shutdown(app) || action == SNAG_TERM_EXIT) {
+                rc = 0;
+                break;
+            }
+            if (poll_rc < 0) goto ui_failed;
+            continue;
+        }
         if (!app->automatic_work_held && snag_app_irc_summary_take(app, NULL, 0) < 0)
             goto ui_failed;
         if (!app->automatic_work_held &&
@@ -9755,6 +10186,12 @@ interactive_loop(struct app_state *app, const char *initial)
             }
             if (action == SNAG_TERM_GOAL_REPLACE) {
                 rc = view_goal_replace(app);
+                app->ui.input_received_ms = 0u;
+                if (rc < 0) goto ui_failed;
+                continue;
+            }
+            if (action == SNAG_TERM_PREPARE_SHUTDOWN) {
+                rc = prepare_shutdown_action(app);
                 app->ui.input_received_ms = 0u;
                 if (rc < 0) goto ui_failed;
                 continue;
@@ -9948,8 +10385,58 @@ direct_ui(struct snag_app_direct *direct, struct snag_ui *ui)
 
 struct managed_new {
     const char *config_sha256, *initial_sha256;
+    const struct managed_resume *resume;
     bool allow_primary_selection;
 };
+
+#if SNAJPAGENT_VM
+static bool
+managed_decimal(const char *text, uint64_t *value)
+{
+    if (!text || !*text || (text[0] == '0' && text[1])) return false;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long parsed = strtoull(text, &end, 10);
+    if (errno || !end || *end) return false;
+    *value = (uint64_t)parsed;
+    return (unsigned long long)*value == parsed;
+}
+
+static bool
+managed_resume_parse(const char *text, struct managed_resume *resume)
+{
+    char copy[768];
+    if (!text || !snag_strcpy(copy, sizeof(copy), text)) return false;
+    char *fields[12];
+    size_t count = 0u;
+    char *next = copy;
+    while (count < sizeof(fields) / sizeof(fields[0])) {
+        fields[count++] = next;
+        char *separator = strchr(next, ':');
+        if (!separator) break;
+        *separator = '\0';
+        next = separator + 1u;
+    }
+    if ((count != 11u && count != 12u) || strchr(next, ':')) return false;
+    uint64_t *numbers[] = {&resume->cut.directory_dev, &resume->cut.directory_ino,
+        &resume->cut.lock_dev, &resume->cut.lock_ino, &resume->cut.journal_dev,
+        &resume->cut.journal_ino, &resume->cut.seq, &resume->cut.end};
+    for (size_t i = 0u; i < sizeof(numbers) / sizeof(numbers[0]); ++i)
+        if (!managed_decimal(fields[i], numbers[i])) return false;
+    if (!resume->cut.directory_dev || !resume->cut.directory_ino || !resume->cut.lock_dev ||
+        !resume->cut.lock_ino || !resume->cut.journal_dev || !resume->cut.journal_ino ||
+        !resume->cut.seq || !resume->cut.end || resume->cut.end > INT64_MAX ||
+        !snag_strcpy(resume->cut.sha256, sizeof(resume->cut.sha256), fields[8]) ||
+        !snag_hex_is_lower(resume->cut.sha256, SNAG_SHA256_HEX_LEN) ||
+        !managed_decimal(fields[9], &resume->initial_seq) || !resume->initial_seq ||
+        !snag_strcpy(resume->initial_request, sizeof(resume->initial_request), fields[10]) ||
+        !snag_hex_is_lower(resume->initial_request, SNAG_ID_HEX_LEN))
+        return false;
+    return count == 11u ||
+        (snag_strcpy(resume->auth_revision, sizeof(resume->auth_revision), fields[11]) &&
+            snag_auth_revision_valid(resume->auth_revision));
+}
+#endif
 
 static bool
 managed_gateway_config(const struct snag_config *config, bool allow_fallback)
@@ -10105,8 +10592,71 @@ managed_subscription_protection_open(
     } else {
         rc = managed_subscription_charge(app, started) ? 0 : -1;
     }
+#ifdef __linux__
+    if (rc == 0 && app->auth_directory.fd >= 0) {
+        struct snag_auth_tokens fresh;
+        char revision[SNAG_AUTH_REVISION_MAX + 1u];
+        snag_auth_clear(&fresh);
+        if (snag_auth_sample_revision(app->auth_directory.fd, codex, &fresh, revision) == 0 &&
+            !strcmp(fresh.credential.value, tokens.credential.value) &&
+            !strcmp(fresh.refresh_token, tokens.refresh_token) &&
+            !strcmp(fresh.credential.account_id, tokens.credential.account_id) &&
+            fresh.expires_at_ms == tokens.expires_at_ms)
+            (void)snag_strcpy(app->managed_subscription_auth_revision,
+                sizeof(app->managed_subscription_auth_revision), revision);
+        snag_auth_clear(&fresh);
+    }
+#endif
     snag_auth_clear(&tokens);
     return rc;
+}
+
+static bool
+managed_subscription_prepare_revision(
+    struct app_state *app, char revision[SNAG_AUTH_REVISION_MAX + 1u])
+{
+#ifdef __linux__
+    if (!app->managed_subscription_primary || app->managed_subscription_protection_failed ||
+        !app->managed_subscription_gateway_covered || !app->managed_subscription_auth_revision[0] ||
+        app->auth_directory.fd < 0)
+        return false;
+    const struct snag_provider_config *gateway = &app->config->providers[0];
+    const struct snag_provider_config *codex = &app->config->providers[1];
+    struct snag_auth_tokens fresh, attached;
+    snag_auth_clear(&fresh);
+    snag_auth_clear(&attached);
+    char sampled[SNAG_AUTH_REVISION_MAX + 1u];
+    bool exact = snag_auth_sample_revision(
+            app->auth_directory.fd, codex, &fresh, sampled) == 0 &&
+        snag_auth_load(app->store.root_fd, codex, &attached, NULL, 0u) == 0 &&
+        !strcmp(sampled, app->managed_subscription_auth_revision) &&
+        !strcmp(fresh.credential.value, attached.credential.value) &&
+        !strcmp(fresh.refresh_token, attached.refresh_token) &&
+        !strcmp(fresh.credential.account_id, attached.credential.account_id) &&
+        !strcmp(fresh.credential.account_id, app->managed_subscription_account) &&
+        fresh.expires_at_ms == attached.expires_at_ms && gateway->api_key.retained &&
+        gateway->api_key.snapshot;
+    size_t wanted = exact && strcmp(gateway->api_key.snapshot, fresh.credential.value) ? 2u : 1u;
+    bool gateway_seen = false, access_seen = false;
+    if (exact && app->managed_subscription_secrets.wire.count == wanted) {
+        for (size_t i = 0u; i < wanted; ++i) {
+            const char *value = app->managed_subscription_secrets.wire.values[i];
+            gateway_seen |= !strcmp(value, gateway->api_key.snapshot);
+            access_seen |= !strcmp(value, fresh.credential.value);
+        }
+        exact = gateway_seen && access_seen;
+    } else {
+        exact = false;
+    }
+    if (exact) (void)snag_strcpy(revision, SNAG_AUTH_REVISION_MAX + 1u, sampled);
+    snag_auth_clear(&fresh);
+    snag_auth_clear(&attached);
+    return exact;
+#else
+    (void)app;
+    (void)revision;
+    return false;
+#endif
 }
 
 void
@@ -10213,6 +10763,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     if (managed) {
         app.managed_config_sha256 = managed->config_sha256;
         app.managed_initial_sha256 = managed->initial_sha256;
+        app.managed_resume = managed->resume != NULL;
         app.managed_primary_selection = managed->allow_primary_selection;
     }
     app.auth_directory.fd = -1;
@@ -10279,8 +10830,14 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         if (app.auth_directory.fd < 0) goto invalid;
     }
     if (cli->resume) {
-        if (snag_store_open(&app.store, dotdir, error, sizeof(error)) < 0) goto fail;
-        if (cli->session_name) {
+        int store_open = managed && managed->resume ?
+            snag_store_open_existing(&app.store, dotdir, error, sizeof(error)) :
+            snag_store_open(&app.store, dotdir, error, sizeof(error));
+        if (store_open < 0) goto fail;
+        if (managed && managed->resume) {
+            rc = snag_session_open_managed_resume(&app.store, &app.session, cli->resume_id,
+                &managed->resume->cut, error, sizeof(error));
+        } else if (cli->session_name) {
             char id[SNAG_ID_HEX_LEN + 1u];
             rc = snag_store_find_name(
                 &app.store, cli->session_name, id, list_row, &app, error, sizeof(error));
@@ -10299,7 +10856,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         if (rc < 0) {
             goto fail;
         }
-        if (snag_app_restore_resume_options(
+        if (!(managed && managed->resume) && snag_app_restore_resume_options(
                 &effective, &saved, &app.session, &saved_options, error, sizeof(error)) < 0)
             goto invalid;
     }
@@ -10318,7 +10875,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
 #if SNAJPAGENT_VM
         app.managed_subscription_primary = managed_subscription;
 #endif
-        snag_ui_managed_initial_pending(&app.ui, true);
+        snag_ui_managed_initial_pending(&app.ui, managed->initial_sha256 != NULL);
     } else if (snag_config_load(&config, cli->config_path, dotdir, error, sizeof(error)) < 0) {
         goto invalid;
     }
@@ -10345,6 +10902,14 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     if (app.managed_subscription_primary &&
         managed_subscription_protection_open(&app, error, sizeof(error)) < 0)
         goto invalid;
+    if (app.managed_resume &&
+        (app.managed_subscription_primary != (managed->resume->auth_revision[0] != '\0') ||
+            (app.managed_subscription_primary &&
+                strcmp(app.managed_subscription_auth_revision,
+                    managed->resume->auth_revision)))) {
+        invalid_message = "managed resume credential revision changed";
+        goto invalid;
+    }
     if (app.managed_subscription_primary) {
         app.provider_transport.expected_account = app.managed_subscription_account;
         app.provider_transport.private_mixed_diagnostics = true;
@@ -10450,20 +11015,49 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
             invalid_message = "configured prompt cannot be rendered with the current selection";
             goto invalid;
         }
-        if (recover_session(&app, error, sizeof(error)) < 0) {
-            goto fail;
-        }
-        if (snag_app_recover_cwd(&app, error, sizeof(error)) < 0) goto fail;
-        app.history_orientation = SNAG_HISTORY_ORIENTATION_RECOVERY;
-        if (snag_app_running_resume(&app) < 0) goto fail;
-        app.history_recovery_rebase = app.session.active_turn;
-        app.goal_armed = snag_goals_status(&app.session) == SNAG_GOAL_ACTIVE;
-        if ((cli->provider || cli->model || cli->effort) &&
-            record_model_selection(&app, resume_provider ? resume_provider->name : "none",
-                resume_model,
-                cli->model || cli->effort ? new_effort : app.session.default_effort, error,
-                sizeof(error)) < 0) {
-            goto fail;
+        if (app.managed_resume) {
+            const char *resume_effort = snag_app_resolve_effort(app.session.default_effort);
+            if (app.session.active_turn || app.session.pending_input ||
+                app.session.pending_controls || app.session.pending_queue_count ||
+                app.session.pending_steering_count || app.session.pending_call_count ||
+                app.session.process_count || app.session.timer_id[0] ||
+                json_object_size(app.session.timers) || snag_ui_active_goal_count(&app.session) ||
+                snag_cwd_probe(app.session.cwd) != 0) {
+                invalid_message = "managed resume target is not a settled idle owner";
+                goto invalid;
+            }
+            if (!resume_provider || !resume_effort ||
+                provider_model_is_alias(resume_provider, resume_model) ||
+                !snag_model_primary_allowed(NULL, &config, resume_provider,
+                    snag_provider_catalog_protocol(resume_provider), resume_model,
+                    resume_effort)) {
+                invalid_message = "managed resume primary selection is unavailable";
+                goto invalid;
+            }
+            app.automatic_work_held = true;
+#if SNAJPAGENT_VM
+            app.managed_original_input_sequence = managed->resume->initial_seq;
+            memcpy(app.managed_original_input_request, managed->resume->initial_request,
+                sizeof(app.managed_original_input_request));
+            if (managed_resume_restore_protection(
+                    &app, managed->resume, error, sizeof(error)) < 0) {
+                invalid_message = error;
+                goto invalid;
+            }
+#endif
+        } else {
+            if (recover_session(&app, error, sizeof(error)) < 0) goto fail;
+            if (snag_app_recover_cwd(&app, error, sizeof(error)) < 0) goto fail;
+            app.history_orientation = SNAG_HISTORY_ORIENTATION_RECOVERY;
+            if (snag_app_running_resume(&app) < 0) goto fail;
+            app.history_recovery_rebase = app.session.active_turn;
+            app.goal_armed = snag_goals_status(&app.session) == SNAG_GOAL_ACTIVE;
+            if ((cli->provider || cli->model || cli->effort) &&
+                record_model_selection(&app, resume_provider ? resume_provider->name : "none",
+                    resume_model,
+                    cli->model || cli->effort ? new_effort : app.session.default_effort, error,
+                    sizeof(error)) < 0)
+                goto fail;
         }
         app.turn_model = app.session.default_model;
         app.turn_effort = snag_app_resolve_effort(app.session.default_effort);
@@ -10498,8 +11092,9 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     if (selection.context_set &&
         record_context_selection(&app, &selection.context, error, sizeof(error)) < 0)
         goto fail;
-    app.resume_options_ready = true;
-    if (snag_app_save_resume_options(&app, error, sizeof(error)) < 0) goto fail;
+    app.resume_options_ready = !app.managed_resume;
+    if (!app.managed_resume && snag_app_save_resume_options(&app, error, sizeof(error)) < 0)
+        goto fail;
     if (direct && snag_ui_leaving(&app.ui)) {
         rc = 0;
         goto out;
@@ -10590,7 +11185,8 @@ out:
             invalid_message[0] ? invalid_message
                                : "Direct session stopped before startup completed");
 #endif
-    if (app.session.log_fd >= 0 && snag_app_save_resume_options(&app, error, sizeof(error)) < 0) {
+    if (!app.shutdown_prepared && app.session.log_fd >= 0 &&
+        snag_app_save_resume_options(&app, error, sizeof(error)) < 0) {
         (void)snag_ui_text(&app.ui, SNAG_UI_ERROR, error);
         if (!rc) rc = 3;
     }
@@ -11076,18 +11672,24 @@ snag_app_managed_new_main(int argc, char **argv)
 {
     const int report_fd = 3;
 #if SNAJPAGENT_VM
+    struct managed_resume resume = {0};
     bool selection = argc == 15 && !strcmp(argv[14], "--allow-primary-selection");
+    bool resuming = (argc == 14 || selection) && !strcmp(argv[8], "--resume") &&
+        !strcmp(argv[12], "--resume-cut") && snag_hex_is_lower(argv[9], SNAG_ID_HEX_LEN) &&
+        managed_resume_parse(argv[13], &resume);
+    bool creating = (argc == 14 || selection) && !strcmp(argv[8], "--name") &&
+        !strcmp(argv[12], "--initial-sha256") && snag_session_name_valid(argv[9]) &&
+        snag_hex_is_lower(argv[13], SNAG_SHA256_HEX_LEN);
     if ((argc == 14 || selection) && !strcmp(argv[2], "--dotdir") &&
         !strcmp(argv[4], "--config") &&
-        !strcmp(argv[6], "--auth-dir") && !strcmp(argv[8], "--name") &&
-        !strcmp(argv[10], "--config-sha256") && !strcmp(argv[12], "--initial-sha256") &&
+        !strcmp(argv[6], "--auth-dir") && (creating || resuming) &&
+        !strcmp(argv[10], "--config-sha256") &&
         managed_report_socket(report_fd) && snag_session_host_supported() &&
         snag_term_host_capable() && snag_isatty(STDIN_FILENO) == 1 &&
         snag_isatty(STDOUT_FILENO) == 1 && snag_isatty(STDERR_FILENO) == 1 &&
         managed_canonical_path(argv[3]) && managed_canonical_path(argv[5]) &&
-        managed_canonical_path(argv[7]) && snag_session_name_valid(argv[9]) &&
-        snag_hex_is_lower(argv[11], SNAG_SHA256_HEX_LEN) &&
-        snag_hex_is_lower(argv[13], SNAG_SHA256_HEX_LEN) && snag_text_locale_init()) {
+        managed_canonical_path(argv[7]) && snag_hex_is_lower(argv[11], SNAG_SHA256_HEX_LEN) &&
+        snag_text_locale_init()) {
         char *cwd = getcwd(NULL, 0u);
         const char *home = getenv("HOME");
         bool work_root = cwd && home && !strcmp(cwd, home);
@@ -11098,8 +11700,11 @@ snag_app_managed_new_main(int argc, char **argv)
             cli.dotdir = argv[3];
             cli.config_path = argv[5];
             cli.auth_dir = argv[7];
-            cli.session_name = argv[9];
-            const struct managed_new managed = {argv[11], argv[13], selection};
+            cli.session_name = resuming ? NULL : argv[9];
+            cli.resume = resuming;
+            cli.resume_id = resuming ? argv[9] : NULL;
+            const struct managed_new managed = {
+                argv[11], resuming ? NULL : argv[13], resuming ? &resume : NULL, selection};
             struct snag_session_process process;
             int rc = snag_session_process_start(&process);
             if (rc == 0) {

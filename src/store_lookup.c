@@ -206,6 +206,36 @@ snag_session_open(struct snag_store *store, struct snag_session *session, const 
     return open_full_id(store, session, target.id, error, error_size);
 }
 
+int
+snag_session_open_managed_resume(struct snag_store *store, struct snag_session *session,
+    const char *id, const struct snag_managed_resume_cut *cut, char *error, size_t error_size)
+{
+    snag_file_info directory, lock, journal;
+    if (!cut || !id || strlen(id) != SNAG_ID_HEX_LEN ||
+        !snag_hex_is_lower(id, SNAG_ID_HEX_LEN) ||
+        !snag_hex_is_lower(cut->sha256, SNAG_SHA256_HEX_LEN))
+        return snag_fail(error, error_size, EINVAL, "invalid managed resume target");
+    if (snag_store_open_session_directory(store, session, id, error, error_size) < 0 ||
+        snag_fstat(session->dir_fd, &directory) < 0 ||
+        (uint64_t)directory.st_dev != cut->directory_dev ||
+        (uint64_t)directory.st_ino != cut->directory_ino)
+        return snag_fail(error, error_size, ESTALE, "managed resume directory changed");
+    if (snag_store_open_session_files_strict(session, error, error_size) < 0 ||
+        snag_fstat(session->lock_fd, &lock) < 0 || snag_fstat(session->log_fd, &journal) < 0 ||
+        (uint64_t)lock.st_dev != cut->lock_dev || (uint64_t)lock.st_ino != cut->lock_ino ||
+        (uint64_t)journal.st_dev != cut->journal_dev ||
+        (uint64_t)journal.st_ino != cut->journal_ino)
+        return snag_fail(error, error_size, ESTALE, "managed resume files changed");
+    if (snag_store_load_binary_session(session, SNAG_TAIL_REJECT, error, error_size) < 0)
+        return -1;
+    if (session->next_seq != cut->seq + 1u || session->log_end < 0 ||
+        (uint64_t)session->log_end != cut->end || strcmp(session->prev_sha256, cut->sha256))
+        return snag_fail(error, error_size, ESTALE, "managed resume frontier changed");
+    if (session->delete_requested)
+        return snag_fail(error, error_size, EPERM, "managed resume target is retired");
+    return 0;
+}
+
 static int
 read_snapshot(struct snag_session *session, bool native)
 {

@@ -139,6 +139,22 @@ snag_store_open_history(struct snag_store *store, const char *dotdir, char *erro
 }
 
 int
+snag_store_open_existing(
+    struct snag_store *store, const char *dotdir, char *error, size_t error_size)
+{
+    if (snag_store_open_history(store, dotdir, error, error_size) < 0) return -1;
+    store->trash_fd = snag_open_read_security_at(store->root_fd, "trash", true);
+    if (store->trash_fd >= 0 &&
+        !snag_store_verify_private_fd(
+            store->trash_fd, true, "trash directory", error, error_size))
+        return 0;
+    int saved = errno;
+    snag_store_close(store);
+    return snag_fail(error, error_size, saved,
+        "cannot open private trash directory: %s", strerror(saved));
+}
+
+int
 snag_store_open(struct snag_store *store, const char *dotdir, char *error, size_t error_size)
 {
     char *sessions = NULL;
@@ -378,6 +394,7 @@ snag_store_open_session_files(
         return snag_errorf(error, error_size, "cannot seek event log: %s", strerror(errno));
     return native ? 1 : 0;
 }
+
 int
 snag_store_open_published_session_files(const struct snag_store *store,
     struct snag_session *session, char *error, size_t error_size)
@@ -397,6 +414,24 @@ snag_store_open_published_session_files(const struct snag_store *store,
 #endif
 }
 
+
+int
+snag_store_open_session_files_strict(
+    struct snag_session *session, char *error, size_t error_size)
+{
+    if (lock_session(session->dir_fd, &session->lock_fd, error, error_size) < 0) return -1;
+    session->log_fd = snag_open_private_append_at(session->dir_fd, "journal.bin", false);
+    if (session->log_fd < 0)
+        return snag_errorf(error, error_size, "cannot open native journal: %s", strerror(errno));
+    if (snag_fd_cloexec(session->log_fd) < 0 ||
+        snag_store_verify_private_fd(session->log_fd, false, "native journal", error,
+            error_size) < 0)
+        return -1;
+    session->log_end = snag_seek(session->log_fd, 0, SEEK_END);
+    if (session->log_end < 0)
+        return snag_errorf(error, error_size, "cannot seek native journal: %s", strerror(errno));
+    return 0;
+}
 static bool
 session_closure_event(const char *type)
 {

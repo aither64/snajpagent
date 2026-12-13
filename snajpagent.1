@@ -3117,6 +3117,25 @@ next input. After a lost reply, look up the original receipt on the same owner.
 A committed receipt confirms the input. Check protected history separately for
 the completed reply.
 .PP
+To stop a managed session, send
+.B prepare_shutdown
+with the exact watermark from the idle owner. A
+.B prepared
+receipt closes the session to new input, controllers and terminal attachments.
+The owner keeps the journal locked and answers state and receipt requests
+until the supervisor stops it. If the reply is lost, look up the original
+request ID on that owner. Save the receipt before stopping the owner.
+.PP
+For a managed restart, the launcher supplies
+.B --resume
+with the full session ID and
+.B --resume-cut
+with the saved journal boundary. The owner checks the original files and
+protected history before accepting work. The session opens idle. Send a
+new request with the current input guard to continue.
+For subscription sessions, a change to the stored login can prevent a
+managed restart even when the account stays the same.
+.PP
 Typed command requests use the same serialized owner queue and reconnect receipts.
 Completed dispatch returns an immutable report containing the command and its
 immediate output. Reports stay outside model context, survive owner restarts,
