@@ -515,6 +515,9 @@ int snag_session_commit_input_at(struct snag_session *session, json_t *data,
 int snag_session_append_public_projection(struct snag_session *, uint64_t terminal_seq,
     const char *instance, const char *response, const json_t *rows,
     const char *turn, const json_t *input, bool second);
+/* Append the protected turn adjacent to its acknowledged semantic close. */
+int snag_session_append_public_turn(struct snag_session *, uint64_t close_seq,
+    const char *instance, json_t *turn);
 /* Receipt-pinned native image, or one indexed checkpoint record in the legacy log. */
 int snag_session_checkpoint(struct snag_session *, char *error, size_t error_size);
 /* Capture the existing voice import operation's current durable destination

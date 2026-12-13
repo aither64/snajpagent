@@ -778,11 +778,19 @@ managed_initial_matches(const struct app_state *app, const char *text)
         session->append_rollback_pending || app->automatic_work_held ||
         snag_ui_active_goal_count(session) || app->draft_content)
         return false;
-    char key[SNAG_ID_HEX_LEN + SNAG_SHA256_HEX_LEN + 1u];
+    char key[SNAG_ID_HEX_LEN + 2u * SNAG_SHA256_HEX_LEN + 1u];
     char commitment[SNAG_SHA256_HEX_LEN + 1u];
+    size_t length = SNAG_ID_HEX_LEN + SNAG_SHA256_HEX_LEN;
     memcpy(key, ui->view_request, SNAG_ID_HEX_LEN);
     snag_sha256_hex(text, strlen(text), key + SNAG_ID_HEX_LEN);
-    snag_sha256_hex(key, sizeof(key) - 1u, commitment);
+#if SNAJPAGENT_VM
+    const json_t *private_input = json_object_get(ui->frontend_message, "private_input");
+    if (private_input) {
+        if (snag_view_private_input_digest(private_input, text, key + length) < 0) return false;
+        length += SNAG_SHA256_HEX_LEN;
+    }
+#endif
+    snag_sha256_hex(key, length, commitment);
     return !strcmp(commitment, app->managed_initial_sha256);
 }
 
@@ -848,6 +856,87 @@ begin_direct_tail(struct app_state *app, const struct snag_journal_cursor *prece
     if (preceding) tail->preceding = *preceding;
     if (request) memcpy(tail->request, request, sizeof(tail->request));
     tail->bound = direct_tail_bound(&app->session);
+}
+#endif
+
+#if SNAJPAGENT_VM
+static void
+protected_turn_hold(struct app_state *app)
+{
+    app->protected_turn.enabled = false;
+    snag_protected_turn_close(&app->protected_turn.turn);
+    snag_secret_set_free(&app->protected_turn.secrets);
+    json_decref(app->protected_turn.input);
+    app->protected_turn.input = NULL;
+}
+
+/* Called while the exact submitting controller is still leased. */
+static bool
+retain_private_input(struct app_state *app, const json_t *annotation, const char *text,
+    char *digest)
+{
+    if (!app->protected_turn.enabled ||
+        snag_view_private_input_digest(annotation, text, digest) < 0)
+        return false;
+    struct snag_secret_set *current = &app->protected_turn.secrets;
+    struct snag_secret_set merged = {.checked_config = current->checked_config};
+    uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
+    size_t visible = (size_t)json_integer_value(json_object_get(annotation, "visible_bytes"));
+    struct snag_buf caption = {.max = SNAG_VM_PREVIEW_BYTES};
+    bool retained = snag_secret_set_limit(&merged, SNAG_WIRE_BODY_MAX) == 0 &&
+        snag_secret_set_merge_until(&merged, current, deadline, NULL, 0u) == 0 &&
+        snag_secret_set_retain_literals(&merged, json_object_get(annotation, "literals"),
+            deadline) == 0 &&
+        snag_vm_private_caption(&caption, text, strlen(text), visible, &merged.wire, deadline) == 0;
+    snag_buf_free(&caption);
+    if (!retained) {
+        snag_secret_set_free(&merged);
+        return false;
+    }
+    snag_secret_set_free(current);
+    *current = merged;
+    app->protected_turn.caption_bytes = visible;
+    app->protected_turn.annotated = true;
+    return true;
+}
+
+static json_t *
+protected_turn_stage(struct app_state *app, const char *type, const json_t *data)
+{
+    struct snag_protected_turn *turn = &app->protected_turn.turn;
+    if (snag_protected_turn_event(turn, app->session.next_seq, type, data) < 0 ||
+        !app->protected_turn.checked_dispatches ||
+        (!strcmp(turn->kind, "direct") && !app->protected_turn.input)) {
+        protected_turn_hold(app);
+        return NULL;
+    }
+    if (app->protected_turn.clean_projection) return NULL;
+    uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
+    const size_t *caption = json_object_get(app->protected_turn.input, "private_input_sha256") ?
+        &app->protected_turn.caption_bytes : NULL;
+    json_t *rows = snag_protected_turn_rows(
+        turn, &app->protected_turn.secrets.wire, caption, deadline);
+    json_t *receipt = rows ? json_pack("{s:s,s:I,s:s,s:s,s:O}", "turn", turn->turn, "start",
+        (json_int_t)turn->start, "kind", turn->kind, "outcome", turn->outcome, "rows", rows) : NULL;
+    json_decref(rows);
+    if (receipt && app->protected_turn.input &&
+        json_object_set(receipt, "input", app->protected_turn.input) < 0) {
+        json_decref(receipt);
+        receipt = NULL;
+    }
+    if (!receipt) protected_turn_hold(app);
+    return receipt;
+}
+
+static void
+protected_turn_next(struct app_state *app)
+{
+    snag_protected_turn_advance(&app->protected_turn.turn);
+    json_decref(app->protected_turn.input);
+    app->protected_turn.input = NULL;
+    app->protected_turn.covered_turns = app->session.turn_count;
+    app->protected_turn.checked_dispatches = 0u;
+    app->protected_turn.clean_projection = false;
 }
 #endif
 
@@ -934,9 +1023,13 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
         app->session.pending_input && follows_covered &&
         snag_string_in(snag_json_string(data, "input_kind"), "direct") &&
         !json_object_get(data, "content");
-    bool next_direct = app->direct_history.armed && !app->direct_history.ineligible &&
+    bool rich_input = app->protected_turn.enabled && !app->managed_initial_sha256 &&
+        app->protected_turn.covered_turns == app->session.turn_count;
+    bool clean_input = app->direct_history.armed && !app->direct_history.ineligible &&
+        !app->protected_turn.annotated && follows_covered;
+    bool next_direct = (clean_input || rich_input) &&
         !strcmp(type, "input_received") && !app->session.pending_input &&
-        follows_covered && !json_is_true(json_object_get(data, "read_only")) &&
+        !json_is_true(json_object_get(data, "read_only")) &&
         !json_object_get(data, "origin") && !json_object_get(data, "content");
     uint64_t classic = app->direct_history.terminal_attachment;
     uint64_t controller = direct ? generation : app->direct_history.controller_attachment;
@@ -958,6 +1051,15 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     if (app->ui.direct_tail_access && next_direct)
         preceding = direct_tail_bound(&app->session);
     bool upkeep_only = false;
+    const json_t *private_input = managed_first || direct ?
+        json_object_get(app->ui.frontend_message, "private_input") : NULL;
+    char private_digest[SNAG_SHA256_HEX_LEN + 1u] = "";
+    bool private_bound = false;
+    bool turn_close = app->protected_turn.enabled &&
+        snag_string_in(type, "turn_completed turn_completed_silent turn_interrupted");
+    json_t *turn_receipt = turn_close ? protected_turn_stage(app, type, data) : NULL;
+    if (private_chat && app->protected_turn.enabled) protected_turn_hold(app);
+    json_t *turn_data = app->protected_turn.enabled && !turn_close ? json_incref(data) : NULL;
     bool fallback_transition = app->managed_subscription_transition &&
         snag_string_in(type, "response_failed turn_fallback_started");
     if (app->managed_config_sha256 &&
@@ -982,6 +1084,15 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
         /* The engine owns the cursor. Keep the controller lease from the
          * final comparison through the append that supplies v3 provenance. */
         if (direct) refusal = direct_input_refusal(app, submit_origin);
+#if SNAJPAGENT_VM
+        if (!refusal && private_input) {
+            private_bound = generation_lease && app->managed_owner &&
+                (managed_first || submit_origin) &&
+                retain_private_input(app, private_input, snag_json_string(data, "text"),
+                    private_digest);
+            if (!private_bound) refusal = "private input protection unavailable";
+        }
+#endif
         if (refusal) {
             json_decref(data);
             committed = snag_errorf(error, error_size, "%s", refusal);
@@ -1017,7 +1128,7 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
         if (!committed && starts_managed_goal) app->managed_goal_turn_generation = generation;
 #if SNAJPAGENT_VM
         tail_lost = tail_gap || app->session.write_failures != writes_failed ||
-            app->session.append_rollback_pending;
+            app->session.append_rollback_pending || private_bound;
         /* Close the passive read while the append admission still excludes a
          * replacement controller. UI notification follows after both leases. */
         if (tail_lost && (generation_lease || submit_lease))
@@ -1043,14 +1154,28 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
             app->direct_history.request[0] = '\0';
             app->direct_history.terminal_input = false;
             /* The terminal relay's generation is independent of the SV/1 lock. */
-            if (submit_proof ||
-                (terminal_proof && classic == snag_ui_session_attachment(&app->ui))) {
+            bool terminal_current = terminal_proof &&
+                classic == snag_ui_session_attachment(&app->ui);
+            if (clean_input && !private_bound && (submit_proof || terminal_current)) {
                 app->direct_history.sequence = seq;
                 app->direct_history.terminal_input = terminal_proof;
                 if (submit_proof)
                     memcpy(app->direct_history.request, view_request, sizeof(view_request));
                 if (app->ui.direct_tail_access && preceding.next_seq)
                     begin_direct_tail(app, &preceding, seq, submit_proof ? view_request : NULL);
+            }
+            if (app->protected_turn.enabled &&
+                (managed_first || submit_proof || terminal_current)) {
+                const char *source = terminal_current ? "terminal" : "submit";
+                json_decref(app->protected_turn.input);
+                app->protected_turn.input = json_pack("{s:I,s:s}", "seq", (json_int_t)seq,
+                    "source", source);
+                if (!app->protected_turn.input ||
+                    (!terminal_current && json_object_set_new(app->protected_turn.input,
+                        "request", json_string(view_request)) < 0) ||
+                    (private_bound && json_object_set_new(app->protected_turn.input,
+                        "private_input_sha256", json_string(private_digest)) < 0))
+                    protected_turn_hold(app);
             }
             app->initial_input.sequence = 0u;
             app->initial_input.turn[0] = '\0';
@@ -1063,7 +1188,8 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
                 memcpy(app->initial_input.session, session->id, sizeof(session->id));
                 app->managed_original_input_sequence = seq;
                 memcpy(app->managed_original_input_request, view_request, sizeof(view_request));
-                if (app->ui.direct_tail_access && managed_first && !app->direct_history.ineligible)
+                if (app->ui.direct_tail_access && managed_first && !private_bound &&
+                    !app->direct_history.ineligible)
                     begin_direct_tail(app, NULL, seq, view_request);
             }
         } else if (starts_direct) {
@@ -1077,6 +1203,42 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
             app->initial_input.sequence = 0u;
         }
     }
+    if (app->protected_turn.enabled && committed < 0 &&
+        (!direct || (admission && admission->attempted)))
+        protected_turn_hold(app);
+    if (!committed && turn_data && app->protected_turn.enabled) {
+        if (snag_protected_turn_event(&app->protected_turn.turn, seq, type, turn_data) < 0) {
+            protected_turn_hold(app);
+        } else if (app->protected_turn.turn.input_irc &&
+            app->protected_turn.turn.input_seq == seq) {
+            json_decref(app->protected_turn.input);
+            app->protected_turn.input = json_pack("{s:I,s:s}", "seq", (json_int_t)seq,
+                "source", "irc");
+            if (!app->protected_turn.input) protected_turn_hold(app);
+        } else if (!strcmp(type, "input_cancelled")) {
+            json_decref(app->protected_turn.input);
+            app->protected_turn.input = NULL;
+        }
+    }
+    json_decref(turn_data);
+    if (!committed && turn_close && app->protected_turn.enabled) {
+        int projection = turn_receipt ?
+            snag_session_append_public_turn(
+                &app->session, seq, app->ui.view_instance, turn_receipt) :
+            app->protected_turn.clean_projection ? 0 : 1;
+        if (projection) {
+            protected_turn_hold(app);
+            if (projection < 0) {
+                managed_subscription_protection_lost(app);
+                committed = snag_errorf(
+                    error, error_size, "turn projection durability is uncertain");
+            }
+        } else {
+            app->protected_turn.rich |= turn_receipt != NULL;
+            protected_turn_next(app);
+        }
+    }
+    json_decref(turn_receipt);
     snag_app_preview_boundary(app);
 #endif
     if (app->interrupt_requested == SNAG_INTERRUPT_CANCEL_PENDING &&
@@ -3714,6 +3876,7 @@ reload_config(struct app_state *app, char *error, size_t error_size)
 #if SNAJPAGENT_VM
     revoke_direct_tail(app);
     managed_subscription_protection_lost(app);
+    protected_turn_hold(app);
 #endif
     snag_config_init(&candidate);
     if (!candidate.shell) {
@@ -7142,6 +7305,7 @@ arm_assistant_preview(struct app_state *app, const char *turn, const char *respo
     uint64_t seq = later ? app->direct_history.sequence : app->initial_input.sequence;
     const char *input_turn = later ? app->direct_history.turn : app->initial_input.turn;
     if (!seq || strcmp(input_turn, turn) || app->direct_history.ineligible ||
+        app->protected_turn.annotated ||
         (!later && strcmp(app->initial_input.session, app->session.id)))
         return;
     app->assistant_preview.input_seq = seq;
@@ -7162,6 +7326,110 @@ checked_direct_literals(const struct snag_secret_set *protection, uint64_t deadl
         if (!snag_utf8_valid((const unsigned char *)secret, strlen(secret), true)) return false;
     }
     return deadline == UINT64_MAX || snag_monotonic_ms() < deadline;
+}
+
+static bool
+protected_render_matches(const struct app_state *app,
+    const struct snag_context_projection *projection)
+{
+    const struct snag_session *session = &app->session;
+    const struct snag_journal_cursor *source = &projection->source;
+    return projection->journal_covered && !projection->uncovered_auxiliary_input &&
+        source->next_seq == session->next_seq && source->offset == session->log_end &&
+        !strcmp(source->prev_sha256, session->prev_sha256) &&
+        !snag_media_request_has_images(projection->create_request.value) &&
+        !json_object_get(projection->create_request.value, "previous_response_id") &&
+        !app->voice && !app->audio && !json_object_size(app->config->mcp_servers);
+}
+
+static bool
+protected_dispatch_matches(const struct app_state *app, const struct snag_context_projection *p,
+    const struct snag_journal_cursor *expected)
+{
+    char hash[SNAG_SHA256_HEX_LEN + 1u];
+    size_t size;
+    return expected->next_seq == app->session.next_seq &&
+        expected->offset == app->session.log_end &&
+        !strcmp(expected->prev_sha256, app->session.prev_sha256) &&
+        snag_json_digest_bounded(
+            p->create_request.value, SNAG_CONTEXT_MAX_REQUEST, hash, &size) == 0 &&
+        size == p->create_request.bytes && !strcmp(hash, p->create_request.sha256);
+}
+
+static bool
+protected_capture(struct app_state *app, const struct snag_secret_set *transport)
+{
+    uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
+    return checked_direct_literals(transport, deadline) &&
+        snag_secret_set_merge_until(
+            &app->protected_turn.secrets, transport, deadline, NULL, 0u) == 0 &&
+        checked_direct_literals(&app->protected_turn.secrets, deadline);
+}
+
+bool
+snag_app_protected_compact_prepare(struct app_state *app,
+    const struct snag_context_projection *projection, bool exact_count)
+{
+    if (!app->protected_turn.enabled) return false;
+    char hash[SNAG_SHA256_HEX_LEN + 1u];
+    size_t size;
+    const struct snag_protected_turn *turn = &app->protected_turn.turn;
+    if (exact_count || !protected_render_matches(app, projection) ||
+        !turn->last_close || !projection->source_seq ||
+        projection->source_seq >= projection->source.next_seq ||
+        (turn->turn_started && projection->source_seq >= turn->turn_started) ||
+        snag_json_digest_bounded(projection->create_request.value, SNAG_CONTEXT_MAX_COMPACT,
+            hash, &size) < 0 || size != projection->create_request.bytes ||
+        strcmp(hash, projection->create_request.sha256)) {
+        protected_turn_hold(app);
+        return false;
+    }
+    return true;
+}
+
+void
+snag_app_protected_compact_event(struct app_state *app, int committed, uint64_t seq,
+    const char *type, const json_t *data)
+{
+    if (!app->protected_turn.enabled) return;
+    if (committed < 0 || snag_protected_turn_event(&app->protected_turn.turn, seq, type, data) < 0)
+        protected_turn_hold(app);
+}
+
+bool
+snag_app_protected_compact_dispatch(struct app_state *app,
+    const struct snag_context_projection *projection)
+{
+    if (!app->protected_turn.enabled) return false;
+    const struct snag_session *session = &app->session;
+    const struct snag_protected_turn *turn = &app->protected_turn.turn;
+    char hash[SNAG_SHA256_HEX_LEN + 1u];
+    size_t size;
+    if (session->next_seq != projection->source.next_seq + 1u ||
+        session->log_end <= projection->source.offset ||
+        session->active_compact_source_seq != projection->source_seq ||
+        !turn->compact[0] || strcmp(session->active_compact_id, turn->compact) ||
+        strcmp(session->active_compact_source_sha256, projection->model_input.sha256) ||
+        strcmp(session->active_compact_scope, projection->continuation_scope) ||
+        snag_json_digest_bounded(projection->create_request.value, SNAG_CONTEXT_MAX_COMPACT,
+            hash, &size) < 0 || size != projection->create_request.bytes ||
+        strcmp(hash, projection->create_request.sha256)) {
+        protected_turn_hold(app);
+        return false;
+    }
+    return true;
+}
+
+void
+snag_app_protected_compact_capture(struct app_state *app,
+    const struct snag_context_projection *projection, const struct snag_secret_set *transport)
+{
+    if (!app->protected_turn.enabled) return;
+    const struct snag_session *session = &app->session;
+    if (session->active_compact_source_seq != projection->source_seq ||
+        strcmp(session->active_compact_id, app->protected_turn.turn.compact) ||
+        !protected_capture(app, transport))
+        protected_turn_hold(app);
 }
 
 static bool
@@ -7851,8 +8119,11 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         uint64_t protection_deadline = app->managed_subscription_primary
             ? managed_subscription_deadline(app) : UINT64_MAX;
         bool fallback_candidate = fallback_protected && fallback_call && cycle == 2u;
+        if (app->protected_turn.enabled &&
+            (daybreak_call || pure_history_recovery || !protected_render_matches(app, &projection)))
+            protected_turn_hold(app);
         bool clean = !continuing && !timer_turn && !content && !pure_history_recovery &&
-            !compacted_before_response &&
+            !app->protected_turn.annotated && !compacted_before_response &&
             ((cycle == 1u && !fallback_call) || fallback_candidate) &&
             direct_public_response(app, &projection, steering, fallback_candidate);
         bool direct_history = clean && !read_only && !retry->attempts &&
@@ -7874,6 +8145,9 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
 #endif
         /* Closing responses use the turn's attachment even after goal status changes. */
         if (snag_app_hold_lost_goal_lease(app)) goto user_interrupted;
+#if SNAJPAGENT_VM
+        struct snag_journal_cursor protected_dispatch = {0};
+#endif
         app->response_started_ms = snag_monotonic_ms();
         if (commit_event(app, "response_started",
                 snag_app_response_started_data(app, turn_id, response_id, cycle, &projection,
@@ -7883,6 +8157,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             goto fail;
         }
 #if SNAJPAGENT_VM
+        if (app->protected_turn.enabled) protected_dispatch = direct_tail_bound(&app->session);
         if (fallback_candidate) fallback_protected = false;
         if (app->managed_subscription_primary && !direct)
             managed_subscription_protection_lost(app);
@@ -7938,9 +8213,25 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         if (direct && !app->managed_subscription_primary)
             arm_assistant_preview(app, turn_id, response_id, later);
 #endif
+        bool protected_cycle = false;
+#if SNAJPAGENT_VM
+        if (app->protected_turn.enabled) {
+            protected_cycle = protected_dispatch_matches(app, &projection, &protected_dispatch);
+            if (!protected_cycle) protected_turn_hold(app);
+        }
+#endif
         provider_rc = snag_app_provider_run(app, prompt, steering, cycle,
             projection.create_request.value, &credential, &graph, &provider_failure,
-            capture_protection ? &protection : NULL, error, sizeof(error), &provider_retry_count);
+            capture_protection || protected_cycle ? &protection : NULL, error, sizeof(error),
+            &provider_retry_count);
+#if SNAJPAGENT_VM
+        if (protected_cycle && app->protected_turn.enabled) {
+            if (!protected_capture(app, &protection))
+                protected_turn_hold(app);
+            else
+                ++app->protected_turn.checked_dispatches;
+        }
+#endif
 #if SNAJPAGENT_VM
         if (app->managed_subscription_primary && capture_protection)
             (void)managed_subscription_capture(app, NULL, &protection);
@@ -8223,11 +8514,18 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         int completed_rc = commit_event_with_request(app, "response_completed", completed, NULL,
             0u, &terminal, error, sizeof(error));
         int projection_rc = 1;
-        if (!completed_rc && json_array_size(rows))
+#if SNAJPAGENT_VM
+        bool rich_projection = app->protected_turn.rich || app->protected_turn.annotated ||
+            (app->protected_turn.enabled && !input);
+#else
+        bool rich_projection = false;
+#endif
+        if (!completed_rc && json_array_size(rows) && !rich_projection)
             projection_rc = snag_session_append_public_projection(&app->session, terminal.sequence,
                 app->ui.view_instance, response_id, rows, turn_id, input, later_projection);
 #if SNAJPAGENT_VM
         bool arm_direct = direct && input && projection_rc == 0;
+        app->protected_turn.clean_projection = arm_direct;
         if (app->managed_subscription_primary && mixed_proof && projection_rc == 0)
             app->managed_subscription_local_ms = 0u;
 #endif
@@ -8616,6 +8914,30 @@ snag_app_input_received_data(
 }
 
 static int
+echo_tracked_input(struct app_state *app, const char *prompt, bool timer_turn)
+{
+    const char *label = timer_turn ? "timer › " : app->ui.label;
+#if SNAJPAGENT_VM
+    if (app->protected_turn.annotated) {
+        if (!app->protected_turn.enabled) return 0;
+        struct snag_buf echo = {.max = SNAG_VM_PREVIEW_BYTES + 1u};
+        const struct snag_wire_secrets *literals = &app->protected_turn.secrets.wire;
+        uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
+        bool caption = json_object_get(app->protected_turn.input, "private_input_sha256") != NULL;
+        int projected = caption ? snag_vm_private_caption(&echo, prompt, strlen(prompt),
+                app->protected_turn.caption_bytes, literals, deadline) :
+            snag_vm_terminal_preview(&echo, prompt, strlen(prompt), literals, deadline);
+        int rc = 0;
+        if (projected == 0 && echo.len && snag_buf_terminate(&echo) == 0)
+            rc = snag_ui_submitted(&app->ui, label, (const char *)echo.data, !timer_turn);
+        snag_buf_free(&echo);
+        return rc;
+    }
+#endif
+    return snag_ui_submitted(&app->ui, label, prompt, !timer_turn);
+}
+
+static int
 run_tracked_turn(struct app_state *app, const char *prompt, const struct snag_queued_turn *queued,
     bool goal_turn, bool read_only, const json_t *content, bool timer_turn)
 {
@@ -8683,8 +9005,7 @@ run_tracked_turn(struct app_state *app, const char *prompt, const struct snag_qu
         /* Room traffic admitted as a turn prompt is not a submission: the
          * durable trail and the chat view already show it. */
         if (!app->execute && !snag_irc_prompt(prompt) &&
-            snag_ui_submitted(
-                &app->ui, timer_turn ? "timer › " : app->ui.label, prompt, !timer_turn) < 0)
+            echo_tracked_input(app, prompt, timer_turn) < 0)
             return 6;
         if (snag_ui_leaving(&app->ui)) return 0;
     }
@@ -9421,7 +9742,8 @@ submit_idle(
     } else {
 #if SNAJPAGENT_VM
         const struct snag_ui *ui = &app->ui;
-        if (app->direct_history.armed && observed_submit && input_view == SNAG_RENDER_ROLLOUT &&
+        if ((app->direct_history.armed || app->protected_turn.enabled) && observed_submit &&
+            input_view == SNAG_RENDER_ROLLOUT &&
             query == prompt && !snag_prompt_command(prompt) && !read_only && !app->draft_content &&
             !ui->input_captured && !ui->input_local && !app->session.active_turn &&
             !app->session.pending_input && !app->session.pending_controls &&
@@ -9463,6 +9785,7 @@ snag_app_hold_work(struct app_state *app)
 #if SNAJPAGENT_VM
     revoke_direct_tail(app);
     managed_subscription_protection_lost(app);
+    protected_turn_hold(app);
 #endif
     app->ui.input_received_ms = 0u;
 }
@@ -9663,17 +9986,17 @@ protected_direct_available(struct app_state *app)
 {
 #if SNAJPAGENT_VM
     const struct snag_session *session = &app->session;
-    return app->managed_primary_selection &&
-        app->managed_config_sha256 && !app->managed_initial_sha256 &&
-        !app->settings_write_uncertain && app->ui.submit_direct &&
-        app->direct_history.armed && !app->direct_history.ineligible &&
-        app->direct_history.covered_turns &&
+    bool clean = app->direct_history.armed && !app->direct_history.ineligible &&
         app->direct_history.covered_turns == session->turn_count &&
-        owner_idle(app, app->managed_resume) &&
-        direct_protection_sources(app, next_provider(app), UINT64_MAX, false) &&
+        direct_protection_sources(app, next_provider(app), UINT64_MAX, false);
+    bool rich = app->protected_turn.enabled && app->protected_turn.rich &&
+        app->protected_turn.covered_turns == session->turn_count &&
+        session->committed_end <= session->log_end && !session->append_rollback_pending;
+    return app->managed_primary_selection && app->managed_config_sha256 &&
+        !app->managed_initial_sha256 && !app->settings_write_uncertain && app->ui.submit_direct &&
+        session->turn_count && (clean || rich) && owner_idle(app, app->managed_resume) &&
         (!app->managed_subscription_primary ||
-            managed_subscription_account_valid(
-                app, &app->config->providers[1], NULL, 0u));
+            managed_subscription_account_valid(app, &app->config->providers[1], NULL, 0u));
 #else
     (void)app;
     return false;
@@ -11012,6 +11335,17 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         invalid_message = "managed fork snapshot cannot be inherited safely";
         goto invalid;
     }
+    if (managed && !managed->resume) {
+        uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
+        struct snag_secret_set *secrets = &app.protected_turn.secrets;
+        app.protected_turn.enabled = snag_secret_set_limit(secrets, SNAG_WIRE_BODY_MAX) == 0 &&
+            snag_secret_set_build_retained_until(secrets, &config, NULL, deadline, NULL, 0u) == 0 &&
+            (!app.managed_subscription_primary ||
+                snag_secret_set_merge_until(secrets, &app.managed_subscription_secrets,
+                    deadline, NULL, 0u) == 0) &&
+            checked_direct_literals(secrets, deadline);
+        if (!app.protected_turn.enabled) protected_turn_hold(&app);
+    }
     if (app.managed_resume &&
         (app.managed_subscription_primary != (managed->resume->auth_revision[0] != '\0') ||
             (app.managed_subscription_primary &&
@@ -11198,6 +11532,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
             snag_context_start_new(&app.session);
 #if SNAJPAGENT_VM
             app.direct_history.armed = true;
+            app.protected_turn.turn.last_close = 2u;
             direct_protection_pair(app.direct_history.covered_pairs,
                 snag_json_string(managed->fork, "user"),
                 snag_json_string(managed->fork, "assistant"));
@@ -11380,6 +11715,7 @@ out:
     snag_instructions_free(&app.turn_instructions);
     snag_model_cache_free(&app.model_cache);
 #if SNAJPAGENT_VM
+    protected_turn_hold(&app);
     snag_secret_set_free(&app.managed_subscription_secrets);
 #endif
     json_decref(app.draft_content);

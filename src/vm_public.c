@@ -391,16 +391,17 @@ snag_vm_plain_preview(struct snag_buf *text, const char *input, size_t length, b
     return 0;
 }
 
-int
-snag_vm_terminal_preview(struct snag_buf *preview, const char *text, size_t length,
+static int
+terminal_preview(struct snag_buf *preview, const char *text, size_t length, size_t visible,
     const struct snag_wire_secrets *literals, uint64_t deadline)
 {
     bool clipped = false;
-    for (size_t at = 0u; at < length;) {
+    for (size_t at = 0u; at < visible;) {
         if (snag_monotonic_ms() >= deadline) return snag_errno(ETIMEDOUT);
         const unsigned char *source = (const unsigned char *)text + at;
         size_t matched = snag_wire_secret_match(source, length - at, literals);
         if (matched) {
+            if (matched > visible - at) return snag_errno(ENOTSUP);
             if (snag_vm_plain_preview(preview, secret_marker, sizeof(secret_marker) - 1u,
                     &clipped) < 0)
                 return -1;
@@ -409,11 +410,35 @@ snag_vm_terminal_preview(struct snag_buf *preview, const char *text, size_t leng
             uint32_t scalar;
             int bytes = clipped ? 0 : preview_scalar(preview, source, length - at, &clipped);
             if (!bytes && clipped) bytes = (int)snag_utf8_decode(source, length - at, &scalar);
-            if (bytes <= 0) return snag_errno(EINVAL);
+            if (bytes <= 0 || (size_t)bytes > visible - at) return snag_errno(EINVAL);
             at += (size_t)bytes;
         }
     }
+    if (clipped && visible != length) return snag_errno(ENOTSUP);
     return snag_vm_preview_rescan(preview, literals, deadline);
+}
+
+int
+snag_vm_terminal_preview(struct snag_buf *preview, const char *text, size_t length,
+    const struct snag_wire_secrets *literals, uint64_t deadline)
+{
+    return terminal_preview(preview, text, length, length, literals, deadline);
+}
+
+int
+snag_vm_private_caption(struct snag_buf *preview, const char *text, size_t length, size_t visible,
+    const struct snag_wire_secrets *literals, uint64_t deadline)
+{
+    if (visible >= length) return snag_errno(EINVAL);
+    size_t first = visible > SNAG_WIRE_SECRET_MAX ? visible - SNAG_WIRE_SECRET_MAX : 0u;
+    /* Check overlaps as well as the greedy matches used in the display text. */
+    for (size_t at = first; at < visible; ++at) {
+        if (snag_monotonic_ms() >= deadline) return snag_errno(ETIMEDOUT);
+        if (snag_wire_secret_match((const unsigned char *)text + at, length - at, literals) >
+            visible - at)
+            return snag_errno(ENOTSUP);
+    }
+    return terminal_preview(preview, text, length, visible, literals, deadline);
 }
 
 int

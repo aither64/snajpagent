@@ -40,6 +40,9 @@ int snag_view_channel_send(struct snag_view_channel *, const json_t *);
 int snag_view_channel_write(struct snag_view_channel *);
 int snag_view_channel_read(struct snag_view_channel *, json_t **);
 
+/* Validate a present private annotation against the submitted UTF-8 bytes. */
+int snag_view_private_input_digest(const json_t *, const char *text, char *digest);
+
 struct snag_view_server;
 struct snag_view_callbacks {
     /* All callbacks run on the presentation owner, never on the engine. */
@@ -48,7 +51,7 @@ struct snag_view_callbacks {
     /* Generation zero is an independent send, never a controller attachment. */
     int (*submit)(void *, const char *id, const char *text, const json_t *route,
         uint64_t generation, bool terminal, bool queued, int verbosity, bool echoed, bool local,
-        const json_t *capture);
+        const json_t *capture, const json_t *private_input);
     int (*control)(void *, bool quit);
     void *opaque;
     int (*feedback)(void *, const json_t *route, enum snag_term_feedback,

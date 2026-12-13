@@ -213,9 +213,9 @@ bound(void *opaque, uint64_t generation)
 static int
 submit(void *opaque, const char *id, const char *text, const json_t *route,
     uint64_t generation, bool terminal, bool queued, int verbosity, bool echoed, bool local,
-    const json_t *capture)
+    const json_t *capture, const json_t *private_input)
 {
-    assert(!queued && verbosity == -1 && !echoed && !local && !capture);
+    assert(!queued && verbosity == -1 && !echoed && !local && !capture && !private_input);
     struct engine *engine = opaque;
     assert(generation == engine->generation && generation && !terminal);
     assert(strlen(id) == SNAG_ID_HEX_LEN && !strcmp(text, "direct prompt ž"));
@@ -279,8 +279,10 @@ test_server(void)
     struct snag_view_channel pair[2];
     assert(snag_view_channel_pair(pair) == 0);
     struct engine engine = {0};
-    struct snag_view_callbacks callbacks = {bound, submit, control, &engine, NULL, NULL,
-        input_control, NULL, NULL, false};
+    struct snag_view_callbacks callbacks = {
+        .bound = bound, .submit = submit, .control = control, .opaque = &engine,
+        .input_control = input_control,
+    };
     const char *session = "11111111111111111111111111111111";
     const char *request = "22222222222222222222222222222222";
     struct snag_view_server *server = snag_view_server_direct(&pair[1], session, callbacks);
@@ -407,8 +409,10 @@ test_lost_workspace(void)
     struct snag_view_channel pair[2];
     assert(snag_view_channel_pair(pair) == 0);
     struct engine engine = {0};
-    struct snag_view_callbacks callbacks = {bound, submit, control, &engine, NULL, NULL,
-        input_control, NULL, NULL, false};
+    struct snag_view_callbacks callbacks = {
+        .bound = bound, .submit = submit, .control = control, .opaque = &engine,
+        .input_control = input_control,
+    };
     struct snag_view_server *server = snag_view_server_direct(&pair[1],
         "11111111111111111111111111111111", callbacks);
     assert(server);

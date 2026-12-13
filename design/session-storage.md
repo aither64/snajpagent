@@ -1822,6 +1822,30 @@ valid and the protected reader holds its range. See
 [protected completed ranges](history-helper.md#protected-completed-ranges)
 for the private reader contract.
 
+### Coding-turn projection
+
+Version 4 uses the same optional kind and appends after the semantic turn
+close. Its checked binary anchor names the close, including its end and
+digest. The receipt binds native session and creation time, SV/1 instance,
+policy, turn, input provenance, and ordered row coordinates. Terminal
+graph and input events retain their existing formats. Older semantic replay
+still skips the optional record.
+
+The producer follows the typed request replay and verifies the materialized
+request at dispatch. It retains applicable masks across response cycles,
+admitted steering, tool calls and results, captured compaction and later
+turns. The protected projection consists of whole masked public fields with
+fixed tool labels. The cold helper checks the journal's event coordinates
+and uses the persisted projection. A lost source or disputed append holds
+the suffix. A later simple request cannot restore coverage for that owner.
+
+For annotated Submit, the receipt carries only the private-input commitment
+alongside its native input sequence and request ID. The producer masks the
+visible caption against the full original and retains the private literals
+for subsequent projections in this live owner. The literal inventory remains
+in memory. The original prompt remains in the private journal for ordinary
+native replay.
+
 ## Payload ownership and checkpoint contents
 
 Store each original input, accepted correction, tool argument/result, retained

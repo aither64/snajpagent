@@ -3997,6 +3997,13 @@ snag_context_compact_request_build(struct snag_session *session, const char *mod
         goto out;
     }
     projection->source_seq = builder.compact_source_seq;
+    if (!rebased_without_summary && session->binary && !session->append_rollback_pending) {
+        projection->journal_covered = true;
+        projection->source.next_seq = session->next_seq;
+        projection->source.offset = session->log_end;
+        memcpy(projection->source.prev_sha256, session->prev_sha256,
+            sizeof(projection->source.prev_sha256));
+    }
     if (continuation_scope && !snag_strcpy(projection->continuation_scope,
                                   sizeof(projection->continuation_scope), continuation_scope))
         goto out;
@@ -4539,6 +4546,14 @@ snag_context_build(struct snag_session *session, const char *model, const char *
         (void)snag_fail(
             error, error_size, EINVAL, "response projection does not end at an active turn");
         goto out;
+    }
+    if (!history_recovery_only && !rebased_without_summary && session->binary &&
+        session->committed_end == session->log_end && !session->append_rollback_pending) {
+        projection->journal_covered = true;
+        projection->source.next_seq = session->next_seq;
+        projection->source.offset = session->log_end;
+        memcpy(projection->source.prev_sha256, session->prev_sha256,
+            sizeof(projection->source.prev_sha256));
     }
     if (append_deferred_input(&builder) < 0) {
         snag_errorf(error, error_size, "cannot append deferred input");

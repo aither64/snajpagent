@@ -2100,9 +2100,9 @@ codex_compact_output(struct provider_ctx *ctx, const json_t *request,
 }
 
 int
-snag_provider_responses_compact(const struct snag_provider_connection *connection,
-    const json_t *compact_request, struct snag_json_document *output, char *error,
-    size_t error_size, unsigned int *retry_count)
+snag_provider_responses_compact_observed(const struct snag_provider_connection *connection,
+    const json_t *compact_request, struct snag_json_document *output,
+    struct snag_secret_set *protection, char *error, size_t error_size, unsigned int *retry_count)
 {
     struct provider_ctx ctx;
     int rc = -1;
@@ -2114,6 +2114,7 @@ snag_provider_responses_compact(const struct snag_provider_connection *connectio
     bool codex = snag_auth_uses_codex(connection->provider->auth);
     provider_ctx_init(&ctx, connection, SNAG_CONTEXT_MAX_COMPACT, SNAG_CONTEXT_MAX_COMPACT);
     ctx.compact = true;
+    ctx.protection_out = protection;
     /* A summary can stay silent for minutes while the provider ingests a large
      * source; the request timeout bounds it, not the provider idle timeout. */
     ctx.low_speed_ms = connection->provider->request_timeout_ms;
@@ -2143,6 +2144,15 @@ snag_provider_responses_compact(const struct snag_provider_connection *connectio
         (status == 404 || status == 405 || status == 501 || status == 502 || status == 503))
         rc = SNAG_PROVIDER_UNSUPPORTED;
     return provider_ctx_finish(&ctx, rc, error, error_size);
+}
+
+int
+snag_provider_responses_compact(const struct snag_provider_connection *connection,
+    const json_t *compact_request, struct snag_json_document *output, char *error,
+    size_t error_size, unsigned int *retry_count)
+{
+    return snag_provider_responses_compact_observed(
+        connection, compact_request, output, NULL, error, error_size, retry_count);
 }
 
 int

@@ -1,0 +1,598 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#include "protected_turn.h"
+#include "base.h"
+#include "context.h"
+#include "json.h"
+#include "secret_source.h"
+#include "turn.h"
+
+#include <errno.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <string.h>
+
+static const char *
+event_id(const json_t *data, const char *key)
+{
+    const char *value = snag_json_bounded_string(json_object_get(data, key), SNAG_ID_HEX_LEN);
+    return value && snag_hex_is_lower(value, SNAG_ID_HEX_LEN) ? value : NULL;
+}
+
+static bool
+same(const json_t *data, const char *key, const char *value)
+{
+    const char *text = snag_json_string(data, key);
+    return text && strlen(text) == json_string_length(json_object_get(data, key)) &&
+        !strcmp(text, value);
+}
+
+static bool
+cycle_matches(const struct snag_protected_turn *turn, const json_t *data)
+{
+    uint64_t cycle;
+    return turn->response_open && same(data, "turn_id", turn->turn) &&
+        same(data, "response_id", turn->response) &&
+        snag_json_integer_u64(data, "cycle", &cycle) == 0 && cycle == turn->cycle;
+}
+
+static int
+remember_source(json_t **sources, const char *id, uint64_t seq, uint64_t origin, const char *kind,
+    const json_t *data)
+{
+    if (!id) return snag_errno(EBADMSG);
+    if (!*sources) *sources = json_object();
+    json_t *source = json_pack("{s:I,s:I,s:s,s:O}", "seq", (json_int_t)seq,
+        "origin", (json_int_t)origin, "kind", kind, "data", data);
+    if (!source) return -1;
+    int rc = *sources ? json_object_set(*sources, id, source) : -1;
+    json_decref(source);
+    return rc;
+}
+
+static bool
+plain_source(const json_t *data)
+{
+    const char *text = snag_json_string(data, "text");
+    return text && json_string_length(json_object_get(data, "text")) == strlen(text) &&
+        !json_object_get(data, "content") && !json_object_get(data, "voice") &&
+        !json_is_true(json_object_get(data, "read_only"));
+}
+
+static int
+track_queue(struct snag_protected_turn *turn, uint64_t seq, const char *type, const json_t *data)
+{
+    if (!strcmp(type, "future_turn_cancelled")) {
+        const json_t *ids = json_object_get(data, "queue_ids");
+        size_t i;
+        json_t *item;
+        json_array_foreach((json_t *)ids, i, item) {
+            const char *id = json_string_value(item);
+            if (!id || json_object_del(turn->queue, id) < 0) return snag_errno(EBADMSG);
+        }
+        return i > 0u ? 0 : snag_errno(EBADMSG);
+    }
+    const char *id = event_id(data, "queue_id");
+    const json_t *original = id ? json_object_get(turn->queue, id) : NULL;
+    bool edit = !strcmp(type, "future_turn_edited");
+    uint64_t origin = seq;
+    if (!id || edit != (original != NULL) ||
+        (edit && snag_json_integer_u64(original, "origin", &origin) < 0))
+        return snag_errno(EBADMSG);
+    return remember_source(&turn->queue, id, seq, origin, type, data);
+}
+
+static int
+add_row(struct snag_protected_turn *turn, uint64_t seq, uint64_t source, const char *id,
+    const char *role, const json_t *text)
+{
+    size_t bytes = json_string_length(text);
+    if (!json_is_string(text) || bytes != strlen(json_string_value(text)) ||
+        json_array_size(turn->items) == SNAG_VM_TERMINAL_ROWS)
+        return snag_errno(ENOTSUP);
+    json_t *row = json_pack("{s:I,s:I,s:s,s:s,s:I,s:O}", "seq", (json_int_t)seq, "source",
+        (json_int_t)source, "id", id, "role", role, "end", (json_int_t)bytes, "text", text);
+    if (!turn->items) turn->items = json_array();
+    if (!row) return -1;
+    int rc = turn->items ? json_array_append(turn->items, row) : -1;
+    json_decref(row);
+    return rc;
+}
+
+static int
+add_event_row(struct snag_protected_turn *turn, uint64_t seq, uint64_t source,
+    const char *type, const char *role, const json_t *text)
+{
+    char id[64];
+    int n = snprintf(id, sizeof(id), "event/%" PRIu64 "/%s", source, type);
+    return n > 0 && (size_t)n < sizeof(id) ?
+        add_row(turn, seq, source, id, role, text) : snag_errno(EOVERFLOW);
+}
+
+static int
+begin_queued(struct snag_protected_turn *turn, uint64_t seq, const json_t *data)
+{
+    const char *id = event_id(data, "queue_id");
+    const json_t *entry = id ? json_object_get(turn->queue, id) : NULL;
+    const json_t *input = json_object_get(entry, "data");
+    const char *type = snag_json_string(entry, "kind");
+    uint64_t origin, original, source, seen;
+    if (!type || !plain_source(input) ||
+        snag_json_integer_u64(data, "queue_seq", &original) < 0 ||
+        snag_json_integer_u64(entry, "origin", &origin) < 0 || origin != original ||
+        snag_json_integer_u64(entry, "seq", &source) < 0 ||
+        !json_equal(json_object_get(input, "text"), json_object_get(data, "text")))
+        return snag_errno(ENOTSUP);
+    const char *key;
+    json_t *value;
+    json_object_foreach(turn->queue, key, value) {
+        (void)key;
+        if (snag_json_integer_u64(value, "origin", &seen) < 0 || seen < origin)
+            return snag_errno(EBADMSG);
+    }
+    if (add_event_row(turn, seq, source, type, "user", json_object_get(input, "text")) < 0)
+        return -1;
+    return json_object_del(turn->queue, id);
+}
+
+static int
+begin_turn(struct snag_protected_turn *turn, uint64_t seq, const json_t *data)
+{
+    const char *id = event_id(data, "turn_id");
+    const char *kind = snag_json_string(data, "input_kind");
+    if (turn->start || !id || !plain_source(data)) return snag_errno(ENOTSUP);
+    if (snag_string_in(kind, "direct")) {
+        if (!turn->input || !plain_source(turn->input) ||
+            !json_equal(json_object_get(turn->input, "text"), json_object_get(data, "text")))
+            return snag_errno(ENOTSUP);
+        turn->kind = "direct";
+        turn->start = turn->input_seq;
+        if (!turn->input_irc && add_event_row(turn, turn->start, turn->start,
+                "input_received", "user", json_object_get(turn->input, "text")) < 0)
+            return -1;
+    } else if (turn->input) {
+        return snag_errno(EBADMSG);
+    } else if (snag_string_in(kind, "queued")) {
+        if (begin_queued(turn, seq, data) < 0) return -1;
+        turn->kind = "queued";
+        turn->start = seq;
+    } else if (snag_string_in(kind, "goal")) {
+        turn->kind = "goal";
+        turn->start = seq;
+    } else {
+        return snag_errno(ENOTSUP);
+    }
+    turn->turn_started = seq;
+    memcpy(turn->turn, id, sizeof(turn->turn));
+    return 0;
+}
+
+static int
+consume_steers(struct snag_protected_turn *turn, uint64_t seq, const json_t *data)
+{
+    const json_t *ids = json_object_get(data, "steering_ids");
+    if (!json_is_array(ids)) return snag_errno(EBADMSG);
+    size_t i;
+    json_t *item;
+    json_array_foreach((json_t *)ids, i, item) {
+        const char *id = json_string_value(item);
+        json_t *entry = id ? json_object_get(turn->steers, id) : NULL;
+        const json_t *input = json_object_get(entry, "data");
+        const char *type = snag_json_string(entry, "kind");
+        uint64_t source;
+        if (!type || !plain_source(input) ||
+            snag_json_integer_u64(entry, "seq", &source) < 0 || source >= seq)
+            return snag_errno(ENOTSUP);
+        if (!json_object_get(entry, "consumed")) {
+            if ((!strcmp(type, "steering_added") && add_event_row(turn, seq, source, type,
+                    "user", json_object_get(input, "text")) < 0) ||
+                json_object_set_new(entry, "consumed", json_true()) < 0)
+                return -1;
+        }
+    }
+    return 0;
+}
+
+static int
+start_response(struct snag_protected_turn *turn, uint64_t seq, const json_t *data)
+{
+    const char *id = event_id(data, "response_id");
+    const char *hash = snag_json_string(data, "request_sha256");
+    uint64_t cycle;
+    const char *summary = snag_json_string(data, "compact_id");
+    if (!turn->start || turn->response_open || turn->cancelled || json_object_size(turn->calls) ||
+        turn->compact[0] || strcmp(summary ? summary : "", turn->summary) ||
+        !id || json_object_get(turn->responses, id) || !same(data, "turn_id", turn->turn) ||
+        !hash || !snag_hex_is_lower(hash, SNAG_SHA256_HEX_LEN) ||
+        snag_json_integer_u64(data, "cycle", &cycle) < 0 || cycle != turn->cycle + 1u ||
+        consume_steers(turn, seq, data) < 0)
+        return snag_errno(ENOTSUP);
+    if (!turn->responses) turn->responses = json_object();
+    if (json_object_set(turn->responses, id, json_true()) < 0) return -1;
+    memcpy(turn->response, id, sizeof(turn->response));
+    turn->final[0] = '\0';
+    turn->cycle = cycle;
+    turn->sampled = turn->response_open = true;
+    return 0;
+}
+
+static bool
+same_item(const json_t *first, const json_t *second, bool partial)
+{
+    return json_equal(json_object_get(first, "kind"), json_object_get(second, "kind")) &&
+        json_equal(json_object_get(first, "phase"), json_object_get(second, "phase")) &&
+        json_equal(json_object_get(first, "provider_item_id"),
+            json_object_get(second, "provider_item_id")) &&
+        (!partial || json_equal(json_object_get(first, "local_item_id"),
+            json_object_get(second, "local_item_id")));
+}
+
+static int
+response_output(struct snag_protected_turn *turn, const json_t *data)
+{
+    uint64_t index, offset;
+    const json_t *item = json_object_get(data, "item");
+    const json_t *text = json_object_get(item, "text");
+    if (!cycle_matches(turn, data) || !json_string_length(text) ||
+        !snag_string_in(snag_json_string(item, "kind"), "assistant refusal") ||
+        snag_json_integer_u64(data, "index", &index) < 0 ||
+        snag_json_integer_u64(data, "offset", &offset) < 0 ||
+        index >= SNAG_VM_TERMINAL_ROWS || index > json_array_size(turn->fragments))
+        return snag_errno(ENOTSUP);
+    if (!turn->fragments) turn->fragments = json_array();
+    if (!turn->fragments) return -1;
+    if (index == json_array_size(turn->fragments))
+        return !offset ? json_array_append(turn->fragments, (json_t *)item) : snag_errno(EBADMSG);
+
+    json_t *prior = json_array_get(turn->fragments, (size_t)index);
+    const json_t *prefix = json_object_get(prior, "text");
+    size_t added = json_string_length(text);
+    if (index + 1u != json_array_size(turn->fragments) || !same_item(prior, item, true) ||
+        offset != json_string_length(prefix) || offset > SNAG_MAX_PUBLIC_ITEM ||
+        added > SNAG_MAX_PUBLIC_ITEM - offset)
+        return snag_errno(EBADMSG);
+    struct snag_buf bytes = {.max = SNAG_MAX_PUBLIC_ITEM};
+    int rc = -1;
+    if (snag_buf_append(&bytes, json_string_value(prefix), (size_t)offset) == 0 &&
+        snag_buf_append(&bytes, json_string_value(text), added) == 0) {
+        json_t *replacement = json_copy(prior);
+        if (replacement && json_object_set_new(replacement, "text",
+                json_stringn((const char *)bytes.data, bytes.len)) == 0)
+            rc = json_array_set(turn->fragments, (size_t)index, replacement);
+        json_decref(replacement);
+    }
+    snag_secret_clear(bytes.data, bytes.len);
+    snag_buf_free(&bytes);
+    return rc;
+}
+
+static int
+end_response(struct snag_protected_turn *turn, uint64_t seq, const char *type, const json_t *data)
+{
+    bool partial = strcmp(type, "response_completed") != 0;
+    const json_t *items = json_object_get(data, partial ? "partial_public" : "items");
+    if (!cycle_matches(turn, data) || !json_is_array(items)) return snag_errno(EBADMSG);
+    if (partial &&
+        !(same(data, "origin", "user") && same(data, "reason", "cancelled") && turn->cancelled) &&
+        !(same(data, "origin", "steering") && same(data, "reason", "steered")) &&
+        !(same(data, "origin", "user") && same(data, "reason", "control")))
+        return snag_errno(ENOTSUP);
+
+    size_t ordinal = 0u, i;
+    json_t *item;
+    json_array_foreach((json_t *)items, i, item) {
+        const char *kind = snag_json_string(item, "kind");
+        if (!partial && snag_string_in(kind, "tool_call")) {
+            const char *id = snag_json_string(item, "call_id");
+            if (!turn->calls) turn->calls = json_object();
+            if (!id || !*id || !turn->calls || json_object_get(turn->calls, id) ||
+                json_object_set_new(turn->calls, id, json_false()) < 0)
+                return snag_errno(EBADMSG);
+            continue;
+        }
+        if (!snag_string_in(kind, "assistant refusal")) return snag_errno(ENOTSUP);
+        const json_t *fragment = json_array_get(turn->fragments, ordinal);
+        const json_t *prefix = json_object_get(fragment, "text");
+        const json_t *text = json_object_get(item, "text");
+        size_t covered = json_string_length(prefix), bytes = json_string_length(text);
+        if (!json_is_string(text) || bytes > SNAG_MAX_PUBLIC_ITEM ||
+            (partial && (!fragment || covered != bytes)) ||
+            (fragment && (!same_item(fragment, item, partial) || covered > bytes ||
+                memcmp(json_string_value(prefix), json_string_value(text), covered))))
+            return snag_errno(EBADMSG);
+        char id[SNAG_ID_HEX_LEN + 24u];
+        snprintf(id, sizeof(id), "%s/%zu", turn->response, ordinal++);
+        if (add_row(turn, seq, seq, id, "assistant", text) < 0) return -1;
+        if (!partial && same(item, "phase", "final_answer")) {
+            const char *local = event_id(item, "local_item_id");
+            if (!local || turn->final[0]) return snag_errno(EBADMSG);
+            memcpy(turn->final, local, sizeof(turn->final));
+        }
+    }
+    if (ordinal < json_array_size(turn->fragments)) return snag_errno(EBADMSG);
+    json_decref(turn->fragments);
+    turn->fragments = NULL;
+    turn->response_open = false;
+    return 0;
+}
+
+static int
+tool_event(struct snag_protected_turn *turn, uint64_t seq, const char *type, const json_t *data)
+{
+    const char *id = snag_json_string(data, "call_id");
+    const json_t *call = id ? json_object_get(turn->calls, id) : NULL;
+    bool start = !strcmp(type, "tool_started");
+    if (!call || turn->response_open || !same(data, "turn_id", turn->turn))
+        return snag_errno(ENOTSUP);
+    if (start) {
+        if (!json_is_false(call) || json_object_set_new(turn->calls, id, json_true()) < 0)
+            return snag_errno(EBADMSG);
+    } else {
+        const json_t *result = json_object_get(data, "result");
+        if ((!json_is_true(call) && !same(result, "status", "not_run")) ||
+            same(result, "status", "outcome_unknown") || json_object_del(turn->calls, id) < 0)
+            return snag_errno(EBADMSG);
+    }
+    json_t *label = json_string(start ? "Tool started" : "Tool finished");
+    int rc = label ? add_event_row(turn, seq, seq, type, "tool", label) : -1;
+    json_decref(label);
+    return rc;
+}
+
+static int
+empty_failed_response(struct snag_protected_turn *turn, const char *type, const json_t *data)
+{
+    if (!cycle_matches(turn, data) || json_array_size(turn->fragments) ||
+        json_array_size(json_object_get(data, "partial_public")) || turn->cancelled ||
+        (!strcmp(type, "response_failed") &&
+            (!same(data, "class", "provider") ||
+                !json_is_false(json_object_get(data, "policy_stopped")) ||
+                !json_is_false(json_object_get(data, "new_input")) ||
+                json_object_get(data, "policy"))))
+        return snag_errno(ENOTSUP);
+    turn->response_open = false;
+    return 0;
+}
+
+static int
+compact_event(struct snag_protected_turn *turn, uint64_t seq, const char *type, const json_t *data)
+{
+    const char *id = event_id(data, "compact_id");
+    if (!id || turn->response_open || json_object_size(turn->calls)) return snag_errno(ENOTSUP);
+    if (!strcmp(type, "compaction_started")) {
+        const char *old = snag_json_string(data, "predecessor_compact_id");
+        const char *source = snag_json_string(data, "source_sha256");
+        const char *scope = snag_json_string(data, "continuation_scope");
+        uint64_t through;
+        if (turn->compact[0] || strcmp(old ? old : "", turn->summary) ||
+            !source || !snag_hex_is_lower(source, SNAG_SHA256_HEX_LEN) ||
+            !scope || !snag_hex_is_lower(scope, SNAG_SHA256_HEX_LEN) ||
+            snag_json_integer_u64(data, "source_seq", &through) < 0 ||
+            !turn->last_close || !through || through >= seq ||
+            (turn->turn_started && through >= turn->turn_started))
+            return snag_errno(ENOTSUP);
+        memcpy(turn->compact, id, sizeof(turn->compact));
+        memcpy(turn->compact_source, source, sizeof(turn->compact_source));
+        memcpy(turn->compact_scope, scope, sizeof(turn->compact_scope));
+        return 0;
+    }
+    if (strcmp(turn->compact, id)) return snag_errno(EBADMSG);
+    if (!strcmp(type, "compaction_completed")) {
+        const char *output = snag_json_string(data, "output_sha256");
+        char hash[SNAG_SHA256_HEX_LEN + 1u];
+        if (!same(data, "source_sha256", turn->compact_source) ||
+            !same(data, "continuation_scope", turn->compact_scope) ||
+            !output || !snag_hex_is_lower(output, SNAG_SHA256_HEX_LEN) ||
+            snag_json_digest_bounded(json_object_get(data, "output"),
+                SNAG_CONTEXT_MAX_COMPACT, hash, NULL) < 0 || strcmp(hash, output))
+            return snag_errno(EBADMSG);
+        memcpy(turn->summary, turn->compact, sizeof(turn->summary));
+    }
+    turn->compact[0] = turn->compact_source[0] = turn->compact_scope[0] = '\0';
+    return 0;
+}
+
+static int
+close_turn(struct snag_protected_turn *turn, uint64_t seq, const char *type, const json_t *data)
+{
+    if (!turn->start || !turn->sampled || turn->response_open || turn->compact[0] ||
+        json_object_size(turn->calls) ||
+        !same(data, "turn_id", turn->turn))
+        return snag_errno(ENOTSUP);
+    if (!strcmp(type, "turn_interrupted")) {
+        if (!turn->cancelled || !same(data, "origin", "user") || !same(data, "reason", "cancelled"))
+            return snag_errno(ENOTSUP);
+        turn->outcome = "turn_interrupted";
+    } else if (!strcmp(type, "turn_completed_silent")) {
+        if (turn->cancelled || turn->final[0] || !same(data, "response_id", turn->response))
+            return snag_errno(ENOTSUP);
+        turn->outcome = "turn_completed_silent";
+    } else {
+        if (turn->cancelled || !turn->final[0] || !same(data, "final_item_id", turn->final) ||
+            !same(data, "final_response_id", turn->response))
+            return snag_errno(ENOTSUP);
+        turn->outcome = "turn_completed";
+    }
+    turn->last_close = seq;
+    return 0;
+}
+
+int
+snag_protected_turn_event(struct snag_protected_turn *turn, uint64_t seq, const char *type,
+    const json_t *data)
+{
+    if (turn->outcome) return snag_errno(ENOTSUP);
+    if (snag_string_in(type, "compaction_started compaction_interrupted compaction_completed"))
+        return compact_event(turn, seq, type, data);
+    if (!strcmp(type, "session_forked")) {
+        if (seq != 2u || turn->last_close) return snag_errno(EBADMSG);
+        turn->last_close = seq;
+        return 0;
+    }
+    if (snag_string_in(type, "future_turn_queued future_turn_edited future_turn_cancelled"))
+        return track_queue(turn, seq, type, data);
+    const json_t *input = !strcmp(type, "irc_admitted") ? json_object_get(data, "input") :
+        !strcmp(type, "input_received") ? data : NULL;
+    if (input) {
+        if (turn->input || turn->start || !plain_source(input) ||
+            json_object_get(input, "origin"))
+            return snag_errno(ENOTSUP);
+        turn->input_irc = input != data;
+        turn->input = json_incref((json_t *)input);
+        turn->input_seq = seq;
+        return 0;
+    }
+    bool irc = !strcmp(type, "irc_admitted");
+    const json_t *steer = irc ? json_object_get(data, "steering") :
+        !strcmp(type, "steering_added") ? data : NULL;
+    if (steer || !strcmp(type, "irc_reply_reminder")) {
+        if (!steer) steer = data;
+        const char *id = event_id(steer, "steering_id");
+        if (!id || json_object_get(turn->steers, id)) return snag_errno(EBADMSG);
+        return remember_source(&turn->steers, id, seq, seq, irc ? type :
+            !strcmp(type, "irc_reply_reminder") ? type : "steering_added", steer);
+    }
+    if (!strcmp(type, "input_cancelled") && !turn->start) {
+        json_decref(turn->input);
+        turn->input = NULL;
+        turn->input_seq = 0u;
+        return 0;
+    }
+    if (!strcmp(type, "turn_started")) return begin_turn(turn, seq, data);
+    if (!strcmp(type, "response_started")) return start_response(turn, seq, data);
+    if (!strcmp(type, "response_output")) return response_output(turn, data);
+    if (snag_string_in(type, "response_completed response_interrupted"))
+        return end_response(turn, seq, type, data);
+    if (snag_string_in(type, "response_failed response_capacity_rejected"))
+        return empty_failed_response(turn, type, data);
+    if (snag_string_in(type, "tool_started tool_finished"))
+        return tool_event(turn, seq, type, data);
+    if (!strcmp(type, "turn_cancel_requested") && turn->start && !turn->cancelled &&
+        same(data, "turn_id", turn->turn)) {
+        turn->cancelled = true;
+        return 0;
+    }
+    if (snag_string_in(type, "turn_completed turn_completed_silent turn_interrupted"))
+        return close_turn(turn, seq, type, data);
+    if (snag_string_in(type,
+            "session_created session_named session_options session_checkpoint "
+            "cwd_changed banner_updated model_selection_changed turn_model_changed effort_changed "
+            "context_selection_changed command_shell_changed service_tier_changed "
+            "fallback_changed control_requested control_started control_finished "
+            "input_admitted steering_updated steering_deferred future_queue_state "
+            "goal_started goal_replaced goal_reworded goal_locked goal_paused goal_blocked "
+            "goal_completed goal_resumed goal_cancelled goal_blocked_wait_for retry_auto_changed "
+            "turn_yield_requested turn_recovery turn_fallback_started process_output "
+            "process_closed irc_event irc_event_v2 "
+            "irc_snapshot irc_admitted irc_sleep_set irc_sleep_woke rule_log rule_transform"))
+        return 0;
+    return snag_errno(ENOTSUP);
+}
+
+void
+snag_protected_turn_close(struct snag_protected_turn *turn)
+{
+    json_decref(turn->queue);
+    json_decref(turn->steers);
+    json_decref(turn->items);
+    json_decref(turn->calls);
+    json_decref(turn->fragments);
+    json_decref(turn->input);
+    json_decref(turn->responses);
+    *turn = (struct snag_protected_turn){0};
+}
+
+void
+snag_protected_turn_advance(struct snag_protected_turn *turn)
+{
+    json_t *steers = NULL;
+    if (turn->outcome && strcmp(turn->outcome, "turn_interrupted")) {
+        steers = turn->steers;
+        const char *id;
+        json_t *source;
+        void *next;
+        json_object_foreach_safe(steers, next, id, source) {
+            if (json_object_get(source, "consumed")) json_object_del(steers, id);
+        }
+    } else {
+        json_decref(turn->steers);
+    }
+    char summary[SNAG_ID_HEX_LEN + 1u];
+    memcpy(summary, turn->summary, sizeof(summary));
+    uint64_t last_close = turn->last_close;
+    json_t *queue = turn->queue;
+    turn->queue = turn->steers = NULL;
+    snag_protected_turn_close(turn);
+    turn->queue = queue;
+    turn->steers = steers;
+    turn->last_close = last_close;
+    memcpy(turn->summary, summary, sizeof(turn->summary));
+}
+
+json_t *
+snag_protected_turn_rows(const struct snag_protected_turn *turn,
+    const struct snag_wire_secrets *literals, const size_t *private_caption, uint64_t deadline)
+{
+    if (!turn->outcome || !literals ||
+        (private_caption && (!turn->input_seq ||
+            !same(json_array_get(turn->items, 0u), "role", "user"))))
+        return NULL;
+    json_t *rows = json_array();
+    if (!rows) return NULL;
+    size_t i;
+    json_t *item;
+    json_array_foreach(turn->items, i, item) {
+        const json_t *text = json_object_get(item, "text");
+        struct snag_buf preview = {.max = SNAG_VM_PREVIEW_BYTES};
+        bool tool = same(item, "role", "tool");
+        const char *value = json_string_value(text);
+        size_t length = json_string_length(text);
+        int rc = private_caption && !i ?
+            snag_vm_private_caption(&preview, value, length, *private_caption, literals, deadline) :
+            snag_vm_terminal_preview(&preview, value, length, literals, deadline);
+        json_t *row = rc < 0 ? NULL : json_copy(item);
+        if (row && (!tool || (preview.len == json_string_length(text) &&
+                !memcmp(preview.data, json_string_value(text), preview.len))) &&
+            json_object_set_new(row, "text",
+                json_stringn(preview.data ? (const char *)preview.data : "", preview.len)) == 0)
+            rc = json_array_append(rows, row);
+        else
+            rc = -1;
+        json_decref(row);
+        snag_buf_free(&preview);
+        if (rc < 0) {
+            json_decref(rows);
+            return NULL;
+        }
+    }
+    return rows;
+}
+
+bool
+snag_protected_turn_rows_match(const struct snag_protected_turn *turn, const json_t *rows,
+    bool private_input)
+{
+    if (!turn->outcome || !json_is_array(rows) ||
+        json_array_size(rows) != json_array_size(turn->items))
+        return false;
+    size_t i;
+    json_t *item;
+    json_array_foreach((json_t *)rows, i, item) {
+        const json_t *expected = json_array_get(turn->items, i);
+        const json_t *text = json_object_get(item, "text");
+        const char *value = json_string_value(text);
+        if (!snag_json_exact_keys(item, "seq source id role end text") || !value ||
+            json_string_length(text) > SNAG_VM_PREVIEW_BYTES ||
+            (!*value && same(expected, "role", "user") && !(private_input && !i)) ||
+            strlen(value) != json_string_length(text) ||
+            !snag_utf8_valid((const unsigned char *)value, strlen(value), true) ||
+            (same(expected, "role", "tool") &&
+                !json_equal(text, json_object_get(expected, "text"))))
+            return false;
+        static const char *const keys[] = {"seq", "source", "id", "role", "end"};
+        for (size_t k = 0u; k < sizeof(keys) / sizeof(*keys); ++k) {
+            if (!json_equal(json_object_get(item, keys[k]), json_object_get(expected, keys[k])))
+                return false;
+        }
+    }
+    return true;
+}

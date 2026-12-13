@@ -289,8 +289,8 @@ snag_app_provider_count(struct app_state *app, const json_t *count_request,
 
 int
 snag_app_provider_compact(struct app_state *app, const json_t *compact_request,
-    const struct snag_credential *credential, struct snag_json_document *output, char *error,
-    size_t error_size)
+    const struct snag_credential *credential, struct snag_json_document *output,
+    struct snag_secret_set *protection, char *error, size_t error_size)
 {
 #ifdef SNAJPAGENT_TEST_FIXTURE
     json_t *fixture_output = json_pack(
@@ -298,6 +298,7 @@ snag_app_provider_compact(struct app_state *app, const json_t *compact_request,
 
     (void)compact_request;
     (void)credential;
+    (void)protection;
     if (snag_auth_uses_codex(app->turn_provider->auth) && app->session.last_user &&
         strcmp(app->session.last_user, "native_compact_unavailable") == 0) {
         json_decref(fixture_output);
@@ -330,11 +331,11 @@ snag_app_provider_compact(struct app_state *app, const json_t *compact_request,
         ++fixture_progress_compactions;
     return rc;
 #else
-    return snag_provider_responses_compact(
+    return snag_provider_responses_compact_observed(
         &(struct snag_provider_connection){app->config, app->turn_provider, credential, &app->ui,
             snag_app_provider_input_pump, app, app->session.id, 0,
             snag_app_provider_retry_allowed, NULL, NULL, &app->provider_transport},
-        compact_request, output, error, error_size, NULL);
+        compact_request, output, protection, error, error_size, NULL);
 #endif
 }
 
