@@ -648,6 +648,164 @@ base_url = https://chatgpt.com/backend-api/codex
         self.addCleanup(directory.cleanup)
         self.managed_new_scenario(Path(directory.name), second=mode, profile=profile)
 
+    @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
+    def test_managed_live_direct_tail(self):
+        self.managed_second_scenario("live-tail")
+
+    @staticmethod
+    def stream_direct_tail(handler, sequence, secret, other, gates):
+        """Hold the real response between cuts without advancing the native journal."""
+        body = ProtectedHistoryTests.split_history_response(sequence, secret, other)
+        records = [record + b"\n\n" for record in body.split(b"\n\n") if record]
+        if sequence == 2:
+            index = {"output_index": 0, "content_index": 0, "item_id": "message-2"}
+            records.insert(4, event("response.output_text.annotation.added", **index,
+                annotation_index=0, annotation={"type": "url_citation", "start_index": 0,
+                    "end_index": 1, "url": "https://example.invalid/fixture", "title": "Citation"}))
+        split = 7 if sequence == 2 else 6
+        chunks = (b"".join(records[:3]), records[3], b"".join(records[4:split]),
+                  b"".join(records[split:]))
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Content-Length", str(sum(map(len, chunks))))
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        handler.wfile.write(chunks[0])
+        for gate, chunk in zip(gates, chunks[1:]):
+            assert gate.wait(8), "direct tail fixture remained paused"
+            try:
+                handler.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                if sequence == 2:
+                    return
+                raise
+
+    def live_tail(self, peer, bound, **overrides):
+        request = dict(type="direct_tail", session=peer.capabilities["session"],
+                       instance=peer.capabilities["instance"], watermark=bound)
+        peer.send(**(request | overrides))
+        result = peer.until("direct_tail")
+        if result["status"] == "ok":
+            self.assertEqual({key: result[key] for key in ("session", "instance", "watermark")},
+                             {key: request[key] for key in ("session", "instance", "watermark")})
+        else:
+            self.assertEqual(set(result), {"type", "status"})
+        return result
+
+    @staticmethod
+    def wait_tail_state(peer, bound):
+        keys = ("seq", "end", "sha256")
+        if peer.states and {key: peer.states[-1][key] for key in keys} == bound:
+            return
+        peer.until("state", lambda message: {key: message["state"][key] for key in keys} == bound)
+
+    def live_tail_active(self, journal, peer, receipt, preceding, phase_text, start=0):
+        response = self.wait_event(journal, "response_started", start)
+        bound = read_boundary(journal)
+        self.wait_tail_state(peer, bound)
+        tail = self.live_tail(peer, bound)["tail"]
+        self.assertEqual(tail, {
+            "preceding": preceding, "input_seq": receipt["seq"], "origin": "submit",
+            "request": receipt["id"], "turn_id": response["data"]["turn_id"],
+            "response_id": response["data"]["response_id"], "policy": 1,
+            "user": {"id": f"event/{receipt['seq']}/input_received", "role": "user",
+                     "text": phase_text},
+            "phase": "active", "end_seq": None, "preview": None,
+        })
+        return bound, tail
+
+    def wait_live_tail_output(self, journal, after, end):
+        while True:
+            output = self.wait_event(journal, "response_output", after)
+            data = output["data"]
+            if data["offset"] + len(data["item"]["text"].encode()) >= end:
+                return
+            after = output["seq"]
+
+    def live_tail_first(self, journal, observer, receipt, values, gates):
+        marker = "<redacted:secret>"
+        bound, tail = self.live_tail_active(journal, observer, receipt, None,
+                                           f"question {marker} then {marker}")
+        gates[0].set()
+        fragment = self.wait_event(journal, "response_output", bound["seq"])
+        cut = read_boundary(journal)
+        self.wait_tail_state(observer, cut)
+        preview = {"id": tail["response_id"] + "/0", "text": "answer ", "clipped": False}
+        expected = tail | {"preview": preview}
+        self.assertEqual(self.live_tail(observer, cut)["tail"], expected)
+        before = journal.read_bytes()
+        inventory = sorted(journal.parent.iterdir())
+        fresh = View(journal.parent)
+        self.addCleanup(fresh.close)
+        self.assertEqual(fresh.capabilities, observer.capabilities)
+        self.assertEqual(fresh.generation, 0)
+        self.wait_tail_state(fresh, cut)
+        # Reconnect with the complete cut, then cross each original identity component.
+        self.assertEqual(self.live_tail(fresh, cut)["tail"], expected)
+        for override in ({"session": uuid.uuid4().hex}, {"instance": uuid.uuid4().hex},
+                         {"watermark": cut | {"seq": cut["seq"] + 1}},
+                         {"watermark": cut | {"end": cut["end"] + 1}},
+                         {"watermark": cut | {"sha256": "0" * 64}},
+                         {"watermark": bound}):
+            self.assertEqual(self.live_tail(fresh, cut, **override)["status"], "conflict")
+        self.assertEqual(self.live_tail(fresh, cut, watermark=cut | {"sha256": None})["status"],
+                         "invalid")
+        self.assertEqual(self.live_tail(fresh, cut)["tail"], expected)
+        for message in (fresh.capabilities, *fresh.states, *observer.states):
+            serialized = json.dumps(message)
+            self.assertNotIn("answer ", serialized)
+            self.assertNotIn("question ", serialized)
+            for value in values:
+                self.assertNotIn(value, serialized)
+        self.assertEqual(journal.read_bytes(), before)
+        self.assertEqual(sorted(journal.parent.iterdir()), inventory)
+        gates[1].set()
+        end = len(f"answer {values[0]} then {values[1]}".encode())
+        self.wait_live_tail_output(journal, fragment["seq"], end)
+        settled = read_boundary(journal)
+        self.wait_tail_state(fresh, settled)
+        preview = self.live_tail(fresh, settled)["tail"]["preview"]
+        self.assertEqual(preview, {"id": expected["preview"]["id"],
+                                   "text": f"answer {marker} then {marker}", "clipped": False})
+        gates[2].set()
+        return preview
+
+    def live_tail_interrupted(self, journal, observer, owner, prompt, preceding, gates):
+        receipt = owner.result(owner.submit(prompt))
+        self.assertEqual((receipt["status"], receipt["event"]), ("committed", "input_received"))
+        marker = "<redacted:secret>"
+        cut, tail = self.live_tail_active(journal, observer, receipt, preceding,
+                                         f"follow up {marker} then {marker}", preceding["seq"])
+        gates[0].set()
+        first = self.wait_event(journal, "response_output", cut["seq"])
+        cut = read_boundary(journal)
+        self.wait_tail_state(observer, cut)
+        self.assertEqual(self.live_tail(observer, cut)["tail"]["preview"]["text"], "answer ")
+        gates[1].set()
+        self.wait_event(journal, "response_output", first["seq"])
+        disqualified = read_boundary(journal)
+        self.wait_tail_state(observer, disqualified)
+        self.assertEqual(self.live_tail(observer, disqualified)["tail"], tail)
+
+        # The existing original controller can cancel the exact active turn after passive reads.
+        cancel_id = uuid.uuid4().hex
+        owner.send(type="cancel_turn", generation=owner.generation, id=cancel_id,
+                   turn_id=tail["turn_id"])
+        outcome = owner.result(cancel_id)
+        self.assertEqual((outcome["status"], outcome["event"]), ("committed", "turn_cancel_requested"))
+        ended = self.wait_event(journal, "turn_interrupted", outcome["seq"])
+        self.assertEqual((ended["data"]["origin"], ended["data"]["reason"]), ("user", "cancelled"))
+        end = read_boundary(journal)
+        fresh = View(journal.parent)
+        self.addCleanup(fresh.close)
+        self.wait_tail_state(fresh, end)
+        expected = tail | {"phase": "interrupted", "end_seq": ended["seq"]}
+        self.assertEqual(self.live_tail(fresh, end)["tail"], expected)
+        self.assertEqual(self.live_tail(fresh, disqualified)["status"], "conflict")
+        self.assertEqual(owner.receipt(cancel_id), outcome)
+        gates[2].set()
+        return end, fresh
+
     def managed_new_scenario(self, root, goals=False, substitute=False, goal_failure=0,
                              second=None, profile="codex-lb"):
         secret = "synthetic-managed-first-key"
@@ -662,10 +820,20 @@ base_url = https://chatgpt.com/backend-api/codex
         self.addCleanup(provider.close)
         entered, release, replied = threading.Event(), threading.Event(), threading.Event()
         resumed = threading.Event()
+        live_tail = second == "live-tail"
+        tail_gates = [[threading.Event() for _ in range(3)] for _ in range(2)] if live_tail else []
+        for triplet in tail_gates:
+            for gate in triplet:
+                self.addCleanup(gate.set)
 
         def respond(handler, request, sequence):
             if sequence == 1:
                 assert provider.latest_user(request) == prompt
+            if live_tail:
+                assert sequence <= 2
+                assert provider.latest_user(request) == (prompt if sequence == 1 else followup)
+                self.stream_direct_tail(handler, sequence, secret, other, tail_gates[sequence - 1])
+                return
             if goal_failure and sequence > 1:
                 if sequence == 2:
                     entered.set()
@@ -846,7 +1014,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             self.assertFalse((dotdir / "sessions").exists())
         configuration.write_text(text)
         sid, front, master = self.managed_new_frontend(
-            root, args, write_fault=second in ("direct", "repeat"))
+            root, args, write_fault=second in ("direct", "repeat", "live-tail"))
         journal = dotdir / "sessions" / sid / "journal.bin"
         observer = self.managed_new_observer(journal.parent, front)
         seen = observer.until("state")["state"]
@@ -905,8 +1073,15 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             self.assertTrue(journal.read_bytes() == before)
             self.assertEqual(len(provider.requests), 0)
             return
+        if live_tail:
+            self.assertIn("direct_tail", observer.capabilities["features"])
+            idle = read_boundary(journal)
+            self.wait_tail_state(observer, idle)
+            self.assertEqual(self.live_tail(observer, idle)["status"], "empty")
         result = owner.result(owner.submit(prompt, request=request_id))
         self.assertEqual((result["status"], result["event"]), ("committed", "input_received"))
+        if live_tail:
+            preview = self.live_tail_first(journal, observer, result, [secret, other], tail_gates[0])
         first_turn = self.wait_event(journal, "turn_started")
         self.assertEqual(first_turn["data"]["config"]["provider"], profile)
         done = self.wait_event(journal, "turn_completed")
@@ -953,7 +1128,26 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
              "text": "answer <redacted:secret> then <redacted:secret>"},
         ])
         self.assertTrue(journal.read_bytes() == raw)
-        if second:
+        if live_tail:
+            self.assertEqual(page["rows"][1], {"id": preview["id"], "role": "assistant",
+                                               "text": preview["text"]})
+            self.wait_tail_state(observer, bound)
+            self.assertEqual(self.live_tail(observer, bound)["status"], "empty")
+            interrupted, fresh = self.live_tail_interrupted(journal, observer, owner, followup,
+                                                            bound, tail_gates[1])
+            held = self.protected_reply(peer, [secret, other],
+                dict(request, watermark=interrupted, last=interrupted["seq"], direct=2))
+            self.assertEqual(held["type"], "coverage_hold")
+            self.assertEqual(held["rows"], [])
+            before = journal.read_bytes()
+            self.direct_uncertain_append(journal, owner, provider)
+            self.assertEqual(journal.read_bytes(), before)
+            self.assertEqual(self.live_tail(fresh, interrupted)["status"], "unavailable")
+            self.assertEqual(len(provider.requests), 2)
+            self.assertEqual(count_attempts, [])
+            self.assertEqual(provider.catalog_requests, [])
+            self.assertIsNone(provider.failure)
+        elif second:
             self.managed_second_turn(second, root, dotdir, sid, configuration, journal, owner,
                 provider, key, followup, [secret, other], peer, request, page, entered, release)
             self.assertEqual(count_attempts, [])
@@ -1070,11 +1264,33 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             owner.send(**direct)
             self.assertEqual(owner.result(request), receipt)
             self.assertEqual(len(provider.requests), 2)
-        held(read_boundary(journal))
+        active_bound = read_boundary(journal)
+        held(active_bound)
+        if mode in ("terminal", "submit", "reload", "changed-config", "failed"):
+            observer = View(journal.parent)
+            self.addCleanup(observer.close)
+            self.wait_tail_state(observer, active_bound)
+            active_tail = self.live_tail(observer, active_bound)
+            if mode in ("reload", "changed-config"):
+                self.assertEqual(active_tail["status"], "unavailable")
+            else:
+                self.assertEqual(active_tail["status"], "ok")
+                snapshot = active_tail["tail"]
+                self.assertEqual(snapshot["phase"], "active")
+                self.assertEqual(snapshot["preceding"], starting)
+                observed = {"source": snapshot["origin"], "seq": snapshot["input_seq"]}
+                if "request" in snapshot:
+                    observed["request"] = snapshot["request"]
+                self.assertEqual(observed, witness)
+                self.assertIsNone(snapshot["preview"])
         release.set()
         if mode == "failed":
             self.wait_event(journal, "response_failed", starting["seq"])
-            self.wait_event(journal, "turn_failed", starting["seq"])
+            failed = self.wait_event(journal, "turn_failed", starting["seq"])
+            end = read_boundary(journal)
+            self.wait_tail_state(observer, end)
+            self.assertEqual(self.live_tail(observer, end)["tail"],
+                             active_tail["tail"] | {"phase": "failed", "end_seq": failed["seq"]})
         else:
             self.wait_event(journal, "turn_completed", starting["seq"])
         second_bound = read_boundary(journal)

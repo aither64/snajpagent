@@ -66,6 +66,17 @@ enum snag_app_interrupt {
     SNAG_INTERRUPT_CANCEL_CLOSED
 };
 
+#if SNAJPAGENT_VM
+struct snag_app_direct_tail {
+    struct snag_journal_cursor preceding, bound;
+    uint64_t input_seq, end_seq;
+    char request[SNAG_ID_HEX_LEN + 1u], turn[SNAG_ID_HEX_LEN + 1u];
+    char response[SNAG_ID_HEX_LEN + 1u];
+    const char *phase;
+    json_t *user;
+};
+#endif
+
 struct app_state {
     const char *program;
     struct snag_provider_transport provider_transport;
@@ -92,6 +103,7 @@ struct app_state {
         char request[SNAG_ID_HEX_LEN + 1u], turn[SNAG_ID_HEX_LEN + 1u];
         bool ineligible, armed, terminal_input;
     } direct_history;
+    struct snag_app_direct_tail direct_tail;
     struct {
         struct snag_vm_preview projection;
         const struct snag_responses_stream *stream;
@@ -102,6 +114,11 @@ struct app_state {
         size_t raw_end;
         bool in_frame;
     } assistant_preview;
+    /* A provider frame can reenter the engine and append or refresh state
+     * before the preview observer settles that frame. Keep publication state
+     * independently of the projection, because disqualification clears the
+     * projection itself. */
+    bool direct_tail_frame_open, direct_tail_publish_pending, direct_tail_view_dirty;
     struct snag_buf view_control_reports[7];
     unsigned int view_controls, view_control_errors;
     struct app_view_command *view_command;
@@ -385,6 +402,8 @@ int snag_app_running_tool(struct app_state *, const struct snag_response_item *,
 int snag_app_skills_command(struct app_state *, const char *, bool *);
 int snag_app_skills_refresh(struct app_state *, char *, size_t);
 json_t *snag_app_skills_catalog(struct app_state *, const char *, const json_t *, char *, size_t);
+/* The engine is the sole publisher of joined semantic state and direct tail. */
+int snag_app_publish_view_state(struct app_state *);
 int snag_app_work_context_tool(struct app_state *, const struct snag_response_item *, json_t **,
     char *, size_t);
 int snag_app_recover_cwd(struct app_state *, char *, size_t);
@@ -394,6 +413,7 @@ int snag_app_skills_tool(struct app_state *, const struct snag_response_item *, 
 #if SNAJPAGENT_VM
 void snag_app_preview_clear(struct app_state *);
 void snag_app_preview_boundary(struct app_state *);
+void snag_app_direct_tail_frame_done(struct app_state *);
 void snag_app_preview_observe(void *, enum snag_provider_preview_event,
     const struct snag_responses_stream *, const struct snag_secret_set *);
 #endif

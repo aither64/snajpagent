@@ -6,6 +6,8 @@
 #include "session_relay.h"
 #include "term.h"
 
+#include <pthread.h>
+
 /* SV/1 frames carry offset/total (little endian u64), then JSON bytes. The
  * message bound admits the existing 1 MiB prompt even when every byte needs a
  * six-byte JSON escape, plus a frame of routing/receipt metadata. */
@@ -85,7 +87,12 @@ bool snag_view_server_busy(const struct snag_view_server *);
 void snag_view_server_step(struct snag_view_server *);
 /* Borrow immutable snapshots/receipts. Replaces pending coalescible state;
  * receipts survive a connection loss for the lifetime of this owner. */
-void snag_view_server_state(struct snag_view_server *, const json_t *);
+void snag_view_server_state(struct snag_view_server *, const json_t *, const json_t *);
+/* Borrow the presentation runtime's short one-way revocation fence. It is
+ * independent of controller admission; the owner keeps both objects alive. */
+void snag_view_server_direct_tail_guard(struct snag_view_server *, pthread_mutex_t *,
+    const bool *);
+void snag_view_server_direct_tail_access(struct snag_view_server *, bool);
 /* Owner-private committed snapshot, separate from the coalesced state. */
 void snag_view_server_goals(struct snag_view_server *, const json_t *, uint64_t);
 int snag_view_server_result(struct snag_view_server *, const char *id,
@@ -187,10 +194,12 @@ snag_view_server_drafts(const struct snag_view_server *server)
 }
 
 static inline void
-snag_view_server_state(struct snag_view_server *server, const json_t *state)
+snag_view_server_state(struct snag_view_server *server, const json_t *state,
+    const json_t *tail)
 {
     (void)server;
     (void)state;
+    (void)tail;
 }
 
 static inline int

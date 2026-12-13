@@ -357,7 +357,7 @@ struct view_receipt {
 
 struct view_peer {
     struct snag_view_channel channel;
-    uint64_t generation, deadline, revision, draft_revision;
+    uint64_t generation, deadline, revision, draft_revision, tail_reply;
     bool hello, bound, closing, reports, reports_ready;
     struct view_draft *draft;
     size_t report_cursor;
@@ -370,15 +370,46 @@ struct snag_view_server {
     struct snag_session_relay *relay;
     struct snag_view_callbacks callbacks;
     char session[SNAG_ID_HEX_LEN + 1u], instance[SNAG_ID_HEX_LEN + 1u];
-    json_t *state, *reports, *goals;
+    json_t *state, *reports, *goals, *direct_tail;
     json_t *empty_draft;
     struct view_draft *drafts;
-    uint64_t revision, goal_revision;
-    bool stopping, exiting, direct_quit, goal_access;
+    uint64_t revision, goal_revision, direct_tail_revision;
+    bool stopping, exiting, direct_quit, goal_access, direct_tail_access;
+    pthread_mutex_t *direct_tail_mutex;
+    const bool *direct_tail_closed;
     unsigned int exit_status;
     struct view_peer *peers;
     struct view_receipt *receipts, *pending;
 };
+
+static void
+direct_tail_lock(struct snag_view_server *server)
+{
+    if (server->direct_tail_mutex) (void)pthread_mutex_lock(server->direct_tail_mutex);
+}
+
+static void
+direct_tail_unlock(struct snag_view_server *server)
+{
+    if (server->direct_tail_mutex) (void)pthread_mutex_unlock(server->direct_tail_mutex);
+}
+
+static bool
+direct_tail_available_locked(const struct snag_view_server *server)
+{
+    return server->direct_tail_access &&
+        (!server->direct_tail_closed || !*server->direct_tail_closed);
+}
+
+static bool
+direct_tail_available(struct snag_view_server *server)
+{
+    if (!server->direct_tail_access) return false;
+    direct_tail_lock(server);
+    bool available = direct_tail_available_locked(server);
+    direct_tail_unlock(server);
+    return available;
+}
 
 /* A changed nick or connection epoch is a different frozen route. Keeping its
  * draft preserves unsent text without silently rebinding it to the new peer. */
@@ -525,6 +556,7 @@ snag_view_server_close(struct snag_view_server *server)
     json_decref(server->state);
     json_decref(server->reports);
     json_decref(server->goals);
+    json_decref(server->direct_tail);
     while (server->drafts) {
         struct view_draft *draft = server->drafts;
         server->drafts = draft->next;
@@ -542,6 +574,7 @@ snag_view_server_stop(struct snag_view_server *server)
     if (!server) return;
     snag_session_listener_close(&server->listener);
     server->stopping = true;
+    snag_view_server_direct_tail_access(server, false);
 }
 
 void
@@ -566,14 +599,52 @@ snag_view_server_attached(const struct snag_view_server *server)
         server->peers && server->peers->bound);
 }
 
+static bool
+same_watermark(const json_t *left, const json_t *right)
+{
+    return left && right &&
+        json_equal(json_object_get(left, "seq"), json_object_get(right, "seq")) &&
+        json_equal(json_object_get(left, "end"), json_object_get(right, "end")) &&
+        json_equal(json_object_get(left, "sha256"), json_object_get(right, "sha256"));
+}
+
 void
-snag_view_server_state(struct snag_view_server *server, const json_t *state)
+snag_view_server_state(struct snag_view_server *server, const json_t *state, const json_t *tail)
 {
     if (!server || !json_is_object(state) || json_equal(server->state, state)) return;
+    direct_tail_lock(server);
+    if (direct_tail_available_locked(server) && !same_watermark(server->state, state)) {
+        json_decref(server->direct_tail);
+        server->direct_tail = json_incref((json_t *)tail);
+        ++server->direct_tail_revision;
+    }
     json_t *copy = json_incref((json_t *)state);
     json_decref(server->state);
     server->state = copy;
     ++server->revision;
+    direct_tail_unlock(server);
+}
+
+void
+snag_view_server_direct_tail_guard(struct snag_view_server *server, pthread_mutex_t *mutex,
+    const bool *closed)
+{
+    if (!server) return;
+    server->direct_tail_mutex = mutex;
+    server->direct_tail_closed = closed;
+}
+
+void
+snag_view_server_direct_tail_access(struct snag_view_server *server, bool enabled)
+{
+    if (!server) return;
+    direct_tail_lock(server);
+    server->direct_tail_access = enabled && server->relay && !server->stopping;
+    if (!direct_tail_available_locked(server)) {
+        json_decref(server->direct_tail);
+        server->direct_tail = NULL;
+    }
+    direct_tail_unlock(server);
 }
 
 void
@@ -1252,6 +1323,42 @@ read_goals(struct snag_view_server *server, struct view_peer *peer, const json_t
 }
 
 static int
+read_direct_tail(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
+{
+    const char *status = "invalid";
+    const json_t *bound = json_object_get(message, "watermark");
+    const char *session = snag_json_bounded_string(json_object_get(message, "session"),
+        SNAG_ID_HEX_LEN);
+    const char *instance = snag_json_bounded_string(json_object_get(message, "instance"),
+        SNAG_ID_HEX_LEN);
+    const char *hash = snag_json_bounded_string(json_object_get(bound, "sha256"),
+        SNAG_SHA256_HEX_LEN);
+    uint64_t seq, end;
+    bool available = direct_tail_available(server);
+    if (!available || !server->state) {
+        status = "unavailable";
+    } else if (request_id(session) && request_id(instance) &&
+        snag_json_exact_keys(bound, "seq end sha256") &&
+        snag_json_integer_u64(bound, "seq", &seq) == 0 && seq &&
+        snag_json_integer_u64(bound, "end", &end) == 0 && end &&
+        hash && snag_hex_is_lower(hash, SNAG_SHA256_HEX_LEN)) {
+        if (strcmp(session, server->session) || strcmp(instance, server->instance) ||
+            !same_watermark(bound, server->state)) {
+            status = "conflict";
+        } else if (!server->direct_tail) {
+            status = "empty";
+        } else {
+            int rc = reply(peer, json_pack("{s:s,s:s,s:s,s:s,s:O,s:O}",
+                "type", "direct_tail", "status", "ok", "session", server->session,
+                "instance", server->instance, "watermark", bound, "tail", server->direct_tail));
+            if (!rc) peer->tail_reply = server->direct_tail_revision;
+            return rc;
+        }
+    }
+    return reply(peer, json_pack("{s:s,s:s}", "type", "direct_tail", "status", status));
+}
+
+static int
 dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
 {
     const char *type = snag_json_string(message, "type");
@@ -1268,6 +1375,7 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             "type generation id session instance turn_id goal_set_revision" :
         !strcmp(type, "select_primary") ?
             "type generation id session instance expected_settings_revision provider model effort" :
+        !strcmp(type, "direct_tail") ? "type session instance watermark" :
         !strcmp(type, "goal_read") ? "type session instance goal_set_revision after" :
         !strcmp(type, "goal_field") ? "type session instance goal_set_revision goal_id field" :
         !strcmp(type, "goal_replace") ?
@@ -1349,6 +1457,11 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             json_decref(capabilities);
             return -1;
         }
+        if (direct_tail_available(server) &&
+            json_array_append_new(features, json_string("direct_tail")) < 0) {
+            json_decref(capabilities);
+            return -1;
+        }
         if (server->goal_access && json_array_append_new(features, json_string("goal_read")) < 0) {
             json_decref(capabilities);
             return -1;
@@ -1384,6 +1497,7 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         return scoped_control(server, peer, message, SNAG_TERM_PAUSE_ACTIVE_GOALS);
     if (!strcmp(type, "select_primary"))
         return scoped_control(server, peer, message, SNAG_TERM_SELECT_PRIMARY);
+    if (!strcmp(type, "direct_tail")) return read_direct_tail(server, peer, message);
     if (snag_string_in(type, "goal_read goal_field"))
         return read_goals(server, peer, message, !strcmp(type, "goal_field"));
     if (!strcmp(type, "goal_replace"))
@@ -1496,7 +1610,19 @@ step_peer(struct snag_view_server *server, struct view_peer *peer)
     if ((peer->deadline && now >= peer->deadline) ||
         (peer->channel.read_deadline && now >= peer->channel.read_deadline) ||
         (peer->channel.write_deadline && now >= peer->channel.write_deadline)) return -1;
-    if (peer->channel.output) return snag_view_channel_write(&peer->channel) < 0 ? -1 : 0;
+    if (peer->channel.output) {
+        /* A partially written old tail cannot be completed at a different cut. */
+        if (peer->tail_reply) direct_tail_lock(server);
+        if (peer->tail_reply && (!direct_tail_available_locked(server) ||
+                peer->tail_reply != server->direct_tail_revision)) {
+            direct_tail_unlock(server);
+            return -1;
+        }
+        int rc = snag_view_channel_write(&peer->channel);
+        if (peer->tail_reply) direct_tail_unlock(server);
+        if (rc > 0) peer->tail_reply = 0u;
+        return rc < 0 ? -1 : 0;
+    }
     if (peer->closing) {
         struct snag_view_local *local = peer->channel.local;
         if (!local) return -1;

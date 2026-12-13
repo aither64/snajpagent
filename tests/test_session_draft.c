@@ -17,6 +17,8 @@
  * entry points. JSON's allocator covers its parse/serialize work separately. */
 static size_t cost_allocations, cost_bytes, cost_copies, cost_copied;
 static json_malloc_t original_malloc;
+static pthread_mutex_t *held_tail_mutex;
+static unsigned int held_tail_locks;
 
 static void *
 count_malloc(size_t bytes)
@@ -52,14 +54,35 @@ count_memcpy(void *destination, const void *source, size_t bytes)
     return memcpy(destination, source, bytes);
 }
 
+static int
+count_mutex_lock(pthread_mutex_t *mutex)
+{
+    if (mutex == held_tail_mutex) {
+        ++held_tail_locks;
+        return 0;
+    }
+    return pthread_mutex_lock(mutex);
+}
+
+static int
+count_mutex_unlock(pthread_mutex_t *mutex)
+{
+    if (mutex == held_tail_mutex) return 0;
+    return pthread_mutex_unlock(mutex);
+}
+
 #define calloc count_calloc
 #define strdup count_strdup
 #undef memcpy
 #define memcpy count_memcpy
+#define pthread_mutex_lock count_mutex_lock
+#define pthread_mutex_unlock count_mutex_unlock
 #include "../src/session_view.c"
 #undef calloc
 #undef strdup
 #undef memcpy
+#undef pthread_mutex_lock
+#undef pthread_mutex_unlock
 
 /* The independent marker must fit the original receipt's padding. */
 struct receipt_before_send {
@@ -80,7 +103,7 @@ _Static_assert(sizeof(struct view_receipt) <= sizeof(struct receipt_before_send)
  * without scheduler races or signal stops of production-like worker threads. */
 struct engine {
     uint64_t generation, last_submission;
-    unsigned int submissions;
+    unsigned int submissions, controls;
 };
 
 static int
@@ -108,9 +131,226 @@ engine_submit(void *opaque, const char *id, const char *text, const json_t *rout
 static int
 control(void *opaque, bool quit)
 {
-    (void)opaque;
     (void)quit;
+    ++((struct engine *)opaque)->controls;
     return 0;
+}
+
+static struct view_peer *
+tail_peer(struct snag_view_server *server, struct snag_view_channel *client)
+{
+    struct snag_view_channel pair[2];
+    assert(snag_view_channel_pair(pair) == 0);
+    struct view_peer *peer = calloc(1u, sizeof(*peer));
+    assert(peer);
+    peer->channel = pair[0];
+    snag_view_channel_init(&pair[0], -1);
+    *client = pair[1];
+    snag_view_channel_init(&pair[1], -1);
+    peer->next = server->peers;
+    server->peers = peer;
+    return peer;
+}
+
+static void
+drop_tail_peer(struct snag_view_server *server, struct view_peer *peer)
+{
+    struct view_peer **link = &server->peers;
+    while (*link && *link != peer) link = &(*link)->next;
+    assert(*link == peer);
+    *link = peer->next;
+    snag_view_channel_close(&peer->channel);
+    free(peer);
+}
+
+static json_t *
+tail_request(const struct snag_view_server *server, const json_t *state)
+{
+    return json_pack("{s:s,s:s,s:s,s:O}", "type", "direct_tail", "session",
+        server->session, "instance", server->instance, "watermark", state);
+}
+
+static json_t *
+take_reply(struct snag_view_channel *client)
+{
+    json_t *reply = NULL;
+    assert(snag_view_channel_read(client, &reply) == 1 && reply);
+    return reply;
+}
+
+static void
+test_direct_tail_revocation_fences_writes(void)
+{
+    static const char hash[] =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    struct engine engine = {0};
+    struct snag_view_callbacks callbacks = {bound, engine_submit, control, &engine, NULL, NULL,
+        NULL, NULL, NULL, false};
+    struct snag_view_server *server = server_new(
+        "0123456789abcdef0123456789abcdef", callbacks);
+    assert(server);
+    struct snag_session_relay relay = {0};
+    server->relay = &relay;
+    pthread_mutex_t mutex;
+    assert(pthread_mutex_init(&mutex, NULL) == 0);
+    bool closed = false;
+    snag_view_server_direct_tail_guard(server, &mutex, &closed);
+    snag_view_server_direct_tail_access(server, true);
+
+    json_t *state = json_pack("{s:i,s:i,s:s}", "seq", 7, "end", 99, "sha256", hash);
+    json_t *tail = json_pack("{s:s}", "phase", "active");
+    assert(state && tail);
+    snag_view_server_state(server, state, tail);
+
+    /* A presentation-only refresh retains the frozen tail at the same watermark. */
+    uint64_t revision = server->revision, tail_revision = server->direct_tail_revision;
+    json_t *refresh = json_deep_copy(state);
+    assert(refresh && json_object_set_new(refresh, "settings_revision", json_string("new")) == 0);
+    snag_view_server_state(server, refresh, NULL);
+    assert(server->revision == revision + 1u && server->direct_tail_revision == tail_revision &&
+        json_equal(server->direct_tail, tail));
+    json_decref(refresh);
+
+    /* A complete positive linearized before closure remains readable. */
+    struct snag_view_channel complete;
+    struct view_peer *completed = tail_peer(server, &complete);
+    json_t *request = tail_request(server, state);
+    assert(request && read_direct_tail(server, completed, request) == 0);
+    json_decref(request);
+    assert(step_peer(server, completed) == 0 && !completed->tail_reply);
+    json_t *reply = take_reply(&complete);
+    assert(!strcmp(snag_json_string(reply, "status"), "ok"));
+    json_decref(reply);
+    drop_tail_peer(server, completed);
+    snag_view_channel_close(&complete);
+
+    char *large = malloc(2u * SNAG_SESSION_FRAME_MAX + 1u);
+    assert(large);
+    memset(large, 'x', 2u * SNAG_SESSION_FRAME_MAX);
+    large[2u * SNAG_SESSION_FRAME_MAX] = '\0';
+    json_t *next = json_pack("{s:i,s:i,s:s}", "seq", 8, "end", 101, "sha256", hash);
+    json_t *long_tail = json_pack("{s:s,s:{s:s}}", "phase", "active", "preview", "text", large);
+    assert(next && long_tail);
+    snag_view_server_state(server, next, long_tail);
+
+    struct snag_view_channel partial, unsent;
+    struct view_peer *partial_peer = tail_peer(server, &partial);
+    request = tail_request(server, next);
+    assert(request && read_direct_tail(server, partial_peer, request) == 0);
+    json_decref(request);
+    struct view_peer *unsent_peer = tail_peer(server, &unsent);
+    request = tail_request(server, next);
+    assert(request && read_direct_tail(server, unsent_peer, request) == 0);
+    json_decref(request);
+    assert(step_peer(server, partial_peer) == 0);
+    assert(partial_peer->channel.output_offset > 0u &&
+        partial_peer->channel.output_offset < partial_peer->channel.output_len);
+    json_t *incomplete = NULL;
+    assert(snag_view_channel_read(&partial, &incomplete) == 0 && !incomplete);
+    size_t sent = partial_peer->channel.output_offset;
+
+    (void)pthread_mutex_lock(&mutex);
+    closed = true;
+    (void)pthread_mutex_unlock(&mutex);
+    assert(step_peer(server, partial_peer) < 0 && partial_peer->channel.output_offset == sent);
+    assert(step_peer(server, unsent_peer) < 0 && unsent_peer->channel.output_offset == 0u);
+    drop_tail_peer(server, partial_peer);
+    drop_tail_peer(server, unsent_peer);
+    assert(snag_view_channel_read(&partial, &incomplete) < 0 && !incomplete);
+    assert(snag_view_channel_read(&unsent, &incomplete) < 0 && !incomplete);
+    snag_view_channel_close(&partial);
+    snag_view_channel_close(&unsent);
+
+    /* Closure changes only this passive read: later requests are explicit and
+     * controller traffic keeps using the ordinary server path. */
+    struct snag_view_channel unavailable;
+    struct view_peer *after = tail_peer(server, &unavailable);
+    request = tail_request(server, next);
+    assert(request && read_direct_tail(server, after, request) == 0 && !after->tail_reply);
+    json_decref(request);
+    assert(step_peer(server, after) == 0);
+    reply = take_reply(&unavailable);
+    assert(!strcmp(snag_json_string(reply, "status"), "unavailable"));
+    json_decref(reply);
+    drop_tail_peer(server, after);
+    snag_view_channel_close(&unavailable);
+
+    struct snag_view_channel controller;
+    struct view_peer *controller_peer = tail_peer(server, &controller);
+    controller_peer->hello = true;
+    controller_peer->generation = 1u;
+    controller_peer->bound = true;
+    request = json_pack("{s:s,s:i}", "type", "cancel", "generation", 1);
+    assert(request && dispatch(server, controller_peer, request) == 0);
+    json_decref(request);
+    int control_step = step_peer(server, controller_peer);
+    if (control_step != 0 || engine.controls != 1u)
+        (void)fprintf(stderr, "tail control progress: step=%d controls=%u errno=%d\n",
+            control_step, engine.controls, errno);
+    assert(control_step == 0 && engine.controls == 1u);
+    reply = take_reply(&controller);
+    assert(!strcmp(snag_json_string(reply, "type"), "control"));
+    json_decref(reply);
+    controller_peer->generation = 0u;
+    controller_peer->bound = false;
+    drop_tail_peer(server, controller_peer);
+    snag_view_channel_close(&controller);
+
+    free(large);
+    json_decref(long_tail);
+    json_decref(next);
+    json_decref(tail);
+    json_decref(state);
+    server->relay = NULL;
+    snag_view_server_close(server);
+    assert(pthread_mutex_destroy(&mutex) == 0);
+}
+
+static void
+test_ungranted_hello_ignores_held_tail_mutex(void)
+{
+    struct engine engine = {0};
+    struct snag_view_callbacks callbacks = {bound, engine_submit, control, &engine, NULL, NULL,
+        NULL, NULL, NULL, false};
+    struct snag_view_server *server = server_new(
+        "0123456789abcdef0123456789abcdef", callbacks);
+    assert(server);
+    struct snag_session_relay relay = {0};
+    server->relay = &relay;
+    pthread_mutex_t mutex;
+    assert(pthread_mutex_init(&mutex, NULL) == 0);
+    bool closed = false;
+    snag_view_server_direct_tail_guard(server, &mutex, &closed);
+    snag_view_server_direct_tail_access(server, false);
+
+    struct snag_view_channel client;
+    struct view_peer *peer = tail_peer(server, &client);
+    assert(pthread_mutex_lock(&mutex) == 0);
+    held_tail_mutex = &mutex;
+    held_tail_locks = 0u;
+    json_t *request = json_pack("{s:s,s:i}", "type", "hello", "version", 1);
+    assert(request && dispatch(server, peer, request) == 0);
+    json_decref(request);
+    held_tail_mutex = NULL;
+    assert(pthread_mutex_unlock(&mutex) == 0);
+    assert(held_tail_locks == 0u);
+    assert(step_peer(server, peer) == 0);
+    json_t *reply = take_reply(&client);
+    assert(!strcmp(snag_json_string(reply, "type"), "capabilities"));
+    json_t *features = json_object_get(reply, "features");
+    bool tail = false;
+    for (size_t i = 0u; i < json_array_size(features); ++i) {
+        const char *feature = json_string_value(json_array_get(features, i));
+        if (feature && !strcmp(feature, "direct_tail")) tail = true;
+    }
+    assert(!tail);
+    json_decref(reply);
+    drop_tail_peer(server, peer);
+    snag_view_channel_close(&client);
+
+    server->relay = NULL;
+    snag_view_server_close(server);
+    assert(pthread_mutex_destroy(&mutex) == 0);
 }
 
 static json_t *
@@ -410,6 +650,8 @@ int
 main(void)
 {
 #ifndef _WIN32
+    test_direct_tail_revocation_fences_writes();
+    test_ungranted_hello_ignores_held_tail_mutex();
     test_admission_edit_order();
 #endif
     (void)puts("session draft ordering: ok");

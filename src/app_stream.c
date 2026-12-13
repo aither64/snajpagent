@@ -111,8 +111,19 @@ snag_app_preview_observe(void *opaque, enum snag_provider_preview_event event,
     const struct snag_responses_stream *stream, const struct snag_secret_set *secrets)
 {
     struct app_state *app = opaque;
+    bool tracked_frame = app->assistant_preview.input_seq &&
+        app->assistant_preview.stream == stream;
+    if (event == SNAG_PROVIDER_PREVIEW_FRAME_BEGIN && tracked_frame)
+        app->direct_tail_frame_open = true;
     snag_app_preview_boundary(app);
-    if (!app->assistant_preview.input_seq) return;
+    if (!app->assistant_preview.input_seq) {
+        if ((event == SNAG_PROVIDER_PREVIEW_FRAME_END ||
+                event == SNAG_PROVIDER_PREVIEW_UNBIND) && app->direct_tail_frame_open) {
+            app->direct_tail_frame_open = false;
+            snag_app_direct_tail_frame_done(app);
+        }
+        return;
+    }
     if (event == SNAG_PROVIDER_PREVIEW_BIND) {
         app->assistant_preview.stream = stream;
         app->assistant_preview.secrets = secrets;
@@ -128,21 +139,26 @@ snag_app_preview_observe(void *opaque, enum snag_provider_preview_event event,
     if (event == SNAG_PROVIDER_PREVIEW_FRAME_END &&
         stream->preview_stage != SNAG_PREVIEW_STOPPED) {
         join_assistant_preview(app);
-        return;
+    } else {
+        uint64_t cut = event == SNAG_PROVIDER_PREVIEW_FRAME_END
+            ? app->assistant_preview.frame_cut : app->session.next_seq;
+        if (app->session.next_seq != cut || !app->assistant_preview.projection.text.len) {
+            snag_app_preview_clear(app);
+        } else {
+            /* Keep only settled text until the next acknowledged boundary. */
+            struct snag_buf *carry = &app->assistant_preview.projection.carry;
+            snag_secret_clear(carry->data, carry->len);
+            snag_buf_free(carry);
+            app->assistant_preview.stream = NULL;
+            app->assistant_preview.secrets = NULL;
+            app->assistant_preview.stopped_at = cut;
+        }
     }
-    uint64_t cut = event == SNAG_PROVIDER_PREVIEW_FRAME_END ? app->assistant_preview.frame_cut
-                                                           : app->session.next_seq;
-    if (app->session.next_seq != cut || !app->assistant_preview.projection.text.len) {
-        snag_app_preview_clear(app);
-        return;
+    if ((event == SNAG_PROVIDER_PREVIEW_FRAME_END ||
+            event == SNAG_PROVIDER_PREVIEW_UNBIND) && app->direct_tail_frame_open) {
+        app->direct_tail_frame_open = false;
+        snag_app_direct_tail_frame_done(app);
     }
-    /* Keep only settled text until the next acknowledged boundary. */
-    struct snag_buf *carry = &app->assistant_preview.projection.carry;
-    snag_secret_clear(carry->data, carry->len);
-    snag_buf_free(carry);
-    app->assistant_preview.stream = NULL;
-    app->assistant_preview.secrets = NULL;
-    app->assistant_preview.stopped_at = cut;
 }
 #endif
 

@@ -45,8 +45,14 @@ snag_app_skills_refresh(struct app_state *app, char *error, size_t size)
     }
     json_decref(app->session.skills_catalog);
     app->session.skills_catalog = catalog;
+#if SNAJPAGENT_VM
+    if (app->ui.direct_tail_access) {
+        app->direct_tail_view_dirty = true;
+        return snag_app_publish_view_state(app);
+    }
+#endif
     app->ui.view_state_seq = UINT64_MAX;
-    return snag_ui_view_state(&app->ui, &app->session);
+    return snag_app_publish_view_state(app);
 }
 
 static json_t *
