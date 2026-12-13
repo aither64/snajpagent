@@ -80,6 +80,11 @@
 - In managed sessions launched with `--allow-primary-selection`, choose
   the provider, model and effort for the next turn. The launcher can pair
   two API-key profiles or an API-key profile and a Codex subscription.
+  The launcher can also select a subscription fallback for an unavailable
+  API-key provider.
+
+- With two selectable profiles, an SV/1 client can require the observed
+  settings and uninterrupted history protection before sending the next input.
 
 - Read the protected prompt and a preview of the committed reply over SV/1.
 
