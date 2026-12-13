@@ -89,6 +89,9 @@
 - A supervisor can now stop an idle managed session at a verified journal
   boundary and resume it there without repeating the first prompt.
 
+- Start a separate managed session from one verified exchange without repeating
+  the original request.
+
 - Read the protected prompt and a preview of the committed reply over SV/1.
 
 - Submit a new question over SV/1 once the original owner confirms that the

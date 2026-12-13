@@ -263,7 +263,7 @@ struct view_receipt {
 struct view_peer {
     struct snag_view_channel channel;
     uint64_t generation, deadline, revision, draft_revision, tail_reply;
-    bool hello, bound, closing, reports, reports_ready;
+    bool hello, bound, closing, reports, reports_ready, snapshot_waiting;
     struct view_draft *draft;
     size_t report_cursor;
     struct view_receipt *waiting;
@@ -280,10 +280,11 @@ struct snag_view_server {
     struct view_draft *drafts;
     uint64_t revision, goal_revision, direct_tail_revision;
     bool stopping, exiting, direct_quit, goal_directory, goal_access, direct_tail_access;
+    bool snapshot_pending;
     pthread_mutex_t *direct_tail_mutex;
     const bool *direct_tail_closed;
     unsigned int exit_status;
-    struct view_peer *peers;
+    struct view_peer *peers, *snapshot_peer;
     struct view_receipt *receipts, *pending;
 };
 
@@ -337,6 +338,7 @@ route_draft(struct snag_view_server *server, const json_t *route)
 static void
 release_peer(struct snag_view_server *server, struct view_peer *peer)
 {
+    if (server->snapshot_peer == peer) server->snapshot_peer = NULL;
     if (!peer->generation) return;
     if (server->relay) snag_session_relay_view_release(server->relay, peer->generation);
     if (peer->bound) (void)server->callbacks.bound(server->callbacks.opaque, 0u);
@@ -1349,6 +1351,44 @@ read_direct_tail(struct snag_view_server *server, struct view_peer *peer, const 
 }
 
 static int
+snapshot_ready(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
+{
+    const char *session = snag_json_bounded_string(json_object_get(message, "session"),
+        SNAG_ID_HEX_LEN);
+    const char *instance = snag_json_bounded_string(json_object_get(message, "instance"),
+        SNAG_ID_HEX_LEN);
+    const json_t *bound = json_object_get(message, "watermark");
+    const char *hash = snag_json_bounded_string(json_object_get(bound, "sha256"),
+        SNAG_SHA256_HEX_LEN);
+    uint64_t seq, end;
+    if (!server->callbacks.snapshot_ready)
+        return reply(peer,
+            json_pack("{s:s,s:s}", "type", "snapshot_ready", "status", "unavailable"));
+    if (!request_id(session) || !request_id(instance) ||
+        !snag_json_exact_keys(bound, "seq end sha256") ||
+        snag_json_integer_u64(bound, "seq", &seq) < 0 || !seq ||
+        snag_json_integer_u64(bound, "end", &end) < 0 || !end ||
+        !hash || !snag_hex_is_lower(hash, SNAG_SHA256_HEX_LEN))
+        return reply(peer,
+            json_pack("{s:s,s:s}", "type", "snapshot_ready", "status", "invalid"));
+    if (strcmp(session, server->session) || strcmp(instance, server->instance))
+        return reply(peer,
+            json_pack("{s:s,s:s}", "type", "snapshot_ready", "status", "conflict"));
+    if (server->snapshot_pending)
+        return reply(peer,
+            json_pack("{s:s,s:s}", "type", "snapshot_ready", "status", "busy"));
+    if (!server->callbacks.turn_input ||
+        server->callbacks.turn_input(server->callbacks.opaque,
+            SNAG_TERM_SNAPSHOT_READY, 0u, message) < 0)
+        return reply(peer,
+            json_pack("{s:s,s:s}", "type", "snapshot_ready", "status", "unavailable"));
+    peer->snapshot_waiting = true;
+    server->snapshot_pending = true;
+    server->snapshot_peer = peer;
+    return 0;
+}
+
+static int
 dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
 {
     const char *type = snag_json_string(message, "type");
@@ -1369,6 +1409,7 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         !strcmp(type, "select_primary") ?
             "type generation id session instance expected_settings_revision provider model effort" :
         !strcmp(type, "direct_tail") ? "type session instance watermark" :
+        !strcmp(type, "snapshot_ready") ? "type session instance watermark" :
         !strcmp(type, "goal_read") ? "type session instance goal_set_revision after" :
         !strcmp(type, "goal_field") ? "type session instance goal_set_revision goal_id field" :
         !strcmp(type, "goal_replace") ?
@@ -1472,6 +1513,11 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             json_decref(capabilities);
             return -1;
         }
+        if (server->callbacks.snapshot_ready &&
+            json_array_append_new(features, json_string("snapshot_ready")) < 0) {
+            json_decref(capabilities);
+            return -1;
+        }
         if (!capabilities || json_array_append_new(features,
             json_string(server->relay ? "detach" : "direct")) < 0 ||
             (server->relay &&
@@ -1499,6 +1545,7 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
     if (!strcmp(type, "select_primary"))
         return scoped_control(server, peer, message, SNAG_TERM_SELECT_PRIMARY);
     if (!strcmp(type, "direct_tail")) return read_direct_tail(server, peer, message);
+    if (!strcmp(type, "snapshot_ready")) return snapshot_ready(server, peer, message);
     if (snag_string_in(type, "goal_read goal_field"))
         return read_goals(server, peer, message, !strcmp(type, "goal_field"));
     if (!strcmp(type, "goal_replace"))
@@ -1640,6 +1687,12 @@ step_peer(struct snag_view_server *server, struct view_peer *peer)
         peer->waiting = NULL;
         return reply(peer, json_incref(receipt->result));
     }
+    if (peer->snapshot_waiting) {
+        json_t *unexpected = NULL;
+        int rc = snag_view_channel_read(&peer->channel, &unexpected);
+        json_decref(unexpected);
+        return rc == 0 ? 0 : -1;
+    }
     if (server->exiting) {
         if (!peer->hello) return -1;
         peer->closing = true;
@@ -1668,6 +1721,25 @@ step_peer(struct snag_view_server *server, struct view_peer *peer)
         return reply(peer, json_pack("{s:s}", "type", "reports_ready"));
     }
     return 0;
+}
+
+int
+snag_view_server_snapshot_result(struct snag_view_server *server, const json_t *result)
+{
+    const char *type = snag_json_string(result, "type");
+    const char *status = snag_json_string(result, "status");
+    bool ok = type && status && !strcmp(status, "ok") && snag_json_exact_keys(result,
+        "type status session instance watermark") && !strcmp(type, "snapshot_ready");
+    bool refused = status && snag_string_in(status, "invalid conflict busy unavailable") &&
+        type && snag_json_exact_keys(result, "type status") && !strcmp(type, "snapshot_ready");
+    if (!server || (!ok && !refused)) return snag_errno(EINVAL);
+    if (!server->snapshot_pending) return 0;
+    struct view_peer *peer = server->snapshot_peer;
+    server->snapshot_pending = false;
+    server->snapshot_peer = NULL;
+    if (!peer) return 0;
+    peer->snapshot_waiting = false;
+    return reply(peer, json_incref((json_t *)result));
 }
 
 void

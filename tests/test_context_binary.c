@@ -875,8 +875,9 @@ irc_checkpoint_checks(struct snag_session *source, const struct snag_session *ex
     if (checked || !expected->irc_conversations) return;
     checked = true;
     const unsigned char *bytes = frame->core.data;
-    assert(frame->core.version == 6u && bytes[0] == 6u && bytes[2] == 12u);
-    size_t offset = 124u;
+    assert(frame->core.version == SNAG_BINARY_CORE_VERSION &&
+        bytes[0] == SNAG_BINARY_CORE_VERSION && bytes[2] == 13u);
+    size_t offset = 132u;
     for (size_t i = 0u; i < 7u; ++i) {
         uint64_t size = 0u;
         for (size_t j = 0u; j < 8u; ++j)

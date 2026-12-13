@@ -40,7 +40,10 @@ struct snag_binary_legacy_checkpoint {
 struct snag_binary_identity {
     unsigned char id[16];
     uint64_t created_ms;
+    uint64_t required_read, required_write;
 };
+
+#define SNAG_BINARY_FEATURE_FORK UINT64_C(1)
 
 /* A verified boundary. The first predecessor digest binds the immutable header;
  * later digests bind the entire previous batch. These are file byte offsets. */

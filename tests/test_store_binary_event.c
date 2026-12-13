@@ -6105,6 +6105,7 @@ test_event_names(void)
         {70u, "goal_completed"}, {71u, "goal_resumed"}, {72u, "goal_cancelled"},
         {73u, "goal_blocked_wait_for"}, {74u, "retry_auto_changed"},
         {19u, "fallback_changed"}, {20u, "turn_fallback_started"},
+        {21u, "session_forked"},
         {96u, "input_received"}, {97u, "input_cancelled"}, {98u, "steering_added"},
         {99u, "irc_reply_reminder"}, {100u, "steering_deferred"}, {101u, "input_admitted"},
         {102u, "future_queue_state"}, {103u, "future_turn_cancelled"},
@@ -7346,9 +7347,28 @@ test_response_complete(void)
     snag_buf_free(&payload);
 }
 
+static void
+test_fork_event(void)
+{
+    struct snag_binary_event fork = {.kind = SNAG_BINARY_SESSION_FORKED};
+    unsigned char *ids[] = {fork.data.fork.child, fork.data.fork.source,
+        fork.data.fork.operation, fork.data.fork.request, fork.data.fork.turn,
+        fork.data.fork.response, fork.data.fork.item};
+    for (size_t field = 0u; field < sizeof(ids) / sizeof(*ids); ++field)
+        for (size_t i = 0u; i < 16u; ++i) ids[field][i] = (unsigned char)(field * 16u + i);
+    fork.data.fork.source_seq = 10u;
+    fork.data.fork.source_end = SNAG_BINARY_HEADER_SIZE;
+    memset(fork.data.fork.source_sha256, 0xaau, sizeof(fork.data.fork.source_sha256));
+    memset(fork.data.fork.snapshot_sha256, 0xbbu, sizeof(fork.data.fork.snapshot_sha256));
+    fork.data.fork.user = text("inherited question");
+    fork.data.fork.assistant = text("inherited answer");
+    roundtrip(&fork);
+}
+
 void
 test_store_binary_event(void)
 {
+    test_fork_event();
     test_input_lists();
     test_instruction_legacy_budget();
     test_input_events();

@@ -774,11 +774,19 @@ context_cache_get(struct snag_session *session, struct snag_context_capture **ou
 void
 snag_context_start_new(struct snag_session *session)
 {
-    /* session_created carries no provider conversation; subsequent committed
-     * events feed this view, so a new live session never reads the journal. */
-    if (!session || session->on_commit || session->next_seq != 2u) return;
+    /* session_created carries no provider conversation. A fork has one inert
+     * inherited exchange at seq 2; retain it in the same live event seam that
+     * subsequent committed events use, without rereading the journal. */
+    if (!session || session->on_commit ||
+        (session->next_seq != 2u && !(session->next_seq == 3u && session->fork)))
+        return;
     struct snag_context_capture *cache = context_cache_new();
     if (!cache) return; /* Allocation failure retains the durable slow path. */
+    if (session->fork && context_cache_record(cache, session, 2u, "session_forked",
+                             session->fork) < 0) {
+        context_cache_free(cache);
+        return;
+    }
     session->on_commit = context_cache_commit;
     session->on_commit_free = context_cache_free;
     session->on_commit_opaque = cache;
@@ -2397,6 +2405,14 @@ context_event(void *opaque, const struct snag_session *state, uint64_t seq, cons
         if (json_array_clear(builder->input_timing) < 0) return -1;
     }
     if (!strcmp(type, "input_received")) builder->irc_input_pending = false;
+    if (!strcmp(type, "session_forked")) {
+        if (summarized) return 0;
+        const char *user = snag_json_string(data, "user");
+        const char *assistant = snag_json_string(data, "assistant");
+        return user && assistant && append_message(builder, "user", user) == 0
+            ? append_message(builder, "assistant", assistant)
+            : snag_fail(error, error_size, EINVAL, "invalid inherited provider exchange");
+    }
     if (!strcmp(type, "input_admitted")) return admit_context_input(builder, data);
     /* Failure diagnostics belong to the operator. Keep only the actual model
      * output prefix, if there was one, as conversation history. */

@@ -25,7 +25,8 @@ struct snag_ui {
     struct snag_buf *command_report;
     bool command_error, command_report_passthrough;
     bool view_listening, view_goal_directory, submit_direct, managed_new_off;
-    bool managed_new_select, goal_access, direct_tail_access, protected_direct;
+    bool managed_new_select, goal_access, direct_tail_access, snapshot_ready_access,
+        protected_direct;
     /* Fixed for this managed owner; a zero inode leaves the evidence absent. */
     uint64_t managed_auth_dev, managed_auth_ino;
     char view_request[SNAG_ID_HEX_LEN + 1u];
@@ -72,6 +73,7 @@ enum snag_ui_operation {
     SNAG_UI_INPUT, SNAG_UI_VOICE_EVENT, SNAG_UI_VIEW_STATE, SNAG_UI_VIEW_RESULT,
     SNAG_UI_VIEW_CONTROL_RESULT, SNAG_UI_DIRECT_TAIL_REVOKE,
     SNAG_UI_COMMAND_RESULT, SNAG_UI_COMMAND_REPORT, SNAG_UI_PREPARE_SHUTDOWN,
+    SNAG_UI_SNAPSHOT_READY,
     SNAG_UI_STOP, SNAG_UI_NOTICE,
     SNAG_UI_PRESENTATION_REPLAY, SNAG_UI_EDITORS, SNAG_UI_FRONTEND, SNAG_UI_FRONTEND_VISIBLE
 };
@@ -100,7 +102,7 @@ struct snag_ui_command {
             unsigned int mode; } session_voice;
         struct { const struct snag_session *session; char *instance;
                  bool submit_direct, goal_directory, goal_access, direct_tail_access,
-                      prepare_shutdown; } listen;
+                      prepare_shutdown, snapshot_ready; } listen;
         struct {
             uint64_t generation;
             bool *accepted;
@@ -158,6 +160,7 @@ int snag_ui_view_control_result(struct snag_ui *, const json_t *);
 /* Recheck and permanently seal the current presentation attachment. Returns
  * one when sealed, zero on a preserved refusal and -1 on presentation failure. */
 int snag_ui_prepare_shutdown(struct snag_ui *, uint64_t generation, const json_t *result);
+int snag_ui_snapshot_ready_result(struct snag_ui *, const json_t *result);
 size_t snag_ui_active_goal_count(const struct snag_session *);
 int snag_ui_goal_pause_result(struct snag_ui *, const json_t *);
 /* Serialize the exact-turn journal commit with semantic controller release.

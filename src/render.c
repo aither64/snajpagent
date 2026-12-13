@@ -1103,7 +1103,10 @@ snag_render_history(struct snag_render *render, const struct snag_history_turn *
 {
     if (pause_rollout(render) < 0) return -1;
     if (turn) {
-        if (shown == 1u && !turn->continuation) {
+        if (turn->inherited &&
+            render_banner(render, "── inherited exchange ──\n") < 0)
+            return -1;
+        if (!turn->inherited && shown == 1u && !turn->continuation) {
             char header[128];
             (void)snprintf(header, sizeof(header), "── history: %llu total turns ──\n",
                 (unsigned long long)total);

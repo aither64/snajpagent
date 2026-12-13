@@ -381,6 +381,7 @@ encode_state(const struct snag_session *s)
 #define JSON_FIELD(f) PUT(#f, s->f ? json_incref(s->f) : json_null())
     JSON_FIELD(strings); JSON_FIELD(compact_output); JSON_FIELD(pending_input);
     JSON_FIELD(active_instructions); JSON_FIELD(response_public); JSON_FIELD(download_queue);
+    if (s->fork) JSON_FIELD(fork);
     if (s->irc_conversations) JSON_FIELD(irc_conversations);
     if (s->irc_activity) JSON_FIELD(irc_activity);
     if (s->active_goal_id[0]) PUT("active_goal_id", json_string(s->active_goal_id));
@@ -536,6 +537,11 @@ decode_state(const json_t *data, struct snag_session *s)
     JSON_FIELD(strings); JSON_FIELD(compact_output); JSON_FIELD(pending_input);
     JSON_FIELD(active_instructions); JSON_FIELD(response_public);
 #undef JSON_FIELD
+    json_t *fork = json_object_get(data, "fork");
+    if (fork) {
+        if (!snag_session_fork_valid(fork, s->id)) return -1;
+        s->fork = json_incref(fork);
+    }
     json_t *work_context = json_object_get(data, "work_context");
     if (work_context) {
         if (!snag_work_context_valid(work_context)) return -1;

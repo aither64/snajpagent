@@ -968,6 +968,40 @@ service_tier_valid(struct snag_binary_text text)
 }
 
 static int
+encode_fork(struct snag_buf *out, const struct snag_binary_session_fork *fork)
+{
+    if (!fork->source_seq || !fork->source_end ||
+        snag_buf_append(out, fork->child, 16u) < 0 ||
+        snag_buf_append(out, fork->source, 16u) < 0 ||
+        snag_buf_append(out, fork->operation, 16u) < 0 ||
+        snag_buf_append(out, fork->request, 16u) < 0 ||
+        snag_buf_append(out, fork->turn, 16u) < 0 ||
+        snag_buf_append(out, fork->response, 16u) < 0 ||
+        snag_buf_append(out, fork->item, 16u) < 0 ||
+        write_uint(out, fork->source_seq, 8u) < 0 ||
+        write_uint(out, fork->source_end, 8u) < 0 ||
+        snag_buf_append(out, fork->source_sha256, 32u) < 0 ||
+        snag_buf_append(out, fork->snapshot_sha256, 32u) < 0 ||
+        write_text(out, fork->user, 1u, 16u * 1024u) < 0)
+        return -1;
+    return write_text(out, fork->assistant, 1u, 16u * 1024u);
+}
+
+static bool
+decode_fork(struct fields *fields, struct snag_binary_session_fork *fork)
+{
+    return read_id(fields, fork->child) && read_id(fields, fork->source) &&
+        read_id(fields, fork->operation) && read_id(fields, fork->request) &&
+        read_id(fields, fork->turn) && read_id(fields, fork->response) &&
+        read_id(fields, fork->item) && read_uint(fields, 8u, &fork->source_seq) &&
+        fork->source_seq && read_uint(fields, 8u, &fork->source_end) && fork->source_end &&
+        read_bytes(fields, fork->source_sha256, 32u) &&
+        read_bytes(fields, fork->snapshot_sha256, 32u) &&
+        read_text(fields, &fork->user, 1u, 16u * 1024u) &&
+        read_text(fields, &fork->assistant, 1u, 16u * 1024u);
+}
+
+static int
 encode_metadata(struct snag_buf *out, const struct snag_binary_event *event)
 {
     switch (event->kind) {
@@ -4512,6 +4546,8 @@ decode_capacity_rejection(struct fields *fields, struct snag_binary_capacity_rej
 static int
 encode_fields(struct snag_buf *out, const struct snag_binary_event *event)
 {
+    if (event->kind == SNAG_BINARY_SESSION_FORKED)
+        return encode_fork(out, &event->data.fork);
     if (event->kind == SNAG_BINARY_AUDIO_USAGE) {
         return encode_audio_usage(out, &event->data.audio_usage);
     }
@@ -4715,6 +4751,7 @@ static const struct {
     {SNAG_BINARY_RETRY_AUTO_CHANGED, "retry_auto_changed"},
     {SNAG_BINARY_FALLBACK_CHANGED, "fallback_changed"},
     {SNAG_BINARY_TURN_FALLBACK_STARTED, "turn_fallback_started"},
+    {SNAG_BINARY_SESSION_FORKED, "session_forked"},
     {SNAG_BINARY_CONTROL_REQUESTED, "control_requested"},
     {SNAG_BINARY_CONTROL_STARTED, "control_started"},
     {SNAG_BINARY_CONTROL_FINISHED, "control_finished"},
@@ -4832,6 +4869,7 @@ snag_binary_event_version(enum snag_binary_kind kind)
     if ((kind >= SNAG_BINARY_SESSION_CREATED && kind <= SNAG_BINARY_SERVICE_TIER_CHANGED) ||
         kind == SNAG_BINARY_RETRY_AUTO_CHANGED ||
         kind == SNAG_BINARY_FALLBACK_CHANGED || kind == SNAG_BINARY_TURN_FALLBACK_STARTED ||
+        kind == SNAG_BINARY_SESSION_FORKED ||
         timer_kind(kind) || goal_kind(kind) || hosted_search_kind(kind) ||
         kind == SNAG_BINARY_TURN_STARTED ||
         turn_outcome_kind(kind) || kind == SNAG_BINARY_RESPONSE_STARTED ||
@@ -4865,6 +4903,8 @@ static bool
 decode_fields(struct fields *fields, struct snag_binary_event *event)
 {
     uint64_t value;
+    if (event->kind == SNAG_BINARY_SESSION_FORKED)
+        return decode_fork(fields, &event->data.fork);
     if (event->kind == SNAG_BINARY_AUDIO_USAGE) {
         return decode_audio_usage(fields, &event->data.audio_usage);
     }
