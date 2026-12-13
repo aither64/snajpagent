@@ -1096,6 +1096,32 @@ class SessionViewTests(unittest.TestCase):
         self.assertEqual(frontier, read_boundary(self.journal))
         draft = peer.draft()
         draft = peer.replace_draft(draft['revision'], 'unsent standalone draft')['draft']
+        before = self.journal.read_bytes()
+        for revision in (None, '', 'a' * 63, 'A' * 64, 1):
+            invalid = peer.direct_request('guarded input', frontier,
+                                          protected_direct_revision=revision)
+            peer.send(**invalid)
+            self.assertEqual(peer.until('error')['id'], invalid['id'])
+            self.assertEqual(observer.receipt(invalid['id'])['status'], 'unknown')
+        guarded = peer.direct_request('guarded input', frontier,
+                                      protected_direct_revision='a' * 64)
+        peer.send(**guarded)
+        guarded_pending = peer.until('result', lambda result: result['id'] == guarded['id'])
+        self.assertEqual(guarded_pending['status'], 'pending')
+        self.assertEqual(guarded_pending['expected']['protected_direct_revision'], 'a' * 64)
+        guarded_result = peer.result(guarded['id'])
+        self.assertEqual((guarded_result['status'], guarded_result['event']),
+                         ('rejected', 'protected direct observation is stale'))
+        peer.send(**guarded)
+        self.assertEqual(peer.result(guarded['id']), guarded_result)
+        for conflict in ({'protected_direct_revision': 'b' * 64},
+                         {'protected_direct_revision': None}):
+            changed = dict(guarded, **conflict)
+            if conflict['protected_direct_revision'] is None:
+                changed.pop('protected_direct_revision')
+            peer.send(**changed)
+            self.assertEqual(peer.until('error')['id'], guarded['id'])
+        self.assertEqual(self.journal.read_bytes(), before)
         request = peer.direct_request('conditional first native input', frontier)
         peer.send(**request)
         pending = peer.until('result', lambda result: result['id'] == request['id'])

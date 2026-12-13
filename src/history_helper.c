@@ -727,9 +727,13 @@ struct protected_initial {
     json_t *input, *first_input, *fragment;
     struct snag_buf streamed;
     char turn[SNAG_ID_HEX_LEN + 1u], response[SNAG_ID_HEX_LEN + 1u];
+    char failed_response[SNAG_ID_HEX_LEN + 1u];
+    char fallback_provider[SNAG_CONFIG_PROVIDER_NAME_MAX + 1u];
+    char fallback_model[SNAG_CONFIG_MODEL_MAX];
+    char fallback_effort[SNAG_CONFIG_EFFORT_MAX];
     char item[SNAG_ID_HEX_LEN + 1u];
     uint64_t turn_number;
-    bool named, options, admitted, closed;
+    bool named, options, admitted, closed, fallback_failed, fallback_started;
 };
 
 struct protected_read {
@@ -1017,9 +1021,26 @@ initial_turn_matches(const struct protected_initial *initial, const json_t *data
 static bool
 initial_response_matches(const struct protected_initial *initial, const json_t *data)
 {
-    return initial->response[0] && number_is(data, "cycle", 1u) &&
+    return initial->response[0] &&
+        number_is(data, "cycle", initial->fallback_started ? 2u : 1u) &&
         string_is(data, "turn_id", initial->turn) &&
         string_is(data, "response_id", initial->response);
+}
+
+static bool
+protected_structured_response(const json_t *data)
+{
+    const json_t *items = json_object_get(data, "items");
+    const json_t *continuation = json_object_get(data, "continuation");
+    const char *scope = snag_json_string(data, "continuation_scope");
+    if (!scope || !snag_hex_is_lower(scope, SNAG_SHA256_HEX_LEN) ||
+        json_array_size(items) != 1u || !json_array_size(continuation) ||
+        !snag_response_continuation_valid(continuation, 1u))
+        return false;
+    struct snag_response_graph graph = {.items = (json_t *)items, .count = 1u};
+    struct snag_response_item final = snag_response_graph_item(&graph, 0u);
+    return final.kind == SNAG_ITEM_ASSISTANT && final.phase == SNAG_PHASE_FINAL_ANSWER &&
+        final.provider_item_id && final.text;
 }
 
 static bool
@@ -1134,6 +1155,9 @@ protected_initial_event(void *opaque, const struct snag_session *state, uint64_t
         initial->seq = seq;
         initial->closed = initial->admitted = false;
         initial->turn[0] = initial->response[0] = initial->item[0] = '\0';
+        initial->failed_response[0] = initial->fallback_provider[0] = '\0';
+        initial->fallback_model[0] = initial->fallback_effort[0] = '\0';
+        initial->fallback_failed = initial->fallback_started = false;
         if (!read->repeated) initial->first_input = initial->input;
         json_decref(initial->fragment);
         initial->input = initial->fragment = NULL;
@@ -1173,7 +1197,20 @@ protected_initial_event(void *opaque, const struct snag_session *state, uint64_t
         initial->admitted = true;
     } else if (!strcmp(type, "response_started") && !initial->response[0] && initial->admitted) {
         const char *id = protected_id(data, "response_id");
-        if (!id || !number_is(data, "cycle", 1u) || !string_is(data, "turn_id", initial->turn) ||
+        bool serving = initial->fallback_started
+            ? number_is(data, "cycle", 2u) &&
+                string_is(data, "provider", initial->fallback_provider) &&
+                string_is(data, "model", initial->fallback_model) &&
+                string_is(data, "effort", initial->fallback_effort) &&
+                strcmp(id ? id : "", initial->failed_response)
+            : number_is(data, "cycle", 1u) &&
+                json_equal(json_object_get(data, "provider"),
+                    json_object_get(initial->input, "provider")) &&
+                json_equal(json_object_get(data, "model"),
+                    json_object_get(initial->input, "model")) &&
+                json_equal(json_object_get(data, "effort"),
+                    json_object_get(initial->input, "effort"));
+        if (!id || !serving || !string_is(data, "turn_id", initial->turn) ||
             !number_is(data, "irc_seq", 0u) ||
             json_array_size(json_object_get(data, "steering_ids")) ||
             (!read->repeated && initial->turn_number == 2u &&
@@ -1183,11 +1220,51 @@ protected_initial_event(void *opaque, const struct snag_session *state, uint64_t
     } else if (!strcmp(type, "response_output") && !read->proof &&
         initial_response_matches(initial, data)) {
         return read_initial_fragment(initial, data);
+    } else if (!strcmp(type, "response_failed") && !read->proof &&
+        !initial->fallback_failed && !initial->fragment && !initial->streamed.len &&
+        initial_response_matches(initial, data)) {
+        const char *message = snag_json_string(data, "message");
+        if (!snag_json_exact_keys(data,
+                "class cycle message new_input partial_public policy_stopped response_id "
+                "retry_count turn_id turn_retry_attempts") ||
+            !string_is(data, "class", "provider") || !message ||
+            json_array_size(json_object_get(data, "partial_public")) ||
+            !json_is_false(json_object_get(data, "policy_stopped")) ||
+            !json_is_false(json_object_get(data, "new_input")) ||
+            !number_is(data, "retry_count", 0u) ||
+            !number_is(data, "turn_retry_attempts", 1u))
+            return snag_errno(ENOTSUP);
+        memcpy(initial->failed_response, initial->response, sizeof(initial->failed_response));
+        initial->response[0] = '\0';
+        initial->fallback_failed = true;
+    } else if (!strcmp(type, "turn_fallback_started") && initial->fallback_failed &&
+        !initial->fallback_started && !initial->response[0]) {
+        const char *provider = snag_json_string(data, "provider");
+        const char *model = snag_json_string(data, "model");
+        const char *effort = snag_json_string(data, "effort");
+        enum snag_context_mode mode;
+        uint64_t tokens;
+        if (!snag_json_exact_keys(
+                data, "context_mode context_tokens effort model provider turn_id") ||
+            !string_is(data, "turn_id", initial->turn) ||
+            !snag_text_valid(provider, 1u, SNAG_CONFIG_PROVIDER_NAME_MAX) ||
+            !snag_text_valid(model, 1u, SNAG_CONFIG_MODEL_MAX - 1u) ||
+            !snag_text_valid(effort, 1u, SNAG_CONFIG_EFFORT_MAX - 1u) ||
+            snag_json_integer_u64(data, "context_tokens", &tokens) < 0 ||
+            snag_context_mode_parse(snag_json_string(data, "context_mode"), &mode) < 0 ||
+            !snag_context_choice_valid(mode, tokens) ||
+            !snag_strcpy(initial->fallback_provider, sizeof(initial->fallback_provider), provider) ||
+            !snag_strcpy(initial->fallback_model, sizeof(initial->fallback_model), model) ||
+            !snag_strcpy(initial->fallback_effort, sizeof(initial->fallback_effort), effort))
+            return snag_errno(ENOTSUP);
+        initial->fallback_started = true;
     } else if (!strcmp(type, "response_completed") && !read->proof &&
         initial_response_matches(initial, data)) {
         const char *id = initial_final_item(initial, data);
         if (!id || read->last <= seq + 1u ||
-            (initial->turn_number > 1u && json_array_size(json_object_get(data, "continuation"))))
+            (initial->turn_number > 1u &&
+                json_array_size(json_object_get(data, "continuation")) &&
+                (!read->direct || !protected_structured_response(data))))
             return snag_errno(ENOTSUP);
         if (!read->repeated) {
             if (read_projection(read, seq, data) < 0) return -1;

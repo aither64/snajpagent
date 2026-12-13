@@ -3973,6 +3973,12 @@ snag_ui_view_state_tail(struct snag_ui *ui, const struct snag_session *session,
             json_decref(state);
             return -1;
         }
+        if (ui->protected_direct &&
+            json_object_set_new(
+                state, "protected_direct_revision", json_string(revision)) < 0) {
+            json_decref(state);
+            return -1;
+        }
         if (ui->managed_auth_ino) {
             char dev[21], ino[21];
             (void)snprintf(dev, sizeof(dev), "%" PRIu64, ui->managed_auth_dev);

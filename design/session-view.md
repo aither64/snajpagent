@@ -134,7 +134,7 @@ response lifecycle and wire digest without storing this observation.
 | `commit` with `generation` | `bound` with that generation. The client may then submit input. Classic STATUS now reports attached. |
 | `submit` with `generation`, 32-character lowercase hexadecimal `id`, and `text` | `result` with that ID and `pending`, followed by `committed` or `rejected`. Input without `route` addresses the rollout, including when the previous terminal showed IRC. A query route addresses that exact operator conversation. Active work uses existing steering/queue admission. Slash commands use the separate `command` exchange; `/ro` retains the ordinary read-only prompt syntax. |
 | `direct_tail` with `session`, `instance`, and `watermark` | With the optional `direct_tail` capability, read the current protected direct prompt and eligible committed reply preview. The peer can remain passive. |
-| `submit_direct` with `generation`, `id`, `session`, `instance`, `watermark`, and `text` | With the optional `submit_direct` capability, accept one plain rollout input only if the named owner is idle at the specified journal boundary. |
+| `submit_direct` with `generation`, `id`, `session`, `instance`, `watermark`, `text`, and optional `protected_direct_revision` | With the optional `submit_direct` capability, accept one plain rollout input only if the named owner is idle at the specified journal boundary. A guarded request also requires the exact protected-history and settings observation. |
 | `send` with `id` and `text` | Uses the same rollout input admission and receipts as `submit`, independently of the controlling attachment. Requires hello and the advertised capability; accepts no generation, route, command or draft revision. The existing controller and draft remain unchanged. |
 | `queue` with the same fields as `submit` | Retains the draft as a future rollout turn through ordinary queue admission. Only the rollout route is accepted. The capability is required; older owners retain `/queue TEXT`. Receipt identity includes queued versus immediate intent. |
 | `command` with `generation`, `id`, `text`, `route`, and optional `draft_revision` | `pending`, then `completed` with an immutable report or `terminal` before executing any effect. Uses the same mailbox, receipt and draft-revision rules as submission. |
@@ -333,6 +333,14 @@ lowercase hexadecimal ID and the session and instance from hello. The
 observed idle state. Text is plain rollout input. The operation has no route,
 command, read-only, file, capture, or draft-revision fields.
 
+A selectable managed owner can include `protected_direct_revision` in an idle
+state. Its value equals that state's `settings_revision`. The offer requires
+complete protected history through the state watermark, retained sources for
+the selected primary and, for the mixed subscription form, the original
+account. Equal watermarks are not enough because selection and catalog adoption
+can change settings without appending to the journal. Copy the field without
+changing it. If the owner omits it, do not send guarded input.
+
 The owner must still be idle at the observed journal boundary, with no
 competing work, pending controls or recovery holds. If the owner has reserved
 the first input, only the original request can supply it. The controller lease
@@ -356,7 +364,10 @@ slot. A conflicting ID leaves any original receipt intact.
 
 A scoped `result` carries `operation: "submit_direct"` and `expected` with
 the original `session`, `instance`, `generation`, `watermark`, and
-`text_sha256`, the lowercase SHA-256 of the exact input text. When the UI
+`text_sha256`, the lowercase SHA-256 of the exact input text. A guarded result
+also carries the exact `protected_direct_revision`. Adding, dropping or changing
+the guard conflicts with a saved request. Older owners reject the extra field;
+ordinary unguarded submission and passive receipt lookup remain unchanged. When the UI
 accepts the admission callback, the original connection receives `pending`
 before engine settlement. A callback refusal returns a scoped `rejected`
 result immediately, without `pending`, and retains it for lookup. A settled
@@ -766,7 +777,7 @@ With the optional final argument, the launcher supplies exactly two profiles.
 They are either two API-key profiles, or an initial API-key profile followed by
 the literal `codex` ChatGPT profile at its standard endpoint. The mixed form
 requires an already loaded credential for one nonempty account. Exact token
-counting and fallback stay off. The owner accepts the configured primary tuple.
+counting stays off. The owner accepts the configured primary tuple.
 Every other choice requires a literal
 `[model-limit PROVIDER/MODEL]` entry listing the requested effort in
 `reasoning_efforts`. The initial and selected model names must be literal. A
@@ -776,11 +787,21 @@ an idle owner can accept
 `select_primary` or one unsaved `/model PROVIDER/MODEL/EFFORT` command from the
 attached terminal.
 
+The mixed form can name one literal `codex` fallback tuple and enable
+`fallback_daybreak` on that provider. Only a complete, unambiguous 502, 503 or
+504 response before output, tools, retry or policy activity can use it. The
+owner verifies the subscription catalog and Daybreak program, tries the
+fallback once and returns to the selected primary for the next turn. Selecting
+the subscription as primary does not use the fallback.
+
 For the mixed form, the owner retains a bounded private union of the access
 credentials it actually uses before and after renewal. It requires the same
 account throughout and rejects a replacement account before adopting a reload
-or sending a request. Only plain final answers with an empty continuation can
-extend protected history, including on the first turn. A missing capture,
+or sending a request. A protected response can include private reasoning items
+when its final answer and continuation match the same provider, endpoint, model
+and account. A fallback proof includes the clean failed first cycle, the exact
+fallback transition and the completed second cycle, but supplies one assistant
+row. A missing capture,
 ambiguous account, overflow, reload or uncertain transition erases the private
 union and permanently holds the later suffix. The mixed mode and original
 account fence remain in force, so later provider diagnostics stay withheld.
@@ -789,6 +810,13 @@ provider waits do not consume it. The owner erases the union at exit. It does
 not publish `direct_tail` for this form and does not arm a live assistant
 preview, including after switching back to the API-key profile. These
 restrictions do not alter the ordinary terminal input or raw provider context.
+
+After a protected pair closes, the owner can publish
+`protected_direct_revision` for the currently selected primary. It does so after
+an ordinary selection, a structured subscription response or one successful
+fallback. Admission checks the same revision, retained sources and original
+subscription account under the input append lease. A gap never rearms from
+replay, and this guard does not expose a live prompt or reply preview.
 
 The configuration editor is held in this mode. An attached terminal can ask
 to reload with `/configure`. Reload requires the same INI byte digest and can

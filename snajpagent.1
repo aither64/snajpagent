@@ -3087,13 +3087,35 @@ with ChatGPT authentication at the standard endpoint and no API key.
 Sign in before launch and keep the same account throughout the session.
 The owner rejects a configuration reload if it cannot verify the original
 subscription account.
-Leave fallback and exact token counting off.
+Leave exact token counting off.
 .PP
 With a subscription profile, SV/1 withholds both the live prompt and the
 reply preview, even after a switch back to the API key. Protected history
-covers plain final answers only. Protected history stops at the last verified
-exchange if the owner attempts a reload, starts automatic compaction, receives
-a reply that requires structured continuation or loses credential protection.
+shows the masked prompt and final answer. The owner can reuse private
+reasoning items only for the same provider, endpoint, model and account.
+A reload attempt, automatic compaction or a gap in protection stops
+coverage at the last verified exchange.
+.PP
+The launcher can set a fixed subscription fallback for the API-key
+profile. If the first request returns an unambiguous availability error
+(HTTP 502, 503 or 504) before any output or tool activity, the owner
+can try the subscription once. Policy and authorization failures stop
+the attempt. The next request uses the selected primary again.
+.B fallback_daybreak
+requires the subscription catalog to confirm access to the requested
+model, effort and Daybreak program. Selecting the subscription as the
+primary leaves fallback and Daybreak off.
+.PP
+In a managed session with two selectable profiles, an SV/1 client can require
+the owner to check protected history before accepting input. Copy
+.B protected_direct_revision
+and the watermark from the same idle state into
+.BR submit_direct .
+If the field is absent, leave the input unsent. The owner rejects the request
+if the settings have changed or it can no longer verify protection for the
+next input. After a lost reply, look up the original receipt on the same owner.
+A committed receipt confirms the input. Check protected history separately for
+the completed reply.
 .PP
 Typed command requests use the same serialized owner queue and reconnect receipts.
 Completed dispatch returns an immutable report containing the command and its

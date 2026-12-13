@@ -1096,6 +1096,10 @@ submit_direct(struct snag_view_server *server, struct view_peer *peer, const jso
         json_object_get(message, "instance"), SNAG_ID_HEX_LEN);
     const char *text = snag_json_bounded_string(json_object_get(message, "text"),
         SNAG_MAX_DIRECT_PROMPT);
+    const json_t *protected_direct = json_object_get(message, "protected_direct_revision");
+    const char *protected_revision = protected_direct
+        ? snag_json_bounded_string(protected_direct, SNAG_SHA256_HEX_LEN)
+        : NULL;
     json_t *watermark = json_object_get(message, "watermark");
     const char *hash = snag_json_bounded_string(json_object_get(watermark, "sha256"),
         SNAG_SHA256_HEX_LEN);
@@ -1107,6 +1111,9 @@ submit_direct(struct snag_view_server *server, struct view_peer *peer, const jso
         snag_json_integer_u64(watermark, "end", &end) < 0 || !end ||
         !hash || strlen(hash) != SNAG_SHA256_HEX_LEN ||
         !snag_hex_is_lower(hash, SNAG_SHA256_HEX_LEN) ||
+        (protected_direct && (!protected_revision ||
+            strlen(protected_revision) != SNAG_SHA256_HEX_LEN ||
+            !snag_hex_is_lower(protected_revision, SNAG_SHA256_HEX_LEN))) ||
         !text || !snag_text_valid(text, 1u, SNAG_MAX_DIRECT_PROMPT) || snag_text_blank(text))
         return refuse_request(peer, message, "invalid direct submission");
     const char *first = text;
@@ -1118,7 +1125,11 @@ submit_direct(struct snag_view_server *server, struct view_peer *peer, const jso
     json_t *expected = json_pack("{s:s,s:s,s:I,s:O,s:s}", "session", session,
         "instance", instance, "generation", (json_int_t)generation,
         "watermark", watermark, "text_sha256", digest);
-    if (!expected) return -1;
+    if (!expected || (protected_direct && json_object_set_new(expected,
+            "protected_direct_revision", json_string(protected_revision)) < 0)) {
+        if (expected) json_decref(expected);
+        return -1;
+    }
     int rc = admit_scoped_action(server, peer, message, generation, expected,
         SNAG_TERM_SUBMIT_DIRECT);
     json_decref(expected);
@@ -1284,7 +1295,10 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         !strcmp(type, "receipt") ? "type id" :
         !strcmp(type, "presented") ? "type generation audio" :
         !strcmp(type, "send") ? "type id text" :
-        !strcmp(type, "submit_direct") ? "type generation id session instance watermark text" :
+        !strcmp(type, "submit_direct") ?
+            (json_object_get(message, "protected_direct_revision") ?
+                    "type generation id session instance watermark text protected_direct_revision" :
+                    "type generation id session instance watermark text") :
         !strcmp(type, "steer") ? "type generation id turn_id text" :
         !strcmp(type, "cancel_turn") ? "type generation id turn_id" :
         !strcmp(type, "pause_active_goals") ?
