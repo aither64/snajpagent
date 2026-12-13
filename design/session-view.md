@@ -548,8 +548,8 @@ retain their original single-instance behavior.
 
 ### Managed fork snapshot
 
-The optional passive `snapshot_ready` request is advertised only by a fresh
-default managed owner that started from its supervised initial input. It has
+A fresh managed owner with a supervised initial input advertises the optional
+passive `snapshot_ready` request, including with primary selection. It has
 exactly `type`, `session`, `instance` and `watermark`, acquires no controller and
 changes no state. The owner returns exactly `type: "snapshot_ready"`,
 `status: "ok"` and the three source echoes only after a fresh top-level engine

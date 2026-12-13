@@ -256,6 +256,7 @@ start_response(struct snag_protected_turn *turn, uint64_t seq, const json_t *dat
     if (json_object_set(turn->responses, id, json_true()) < 0) return -1;
     memcpy(turn->response, id, sizeof(turn->response));
     turn->final[0] = '\0';
+    turn->final_row = 0u;
     turn->cycle = cycle;
     turn->sampled = turn->response_open = true;
     return 0;
@@ -352,6 +353,7 @@ end_response(struct snag_protected_turn *turn, uint64_t seq, const char *type, c
             const char *local = event_id(item, "local_item_id");
             if (!local || turn->final[0]) return snag_errno(EBADMSG);
             memcpy(turn->final, local, sizeof(turn->final));
+            if (!strcmp(kind, "assistant")) turn->final_row = json_array_size(turn->items);
         }
     }
     if (ordinal < json_array_size(turn->fragments)) return snag_errno(EBADMSG);
