@@ -718,6 +718,8 @@ class ProtectedHistoryTests(unittest.TestCase):
         gateway = "synthetic-launch-key"
         old_access = "synthetic-subscription-access"
         new_access = "synthetic-subscription-renewed"
+        catalog_access = "synthetic-subscription-catalog"
+        fallback_access = "synthetic-subscription-fallback"
         overflow_access = "synthetic-retention-overflow-" + "r" * 512
         account = "synthetic-subscription-account"
         diagnostic_reason = f"prior-{old_access}-current-{new_access}"
@@ -737,7 +739,7 @@ class ProtectedHistoryTests(unittest.TestCase):
                          "encrypted_content": "synthetic-opaque-continuation"}
             index = {"output_index": 1, "content_index": 0,
                      "item_id": f"reasoned-message-{sequence}"}
-            text = f"reasoned answer {old_access} then {new_access}"
+            text = f"reasoned answer {gateway} then {old_access}"
             message = {"id": index["item_id"], "type": "message",
                        "status": "completed", "role": "assistant",
                        "phase": "final_answer",
@@ -760,6 +762,14 @@ class ProtectedHistoryTests(unittest.TestCase):
                 "id": f"reasoned-response-{sequence}", "status": "completed",
                 "output": [reasoning, message]})
 
+        def direct_prompt(request):
+            for item in reversed(request.get("input", [])):
+                content = item.get("content")
+                if (item.get("role") == "user" and isinstance(content, str) and
+                        not content.startswith("[snajpagent ")):
+                    return content
+            return ""
+
         class Provider(BaseHTTPRequestHandler):
             def log_message(self, *_):
                 pass
@@ -772,6 +782,40 @@ class ProtectedHistoryTests(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(body)
 
+            def do_GET(self):
+                auth = self.headers.get("Authorization")
+                account_id = self.headers.get("ChatGPT-Account-Id")
+                with self.server.lock:
+                    calls.append((self.path, auth, account_id, None))
+                if (not self.path.startswith("/models?client_version=") or
+                        account_id != account):
+                    return self.reply(json.dumps({
+                        "error": {"code": "unexpected_fixture_request"},
+                    }).encode(), "application/json", 404)
+                if auth == "Bearer " + new_access:
+                    return self.reply(
+                        b'{"error":{"code":"invalid_token"}}', "application/json", 401)
+                if auth != "Bearer " + catalog_access:
+                    return self.reply(json.dumps({
+                        "error": {"code": "unexpected_fixture_request"},
+                    }).encode(), "application/json", 404)
+                self.server.catalog_requests += 1
+                model = {
+                    "slug": "host-model",
+                    "visibility": "list",
+                    "priority": 0,
+                    "default_reasoning_level": "medium",
+                    "context_window": 120000,
+                    "supported_reasoning_levels": [{
+                        "effort": "medium", "description": "fixture",
+                    }],
+                    "available_access_programs": {
+                        "cyber": ["standard", "daybreak_blue"],
+                    },
+                }
+                return self.reply(json.dumps({"models": [model]}).encode(),
+                                  "application/json")
+
             def do_POST(self):
                 wire = self.rfile.read(int(self.headers["Content-Length"]))
                 auth = self.headers.get("Authorization")
@@ -779,13 +823,26 @@ class ProtectedHistoryTests(unittest.TestCase):
                 with self.server.lock:
                     calls.append((self.path, auth, account_id, wire))
                 if self.path == "/oauth/token":
+                    if b"synthetic-catalog-refresh" in wire:
+                        access = fallback_access
+                        refresh = "synthetic-subscription-stable-refresh"
+                        expires = 3600
+                    elif b"synthetic-subscription-rotated-refresh" in wire:
+                        access = catalog_access
+                        refresh = "synthetic-catalog-refresh"
+                        expires = 30
+                    else:
+                        access = new_access
+                        refresh = "synthetic-subscription-rotated-refresh"
+                        expires = 3600
                     body = json.dumps({
-                        "access_token": new_access,
-                        "refresh_token": "synthetic-subscription-rotated-refresh",
-                        "expires_in": 3600,
+                        "access_token": access,
+                        "refresh_token": refresh,
+                        "expires_in": expires,
                     }).encode()
                     return self.reply(body, "application/json")
                 request = json.loads(wire)
+                prompt = direct_prompt(request)
                 if self.path == "/responses" and auth == "Bearer " + old_access:
                     return self.reply(b'{"error":{"code":"invalid_token"}}',
                                       "application/json", 401)
@@ -803,7 +860,7 @@ class ProtectedHistoryTests(unittest.TestCase):
                                           "application/json", 500)
                     return self.reply(case.snapshot_response(
                         len(self.server.compaction_requests), "synthetic compact summary", "plain"))
-                if "synthetic automatic compaction " in serialized:
+                if "synthetic automatic compaction " in prompt:
                     if self.path != "/v1/responses" or auth != "Bearer " + gateway:
                         return self.reply(b'{"error":{"code":"unexpected_fixture_request"}}',
                                           "application/json", 404)
@@ -813,8 +870,8 @@ class ProtectedHistoryTests(unittest.TestCase):
                     return self.reply(case.split_history_response(
                         self.server.compaction_answers, gateway, old_access,
                         input_tokens=tokens))
-                if ("synthetic retention overflow continuation" in serialized or
-                        "clean after retention failure" in serialized):
+                if ("synthetic retention overflow continuation" in prompt or
+                        "clean after retention failure" in prompt):
                     if (self.path != "/responses" or auth != "Bearer " + overflow_access or
                             account_id != account):
                         return self.reply(b'{"error":{"code":"unexpected_fixture_request"}}',
@@ -822,14 +879,14 @@ class ProtectedHistoryTests(unittest.TestCase):
                     self.server.requests.append(request)
                     return self.reply(case.snapshot_response(
                         len(self.server.requests), "safe retained continuation", "plain"))
-                if "synthetic mixed diagnostic" in serialized:
+                if "synthetic mixed diagnostic" in prompt:
                     self.server.requests.append(request)
                     body = json.dumps({"error": {
-                        "code": "context_length_exceeded", "type": "invalid_request_error",
+                        "code": "invalid_request_error", "type": "invalid_request_error",
                         "message": f"prior {old_access} current {new_access}"}}).encode()
                     return self.reply(
                         body, "application/json", 400, diagnostic_reason)
-                if "synthetic mixed policy diagnostic" in serialized:
+                if "synthetic mixed policy diagnostic" in prompt:
                     self.server.requests.append(request)
                     body = json.dumps({"error": {
                         "code": f"synthetic_policy_{old_access}",
@@ -837,10 +894,22 @@ class ProtectedHistoryTests(unittest.TestCase):
                         "message": f"prior {old_access} current {new_access}"}}).encode()
                     return self.reply(
                         body, "application/json", 403, diagnostic_reason)
-                if "synthetic first mixed reasoning" in serialized:
+                if "synthetic first mixed reasoning" in prompt:
                     self.server.requests.append(request)
                     return self.reply(reasoning_response(len(self.server.requests)))
-                if "synthetic mixed instructions" in serialized:
+                if "synthetic managed fallback" in prompt:
+                    self.server.fallback_requests.append((self.path, request))
+                    if self.path == "/v1/responses" and auth == "Bearer " + gateway:
+                        return self.reply(
+                            b'{"error":{"code":"service_unavailable"}}',
+                            "application/json", 503)
+                    if (self.path == "/responses" and auth == "Bearer " + fallback_access and
+                            account_id == account):
+                        return self.reply(case.split_history_response(
+                            90, catalog_access, fallback_access))
+                    return self.reply(b'{"error":{"code":"unexpected_fixture_request"}}',
+                                      "application/json", 404)
+                if "synthetic mixed instructions" in prompt:
                     self.server.requests.append(request)
                     instructions_reached.set()
                     if not instructions_release.wait(5):
@@ -849,11 +918,11 @@ class ProtectedHistoryTests(unittest.TestCase):
                     return self.reply(case.snapshot_response(
                         len(self.server.requests),
                         f"instruction answer {old_access} then {new_access}", "plain"))
-                if ("synthetic mixed retry " in serialized or
-                        "synthetic ordinary retry " in serialized):
+                if ("synthetic mixed retry " in prompt or
+                        "synthetic ordinary retry " in prompt):
                     self.server.requests.append(request)
-                    kind = "mixed" if "synthetic mixed retry " in serialized else "ordinary"
-                    outcome = "duplicate" if f"synthetic {kind} retry duplicate" in serialized \
+                    kind = "mixed" if "synthetic mixed retry " in prompt else "ordinary"
+                    outcome = "duplicate" if f"synthetic {kind} retry duplicate" in prompt \
                         else "changed"
                     prompt = f"synthetic {kind} retry {outcome}"
                     self.server.retry_failures[prompt] = (
@@ -875,17 +944,20 @@ class ProtectedHistoryTests(unittest.TestCase):
                     return self.reply(body, "application/json", 400)
                 if self.path == "/v1/responses" and auth == "Bearer " + gateway:
                     self.server.answers += 1
-                    secret, other = ((gateway, old_access) if self.server.answers == 1 else
-                                     (new_access, gateway))
-                elif (self.path == "/responses" and auth == "Bearer " + new_access and
+                    if prompt == prompts[2] or prompt.startswith("after fallback primary "):
+                        secret, other = new_access, gateway
+                    else:
+                        secret, other = gateway, old_access
+                elif (self.path == "/responses" and
+                      auth in ("Bearer " + new_access, "Bearer " + fallback_access) and
                       account_id == account):
                     self.server.answers += 1
-                    secret, other = old_access, new_access
+                    secret, other = old_access, auth.removeprefix("Bearer ")
                 else:
                     return self.reply(b'{"error":{"code":"unexpected_fixture_request"}}',
                                       "application/json", 404)
                 self.server.requests.append(request)
-                if self.server.answers == 4:
+                if "synthetic refused continuation" in prompt:
                     refusal = {
                         "id": "fixture-refusal",
                         "type": "message",
@@ -912,6 +984,8 @@ class ProtectedHistoryTests(unittest.TestCase):
         server.answers = 0
         server.compaction_answers = 0
         server.compaction_requests = []
+        server.catalog_requests = 0
+        server.fallback_requests = []
         server.retry_failures = {}
         server.requests = []
         thread = threading.Thread(target=server.serve_forever)
@@ -1067,6 +1141,7 @@ reasoning_effort = medium
 retry_auto = false
 auto_update = false
 read_agents_md = false
+fallback_model = codex/host-model/medium
 [provider gateway]
 auth = api_key
 base_url = {endpoint}/v1
@@ -1078,6 +1153,7 @@ auto_compact_input_tokens = 0
 auth = chatgpt
 base_url = https://chatgpt.com/backend-api/codex
 exact_token_count = false
+fallback_daybreak = true
 [model-limit codex/host-model]
 reasoning_efforts = ["medium"]
 [ui]
@@ -1220,7 +1296,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         master.close()
         front.wait(timeout=8)
 
-        values = [gateway, old_access, new_access]
+        values = [gateway, old_access, new_access, catalog_access, fallback_access]
         owner = View(journal.parent)
         self.addCleanup(owner.close)
         owner.bind()
@@ -1274,9 +1350,17 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         self.assertEqual(warm_cold(selection_bound)["rows"], first_page["rows"])
         owner.until("state", lambda row: row["state"]["seq"] >= selection["seq"])
 
-        second_receipt = owner.result(owner.submit(prompts[1]))
+        selected_state = owner.states[-1] if owner.states else owner.until("state")["state"]
+        self.assertEqual(selected_state["protected_direct_revision"],
+                         selected_state["settings_revision"])
+        selected_direct = owner.direct_request(prompts[1], selection_bound,
+            protected_direct_revision=selected_state["protected_direct_revision"])
+        owner.send(**selected_direct)
+        second_receipt = owner.result(selected_direct["id"])
         self.assertEqual((second_receipt["status"], second_receipt["event"]),
                          ("committed", "input_received"))
+        self.assertEqual(second_receipt["expected"]["protected_direct_revision"],
+                         selected_direct["protected_direct_revision"])
         second_terminal = self.wait_event(journal, "response_completed", selection["seq"])
         self.wait_event(journal, "turn_completed", second_terminal["seq"])
         second_bound = read_boundary(journal)
@@ -1340,10 +1424,75 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         self.assertIn(prompts[1], prior)
         self.assertIn("answer " + old_access + " then " + new_access, prior)
 
+        fallback_prompt = f"synthetic managed fallback {gateway} then {catalog_access}"
+        fallback_calls = len(calls)
+        fallback_receipt = owner.result(owner.submit(fallback_prompt))
+        self.assertEqual((fallback_receipt["status"], fallback_receipt["event"]),
+                         ("committed", "input_received"))
+        fallback_terminal = self.wait_event(journal, "response_completed", final_terminal["seq"])
+        fallback_end = self.wait_event(journal, "turn_completed", fallback_terminal["seq"])
+        fallback_bound = read_boundary(journal)
+        fallback_state = owner.until(
+            "state", lambda row: not row["state"]["active"] and
+            row["state"]["seq"] >= fallback_end["seq"])["state"]
+        fallback_page = warm_cold(fallback_bound)
+        fallback_events = [
+            (row["seq"], row["type"], row["data"])
+            for row in read_events(journal) if row["seq"] > final_bound["seq"]
+        ]
+        self.assertEqual(len(fallback_page["rows"]), 8,
+                         (fallback_page, fallback_state, fallback_events))
+        self.assertEqual([row["text"] for row in fallback_page["rows"][-2:]], [
+            "synthetic managed fallback <redacted:secret> then <redacted:secret>",
+            "answer <redacted:secret> then <redacted:secret>",
+        ])
+        self.assertEqual([(path, auth, account_id)
+            for path, auth, account_id, _ in calls[fallback_calls:]], [
+                ("/v1/responses", "Bearer " + gateway, None),
+                (calls[fallback_calls + 1][0], "Bearer " + new_access, account),
+                ("/oauth/token", None, None),
+                (calls[fallback_calls + 3][0], "Bearer " + catalog_access, account),
+                ("/oauth/token", None, None),
+                ("/responses", "Bearer " + fallback_access, account),
+            ])
+        self.assertTrue(calls[fallback_calls + 1][0].startswith("/models?client_version="))
+        self.assertTrue(calls[fallback_calls + 3][0].startswith("/models?client_version="))
+        self.assertEqual(server.catalog_requests, 1)
+        self.assertEqual([path for path, _ in server.fallback_requests],
+                         ["/v1/responses", "/responses"])
+        gateway_fallback = server.fallback_requests[0][1]
+        subscription_fallback = server.fallback_requests[1][1]
+        self.assertNotIn("access_programs", gateway_fallback)
+        self.assertEqual(subscription_fallback["access_programs"],
+                         {"cyber": "daybreak_blue"})
+
+        self.assertEqual(fallback_state["protected_direct_revision"],
+                         fallback_state["settings_revision"])
+        after_fallback_prompt = f"after fallback primary {gateway} then {old_access}"
+        after_fallback = owner.direct_request(after_fallback_prompt, fallback_bound,
+            protected_direct_revision=fallback_state["protected_direct_revision"])
+        owner.send(**after_fallback)
+        after_fallback_receipt = owner.result(after_fallback["id"])
+        self.assertEqual((after_fallback_receipt["status"], after_fallback_receipt["event"]),
+                         ("committed", "input_received"))
+        after_fallback_terminal = self.wait_event(
+            journal, "response_completed", fallback_terminal["seq"])
+        self.wait_event(journal, "turn_completed", after_fallback_terminal["seq"])
+        after_fallback_bound = read_boundary(journal)
+        after_fallback_page = warm_cold(after_fallback_bound)
+        self.assertEqual(len(after_fallback_page["rows"]), 10)
+        self.assertEqual([row["text"] for row in after_fallback_page["rows"][-2:]], [
+            "after fallback primary <redacted:secret> then <redacted:secret>",
+            "answer <redacted:secret> then <redacted:secret>",
+        ])
+        self.assertEqual(calls[-1][:3],
+                         ("/v1/responses", "Bearer " + gateway, None))
+        self.assertNotIn("access_programs", server.requests[-1])
+
         refused_receipt = owner.result(owner.submit("synthetic refused continuation"))
         self.assertEqual(refused_receipt["status"], "committed", refused_receipt)
         refused_terminal = self.wait_event(
-            journal, "response_completed", final_terminal["seq"])
+            journal, "response_completed", after_fallback_terminal["seq"])
         self.wait_event(journal, "turn_completed", refused_terminal["seq"])
         refused_bound = read_boundary(journal)
         hold = {"type": "coverage_hold", "reason": "unsupported", "rows": []}
@@ -1358,8 +1507,8 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         self.assertEqual((refused_receipt["status"], clean_receipt["status"]),
                          ("committed", "committed"))
 
-        self.assertEqual(len(server.requests), 5)
-        self.assertEqual([(path, auth, account_id) for path, auth, account_id, _ in calls[5:]], [
+        self.assertEqual(len(server.requests), 6)
+        self.assertEqual([(path, auth, account_id) for path, auth, account_id, _ in calls[-2:]], [
             ("/v1/responses", "Bearer " + gateway, None),
             ("/v1/responses", "Bearer " + gateway, None),
         ])
@@ -1681,21 +1830,29 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         reasoning_pager = self.open_protected(
             root, dotdir, reasoning_sid, values)
         reasoning_request = self.pair_request(reasoning_scope, reasoning_bound)
-        self.assertEqual(self.protected_reply(reasoning_pager, values, reasoning_request), hold)
+        reasoning_page = self.protected_reply(reasoning_pager, values, reasoning_request)
+        self.assertEqual(reasoning_page["type"], "protected_pairs_page")
+        self.assertEqual([row["text"] for row in reasoning_page["rows"]], [
+            "synthetic first mixed reasoning",
+            "reasoned answer <redacted:secret> then <redacted:secret>",
+        ])
         clean_reasoning = reasoning_owner.result(
-            reasoning_owner.submit("clean suffix after first mixed reasoning"))
+            reasoning_owner.submit("synthetic second mixed reasoning"))
         self.assertEqual(clean_reasoning["status"], "committed")
         clean_reasoning_terminal = self.wait_event(
             reasoning_journal, "response_completed", reasoning_terminal["seq"])
         self.wait_event(
             reasoning_journal, "turn_completed", clean_reasoning_terminal["seq"])
         clean_reasoning_bound = read_boundary(reasoning_journal)
-        self.assertEqual(self.protected_reply(reasoning_pager, values,
-            self.pair_request(reasoning_scope, clean_reasoning_bound)), hold)
+        clean_reasoning_page = self.protected_reply(reasoning_pager, values,
+            self.pair_request(reasoning_scope, clean_reasoning_bound))
+        self.assertEqual(clean_reasoning_page["type"], "protected_pairs_page")
+        self.assertEqual(len(clean_reasoning_page["rows"]), 4)
+        self.assertEqual(clean_reasoning_page["rows"][:2], reasoning_page["rows"])
         self.stop_managed(reasoning_owner)
         reasoning_cold = self.open_protected(root, dotdir, reasoning_sid, values)
         self.assertEqual(self.protected_reply(reasoning_cold, values,
-            self.pair_request(reasoning_scope, clean_reasoning_bound)), hold)
+            self.pair_request(reasoning_scope, clean_reasoning_bound)), clean_reasoning_page)
 
         retention = tempfile.TemporaryDirectory(prefix="snag-managed-retention-")
         self.addCleanup(retention.cleanup)
@@ -2765,6 +2922,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         self.wait_tail_state(observer, bound)
         self.assertEqual(self.live_tail(observer, bound)["status"], "empty")
         state = owner.states[-1] if owner.states else owner.until("state")["state"]
+        self.assertEqual(state["protected_direct_revision"], state["settings_revision"])
         request = dict(type="select_primary", id=uuid.uuid4().hex,
                        generation=owner.generation, session=sid,
                        instance=owner.capabilities["instance"],
@@ -2788,6 +2946,16 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
                          ("select_primary", "unknown", 0))
         self.assertEqual(journal.read_bytes(), before)
         self.assertEqual(self.live_tail(observer, bound)["status"], "unavailable")
+        withdrawn = next((row for row in reversed(observer.states)
+            if row["seq"] == state["seq"] and
+               row["settings_revision"] == state["settings_revision"] and
+               "protected_direct_revision" not in row), None)
+        if withdrawn is None:
+            withdrawn = observer.until("state", lambda message:
+                message["state"]["seq"] == state["seq"] and
+                message["state"]["settings_revision"] == state["settings_revision"] and
+                "protected_direct_revision" not in message["state"])["state"]
+        self.assertEqual({key: withdrawn[key] for key in ("seq", "end", "sha256")}, bound)
 
         recovered = View(journal.parent)
         self.addCleanup(recovered.close)
@@ -2798,6 +2966,11 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         recovered.send(**held)
         self.assertEqual(recovered.result(held["id"])["event"],
                          "previous primary selection requires fresh recovery")
+        guarded = recovered.direct_request("must remain held", bound,
+            protected_direct_revision=state["protected_direct_revision"])
+        recovered.send(**guarded)
+        self.assertEqual(recovered.result(guarded["id"])["event"],
+                         "protected direct observation is stale")
         self.assertEqual(journal.read_bytes(), before)
         self.assertEqual(len(provider.requests), 1)
         self.assertEqual(provider.catalog_requests, [])
@@ -2886,6 +3059,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         self.assertEqual(len(first_pairs["proofs"]), 1)
 
         state = owner.states[-1] if owner.states else owner.until("state")["state"]
+        self.assertEqual(state["protected_direct_revision"], state["settings_revision"])
         current = {"provider": state["provider"], "model": state["model"],
                    "effort": state["effort"]}
         original_target = {"provider": current["provider"], "model": current["model"],
@@ -2938,8 +3112,24 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         owner.close()
         terminal = self.managed_attach(configuration, journal)
         terminal.until(b"READY>", 8)
+        catalog = dotdir / "models.json"
+        catalog_data = json.loads(catalog.read_text())
+        replacement_model = dict(catalog_data["providers"][0]["models"][0],
+                                 id="cache-replacement-model")
+        catalog_data["providers"][0]["models"].append(replacement_model)
+        replacement = catalog.with_suffix(".next")
+        replacement.write_text(json.dumps(catalog_data))
+        replacement.chmod(0o600)
+        replacement.replace(catalog)
         os.write(terminal.master, b"/model list\r")
         terminal.until_after(b"cache-only-model", b"READY>", 8)
+        catalog_state = observer.until("state", lambda message:
+            message["state"]["seq"] == state["seq"] and
+            message["state"]["settings_revision"] != state["settings_revision"])["state"]
+        self.assertEqual(catalog_state["protected_direct_revision"],
+                         catalog_state["settings_revision"])
+        self.assertEqual(read_boundary(journal),
+                         {key: catalog_state[key] for key in ("seq", "end", "sha256")})
         for refused_command in (
             "/model cache",
             "/model spare/host-model",
@@ -3021,8 +3211,16 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         owner = View(journal.parent)
         self.addCleanup(owner.close)
         owner.bind()
-        sent = owner.result(owner.submit(prompt))
+        back_to_b_state = owner.states[-1] if owner.states else owner.until("state")["state"]
+        self.assertEqual(back_to_b_state["protected_direct_revision"],
+                         back_to_b_state["settings_revision"])
+        guarded = owner.direct_request(prompt, back_to_b,
+            protected_direct_revision=back_to_b_state["protected_direct_revision"])
+        owner.send(**guarded)
+        sent = owner.result(guarded["id"])
         self.assertEqual((sent["status"], sent["event"]), ("committed", "input_received"))
+        self.assertEqual(sent["expected"]["protected_direct_revision"],
+                         guarded["protected_direct_revision"])
         self.assertTrue(entered.wait(8), "selected profile request never reached loopback")
         self.assertEqual(provider.requests[-1]["body"]["model"], "host-model")
         active_state = owner.until("state", lambda message: message["state"]["active"])["state"]
@@ -3064,6 +3262,8 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
                          ("select_primary", "committed", True, second_change["seq"],
                           "model_selection_changed"))
         self.assertEqual(recovered.receipt(restore_id), result)
+        recovered.send(**guarded)
+        self.assertEqual(recovered.result(guarded["id"]), sent)
         restored = read_boundary(journal)
         restored_page = warm_cold(restored)
         self.assertEqual((restored_page["rows"], restored_page["proofs"]),
@@ -3073,7 +3273,14 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         recovered.bind()
         owner = recovered
         provider.credential = key.read_text().strip()
-        final = recovered.result(recovered.submit(prompt))
+        restored_state = (recovered.states[-1] if recovered.states else
+                          recovered.until("state")["state"])
+        self.assertEqual(restored_state["protected_direct_revision"],
+                         restored_state["settings_revision"])
+        guarded_final = recovered.direct_request(prompt, restored,
+            protected_direct_revision=restored_state["protected_direct_revision"])
+        recovered.send(**guarded_final)
+        final = recovered.result(guarded_final["id"])
         self.assertEqual((final["status"], final["event"]), ("committed", "input_received"))
         final_close = self.wait_event(journal, "turn_completed", final["seq"])
         final_state = recovered.until("state", lambda message:

@@ -103,6 +103,7 @@ struct app_state {
     bool managed_primary_selection;
 #if SNAJPAGENT_VM
     bool managed_subscription_primary, managed_subscription_protection_failed;
+    bool managed_subscription_transition;
     char managed_subscription_account[SNAG_ACCOUNT_ID_MAX + 1u];
     struct snag_secret_set managed_subscription_secrets;
     uint64_t managed_subscription_local_ms;
@@ -504,7 +505,8 @@ int snag_app_request_diagnostics(struct app_state *app, const struct snag_creden
     const struct snag_json_document *request, struct snag_buf *request_body, char *error,
     size_t error_size);
 int snag_app_prepare_daybreak(struct app_state *app, const struct snag_credential *credential,
-    struct snag_json_document *request, const char **program, char *error, size_t error_size);
+    struct snag_json_document *request, struct snag_secret_set *protection,
+    const char **program, char *error, size_t error_size);
 json_t *snag_app_response_started_data(const struct app_state *app, const char *turn_id,
     const char *response_id, unsigned int cycle, const struct snag_context_projection *projection,
     const char *count_method, const char *provider_source_sha256, const json_t *steering);

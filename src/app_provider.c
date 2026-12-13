@@ -115,19 +115,25 @@ snag_app_exact_count_enabled(enum snag_token_count_mode mode, enum snag_count_ca
 
 int
 snag_app_prepare_daybreak(struct app_state *app, const struct snag_credential *credential,
-    struct snag_json_document *request, const char **program, char *error, size_t error_size)
+    struct snag_json_document *request, struct snag_secret_set *protection,
+    const char **program, char *error, size_t error_size)
 {
     const struct snag_provider_config *provider = app->turn_provider;
     const struct snag_provider_connection connection = {
         .config = app->config, .provider = provider, .credential = credential, .render = &app->ui,
         .pump = snag_app_provider_input_pump, .pump_opaque = app, .session_id = app->session.id,
-        .retry_allowed = snag_app_provider_retry_allowed, .transport = &app->provider_transport
+        .retry_allowed = snag_app_provider_retry_allowed,
+#if SNAJPAGENT_VM
+        .protection = app->managed_subscription_primary ? &app->managed_subscription_secrets
+                                                        : NULL,
+#endif
+        .transport = &app->provider_transport
     };
     if (!provider->fallback_daybreak)
         return snag_fail(error, error_size, EACCES, "Fallback Daybreak was disabled during setup");
 
     int rc = snag_provider_daybreak_program(&connection,
-        snag_config_model_upstream(provider, app->turn_model), app->turn_effort, program,
+        snag_config_model_upstream(provider, app->turn_model), app->turn_effort, protection, program,
         error, error_size);
     if (rc != 0) return rc;
     if (snag_json_set_new(

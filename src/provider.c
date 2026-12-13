@@ -1717,7 +1717,7 @@ provider_request_perform(struct provider_ctx *ctx, const char *failure, char *er
 static int
 provider_models_list(const struct snag_provider_connection *connection, json_t **models,
     char *error, size_t error_size, const char *compact_model, bool *compact_v2,
-    struct daybreak_catalog_check *check)
+    struct daybreak_catalog_check *check, struct snag_secret_set *protection)
 {
     struct provider_ctx ctx;
     const char *path;
@@ -1729,6 +1729,7 @@ provider_models_list(const struct snag_provider_connection *connection, json_t *
     if (!connection_valid(connection) || !models)
         return snag_fail(error, error_size, EINVAL, "invalid model-list request");
     provider_ctx_init(&ctx, connection, SNAG_WIRE_BODY_MAX, SNAG_WIRE_BODY_MAX);
+    ctx.protection_out = protection;
     codex = provider_uses_codex_catalog(connection->provider);
     path = codex ? SNAG_CODEX_CATALOG_PATH : "/v1/models";
     if (provider_request_setup(&ctx, connection->credential, path, "application/json", NULL, NULL,
@@ -1753,12 +1754,13 @@ int
 snag_provider_models_list(const struct snag_provider_connection *connection, json_t **models,
     char *error, size_t error_size)
 {
-    return provider_models_list(connection, models, error, error_size, NULL, NULL, NULL);
+    return provider_models_list(connection, models, error, error_size, NULL, NULL, NULL, NULL);
 }
 
 int
 snag_provider_daybreak_program(const struct snag_provider_connection *connection,
-    const char *model, const char *effort, const char **program, char *error, size_t error_size)
+    const char *model, const char *effort, struct snag_secret_set *protection,
+    const char **program, char *error, size_t error_size)
 {
     *program = NULL;
     if (!model || !effort || !connection_valid(connection) ||
@@ -1771,7 +1773,8 @@ snag_provider_daybreak_program(const struct snag_provider_connection *connection
     /* The normal cache is shared across owners and is not bound to an account. */
     struct daybreak_catalog_check check = {.model = model, .effort = effort};
     json_t *models = NULL;
-    int rc = provider_models_list(connection, &models, error, error_size, NULL, NULL, &check);
+    int rc = provider_models_list(
+        connection, &models, error, error_size, NULL, NULL, &check, protection);
     json_decref(models);
     if (rc < 0)
         return snag_errorf(error, error_size, "Could not verify the subscription catalog");
@@ -1792,7 +1795,7 @@ snag_provider_native_compaction_protocol(const struct snag_provider_connection *
         "invalid native compaction protocol discovery");
     *responses_v2 = false;
     int rc = provider_models_list(
-        connection, &models, error, error_size, model, responses_v2, NULL);
+        connection, &models, error, error_size, model, responses_v2, NULL, NULL);
     json_decref(models);
     return rc;
 }
