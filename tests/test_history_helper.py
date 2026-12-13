@@ -33,6 +33,190 @@ from tmux_terminal import FakeResponses, write_irc_config
 TRANSPORT = Path(__file__).resolve().with_name("snajpagent-transport")
 
 
+MANAGED_FRONTEND_CUSTODIAN = r"""
+import ctypes
+import fcntl
+import os
+import select
+import signal
+import socket
+import struct
+import sys
+import termios
+import time
+
+control_fd, status_fd, report_fd, write_fault, status_fault = map(int, sys.argv[1:6])
+binary = sys.argv[6]
+arguments = sys.argv[6:]
+if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
+    os._exit(71)
+control = socket.socket(fileno=control_fd)
+status = socket.socket(fileno=status_fd)
+front = os.fork()
+if front == 0:
+    control.close()
+    status.close()
+    try:
+        os.setsid()
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        if write_fault:
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        if report_fd >= 0:
+            os.dup2(report_fd, 3)
+            if report_fd != 3:
+                os.close(report_fd)
+        os.execv(binary, arguments)
+    except BaseException:
+        os._exit(127)
+if report_fd >= 0:
+    os.close(report_fd)
+null = os.open(os.devnull, os.O_RDWR)
+for descriptor in (0, 1, 2):
+    os.dup2(null, descriptor)
+if null > 2:
+    os.close(null)
+
+def send_status(message):
+    try:
+        status.send(message)
+        return True
+    except OSError:
+        return False
+
+
+def exit_status(value):
+    if os.WIFEXITED(value):
+        return os.WEXITSTATUS(value)
+    return -os.WTERMSIG(value)
+
+
+def report_exit(value):
+    return send_status(struct.pack("<ci", b"S", exit_status(value)))
+
+
+if status_fault == 1:
+    control.recv(1)
+closing = not send_status(struct.pack("<cI", b"P", front))
+
+
+front_reaped = False
+while not front_reaped and not closing:
+    waited, value = os.waitpid(front, os.WNOHANG)
+    if waited:
+        front_reaped = True
+        if status_fault == 2:
+            control.recv(1)
+        closing = not report_exit(value)
+        break
+    if select.select([control], [], [], .02)[0]:
+        control.recv(1)
+        closing = True
+while front_reaped and not closing:
+    if select.select([control], [], [], None)[0]:
+        control.recv(1)
+        closing = True
+
+handles = {}
+deadline = time.monotonic() + 8
+force_at = time.monotonic() + 3
+children = f"/proc/self/task/{os.getpid()}/children"
+while True:
+    no_children = False
+    while True:
+        try:
+            child, value = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            no_children = True
+            break
+        if not child:
+            break
+        if child == front and not front_reaped:
+            front_reaped = True
+            report_exit(value)
+        handle = handles.pop(child, None)
+        if handle is not None:
+            os.close(handle)
+    if no_children:
+        break
+    with open(children) as source:
+        pending = [int(value) for value in source.read().split()]
+    if not pending:
+        if time.monotonic() >= deadline:
+            os._exit(72)
+        continue
+    for child in pending:
+        if child not in handles:
+            try:
+                handles[child] = os.pidfd_open(child)
+            except ProcessLookupError:
+                continue
+        try:
+            signal.pidfd_send_signal(handles[child],
+                signal.SIGKILL if time.monotonic() >= force_at else signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    if time.monotonic() >= deadline:
+        os._exit(72)
+    live = [handle for handle in handles.values()
+            if not select.select([handle], [], [], 0)[0]]
+    if live:
+        select.select(live, [], [], .02)
+for handle in handles.values():
+    os.close(handle)
+control.close()
+status.close()
+"""
+
+
+class ManagedFrontend:
+    """Proxy one launch through a dedicated child subreaper."""
+
+    def __init__(self, process, control, status):
+        self.process = process
+        self.control = control
+        self.status = status
+        self.status.settimeout(8)
+        message = self.status.recv(5)
+        if len(message) != 5 or message[:1] != b"P":
+            raise RuntimeError("managed fixture custodian did not report its child")
+        self.pid, = struct.unpack("<I", message[1:])
+        self.status.settimeout(None)
+        self.returncode = None
+        self.closed = False
+
+    def wait(self, timeout=None):
+        if self.returncode is not None:
+            return self.returncode
+        ready = select.select([self.status], [], [], timeout)[0]
+        if not ready:
+            raise subprocess.TimeoutExpired(self.process.args, timeout)
+        message = self.status.recv(5)
+        if len(message) != 5 or message[:1] != b"S":
+            raise RuntimeError("managed fixture custodian sent an invalid status")
+        self.returncode, = struct.unpack("<i", message[1:])
+        return self.returncode
+
+    def poll(self):
+        if self.returncode is not None or not select.select([self.status], [], [], 0)[0]:
+            return self.returncode
+        return self.wait(0)
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self.control.send(b"x")
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            self.control.close()
+        status = self.process.wait(timeout=12)
+        self.status.close()
+        if status != 0:
+            raise AssertionError(f"managed fixture custodian failed with status {status}")
+
+
 class HelperTests(unittest.TestCase):
     def setUp(self):
         self.seed()
@@ -515,6 +699,1254 @@ class ProtectedHistoryTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory(prefix="snag-managed-selection-")
         self.addCleanup(directory.cleanup)
         self.managed_new_scenario(Path(directory.name), second="selection", selection=True)
+
+    @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
+    def test_managed_new_subscription_primary_launch_control(self):
+        gateway = "synthetic-launch-key"
+        old_access = "synthetic-subscription-access"
+        new_access = "synthetic-subscription-renewed"
+        overflow_access = "synthetic-retention-overflow-" + "r" * 512
+        account = "synthetic-subscription-account"
+        diagnostic_reason = f"prior-{old_access}-current-{new_access}"
+        calls = []
+        instructions_reached = threading.Event()
+        instructions_release = threading.Event()
+        compaction_expected = threading.Event()
+        compaction_reached = threading.Event()
+        compaction_release = threading.Event()
+        self.addCleanup(instructions_release.set)
+        self.addCleanup(compaction_release.set)
+        case = self
+
+        def reasoning_response(sequence):
+            reasoning = {"id": f"reasoning-{sequence}", "type": "reasoning",
+                         "status": "completed", "summary": [],
+                         "encrypted_content": "synthetic-opaque-continuation"}
+            index = {"output_index": 1, "content_index": 0,
+                     "item_id": f"reasoned-message-{sequence}"}
+            text = f"reasoned answer {old_access} then {new_access}"
+            message = {"id": index["item_id"], "type": "message",
+                       "status": "completed", "role": "assistant",
+                       "phase": "final_answer",
+                       "content": [{"type": "output_text", "text": text}]}
+            body = event("response.created", response={
+                "id": f"reasoned-response-{sequence}", "status": "in_progress",
+                "output": []})
+            body += event("response.output_item.added", output_index=0,
+                          item={"id": reasoning["id"], "type": "reasoning",
+                                "status": "in_progress", "summary": []})
+            body += event("response.output_item.done", output_index=0, item=reasoning)
+            body += event("response.output_item.added", output_index=1,
+                          item={**message, "status": "in_progress", "content": []})
+            body += event("response.content_part.added", **index,
+                          part={"type": "output_text", "text": ""})
+            body += event("response.output_text.delta", **index, delta=text)
+            body += event("response.output_text.done", **index, text=text)
+            body += event("response.output_item.done", output_index=1, item=message)
+            return body + event("response.completed", response={
+                "id": f"reasoned-response-{sequence}", "status": "completed",
+                "output": [reasoning, message]})
+
+        class Provider(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def reply(self, body, content_type="text/event-stream", status=200, reason=None):
+                self.send_response(status, reason)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                wire = self.rfile.read(int(self.headers["Content-Length"]))
+                auth = self.headers.get("Authorization")
+                account_id = self.headers.get("ChatGPT-Account-Id")
+                with self.server.lock:
+                    calls.append((self.path, auth, account_id, wire))
+                if self.path == "/oauth/token":
+                    body = json.dumps({
+                        "access_token": new_access,
+                        "refresh_token": "synthetic-subscription-rotated-refresh",
+                        "expires_in": 3600,
+                    }).encode()
+                    return self.reply(body, "application/json")
+                request = json.loads(wire)
+                if self.path == "/responses" and auth == "Bearer " + old_access:
+                    return self.reply(b'{"error":{"code":"invalid_token"}}',
+                                      "application/json", 401)
+                serialized = json.dumps(request)
+                if ("Compact the prior conversation for future Responses turns." in serialized and
+                        compaction_expected.is_set()):
+                    if self.path != "/v1/responses" or auth != "Bearer " + gateway:
+                        return self.reply(b'{"error":{"code":"unexpected_fixture_request"}}',
+                                          "application/json", 404)
+                    self.server.compaction_requests.append(request)
+                    compaction_expected.clear()
+                    compaction_reached.set()
+                    if not compaction_release.wait(5):
+                        return self.reply(b'{"error":{"code":"fixture_timeout"}}',
+                                          "application/json", 500)
+                    return self.reply(case.snapshot_response(
+                        len(self.server.compaction_requests), "synthetic compact summary", "plain"))
+                if "synthetic automatic compaction " in serialized:
+                    if self.path != "/v1/responses" or auth != "Bearer " + gateway:
+                        return self.reply(b'{"error":{"code":"unexpected_fixture_request"}}',
+                                          "application/json", 404)
+                    self.server.compaction_answers += 1
+                    self.server.requests.append(request)
+                    tokens = 100 if self.server.compaction_answers == 1 else 60000
+                    return self.reply(case.split_history_response(
+                        self.server.compaction_answers, gateway, old_access,
+                        input_tokens=tokens))
+                if ("synthetic retention overflow continuation" in serialized or
+                        "clean after retention failure" in serialized):
+                    if (self.path != "/responses" or auth != "Bearer " + overflow_access or
+                            account_id != account):
+                        return self.reply(b'{"error":{"code":"unexpected_fixture_request"}}',
+                                          "application/json", 404)
+                    self.server.requests.append(request)
+                    return self.reply(case.snapshot_response(
+                        len(self.server.requests), "safe retained continuation", "plain"))
+                if "synthetic mixed diagnostic" in serialized:
+                    self.server.requests.append(request)
+                    body = json.dumps({"error": {
+                        "code": "context_length_exceeded", "type": "invalid_request_error",
+                        "message": f"prior {old_access} current {new_access}"}}).encode()
+                    return self.reply(
+                        body, "application/json", 400, diagnostic_reason)
+                if "synthetic mixed policy diagnostic" in serialized:
+                    self.server.requests.append(request)
+                    body = json.dumps({"error": {
+                        "code": f"synthetic_policy_{old_access}",
+                        "type": f"synthetic_refusal_{new_access}",
+                        "message": f"prior {old_access} current {new_access}"}}).encode()
+                    return self.reply(
+                        body, "application/json", 403, diagnostic_reason)
+                if "synthetic first mixed reasoning" in serialized:
+                    self.server.requests.append(request)
+                    return self.reply(reasoning_response(len(self.server.requests)))
+                if "synthetic mixed instructions" in serialized:
+                    self.server.requests.append(request)
+                    instructions_reached.set()
+                    if not instructions_release.wait(5):
+                        return self.reply(b'{"error":{"code":"fixture_timeout"}}',
+                                          "application/json", 500)
+                    return self.reply(case.snapshot_response(
+                        len(self.server.requests),
+                        f"instruction answer {old_access} then {new_access}", "plain"))
+                if ("synthetic mixed retry " in serialized or
+                        "synthetic ordinary retry " in serialized):
+                    self.server.requests.append(request)
+                    kind = "mixed" if "synthetic mixed retry " in serialized else "ordinary"
+                    outcome = "duplicate" if f"synthetic {kind} retry duplicate" in serialized \
+                        else "changed"
+                    prompt = f"synthetic {kind} retry {outcome}"
+                    self.server.retry_failures[prompt] = (
+                        self.server.retry_failures.get(prompt, 0) + 1)
+                    attempt = self.server.retry_failures[prompt]
+                    if kind == "mixed":
+                        message = (f"first retry detail {old_access}"
+                                   if outcome == "duplicate" or attempt == 1 else
+                                   f"second retry detail {new_access}")
+                    else:
+                        message = ("ordinary retry detail A"
+                                   if outcome == "duplicate" or attempt == 1 else
+                                   "ordinary retry detail B")
+                    body = json.dumps({"error": {
+                        "code": "invalid_request_error",
+                        "type": "invalid_request_error",
+                        "message": message,
+                    }}).encode()
+                    return self.reply(body, "application/json", 400)
+                if self.path == "/v1/responses" and auth == "Bearer " + gateway:
+                    self.server.answers += 1
+                    secret, other = ((gateway, old_access) if self.server.answers == 1 else
+                                     (new_access, gateway))
+                elif (self.path == "/responses" and auth == "Bearer " + new_access and
+                      account_id == account):
+                    self.server.answers += 1
+                    secret, other = old_access, new_access
+                else:
+                    return self.reply(b'{"error":{"code":"unexpected_fixture_request"}}',
+                                      "application/json", 404)
+                self.server.requests.append(request)
+                if self.server.answers == 4:
+                    refusal = {
+                        "id": "fixture-refusal",
+                        "type": "message",
+                        "role": "assistant",
+                        "phase": "final_answer",
+                        "status": "completed",
+                        "content": [{"type": "refusal", "refusal": "synthetic refusal"}],
+                    }
+                    body = event("response.created", response={
+                        "id": "fixture-refusal-response",
+                        "status": "in_progress",
+                        "output": [],
+                    })
+                    body += event("response.completed", response={
+                        "id": "fixture-refusal-response",
+                        "status": "completed",
+                        "output": [refusal],
+                    })
+                    return self.reply(body)
+                self.reply(case.split_history_response(self.server.answers, secret, other))
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+        server.lock = threading.Lock()
+        server.answers = 0
+        server.compaction_answers = 0
+        server.compaction_requests = []
+        server.retry_failures = {}
+        server.requests = []
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.shutdown)
+        endpoint = f"http://127.0.0.1:{server.server_port}"
+        overrides = {
+            "SNAJPAGENT_TEST_OPENAI_BASE": endpoint,
+            "SNAJPAGENT_TEST_AUTH_BASE": endpoint,
+        }
+
+        control = tempfile.TemporaryDirectory(prefix="snag-managed-two-key-")
+        self.addCleanup(control.cleanup)
+        control_root = Path(control.name)
+        control_state, control_auth = control_root / "state", control_root / "auth"
+        control_state.mkdir(mode=0o700)
+        control_auth.mkdir(mode=0o700)
+        control_key, control_spare = control_root / "gateway-key", control_root / "spare-key"
+        for path, value in ((control_key, gateway),
+                            (control_spare, "synthetic-spare-key")):
+            path.write_text(value + "\n")
+            path.chmod(0o600)
+        control_text = f"""[agent]
+provider = gateway
+model = host-model
+reasoning_effort = medium
+retry_auto = false
+auto_update = false
+read_agents_md = false
+[provider gateway]
+auth = api_key
+base_url = {endpoint}/v1
+api_key = {control_key}
+exact_token_count = false
+native_compaction = false
+auto_compact_input_tokens = 0
+[provider spare]
+auth = api_key
+base_url = {endpoint}/v1
+api_key = {control_spare}
+exact_token_count = false
+[model-limit spare/host-model]
+reasoning_efforts = ["medium"]
+[ui]
+color = never
+prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}}{{rollout-active: BUSY>}}
+"""
+        control_config = control_root / "frozen.ini"
+        control_config.write_text(control_text)
+        control_config.chmod(0o600)
+        control_digest = hashlib.sha256(control_text.encode()).hexdigest()
+        control_id = uuid.uuid4().hex
+        control_initial = hashlib.sha256((control_id + hashlib.sha256(
+            b"synthetic initial input").hexdigest()).encode()).hexdigest()
+        control_args = ["--internal-managed-new-v1", "--dotdir", str(control_state),
+                        "--config", str(control_config), "--auth-dir", str(control_auth),
+                        "--name", "Synthetic Two Key", "--config-sha256", control_digest,
+                        "--initial-sha256", control_initial, "--allow-primary-selection"]
+
+        missing_report_state = control_root / "missing-report-state"
+        missing_report_state.mkdir(mode=0o700)
+        missing_report_args = list(control_args)
+        missing_report_args[2] = str(missing_report_state)
+        missing_report_args[8] = "Synthetic Missing Report"
+        self.assertIsNone(self.managed_new_frontend(control_root, missing_report_args,
+            report=False, binary=TRANSPORT, environment=overrides))
+        self.assertFalse((missing_report_state / "sessions").exists())
+
+        partial_state = control_root / "partial-state"
+        partial_state.mkdir(mode=0o700)
+        partial_args = list(control_args)
+        partial_args[2] = str(partial_state)
+        partial_args[8] = "Synthetic Partial Report"
+        self.assertIsNone(self.managed_new_frontend(control_root, partial_args,
+            binary=TRANSPORT, environment=overrides, report_fault="partial"))
+        self.assertTrue(any((partial_state / "sessions").iterdir()))
+
+        handshake_state = control_root / "handshake-state"
+        handshake_state.mkdir(mode=0o700)
+        handshake_args = list(control_args)
+        handshake_args[2] = str(handshake_state)
+        handshake_args[8] = "Synthetic Failed Handshake"
+        handshake_sid, handshake_front, handshake_master = self.managed_new_frontend(
+            control_root, handshake_args, binary=TRANSPORT, environment=overrides)
+        handshake_master.close()
+        handshake_front.wait(timeout=8)
+        handshake_directory = os.open(
+            handshake_state / "sessions" / handshake_sid, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with socket.socket(socket.AF_UNIX) as handshake:
+                handshake.settimeout(5)
+                handshake.connect(f"/proc/self/fd/{handshake_directory}/view.sock")
+                handshake.sendall(b"SV\x01\x01\x00\x00\x00\x00")
+                self.assertEqual(handshake.recv(1), b"")
+        finally:
+            os.close(handshake_directory)
+        handshake_front.close()
+
+        lost_status_state = control_root / "lost-status-state"
+        lost_status_state.mkdir(mode=0o700)
+        lost_status_args = list(control_args)
+        lost_status_args[2] = str(lost_status_state)
+        lost_status_args[8] = "Synthetic Lost Status"
+        self.assertIsNone(self.managed_new_frontend(control_root, lost_status_args,
+            binary=TRANSPORT, environment=overrides, lose_status="P"))
+        self.assertEqual(len(list((lost_status_state / "sessions").iterdir())), 1)
+
+        lost_exit_status_state = control_root / "lost-exit-status-state"
+        lost_exit_status_state.mkdir(mode=0o700)
+        lost_exit_status_args = list(control_args)
+        lost_exit_status_args[2] = str(lost_exit_status_state)
+        lost_exit_status_args[8] = "Synthetic Lost Exit Status"
+        self.assertIsNone(self.managed_new_frontend(control_root, lost_exit_status_args,
+            binary=TRANSPORT, environment=overrides, lose_status="S"))
+        self.assertEqual(len(list((lost_exit_status_state / "sessions").iterdir())), 1)
+
+        control_sid, control_front, control_master = self.managed_new_frontend(
+            control_root, control_args, binary=TRANSPORT, environment=overrides)
+        control_session = control_state / "sessions" / control_sid
+        control_owner = self.managed_new_observer(control_session, control_front)
+        self.assertTrue((control_session / "journal.bin").is_file())
+        control_master.close()
+        control_front.wait(timeout=8)
+        control_owner.close()
+        self.terminate_fixture_owner(control_owner.fixture_pidfd)
+        self.assertEqual(calls, [])
+
+        directory = tempfile.TemporaryDirectory(prefix="snag-managed-subscription-")
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        dotdir, authdir = root / "state", root / "auth"
+        dotdir.mkdir(mode=0o700)
+        authdir.mkdir(mode=0o700)
+        key = root / "gateway-key"
+        key.write_text(gateway + "\n")
+        key.chmod(0o600)
+        auth = authdir / "codex.chatgpt.json"
+        auth.write_text(json.dumps({
+            "kind": "chatgpt",
+            "base_url": "https://chatgpt.com/backend-api/codex",
+            "access_token": old_access,
+            "refresh_token": "synthetic-subscription-refresh",
+            "account_id": account,
+            "expires_at_ms": int(time.time() * 1000) + 3600000,
+        }))
+        auth.chmod(0o600)
+        config = f"""[agent]
+provider = gateway
+model = host-model
+reasoning_effort = medium
+retry_auto = false
+auto_update = false
+read_agents_md = false
+[provider gateway]
+auth = api_key
+base_url = {endpoint}/v1
+api_key = {key}
+exact_token_count = false
+native_compaction = false
+auto_compact_input_tokens = 0
+[provider codex]
+auth = chatgpt
+base_url = https://chatgpt.com/backend-api/codex
+exact_token_count = false
+[model-limit codex/host-model]
+reasoning_efforts = ["medium"]
+[ui]
+color = never
+prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}}{{rollout-active: BUSY>}}
+"""
+        configuration = root / "frozen.ini"
+        configuration.write_text(config)
+        configuration.chmod(0o600)
+        digest = hashlib.sha256(config.encode()).hexdigest()
+        prompts = [f"question {gateway} then {old_access}",
+                   f"question {old_access} then {new_access}",
+                   f"question {new_access} then {gateway}"]
+        request_id = uuid.uuid4().hex
+        initial = hashlib.sha256((request_id + hashlib.sha256(
+            prompts[0].encode()).hexdigest()).encode()).hexdigest()
+        args = ["--internal-managed-new-v1", "--dotdir", str(dotdir), "--config",
+                str(configuration), "--auth-dir", str(authdir), "--name",
+                "Synthetic Subscription", "--config-sha256", digest,
+                "--initial-sha256", initial, "--allow-primary-selection"]
+
+        def refused_launch(name, credential, *, overflow=False, missing_gateway=False):
+            refused = tempfile.TemporaryDirectory(prefix="snag-managed-refused-")
+            self.addCleanup(refused.cleanup)
+            refused_root = Path(refused.name)
+            refused_state, refused_auth = refused_root / "state", refused_root / "auth"
+            refused_state.mkdir(mode=0o700)
+            refused_auth.mkdir(mode=0o700)
+            refused_key = refused_root / "gateway-key"
+            refused_key.write_text(gateway + "\n")
+            refused_key.chmod(0o600)
+            refused_text = config.replace(str(key), str(refused_key))
+            if overflow:
+                secrets = []
+                for index in range(129):
+                    secret = refused_root / f"secret-{index:03d}"
+                    secret.write_text(f"{index:04d}" + "x" * 16380)
+                    secret.chmod(0o600)
+                    secrets.append(f"secret = {secret}\n")
+                refused_text += "[tool]\n" + "".join(secrets)
+            refused_config = refused_root / "frozen.ini"
+            refused_config.write_text(refused_text)
+            refused_config.chmod(0o600)
+            if missing_gateway:
+                refused_key.unlink()
+            if credential is not None:
+                refused_credential = refused_auth / "codex.chatgpt.json"
+                refused_credential.write_text(json.dumps(credential))
+                refused_credential.chmod(0o600)
+            refused_digest = hashlib.sha256(refused_text.encode()).hexdigest()
+            refused_id = uuid.uuid4().hex
+            refused_initial = hashlib.sha256((refused_id + hashlib.sha256(
+                b"synthetic initial input").hexdigest()).encode()).hexdigest()
+            refused_args = ["--internal-managed-new-v1", "--dotdir", str(refused_state),
+                            "--config", str(refused_config), "--auth-dir", str(refused_auth),
+                            "--name", name, "--config-sha256", refused_digest,
+                            "--initial-sha256", refused_initial,
+                            "--allow-primary-selection"]
+            call_count = len(calls)
+            self.assertIsNone(self.managed_new_frontend(refused_root, refused_args,
+                expected_failure=True, binary=TRANSPORT, environment=overrides))
+            sessions = refused_state / "sessions"
+            self.assertTrue(sessions.is_dir())
+            self.assertEqual(list(sessions.iterdir()), [])
+            self.assertEqual(len(calls), call_count)
+
+        valid_credential = {
+            "kind": "chatgpt",
+            "base_url": "https://chatgpt.com/backend-api/codex",
+            "access_token": old_access,
+            "refresh_token": "synthetic-subscription-refresh",
+            "account_id": account,
+            "expires_at_ms": int(time.time() * 1000) + 3600000,
+        }
+        refused_launch("Missing Subscription", None)
+        refused_launch("Missing Subscription Account", valid_credential | {"account_id": ""})
+        refused_launch("Missing Gateway Snapshot", valid_credential, missing_gateway=True)
+        refused_launch("Subscription Protection Overflow", valid_credential, overflow=True)
+
+        def launch_variant(prefix, name, prompt, transform=lambda text: text, agents=None,
+                           ordinary=False):
+            variant = tempfile.TemporaryDirectory(prefix=prefix)
+            self.addCleanup(variant.cleanup)
+            variant_root = Path(variant.name)
+            variant_state = variant_root / "state"
+            variant_auth = variant_root / "auth"
+            variant_state.mkdir(mode=0o700)
+            variant_auth.mkdir(mode=0o700)
+            variant_key = variant_root / "gateway-key"
+            variant_key.write_text(gateway + "\n")
+            variant_key.chmod(0o600)
+            variant_credential = variant_auth / "codex.chatgpt.json"
+            variant_credential.write_text(json.dumps(valid_credential))
+            variant_credential.chmod(0o600)
+            if agents is not None:
+                (variant_root / "AGENTS.md").write_text(agents)
+            if ordinary:
+                variant_spare = variant_root / "spare-key"
+                variant_spare.write_text("synthetic-spare-key\n")
+                variant_spare.chmod(0o600)
+                variant_text = control_text.replace(str(control_key), str(variant_key)).replace(
+                    str(control_spare), str(variant_spare))
+            else:
+                variant_text = config.replace(str(key), str(variant_key))
+            variant_text = transform(variant_text)
+            variant_config = variant_root / "frozen.ini"
+            variant_config.write_text(variant_text)
+            variant_config.chmod(0o600)
+            variant_id = uuid.uuid4().hex
+            variant_initial = hashlib.sha256((variant_id + hashlib.sha256(
+                prompt.encode()).hexdigest()).encode()).hexdigest()
+            variant_args = ["--internal-managed-new-v1", "--dotdir", str(variant_state),
+                            "--config", str(variant_config), "--auth-dir", str(variant_auth),
+                            "--name", name, "--config-sha256",
+                            hashlib.sha256(variant_text.encode()).hexdigest(),
+                            "--initial-sha256", variant_initial,
+                            "--allow-primary-selection"]
+            variant_sid, variant_front, variant_master = self.managed_new_frontend(
+                variant_root, variant_args, binary=TRANSPORT, environment=overrides)
+            variant_journal = variant_state / "sessions" / variant_sid / "journal.bin"
+            variant_observer = self.managed_new_observer(
+                variant_journal.parent, variant_front)
+            self.wait_terminal(variant_master.fileno(), b"READY>")
+            variant_master.close()
+            variant_front.wait(timeout=8)
+            variant_owner = View(variant_journal.parent)
+            self.addCleanup(variant_owner.close)
+            variant_owner.bind()
+            return (variant_root, variant_state, variant_sid, variant_journal,
+                    variant_observer, variant_owner, variant_id)
+
+        sid, front, master = self.managed_new_frontend(
+            root, args, write_fault=True, binary=TRANSPORT, environment=overrides)
+        journal = dotdir / "sessions" / sid / "journal.bin"
+        observer = self.managed_new_observer(journal.parent, front)
+        state = observer.until("state")["state"]
+        self.assertEqual(state["managed_new_select_v1"], 1)
+        self.assertNotIn("direct_tail", observer.capabilities["features"])
+        self.wait_terminal(master.fileno(), b"READY>")
+        master.close()
+        front.wait(timeout=8)
+
+        values = [gateway, old_access, new_access]
+        owner = View(journal.parent)
+        self.addCleanup(owner.close)
+        owner.bind()
+        first_receipt = owner.result(owner.submit(prompts[0], request=request_id))
+        self.assertEqual((first_receipt["status"], first_receipt["event"]),
+                         ("committed", "input_received"))
+        first_terminal = self.wait_event(journal, "response_completed")
+        self.wait_event(journal, "turn_completed", first_terminal["seq"])
+        first_bound = read_boundary(journal)
+        scope = {
+            "watermark": first_bound,
+            "first": 1,
+            "last": first_bound["seq"],
+            "instance": observer.capabilities["instance"],
+            "initial": {"seq": first_receipt["seq"], "id": request_id},
+            "directory": self.file_identity(journal.parent),
+            "journal": self.file_identity(journal),
+        }
+        pager = self.open_protected(root, dotdir, sid, values)
+
+        def warm_cold(bound):
+            request = self.pair_request(scope, bound)
+            warm = self.protected_reply(pager, values, request)
+            cold = self.protected_reply(
+                self.open_protected(root, dotdir, sid, values), values, request)
+            self.assertEqual(cold, warm)
+            return warm
+
+        first_page = warm_cold(first_bound)
+        self.assertEqual(first_page["type"], "protected_pairs_page")
+        self.assertEqual([row["text"] for row in first_page["rows"]], [
+            "question <redacted:secret> then <redacted:secret>",
+            "answer <redacted:secret> then <redacted:secret>",
+        ])
+        self.assertEqual(len(server.requests), 1)
+
+        state = observer.until("state", lambda row: not row["state"]["active"] and
+                               row["state"]["seq"] >= first_bound["seq"])["state"]
+        select_id = uuid.uuid4().hex
+        owner.send(type="select_primary", id=select_id, generation=owner.generation,
+                   session=sid, instance=owner.capabilities["instance"],
+                   expected_settings_revision=state["settings_revision"], provider="codex",
+                   model="host-model", effort="medium")
+        selected = owner.result(select_id)
+        self.assertEqual((selected.get("operation"), selected.get("status"),
+                          selected.get("changed")),
+                         ("select_primary", "committed", True), selected)
+        selection = self.wait_event(journal, "model_selection_changed", first_bound["seq"])
+        selection_bound = read_boundary(journal)
+        self.assertEqual(len(server.requests), 1)
+        self.assertEqual(warm_cold(selection_bound)["rows"], first_page["rows"])
+        owner.until("state", lambda row: row["state"]["seq"] >= selection["seq"])
+
+        second_receipt = owner.result(owner.submit(prompts[1]))
+        self.assertEqual((second_receipt["status"], second_receipt["event"]),
+                         ("committed", "input_received"))
+        second_terminal = self.wait_event(journal, "response_completed", selection["seq"])
+        self.wait_event(journal, "turn_completed", second_terminal["seq"])
+        second_bound = read_boundary(journal)
+        second_page = warm_cold(second_bound)
+        self.assertEqual(len(second_page["rows"]), 4)
+        self.assertEqual([row["text"] for row in second_page["rows"][-2:]], [
+            "question <redacted:secret> then <redacted:secret>",
+            "answer <redacted:secret> then <redacted:secret>",
+        ])
+
+        owner.close()
+        terminal = self.managed_attach(configuration, journal)
+        terminal.until(b"READY>", 8)
+        calls_before_return = len(calls)
+        os.write(terminal.master, b"/model gateway/host-model/medium\r")
+        terminal.until_after(
+            b"model for next turn: gateway / host-model / medium (until changed)", b"READY>", 8)
+        returned = self.wait_event(journal, "model_selection_changed", second_bound["seq"])
+        return_bound = read_boundary(journal)
+        self.assertEqual(len(calls), calls_before_return)
+        self.assertEqual(warm_cold(return_bound)["rows"], second_page["rows"])
+        terminal.close()
+
+        owner = View(journal.parent)
+        self.addCleanup(owner.close)
+        owner.bind()
+        owner.until("state", lambda row: row["state"]["seq"] >= returned["seq"])
+        final_receipt = owner.result(owner.submit(prompts[2]))
+        self.assertEqual((final_receipt["status"], final_receipt["event"]),
+                         ("committed", "input_received"))
+        final_terminal = self.wait_event(journal, "response_completed", returned["seq"])
+        self.wait_event(journal, "turn_completed", final_terminal["seq"])
+        final_bound = read_boundary(journal)
+        final_page = warm_cold(final_bound)
+        self.assertEqual(len(final_page["rows"]), 6)
+        self.assertEqual([row["text"] for row in final_page["rows"]], [
+            text for _ in range(3) for text in (
+                "question <redacted:secret> then <redacted:secret>",
+                "answer <redacted:secret> then <redacted:secret>")
+        ])
+        encoded = json.dumps(final_page)
+        for value in values:
+            self.assertNotIn(value, encoded)
+            self.assertNotIn(value, json.dumps(observer.states))
+
+        self.assertEqual([(path, auth, account_id) for path, auth, account_id, _ in calls], [
+            ("/v1/responses", "Bearer " + gateway, None),
+            ("/responses", "Bearer " + old_access, account),
+            ("/oauth/token", None, None),
+            ("/responses", "Bearer " + new_access, account),
+            ("/v1/responses", "Bearer " + gateway, None),
+        ])
+        subscription = [wire for path, _, _, wire in calls if path == "/responses"]
+        self.assertEqual(len(subscription), 2)
+        self.assertEqual(subscription[0], subscription[1])
+        self.assertEqual(len(server.requests), 3)
+        self.assertEqual([request["model"] for request in server.requests],
+                         ["host-model", "host-model", "host-model"])
+        prior = json.dumps(server.requests[2]["input"])
+        self.assertIn(prompts[0], prior)
+        self.assertIn(prompts[1], prior)
+        self.assertIn("answer " + old_access + " then " + new_access, prior)
+
+        refused_receipt = owner.result(owner.submit("synthetic refused continuation"))
+        self.assertEqual(refused_receipt["status"], "committed", refused_receipt)
+        refused_terminal = self.wait_event(
+            journal, "response_completed", final_terminal["seq"])
+        self.wait_event(journal, "turn_completed", refused_terminal["seq"])
+        refused_bound = read_boundary(journal)
+        hold = {"type": "coverage_hold", "reason": "unsupported", "rows": []}
+        self.assertEqual(warm_cold(refused_bound), hold)
+        self.assertEqual(warm_cold(final_bound), final_page)
+        clean_receipt = owner.result(owner.submit(f"clean after refusal {gateway}"))
+        clean_terminal = self.wait_event(journal, "response_completed", refused_terminal["seq"])
+        self.wait_event(journal, "turn_completed", clean_terminal["seq"])
+        clean_bound = read_boundary(journal)
+        self.assertEqual(warm_cold(clean_bound), hold)
+        self.assertEqual(warm_cold(final_bound), final_page)
+        self.assertEqual((refused_receipt["status"], clean_receipt["status"]),
+                         ("committed", "committed"))
+
+        self.assertEqual(len(server.requests), 5)
+        self.assertEqual([(path, auth, account_id) for path, auth, account_id, _ in calls[5:]], [
+            ("/v1/responses", "Bearer " + gateway, None),
+            ("/v1/responses", "Bearer " + gateway, None),
+        ])
+
+        diagnostic_receipt = owner.result(owner.submit("synthetic mixed diagnostic"))
+        self.assertEqual(diagnostic_receipt["status"], "committed", diagnostic_receipt)
+        failed_response = self.wait_event(journal, "response_failed", clean_bound["seq"])
+        self.wait_event(journal, "turn_failed", failed_response["seq"])
+        self.assertEqual(failed_response["data"]["message"], "provider HTTP 400")
+        owner.close()
+        verbose_terminal = self.managed_attach(configuration, journal)
+        verbose_terminal.until(b"READY>", 8)
+        verbose_terminal.output.clear()
+        os.write(verbose_terminal.master, b"/verbose 6\r")
+        verbose_terminal.until(b"READY>", 8)
+        verbose_terminal.output.clear()
+        os.write(verbose_terminal.master, b"synthetic mixed diagnostic verbose\r")
+        verbose_failed = self.wait_event(journal, "response_failed", failed_response["seq"])
+        self.wait_event(journal, "turn_failed", verbose_failed["seq"])
+        self.assertEqual(verbose_failed["data"]["message"], "provider HTTP 400")
+        verbose_output = verbose_terminal.until(b"READY>", 8)
+        verbose_terminal.close()
+        protected_diagnostics = json.dumps([
+            row for row in read_events(journal)
+            if row["seq"] >= failed_response["seq"] and
+            row["type"] in ("response_capacity_rejected", "response_failed", "turn_failed")])
+        for value in (old_access, new_access, "synthetic-replacement-access", diagnostic_reason):
+            self.assertNotIn(value, protected_diagnostics)
+            self.assertNotIn(value, json.dumps(observer.states))
+            self.assertNotIn(value.encode(), verbose_output)
+
+        owner = View(journal.parent)
+        self.addCleanup(owner.close)
+        owner.bind()
+        policy_receipt = owner.result(owner.submit("synthetic mixed policy diagnostic"))
+        self.assertEqual(policy_receipt["status"], "committed", policy_receipt)
+        policy_failed = self.wait_event(journal, "response_failed", verbose_failed["seq"])
+        self.wait_event(journal, "turn_failed", policy_failed["seq"])
+        self.assertEqual(policy_failed["data"]["policy"], {
+            "code": "provider_policy", "type": "policy",
+            "clarification_skipped": "policy_type",
+        })
+        policy_diagnostics = json.dumps(policy_failed)
+        for value in (old_access, new_access, diagnostic_reason,
+                      "synthetic_policy_", "synthetic_refusal_"):
+            self.assertNotIn(value, policy_diagnostics)
+        before = journal.read_bytes()
+        before_requests = len(server.requests)
+        before_calls = len(calls)
+        current = observer.until("state", lambda row: not row["state"]["active"] and
+                                 row["state"]["seq"] >= policy_failed["seq"])["state"]
+        owner_pid = struct.unpack("3i", owner.peer.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+        limits = resource.prlimit(owner_pid, resource.RLIMIT_FSIZE)
+        uncertain_id = uuid.uuid4().hex
+        try:
+            resource.prlimit(owner_pid, resource.RLIMIT_FSIZE, (len(before), limits[1]))
+            owner.send(type="select_primary", id=uncertain_id, generation=owner.generation,
+                       session=sid, instance=owner.capabilities["instance"],
+                       expected_settings_revision=current["settings_revision"],
+                       provider="codex", model="host-model", effort="medium")
+            uncertain = owner.result(uncertain_id)
+        finally:
+            resource.prlimit(owner_pid, resource.RLIMIT_FSIZE, limits)
+        self.assertEqual((uncertain["operation"], uncertain["status"], uncertain["seq"]),
+                         ("select_primary", "unknown", 0))
+        self.assertEqual(journal.read_bytes(), before)
+        self.assertEqual(warm_cold(final_bound), final_page)
+        self.assertEqual((len(server.requests), len(calls)), (before_requests, before_calls))
+
+        self.stop_managed(owner)
+
+        instructions_prompt = "synthetic mixed instructions"
+        (instructions_root, instructions_state, instructions_sid, instructions_journal,
+         instructions_observer, instructions_owner, instructions_id) = launch_variant(
+            "snag-managed-instructions-", "Synthetic Subscription Instructions",
+            instructions_prompt,
+            lambda text: text.replace("read_agents_md = false", "read_agents_md = true"),
+            f"Keep the synthetic value {old_access} private.\n")
+        instructions_request = instructions_owner.submit(
+            instructions_prompt, request=instructions_id)
+        instructions_result = {}
+
+        def wait_instructions_result():
+            instructions_result["receipt"] = instructions_owner.result(instructions_request)
+
+        instructions_waiter = threading.Thread(target=wait_instructions_result)
+        instructions_waiter.start()
+        self.addCleanup(instructions_waiter.join, 8)
+        self.addCleanup(instructions_release.set)
+        self.assertTrue(instructions_reached.wait(5), "provider did not receive instructed turn")
+        instructions_started = self.wait_event(instructions_journal, "response_started")
+        instructions_release.set()
+        instructions_waiter.join(8)
+        self.assertFalse(instructions_waiter.is_alive(), "instructed turn did not finish")
+        self.assertEqual(instructions_result["receipt"]["status"], "committed")
+        instructions_terminal = self.wait_event(
+            instructions_journal, "response_completed", instructions_started["seq"])
+        self.wait_event(instructions_journal, "turn_completed", instructions_terminal["seq"])
+        instructions_bound = read_boundary(instructions_journal)
+        instructions_scope = {
+            "watermark": instructions_bound,
+            "first": 1,
+            "last": instructions_bound["seq"],
+            "instance": instructions_observer.capabilities["instance"],
+            "initial": {"seq": instructions_result["receipt"]["seq"],
+                        "id": instructions_id},
+            "directory": self.file_identity(instructions_journal.parent),
+            "journal": self.file_identity(instructions_journal),
+        }
+        instructions_pager = self.open_protected(
+            instructions_root, instructions_state, instructions_sid, values)
+        self.assertEqual(self.protected_reply(instructions_pager, values,
+            self.pair_request(instructions_scope, instructions_bound)), hold)
+        (instructions_root / "AGENTS.md").unlink()
+        clean_instructions = instructions_owner.result(
+            instructions_owner.submit("clean after mixed instructions"))
+        self.assertEqual(clean_instructions["status"], "committed")
+        clean_instructions_terminal = self.wait_event(
+            instructions_journal, "response_completed", instructions_terminal["seq"])
+        self.wait_event(
+            instructions_journal, "turn_completed", clean_instructions_terminal["seq"])
+        clean_instructions_bound = read_boundary(instructions_journal)
+        self.assertEqual(self.protected_reply(instructions_pager, values,
+            self.pair_request(instructions_scope, clean_instructions_bound)), hold)
+        for value in values:
+            self.assertNotIn(value, json.dumps(instructions_observer.states))
+        self.stop_managed(instructions_owner)
+
+        def retry_scenario(prompt, attempts, *, ordinary=False):
+            (_, _, _, retry_journal, retry_observer, retry_owner, retry_id) = launch_variant(
+                "snag-managed-retry-", "Synthetic Subscription Retry", prompt,
+                lambda text: text.replace("retry_auto = false", "retry_auto = true"),
+                ordinary=ordinary)
+            retry_receipt = retry_owner.result(retry_owner.submit(prompt, request=retry_id))
+            self.assertEqual(retry_receipt["status"], "committed")
+            retry_failed = self.wait_event(retry_journal, "turn_failed")
+            retry_observer.until("state", lambda row: not row["state"]["active"] and
+                                 row["state"]["seq"] >= retry_failed["seq"])
+            self.assertEqual(server.retry_failures[prompt], attempts)
+            retry_diagnostics = json.dumps([
+                row for row in read_events(retry_journal)
+                if row["type"] in ("response_failed", "turn_failed")])
+            for value in (old_access, new_access, "first retry detail", "second retry detail"):
+                self.assertNotIn(value, retry_diagnostics)
+            if ordinary:
+                self.assertIn("ordinary retry detail A", retry_diagnostics)
+                if attempts == 3:
+                    self.assertIn("ordinary retry detail B", retry_diagnostics)
+            self.stop_managed(retry_owner)
+
+        retry_scenario("synthetic mixed retry duplicate", 2)
+        retry_scenario("synthetic mixed retry changed", 3)
+        retry_scenario("synthetic ordinary retry duplicate", 2, ordinary=True)
+        retry_scenario("synthetic ordinary retry changed", 3, ordinary=True)
+
+        reload_id = uuid.uuid4().hex
+        reload_prompt = "synthetic reload account fence"
+        reload_initial = hashlib.sha256((reload_id + hashlib.sha256(
+            reload_prompt.encode()).hexdigest()).encode()).hexdigest()
+        reload_args = list(args)
+        reload_args[8] = "Synthetic Subscription Reload"
+        reload_args[12] = reload_initial
+        reload_sid, reload_front, reload_master = self.managed_new_frontend(
+            root, reload_args, binary=TRANSPORT, environment=overrides)
+        reload_journal = dotdir / "sessions" / reload_sid / "journal.bin"
+        self.managed_new_observer(reload_journal.parent, reload_front)
+        self.wait_terminal(reload_master.fileno(), b"READY>")
+        reload_master.close()
+        reload_front.wait(timeout=8)
+        reload_owner = View(reload_journal.parent)
+        self.addCleanup(reload_owner.close)
+        reload_owner.bind()
+        reload_receipt = reload_owner.result(
+            reload_owner.submit(reload_prompt, request=reload_id))
+        reload_terminal = self.wait_event(reload_journal, "response_completed")
+        self.wait_event(reload_journal, "turn_completed", reload_terminal["seq"])
+        reload_floor = [reload_terminal["seq"]]
+
+        def reload_select(target):
+            state = reload_owner.states[-1] if reload_owner.states else None
+            if not state or state["active"] or state["seq"] < reload_floor[0]:
+                state = reload_owner.until("state", lambda row: not row["state"]["active"] and
+                                           row["state"]["seq"] >= reload_floor[0])["state"]
+            selection_id = uuid.uuid4().hex
+            reload_owner.send(type="select_primary", id=selection_id,
+                              generation=reload_owner.generation, session=reload_sid,
+                              instance=reload_owner.capabilities["instance"],
+                              expected_settings_revision=state["settings_revision"],
+                              provider=target, model="host-model", effort="medium")
+            reply = reload_owner.result(selection_id)
+            self.assertEqual((reply.get("operation"), reply.get("status"),
+                              reply.get("changed")),
+                             ("select_primary", "committed", True), reply)
+            selection = self.wait_event(
+                reload_journal, "model_selection_changed", state["seq"])
+            reload_floor[0] = selection["seq"]
+
+        reload_select("codex")
+        reload_owner.close()
+        wrong_credential = valid_credential | {
+            "access_token": "synthetic-replacement-access",
+            "account_id": "synthetic-replacement-account",
+        }
+        auth.write_text(json.dumps(wrong_credential))
+        active_reload = self.managed_attach(configuration, reload_journal)
+        active_reload.until(b"READY>", 8)
+        os.write(active_reload.master, b"/configure\r")
+        active_reload.until_after(
+            b"subscription account is unavailable or changed", b"READY>", 8)
+        active_reload.close()
+        wrong_calls = len(calls)
+        wrong_requests = len(server.requests)
+        wrong_owner = View(reload_journal.parent)
+        self.addCleanup(wrong_owner.close)
+        wrong_owner.bind()
+        wrong_state = wrong_owner.until(
+            "state", lambda row: not row["state"]["active"])["state"]
+        wrong_selection_id = uuid.uuid4().hex
+        wrong_owner.send(type="select_primary", id=wrong_selection_id,
+                         generation=wrong_owner.generation, session=reload_sid,
+                         instance=wrong_owner.capabilities["instance"],
+                         expected_settings_revision=wrong_state["settings_revision"],
+                         provider="codex", model="host-model", effort="medium")
+        wrong_selection = wrong_owner.result(wrong_selection_id)
+        self.assertEqual((wrong_selection["operation"], wrong_selection["status"]),
+                         ("select_primary", "committed"), wrong_selection)
+        self.assertFalse(wrong_selection["changed"], wrong_selection)
+        wrong_submit = wrong_owner.result(
+            wrong_owner.submit("original subscription account after rejected replacement"))
+        self.assertEqual(wrong_submit["status"], "committed", wrong_submit)
+        wrong_terminal = self.wait_event(
+            reload_journal, "response_completed", reload_floor[0])
+        wrong_end = self.wait_event(reload_journal, "turn_completed", wrong_terminal["seq"])
+        reload_floor[0] = wrong_end["seq"]
+        self.assertEqual(len(server.requests), wrong_requests + 1)
+        self.assertGreater(len(calls), wrong_calls)
+        self.assertTrue(all(account_id != "synthetic-replacement-account" and
+                            authorization != "Bearer synthetic-replacement-access"
+                            for _, authorization, account_id, _ in calls[wrong_calls:]))
+        wrong_owner.close()
+        auth.write_text(json.dumps(valid_credential))
+        same_account_reload = self.managed_attach(configuration, reload_journal)
+        same_account_reload.until(b"READY>", 8)
+        os.write(same_account_reload.master, b"/configure\r")
+        same_account_reload.until_after(b"configuration reloaded", b"READY>", 8)
+        same_account_reload.close()
+        reload_owner = View(reload_journal.parent)
+        self.addCleanup(reload_owner.close)
+        reload_owner.bind()
+        renewal_calls = len(calls)
+        renewed = reload_owner.result(
+            reload_owner.submit("same subscription account after protection loss"))
+        self.assertEqual(renewed["status"], "committed", renewed)
+        renewed_terminal = self.wait_event(
+            reload_journal, "response_completed", reload_floor[0])
+        renewed_end = self.wait_event(
+            reload_journal, "turn_completed", renewed_terminal["seq"])
+        reload_floor[0] = renewed_end["seq"]
+        self.assertEqual([(path, authorization, account_id)
+            for path, authorization, account_id, _ in calls[renewal_calls:]], [
+                ("/responses", "Bearer " + old_access, account),
+                ("/oauth/token", None, None),
+                ("/responses", "Bearer " + new_access, account),
+            ])
+        reload_select("gateway")
+        reload_owner.close()
+        auth.write_text(json.dumps(wrong_credential))
+        dormant_reload = self.managed_attach(configuration, reload_journal)
+        dormant_reload.until(b"READY>", 8)
+        os.write(dormant_reload.master, b"/configure\r")
+        dormant_reload.until_after(
+            b"subscription account is unavailable or changed", b"READY>", 8)
+        dormant_reload.close()
+        auth.write_text(json.dumps(valid_credential))
+        same_account_reload = self.managed_attach(configuration, reload_journal)
+        same_account_reload.until(b"READY>", 8)
+        os.write(same_account_reload.master, b"/configure\r")
+        same_account_reload.until_after(b"configuration reloaded", b"READY>", 8)
+        same_account_reload.close()
+        reload_owner = View(reload_journal.parent)
+        self.addCleanup(reload_owner.close)
+        reload_owner.bind()
+        self.assertEqual(reload_receipt["status"], "committed")
+        self.stop_managed(reload_owner)
+
+        reasoning_id = uuid.uuid4().hex
+        reasoning_prompt = "synthetic first mixed reasoning"
+        reasoning_initial = hashlib.sha256((reasoning_id + hashlib.sha256(
+            reasoning_prompt.encode()).hexdigest()).encode()).hexdigest()
+        reasoning_args = list(args)
+        reasoning_args[8] = "Synthetic Subscription Reasoning"
+        reasoning_args[12] = reasoning_initial
+        reasoning_sid, reasoning_front, reasoning_master = self.managed_new_frontend(
+            root, reasoning_args, binary=TRANSPORT, environment=overrides)
+        reasoning_journal = dotdir / "sessions" / reasoning_sid / "journal.bin"
+        reasoning_observer = self.managed_new_observer(
+            reasoning_journal.parent, reasoning_front)
+        self.wait_terminal(reasoning_master.fileno(), b"READY>")
+        reasoning_master.close()
+        reasoning_front.wait(timeout=8)
+        reasoning_owner = View(reasoning_journal.parent)
+        self.addCleanup(reasoning_owner.close)
+        reasoning_owner.bind()
+        reasoning_receipt = reasoning_owner.result(
+            reasoning_owner.submit(reasoning_prompt, request=reasoning_id))
+        reasoning_terminal = self.wait_event(reasoning_journal, "response_completed")
+        self.wait_event(reasoning_journal, "turn_completed", reasoning_terminal["seq"])
+        reasoning_bound = read_boundary(reasoning_journal)
+        reasoning_scope = {
+            "watermark": reasoning_bound,
+            "first": 1,
+            "last": reasoning_bound["seq"],
+            "instance": reasoning_observer.capabilities["instance"],
+            "initial": {"seq": reasoning_receipt["seq"], "id": reasoning_id},
+            "directory": self.file_identity(reasoning_journal.parent),
+            "journal": self.file_identity(reasoning_journal),
+        }
+        reasoning_pager = self.open_protected(
+            root, dotdir, reasoning_sid, values)
+        reasoning_request = self.pair_request(reasoning_scope, reasoning_bound)
+        self.assertEqual(self.protected_reply(reasoning_pager, values, reasoning_request), hold)
+        clean_reasoning = reasoning_owner.result(
+            reasoning_owner.submit("clean suffix after first mixed reasoning"))
+        self.assertEqual(clean_reasoning["status"], "committed")
+        clean_reasoning_terminal = self.wait_event(
+            reasoning_journal, "response_completed", reasoning_terminal["seq"])
+        self.wait_event(
+            reasoning_journal, "turn_completed", clean_reasoning_terminal["seq"])
+        clean_reasoning_bound = read_boundary(reasoning_journal)
+        self.assertEqual(self.protected_reply(reasoning_pager, values,
+            self.pair_request(reasoning_scope, clean_reasoning_bound)), hold)
+        self.stop_managed(reasoning_owner)
+        reasoning_cold = self.open_protected(root, dotdir, reasoning_sid, values)
+        self.assertEqual(self.protected_reply(reasoning_cold, values,
+            self.pair_request(reasoning_scope, clean_reasoning_bound)), hold)
+
+        retention = tempfile.TemporaryDirectory(prefix="snag-managed-retention-")
+        self.addCleanup(retention.cleanup)
+        retention_root = Path(retention.name)
+        retention_state = retention_root / "state"
+        retention_auth = retention_root / "auth"
+        retention_state.mkdir(mode=0o700)
+        retention_auth.mkdir(mode=0o700)
+        retention_key = retention_root / "gateway-key"
+        retention_key.write_text(gateway + "\n")
+        retention_key.chmod(0o600)
+        retention_credential = retention_auth / "codex.chatgpt.json"
+        retention_credential.write_text(json.dumps(valid_credential))
+        retention_credential.chmod(0o600)
+        retention_secrets = []
+        for index in range(127):
+            secret = retention_root / f"secret-{index:03d}"
+            secret.write_text(f"{index:04d}" + "x" * 16380)
+            secret.chmod(0o600)
+            retention_secrets.append(f"secret = {secret}\n")
+        tail = retention_root / "secret-tail"
+        tail.write_text("tail" + "x" * (14029 - 4))
+        tail.chmod(0o600)
+        retention_secrets.append(f"secret = {tail}\n")
+        retention_text = config.replace(str(key), str(retention_key)) + \
+            "[tool]\n" + "".join(retention_secrets)
+        retention_config = retention_root / "frozen.ini"
+        retention_config.write_text(retention_text)
+        retention_config.chmod(0o600)
+        retention_digest = hashlib.sha256(retention_text.encode()).hexdigest()
+        retention_id = uuid.uuid4().hex
+        retention_prompt = "synthetic retention seed"
+        retention_initial = hashlib.sha256((retention_id + hashlib.sha256(
+            retention_prompt.encode()).hexdigest()).encode()).hexdigest()
+        retention_args = ["--internal-managed-new-v1", "--dotdir", str(retention_state),
+                          "--config", str(retention_config), "--auth-dir", str(retention_auth),
+                          "--name", "Synthetic Retention Loss", "--config-sha256",
+                          retention_digest, "--initial-sha256", retention_initial,
+                          "--allow-primary-selection"]
+        retention_sid, retention_front, retention_master = self.managed_new_frontend(
+            retention_root, retention_args, binary=TRANSPORT, environment=overrides)
+        retention_journal = retention_state / "sessions" / retention_sid / "journal.bin"
+        retention_observer = self.managed_new_observer(
+            retention_journal.parent, retention_front)
+        self.wait_terminal(retention_master.fileno(), b"READY>")
+        retention_master.close()
+        retention_front.wait(timeout=8)
+        retention_owner = View(retention_journal.parent)
+        self.addCleanup(retention_owner.close)
+        retention_owner.bind()
+        retention_receipt = retention_owner.result(
+            retention_owner.submit(retention_prompt, request=retention_id))
+        retention_terminal = self.wait_event(retention_journal, "response_completed")
+        self.wait_event(retention_journal, "turn_completed", retention_terminal["seq"])
+        retention_bound = read_boundary(retention_journal)
+        retention_scope = {
+            "watermark": retention_bound,
+            "first": 1,
+            "last": retention_bound["seq"],
+            "instance": retention_observer.capabilities["instance"],
+            "initial": {"seq": retention_receipt["seq"], "id": retention_id},
+            "directory": self.file_identity(retention_journal.parent),
+            "journal": self.file_identity(retention_journal),
+        }
+        retention_state_row = retention_observer.until(
+            "state", lambda row: not row["state"]["active"] and
+            row["state"]["seq"] >= retention_bound["seq"])["state"]
+        retention_select = uuid.uuid4().hex
+        retention_owner.send(type="select_primary", id=retention_select,
+                             generation=retention_owner.generation, session=retention_sid,
+                             instance=retention_owner.capabilities["instance"],
+                             expected_settings_revision=
+                                 retention_state_row["settings_revision"],
+                             provider="codex", model="host-model", effort="medium")
+        self.assertEqual(retention_owner.result(retention_select)["status"], "committed")
+        retention_credential.write_text(json.dumps(valid_credential | {
+            "access_token": overflow_access,
+        }))
+        retention_calls = len(calls)
+        retained = retention_owner.result(
+            retention_owner.submit("synthetic retention overflow continuation"))
+        self.assertEqual(retained["status"], "committed", retained)
+        retained_terminal = self.wait_event(
+            retention_journal, "response_completed", retention_bound["seq"])
+        self.wait_event(retention_journal, "turn_completed", retained_terminal["seq"])
+        retained_bound = read_boundary(retention_journal)
+        retention_pager = self.open_protected(
+            retention_root, retention_state, retention_sid, values + [overflow_access])
+        self.assertEqual(self.protected_reply(retention_pager, values + [overflow_access],
+            self.pair_request(retention_scope, retained_bound)), hold)
+        retained_clean = retention_owner.result(
+            retention_owner.submit("clean after retention failure"))
+        self.assertEqual(retained_clean["status"], "committed", retained_clean)
+        retained_clean_terminal = self.wait_event(
+            retention_journal, "response_completed", retained_terminal["seq"])
+        self.wait_event(
+            retention_journal, "turn_completed", retained_clean_terminal["seq"])
+        retained_clean_bound = read_boundary(retention_journal)
+        self.assertEqual(self.protected_reply(retention_pager, values + [overflow_access],
+            self.pair_request(retention_scope, retained_clean_bound)), hold)
+        retention_requests = calls[retention_calls:]
+        self.assertEqual([(path, authorization, account_id)
+            for path, authorization, account_id, _ in retention_requests], [
+                ("/responses", "Bearer " + old_access, account),
+                ("/responses", "Bearer " + overflow_access, account),
+                ("/responses", "Bearer " + overflow_access, account),
+            ])
+        self.assertEqual(retention_requests[0][3], retention_requests[1][3])
+        self.stop_managed(retention_owner)
+
+        compact_prompt = (
+            f"synthetic automatic compaction below threshold {gateway} then {old_access}")
+        (compact_root, compact_state, compact_sid, compact_journal, compact_observer,
+         compact_owner, compact_id) = launch_variant(
+            "snag-managed-auto-compact-", "Synthetic Subscription Automatic Compaction",
+            compact_prompt, lambda text: text.replace(
+                "auto_compact_input_tokens = 0", "auto_compact_input_tokens = 50000"))
+        compact_calls = len(calls)
+        compact_receipt = compact_owner.result(
+            compact_owner.submit(compact_prompt, request=compact_id))
+        self.assertEqual(compact_receipt["status"], "committed", compact_receipt)
+        compact_first_terminal = self.wait_event(compact_journal, "response_completed")
+        compact_first_end = self.wait_event(
+            compact_journal, "turn_completed", compact_first_terminal["seq"])
+        compact_first_bound = read_boundary(compact_journal)
+        compact_scope = {
+            "watermark": compact_first_bound,
+            "first": 1,
+            "last": compact_first_bound["seq"],
+            "instance": compact_observer.capabilities["instance"],
+            "initial": {"seq": compact_receipt["seq"], "id": compact_id},
+            "directory": self.file_identity(compact_journal.parent),
+            "journal": self.file_identity(compact_journal),
+        }
+        compact_pager = self.open_protected(
+            compact_root, compact_state, compact_sid, values)
+
+        def compact_warm_cold(bound):
+            request = self.pair_request(compact_scope, bound)
+            warm = self.protected_reply(compact_pager, values, request)
+            cold = self.protected_reply(
+                self.open_protected(compact_root, compact_state, compact_sid, values),
+                values, request)
+            self.assertEqual(cold, warm)
+            return warm
+
+        compact_first_page = compact_warm_cold(compact_first_bound)
+        self.assertEqual([row["text"] for row in compact_first_page["rows"]], [
+            "synthetic automatic compaction below threshold <redacted:secret> then "
+            "<redacted:secret>",
+            "answer <redacted:secret> then <redacted:secret>",
+        ])
+        self.assertFalse(compaction_reached.is_set())
+        self.assertFalse(any(row["type"] == "compaction_started"
+                             for row in read_events(compact_journal)))
+        self.assertEqual([(path, authorization, account_id)
+            for path, authorization, account_id, _ in calls[compact_calls:]], [
+                ("/v1/responses", "Bearer " + gateway, None),
+            ])
+        compaction_expected.set()
+        compact_second_prompt = (
+            f"synthetic automatic compaction crossing threshold {gateway} then {old_access}")
+        compact_second = compact_owner.result(compact_owner.submit(compact_second_prompt))
+        self.assertEqual(compact_second["status"], "committed", compact_second)
+        compact_second_terminal = self.wait_event(
+            compact_journal, "response_completed", compact_first_end["seq"])
+        self.assertEqual(compact_second_terminal["data"]["usage"]["input_tokens"], 60000)
+        compact_second_end = self.wait_event(
+            compact_journal, "turn_completed", compact_second_terminal["seq"])
+        self.assertTrue(compaction_reached.wait(5), "automatic compaction did not reach provider")
+        compact_started = self.wait_event(
+            compact_journal, "compaction_started", compact_second_end["seq"])
+        self.assertLess(compact_second_terminal["seq"], compact_second_end["seq"])
+        self.assertLess(compact_second_end["seq"], compact_started["seq"])
+        self.assertEqual(compact_started["data"]["reason"], "proactive")
+        compact_started_bound = read_boundary(compact_journal)
+        output = subprocess.check_output(
+            [str(READER), "--storage-records", str(compact_journal)], timeout=5)
+        projections = []
+        cursor = 0
+        while cursor < len(output):
+            size, seq, _, kind, version, flags = struct.unpack_from(
+                "<QQQHHI", output, cursor)
+            self.assertGreaterEqual(size, 32)
+            self.assertLessEqual(cursor + size, len(output))
+            if kind == 0x8002:
+                body = output[cursor + 32:cursor + size]
+                self.assertTrue(all(value.encode() not in body for value in values),
+                                "projection includes a synthetic credential")
+                projections.append((seq, version, flags, json.loads(body)))
+            cursor += size
+        self.assertEqual([(version, flags) for _, version, flags, _ in projections],
+                         [(2, 1), (3, 1)])
+        first_seq, _, _, first_projection = projections[0]
+        self.assertEqual(first_seq, compact_first_terminal["seq"] + 1)
+        self.assertEqual((first_projection["session"], first_projection["instance"],
+                          first_projection["terminal"]["seq"]),
+                         (compact_sid, compact_scope["instance"],
+                          compact_first_terminal["seq"]))
+        second_seq, _, _, second_projection = projections[1]
+        self.assertEqual(second_seq, compact_second_terminal["seq"] + 1)
+        self.assertEqual((second_projection["session"], second_projection["instance"]),
+                         (compact_sid, compact_scope["instance"]))
+        self.assertEqual(second_projection["terminal"]["seq"],
+                         compact_second_terminal["seq"])
+        self.assertEqual((second_projection["turn"], second_projection["response"]),
+                         (compact_second_end["data"]["turn_id"],
+                          compact_second_end["data"]["final_response_id"]))
+        self.assertEqual(second_projection["response"],
+                         compact_second_terminal["data"]["response_id"])
+        second_item, = compact_second_terminal["data"]["items"]
+        self.assertEqual(compact_second_end["data"]["final_item_id"],
+                         second_item["local_item_id"])
+        second_input = second_projection["input"]
+        self.assertEqual((second_input["seq"], second_input["source"],
+                          second_input["request"], second_input["id"]),
+                         (compact_second["seq"], "submit", compact_second["id"],
+                          f"event/{compact_second['seq']}/input_received"))
+        self.assertEqual(second_input["text"],
+                         "synthetic automatic compaction crossing threshold "
+                         "<redacted:secret> then <redacted:secret>")
+        second_row, = second_projection["rows"]
+        self.assertEqual((second_row["id"], second_row["text"]),
+                         (second_projection["response"] + "/0",
+                          "answer <redacted:secret> then <redacted:secret>"))
+        self.assertLess(second_seq, compact_second_end["seq"])
+        self.assertLess(compact_second_end["seq"], compact_started["seq"])
+        self.assertEqual(compact_warm_cold(compact_first_bound), compact_first_page)
+        self.assertEqual(compact_warm_cold(compact_started_bound), hold)
+        self.assertEqual([(path, authorization, account_id)
+            for path, authorization, account_id, _ in calls[compact_calls:]], [
+                ("/v1/responses", "Bearer " + gateway, None),
+                ("/v1/responses", "Bearer " + gateway, None),
+                ("/v1/responses", "Bearer " + gateway, None),
+            ])
+        self.assertEqual(len(server.compaction_requests), 1)
+        compaction_release.set()
+        compact_completed = self.wait_event(
+            compact_journal, "compaction_completed", compact_started["seq"])
+        compact_observer.until("state", lambda row: not row["state"]["active"] and
+                               row["state"]["seq"] >= compact_completed["seq"])
+        compact_completed_bound = read_boundary(compact_journal)
+        self.assertEqual(compact_warm_cold(compact_first_bound), compact_first_page)
+        self.assertEqual(compact_warm_cold(compact_completed_bound), hold)
+        self.assertEqual([(path, authorization, account_id)
+            for path, authorization, account_id, _ in calls[compact_calls:]], [
+                ("/v1/responses", "Bearer " + gateway, None),
+                ("/v1/responses", "Bearer " + gateway, None),
+                ("/v1/responses", "Bearer " + gateway, None),
+            ])
+        self.assertEqual((server.compaction_answers, len(server.compaction_requests)), (2, 1))
+        self.stop_managed(compact_owner)
+        compact_cold = self.open_protected(
+            compact_root, compact_state, compact_sid, values)
+        self.assertEqual(self.protected_reply(compact_cold, values,
+            self.pair_request(compact_scope, compact_first_bound)), compact_first_page)
+        self.assertEqual(self.protected_reply(compact_cold, values,
+            self.pair_request(compact_scope, compact_completed_bound)), hold)
+
+        key.unlink()
+        auth.unlink()
+        cold = self.open_protected(root, dotdir, sid, values)
+        self.assertEqual(self.protected_reply(cold, values, self.pair_request(scope, final_bound)),
+                         final_page)
 
     @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
     def test_managed_primary_selection_append_fault_releases_detach(self):
@@ -1713,7 +3145,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
                          dict(expected, request=original_request))
 
     @staticmethod
-    def split_history_response(sequence, secret, other):
+    def split_history_response(sequence, secret, other, input_tokens=None):
         full = f"answer {secret} then {other}"
         index = {"output_index": 0, "content_index": 0, "item_id": f"message-{sequence}"}
         item = {"id": index["item_id"], "type": "message", "status": "in_progress",
@@ -1730,8 +3162,12 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         stream += event("response.output_text.done", **index, text=full)
         completed = dict(item, status="completed", content=[{"type": "output_text", "text": full}])
         stream += event("response.output_item.done", output_index=0, item=completed)
-        return opening + stream + event("response.completed",
-            response={"id": f"fixture-{sequence}", "status": "completed", "output": [completed]})
+        response = {"id": f"fixture-{sequence}", "status": "completed",
+                    "output": [completed]}
+        if input_tokens is not None:
+            response["usage"] = {"input_tokens": input_tokens, "output_tokens": 1,
+                                 "total_tokens": input_tokens + 1}
+        return opening + stream + event("response.completed", response=response)
 
     def managed_second_turn(self, mode, root, dotdir, sid, configuration, journal, owner,
                             provider, key, prompt, values, peer, first, initial, entered, release):
@@ -2629,7 +4065,8 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         terminal.wait(0)
 
     def managed_new_frontend(self, root, args, digest=None, report=True, packet=False,
-                             cwd=None, write_fault=False):
+                             cwd=None, write_fault=False, binary=BINARY, environment=None,
+                             report_fault=None, expected_failure=False, lose_status=None):
         if digest is not None:
             args = [*args[:10], digest, *args[11:]]
         receiver, sender = socket.socketpair(type=socket.SOCK_DGRAM if packet else socket.SOCK_STREAM)
@@ -2639,29 +4076,78 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         try:
             receiver.settimeout(8)
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
-            shim = ("import fcntl, os, sys, termios\n"
-                    "os.setsid(); fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
-                    "if sys.argv[1] != '-':\n"
-                    " fd = int(sys.argv[1]); os.dup2(fd, 3)\n"
-                    " if fd != 3: os.close(fd)\n"
-                    "os.execv(sys.argv[2], sys.argv[2:])")
-            if write_fault:
-                shim = "import signal\nsignal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n" + shim
-            command = [sys.executable, "-c", shim, str(sender.fileno()) if report else "-",
-                       str(BINARY), *args]
-            proc = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave,
-                pass_fds=(sender.fileno(),) if report else (), cwd=root if cwd is None else cwd,
+            control, child_control = socket.socketpair()
+            status, child_status = socket.socketpair(type=socket.SOCK_DGRAM)
+            report_fd = sender.fileno() if report else -1
+            command = [sys.executable, "-c", MANAGED_FRONTEND_CUSTODIAN,
+                       str(child_control.fileno()), str(child_status.fileno()), str(report_fd),
+                       str(int(write_fault)), str({None: 0, "P": 1, "S": 2}[lose_status]),
+                       str(binary), *args]
+            inherited = [child_control.fileno(), child_status.fileno()]
+            if report:
+                inherited.append(sender.fileno())
+            environment = environment or {}
+            child = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave,
+                pass_fds=tuple(inherited), cwd=root if cwd is None else cwd,
                 env={"HOME": str(root), "LANG": "C.UTF-8", "TERM": "xterm-256color",
                      "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1",
-                     "https_proxy": "http://127.0.0.1:1", "ALL_PROXY": "http://127.0.0.1:1"})
-            self.addCleanup(self.close_new_frontend, proc)
+                     "https_proxy": "http://127.0.0.1:1", "ALL_PROXY": "http://127.0.0.1:1",
+                     **environment})
+            child_control.close()
+            child_status.close()
             sender.close()
+            if lose_status:
+                finished = False
+                try:
+                    self.assertEqual(exact(receiver, 8), b"SA\x05\x02 \x00\x00\x00")
+                    exact(receiver, 32)
+                    self.assertEqual(receiver.recv(1), b"")
+                    status.close()
+                    control.send(lose_status.encode())
+                    control.close()
+                    self.assertEqual(child.wait(timeout=12), 0)
+                    finished = True
+                finally:
+                    if not finished:
+                        status.close()
+                        try:
+                            control.send(b"x")
+                        except OSError:
+                            pass
+                        control.close()
+                        child.wait(timeout=12)
+                return None
+            try:
+                proc = ManagedFrontend(child, control, status)
+            except BaseException:
+                status.close()
+                try:
+                    control.send(b"x")
+                except OSError:
+                    pass
+                control.close()
+                child.wait(timeout=12)
+                raise
+            self.addCleanup(self.close_new_frontend, proc)
+            if report_fault == "partial":
+                self.assertEqual(receiver.recv(1), b"S")
+                receiver.close()
+                proc.close()
+                return None
+            if expected_failure:
+                try:
+                    self.assertNotEqual(proc.wait(timeout=8), 0)
+                    self.assertEqual(receiver.recv(1), b"")
+                finally:
+                    proc.close()
+                return None
             if digest is not None or not report or packet or cwd is not None:
                 self.assertNotEqual(proc.wait(timeout=8), 0)
                 if packet:
                     self.assertFalse(select.select([receiver], [], [], 0)[0])
                 else:
                     self.assertEqual(receiver.recv(1), b"")
+                proc.close()
                 return None
             self.assertEqual(exact(receiver, 8), b"SA\x05\x02 \x00\x00\x00")
             sid = exact(receiver, 32).decode()
@@ -2683,15 +4169,14 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
         self.assertEqual(int(stat[1]), front.pid)
         pidfd = os.pidfd_open(pid)
+        view.fixture_pidfd = pidfd
         self.addCleanup(os.close, pidfd)
         self.addCleanup(self.terminate_fixture_owner, pidfd)
         return view
 
     @staticmethod
     def close_new_frontend(proc):
-        if proc.poll() is None:
-            proc.terminate()
-            proc.wait(timeout=5)
+        proc.close()
 
     @staticmethod
     def terminate_fixture_owner(pidfd):

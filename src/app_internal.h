@@ -17,6 +17,7 @@
 #include "provider.h"
 #include "render.h"
 #include "responses.h"
+#include "secret.h"
 #include "store.h"
 #include "term.h"
 #include "ui.h"
@@ -30,7 +31,22 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct app_state;
+
 const char *snag_app_resolve_effort(const char *preference);
+
+static inline bool
+snag_app_provider_failure_has_facts(const struct snag_provider_failure *failure)
+{
+    return failure->code[0] || failure->type[0] || failure->message[0] ||
+        failure->private_decision_key_present;
+}
+
+#if SNAJPAGENT_VM
+bool snag_app_managed_subscription_budget_charge(
+    uint64_t *used_ms, uint64_t started_ms, uint64_t now_ms);
+void managed_subscription_protection_lost(struct app_state *);
+#endif
 
 struct partial_public_item {
     size_t graph_index;
@@ -85,6 +101,12 @@ struct app_state {
     bool managed_owner;
     const char *managed_config_sha256, *managed_initial_sha256;
     bool managed_primary_selection;
+#if SNAJPAGENT_VM
+    bool managed_subscription_primary, managed_subscription_protection_failed;
+    char managed_subscription_account[SNAG_ACCOUNT_ID_MAX + 1u];
+    struct snag_secret_set managed_subscription_secrets;
+    uint64_t managed_subscription_local_ms;
+#endif
     uint64_t managed_goal_command, managed_goal_generation;
     uint64_t managed_goal_turn_generation, managed_goal_work_generation;
     json_t *pinned_errors;
@@ -315,6 +337,9 @@ int snag_app_voice_submit(struct app_state *, const json_t *, const char *target
     char id[SNAG_ID_HEX_LEN + 1u], json_t **, char *, size_t);
 int snag_app_voice_interrupt(struct app_state *, const char *turn, json_t **, char *, size_t);
 #ifdef SNAJPAGENT_TEST_TRANSPORT_ENDPOINTS
+#if SNAJPAGENT_VM
+bool snag_app_compaction_fixture_preserves_nonmixed(void);
+#endif
 int snag_app_fixture_interactive_loop(struct app_state *);
 int snag_app_audio_fixture(struct app_state *, bool playing);
 int snag_app_audio_fixture_checkpoint(struct app_state *);
@@ -538,6 +563,8 @@ struct turn_retry {
     char last_failure_code[64];
     char last_failure_type[64];
     char last_failure_message[256];
+    unsigned char last_failure_key[32];
+    bool last_failure_key_present;
 };
 
 enum snag_call_action {

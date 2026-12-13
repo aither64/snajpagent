@@ -2,6 +2,7 @@
 #include "provider_retry.h"
 #include "app_internal.h"
 #include "json.h"
+#include "secret.h"
 #include "store_internal.h"
 
 #include <errno.h>
@@ -299,13 +300,22 @@ record_response_failure(struct app_state *app, uint64_t attempts, bool new_input
         json_decref(data);
         data = NULL;
     }
-    if (data && policy &&
-        snag_json_set_new(data, "policy",
-            json_pack("{s:s,s:s,s:s}", "code", policy->code, "type",
-                policy->type, "clarification_skipped",
-                policy->clarification_skipped)) < 0) {
-        json_decref(data);
-        data = NULL;
+    if (data && policy) {
+        const char *code = policy->code;
+        const char *type = policy->type;
+#if SNAJPAGENT_VM
+        if (app->managed_subscription_primary) {
+            code = !strcmp(code, "cyber_policy") || !strcmp(type, "cyber_policy")
+                ? "cyber_policy" : "provider_policy";
+            type = "policy";
+        }
+#endif
+        if (snag_json_set_new(data, "policy",
+                json_pack("{s:s,s:s,s:s}", "code", code, "type", type,
+                    "clarification_skipped", policy->clarification_skipped)) < 0) {
+            json_decref(data);
+            data = NULL;
+        }
     }
     if (!data) return snag_errorf(error, error_size, "cannot allocate response failure event");
     return snag_app_commit_event(app, "response_failed", data, error, error_size);
@@ -368,6 +378,8 @@ snag_app_retry_progress(struct app_state *app, struct turn_retry *retry)
     retry->last_failure_code[0] = '\0';
     retry->last_failure_type[0] = '\0';
     retry->last_failure_message[0] = '\0';
+    snag_secret_clear(retry->last_failure_key, sizeof(retry->last_failure_key));
+    retry->last_failure_key_present = false;
     app->recovery_delay_ms = 0u;
 }
 
@@ -477,15 +489,28 @@ static void
 remember_rejection(struct turn_retry *retry, const struct snag_provider_failure *failure)
 {
     if (!failure->code[0] && !failure->type[0]) return;
+    bool same_detail = failure->private_decision_key_present
+        ? retry->last_failure_key_present &&
+            !memcmp(retry->last_failure_key, failure->private_decision_key,
+                sizeof(retry->last_failure_key))
+        : !retry->last_failure_key_present &&
+            !strcmp(retry->last_failure_message, failure->message);
     if (!strcmp(retry->last_failure_code, failure->code) &&
-        !strcmp(retry->last_failure_type, failure->type) &&
-        !strcmp(retry->last_failure_message, failure->message)) {
+        !strcmp(retry->last_failure_type, failure->type) && same_detail) {
         retry->limit = retry->attempts;
         return;
     }
     memcpy(retry->last_failure_code, failure->code, sizeof(failure->code));
     memcpy(retry->last_failure_type, failure->type, sizeof(failure->type));
-    memcpy(retry->last_failure_message, failure->message, sizeof(failure->message));
+    retry->last_failure_key_present = failure->private_decision_key_present;
+    if (retry->last_failure_key_present) {
+        memcpy(retry->last_failure_key, failure->private_decision_key,
+            sizeof(retry->last_failure_key));
+        retry->last_failure_message[0] = '\0';
+    } else {
+        memcpy(retry->last_failure_message, failure->message, sizeof(failure->message));
+        snag_secret_clear(retry->last_failure_key, sizeof(retry->last_failure_key));
+    }
 }
 
 /* Only a new route may rebuild around a partial prefix. Repeating the current
