@@ -1239,12 +1239,14 @@ admit_scoped_action(struct snag_view_server *server, struct view_peer *peer,
     bool direct = action == SNAG_TERM_SUBMIT_DIRECT;
     bool goal = action == SNAG_TERM_GOAL_REPLACE;
     bool shutdown = action == SNAG_TERM_PREPARE_SHUTDOWN;
+    bool policy = action == SNAG_TERM_GOAL_POLICY;
     if (!server->callbacks.turn_input || (direct && !direct_supported(server)) ||
         (goal && !server->goal_access) ||
+        (policy && (!server->relay || !server->callbacks.goal_policy)) ||
         (shutdown && (!server->relay || !server->callbacks.prepare_shutdown))) {
         return refuse_request(peer, message, direct ? "direct submission unavailable" :
             pause ? "goal pause unavailable" : goal ? "goal replacement unavailable" : shutdown ?
-            "shutdown preparation unavailable" :
+            "shutdown preparation unavailable" : policy ? "goal policy unavailable" :
             "primary selection unavailable");
     }
     if (strcmp(snag_json_string(expected, "session"), server->session) ||
@@ -1253,6 +1255,7 @@ admit_scoped_action(struct snag_view_server *server, struct view_peer *peer,
             pause ? "goal pause targets another owner" :
             goal ? "goal replacement targets another owner" : shutdown ?
             "shutdown preparation targets another owner" :
+            policy ? "goal policy targets another owner" :
             "primary selection targets another owner");
     }
     if (!peer->bound || generation != peer->generation)
@@ -1274,8 +1277,36 @@ admit_scoped_action(struct snag_view_server *server, struct view_peer *peer,
     server->receipts = server->pending = receipt;
     peer->waiting = receipt;
     if (server->callbacks.turn_input(server->callbacks.opaque, action, generation, message) < 0)
-        return snag_view_server_result(server, id, "rejected", 0u, "admission unavailable");
+        return snag_view_server_result(server, id, "rejected", 0u,
+            policy ? "unavailable" : "admission unavailable");
     return reply(peer, json_incref(receipt->result));
+}
+
+static int
+goal_policy(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
+{
+    uint64_t generation, policy_revision, set_revision;
+    const char *action = snag_json_string(message, "action");
+    const char *id = snag_json_bounded_string(json_object_get(message, "id"), SNAG_ID_HEX_LEN);
+    const char *session = snag_json_bounded_string(
+        json_object_get(message, "session"), SNAG_ID_HEX_LEN);
+    const char *instance = snag_json_bounded_string(
+        json_object_get(message, "instance"), SNAG_ID_HEX_LEN);
+    const json_t *enabled = json_object_get(message, "enabled");
+    if (!request_id(id) || !request_id(session) || !request_id(instance) ||
+        !snag_string_in(action, "hold install activate") || !json_is_boolean(enabled) ||
+        snag_json_integer_u64(message, "generation", &generation) < 0 || !generation ||
+        snag_json_integer_u64(message, "goal_set_revision", &set_revision) < 0 ||
+        snag_json_integer_u64(message, "policy_generation", &policy_revision) < 0)
+        return refuse_request(peer, message, "invalid goal policy request");
+    json_t *expected = json_pack("{s:s,s:s,s:I,s:I,s:s,s:O}", "session", session,
+        "instance", instance, "goal_set_revision", (json_int_t)set_revision,
+        "policy_generation", (json_int_t)policy_revision, "action", action, "enabled", enabled);
+    if (!expected) return -1;
+    int rc = admit_scoped_action(
+        server, peer, message, generation, expected, SNAG_TERM_GOAL_POLICY);
+    json_decref(expected);
+    return rc;
 }
 
 static int
@@ -1644,6 +1675,9 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         !strcmp(type, "goal_field") ? "type session instance goal_set_revision goal_id field" :
         !strcmp(type, "goal_replace") ?
             "type generation id session instance goal_set_revision goal_id objective" :
+        !strcmp(type, "goal_policy") ?
+            "type generation id session instance goal_set_revision policy_generation "
+            "action enabled" :
         !strcmp(type, "prepare_shutdown") ?
             "type generation id session instance watermark" :
         (!strcmp(type, "dictate_done") || !strcmp(type, "dictate_cancel")) ?
@@ -1742,6 +1776,11 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             json_decref(capabilities);
             return -1;
         }
+        if (server->relay && server->callbacks.goal_policy &&
+            json_array_append_new(features, json_string("goal_policy")) < 0) {
+            json_decref(capabilities);
+            return -1;
+        }
         if (server->goal_access && server->callbacks.turn_input &&
             json_array_append_new(features, json_string("goal_replace")) < 0) {
             json_decref(capabilities);
@@ -1789,6 +1828,7 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         return read_goals(server, peer, message, !strcmp(type, "goal_field"));
     if (!strcmp(type, "goal_replace"))
         return scoped_control(server, peer, message, SNAG_TERM_GOAL_REPLACE);
+    if (!strcmp(type, "goal_policy")) return goal_policy(server, peer, message);
     if (!strcmp(type, "prepare_shutdown")) return prepare_shutdown(server, peer, message);
     if (!strcmp(type, "submit_direct")) return submit_direct(server, peer, message);
     if (!strcmp(type, "send")) return submit(server, peer, message);

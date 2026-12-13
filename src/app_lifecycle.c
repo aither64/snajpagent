@@ -541,6 +541,8 @@ snag_app_goal_command(struct app_state *app, const char *line, bool active)
     if (!*rest && !strcmp(command, "help")) return snag_app_help(app, "/state goal");
     if (app->managed_config_sha256 && !app->managed_goal_command)
         return goal_error(app, "Change goals from the attached terminal.");
+    if (snag_app_goal_policy_pending(app) && strcmp(command, "pause"))
+        return goal_error(app, "Goal policy is pending.");
     char error[256] = {0};
     bool control = snag_string_in(command, "pause resume lock unlock complete cancel clear");
     if (control) {

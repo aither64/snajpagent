@@ -564,6 +564,7 @@ int snag_app_active_input_pump(void *opaque, unsigned int timeout_ms);
 int snag_app_provider_input_pump(void *opaque, unsigned int timeout_ms);
 bool snag_app_retry_allowed(const void *opaque);
 bool snag_app_provider_retry_allowed(const void *opaque);
+bool snag_app_goal_policy_pending(const struct app_state *);
 bool snag_app_hold_lost_goal_lease(struct app_state *app);
 bool snag_app_wait_for_usage_limit(struct app_state *);
 int snag_app_provider_activity(struct app_state *app, bool active);

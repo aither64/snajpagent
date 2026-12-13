@@ -4519,7 +4519,13 @@ In a fresh managed session that advertises
 an SV/1 observer can follow goal status and turn counts while the terminal
 is attached. The directory includes blocked and completed goals even when
 no goals are active. If the list changes between pages, start again at the
-first page. The observer cannot read goal text or change goals over SV/1.
+first page. That read-only capability leaves goal changes with the
+attached terminal.
+.PP
+A supervisor can put goal changes on hold while it updates the session's
+policy. You can still view and pause goals. When the hold ends, use
+.B /goal resume ID
+to continue a paused goal.
 .PP
 An explicitly requested new goal can start while an existing goal is blocked.
 The blocked goal retains its state and dependency, including after session resume.
