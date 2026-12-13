@@ -120,7 +120,7 @@ struct snag_ui_command {
     /* Exact locally painted event identity, retained for replay acknowledgement. */
     const json_t *origin;
     /* Engine-private projections accompanying SNAG_UI_VIEW_STATE. */
-    const json_t *goals, *direct_tail;
+    const json_t *goals, *goal_work, *direct_tail;
     union {
         unsigned int value;
         struct { enum snag_render_view view; uint32_t destination;

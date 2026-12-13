@@ -880,7 +880,8 @@ reduce_record(struct replay_context *context, struct snag_session *state,
         return snag_fail(error, error_size, errno,
             "cannot project native record %llu (kind %u, version %u)",
             (unsigned long long)sequence, record->kind, record->version);
-    int rc = snag_store_reduce_event(state, type, data, sequence, error, error_size);
+    int rc = snag_store_reduce_timed_event(state, type, data, sequence,
+        record->active_time ? &record->active_ms : NULL, error, error_size);
     if (rc == 0 && snag_binary_checkpoint_sources_step(&context->sources,
         state, record, sequence, data) < 0) {
         rc = snag_fail(error, error_size, errno, "native provenance does not match replay");
@@ -1034,6 +1035,7 @@ reconcile_binary(struct snag_session *source, struct snag_session *restored,
     if (!state) return snag_errno(ENOMEM);
     snag_session_init(state);
     memcpy(state->id, id, sizeof(state->id));
+    state->goal_work_enabled = (identity.required_read & SNAG_BINARY_FEATURE_GOAL_WORK) != 0u;
     struct replay_context context = {.fd = source->log_fd, .fn = fn, .opaque = opaque,
         .cache_host = true};
     int rc = -1;
@@ -1154,7 +1156,9 @@ reduce_binary_suffix(struct snag_session *source, struct snag_session *state,
     char id[SNAG_ID_HEX_LEN + 1u], hash[65];
     bytes_hex(id, identity.id, sizeof(identity.id));
     bytes_hex(hash, anchor.digest, sizeof(anchor.digest));
+    bool goal_work = (identity.required_read & SNAG_BINARY_FEATURE_GOAL_WORK) != 0u;
     if (strcmp(id, source->id) || strcmp(id, state->id) || strcmp(hash, state->prev_sha256) ||
+        state->goal_work_enabled != goal_work ||
         (access && (access->identity.created_ms != identity.created_ms ||
             memcmp(access->identity.id, identity.id, sizeof(identity.id))))) {
         return snag_fail(error, error_size, EINVAL, "native suffix identity/boundary mismatch");

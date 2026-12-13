@@ -310,6 +310,72 @@ exact_token_count = false
         self.assertEqual(len(self.provider.requests), 3)
         self.stop_managed(self.owner)
 
+    def test_goal_budget_stops_tools_and_charges_one_wrapup(self):
+        self.exchange(policy=True)
+
+        def respond(handler, request, sequence):
+            if sequence == 2:
+                self.assertTrue(request["tools"])
+                body = self.provider.functions_body(sequence, [
+                    ("held-call", "update_goal", {"action": "complete"}),
+                ], input_tokens=39)
+            elif sequence == 3:
+                self.assertEqual(request["tools"], [])
+                self.assertEqual(request["tool_choice"], "none")
+                self.assertLessEqual(request["max_output_tokens"], 512)
+                body = self.provider.response_body(sequence, "Budget summary")
+            else:
+                self.fail("unexpected budget dispatch")
+            body = body.replace('"usage":{', '"usage":{"input_tokens_details":{"cached_tokens":0},')
+            self.provider.reply(handler, body.encode(), close_header=True)
+
+        self.provider.runtime_handler = respond
+
+        def mutate(state, action, **fields):
+            request = dict(type="goal_mutate", id=uuid.uuid4().hex,
+                           generation=self.owner.generation,
+                           session=self.session, instance=self.owner.capabilities["instance"],
+                           policy_generation=state["managed_goal_policy_v1"]["policy_generation"],
+                           goal_set_revision=state["goal_set_revision"], action=action, **fields)
+            self.owner.send(**request)
+            return self.owner.result(request["id"])
+
+        def state_after(seq):
+            return self.owner.until("state", lambda row: not row["state"]["active"] and
+                                    row["state"]["seq"] >= seq)["state"]
+
+        result = mutate(self.owner.states[-1], "create", objective="Fixture budget goal",
+                        token_budget=32)
+        self.assertEqual((result["status"], result["event"]), ("committed", "goal_started"))
+        self.assertEqual(result["expected"]["token_budget"], 32)
+        closed = self.wait_event(self.journal, "turn_completed", after=result["seq"])
+        state = state_after(closed["seq"])
+        owner = self.owner
+        scope = owner.goal_scope(state)
+        owner.send(type="goal_read", after=None, accounting=True, **scope)
+        page = owner.until("goal_page")
+        self.assertEqual(page["status"], "ok", page)
+        row, = page["goals"]
+        self.assertEqual((row["id"], row["status"], row["token_budget"], row["tokens_used"],
+                          row["turns"], row["revision"]),
+                         (result["goal_id"], "budget_limited", 32, 42, 1, 1))
+        self.assertIsInstance(row["active_ms"], int)
+        self.assertEqual(state["active_goal_count"], 0)
+        journal = read_events(self.journal)
+        self.assertFalse(any(row["type"] == "tool_started" for row in journal))
+        skipped, = [row for row in journal if row["type"] == "tool_finished"]
+        self.assertEqual(skipped["data"]["result"]["status"], "not_run")
+        refused = mutate(state, "resume", goal_id=row["id"])
+        self.assertEqual((refused["status"], refused["event"]), ("rejected", "unavailable"))
+        edited = mutate(state, "edit", goal_id=row["id"], token_budget=None)
+        self.assertEqual((edited["status"], edited["goal_id"]), ("committed", row["id"]))
+        current = state_after(edited["seq"])
+        owner.send(type="goal_read", after=None, accounting=True, **owner.goal_scope(current))
+        after, = owner.until("goal_page")["goals"]
+        self.assertEqual(after, dict(row, status="paused", token_budget=None))
+        self.assertEqual(len(self.provider.requests), 3)
+        self.stop_managed(owner)
+
     def inventory(self):
         entries = {}
         for path in self.dotdir.rglob("*"):

@@ -174,8 +174,9 @@ snag_binary_header_decode(const void *data, size_t size,
         get_le(bytes + 8, 2u) != 0u ||
         (get_le(bytes + 10, 2u) != 2u && get_le(bytes + 10, 2u) != 3u) ||
         get_le(bytes + 12, 4u) != SNAG_BINARY_HEADER_SIZE ||
-        (get_le(bytes + 16, 8u) & ~SNAG_BINARY_FEATURE_FORK) ||
-        (get_le(bytes + 24, 8u) & ~SNAG_BINARY_FEATURE_FORK) ||
+        (get_le(bytes + 16, 8u) & ~SNAG_BINARY_FEATURES) ||
+        (get_le(bytes + 24, 8u) & ~SNAG_BINARY_FEATURES) ||
+        ((get_le(bytes + 16, 8u) ^ get_le(bytes + 24, 8u)) & SNAG_BINARY_FEATURE_GOAL_WORK) ||
         get_le(bytes + 56, 8u)) return invalid();
     digest(bytes, 64u, hash);
     if (memcmp(hash, bytes + 64, sizeof(hash))) return invalid();
@@ -480,6 +481,8 @@ record_valid(const struct snag_binary_record *record)
 {
     return record->kind && record->version &&
         !(record->flags & ~SNAG_BINARY_RECORD_OPTIONAL) &&
+        (!record->active_time || (!record->flags && record->active_ms <= INT64_MAX &&
+            record->size <= SNAG_MAX_EVENT_LINE - 8u)) &&
         record->size <= SNAG_MAX_EVENT_LINE && (!record->size || record->payload);
 }
 
@@ -494,10 +497,11 @@ snag_binary_batch_encode(struct snag_buf *out, const struct snag_binary_anchor *
         count > (SNAG_BINARY_BATCH_TARGET - size) / SNAG_BINARY_RECORD_HEADER_SIZE ||
         turns < anchor->turns || count > UINT64_MAX - anchor->next_seq) return invalid();
     for (uint32_t i = 0; i < count; ++i) {
-        if (!record_valid(&records[i]) ||
-            SNAG_BINARY_RECORD_HEADER_SIZE + records[i].size > maximum - size)
-            return invalid();
-        size += SNAG_BINARY_RECORD_HEADER_SIZE + records[i].size;
+        if (!record_valid(&records[i])) return invalid();
+        size_t length = SNAG_BINARY_RECORD_HEADER_SIZE + records[i].size +
+            (records[i].active_time ? 8u : 0u);
+        if (length > maximum - size) return invalid();
+        size += length;
     }
     size_t wire_size;
     if (snag_binary_wire_size(size, &wire_size) < 0 ||
@@ -520,15 +524,22 @@ snag_binary_batch_encode(struct snag_buf *out, const struct snag_binary_anchor *
     if (snag_buf_append(&encoded, header, sizeof(header)) < 0) goto fail;
     for (uint32_t i = 0; i < count; ++i) {
         unsigned char record[SNAG_BINARY_RECORD_HEADER_SIZE] = {0};
-        put_le(record, SNAG_BINARY_RECORD_HEADER_SIZE + records[i].size, 8u);
+        size_t extra = records[i].active_time ? 8u : 0u;
+        put_le(record, SNAG_BINARY_RECORD_HEADER_SIZE + records[i].size + extra, 8u);
         put_le(record + 8, anchor->next_seq + i, 8u);
         put_le(record + 16, records[i].timestamp_ms, 8u);
         put_le(record + 24, records[i].kind, 2u);
         put_le(record + 26, records[i].version, 2u);
-        put_le(record + 28, records[i].flags, 4u);
+        uint32_t flags = records[i].flags | (extra ? SNAG_BINARY_RECORD_ACTIVE_TIME : 0u);
+        put_le(record + 28, flags, 4u);
         if (snag_buf_append(&encoded, record, sizeof(record)) < 0 ||
             (records[i].size && snag_buf_append(&encoded, records[i].payload,
                 records[i].size) < 0)) goto fail;
+        if (extra) {
+            unsigned char active_ms[8];
+            put_le(active_ms, records[i].active_ms, sizeof(active_ms));
+            if (snag_buf_append(&encoded, active_ms, sizeof(active_ms)) < 0) goto fail;
+        }
     }
     unsigned char footer[SNAG_BINARY_BATCH_FOOTER_SIZE] = {0};
     memcpy(footer, footer_magic, sizeof(footer_magic));
@@ -569,6 +580,13 @@ record_read(const unsigned char *data, size_t remaining,
         .payload = data + SNAG_BINARY_RECORD_HEADER_SIZE,
         .size = (size_t)size - SNAG_BINARY_RECORD_HEADER_SIZE
     };
+    if (decoded.flags & SNAG_BINARY_RECORD_ACTIVE_TIME) {
+        if (decoded.size < 8u) return invalid();
+        decoded.flags &= ~SNAG_BINARY_RECORD_ACTIVE_TIME;
+        decoded.size -= 8u;
+        decoded.active_ms = get_le(decoded.payload + decoded.size, 8u);
+        decoded.active_time = true;
+    }
     if (!record_valid(&decoded)) return invalid();
     *record = decoded;
     *sequence = get_le(data + 8, 8u);

@@ -438,15 +438,25 @@ Reconnecting cannot activate a held policy without an explicit request.
 
 The `goal_mutate` capability uses the same scoped receipt path. The request
 carries `id`, `generation`, `session`, `instance`, `goal_set_revision`,
-`policy_generation` and `action`. `create` takes `objective`. `edit` takes
-`goal_id` and `objective`, and keeps the existing ID. `pause`, `resume`
-and `clear` take `goal_id`. The receipt's `expected` echoes the owner and
-policy scope, action and target, with `objective_sha256` for supplied wording.
+`policy_generation` and `action`. `create` takes `objective` and an optional
+`token_budget`. `edit` takes `goal_id` and at least one of `objective` or
+`token_budget`. It keeps the existing ID. A budget is a positive integer or
+null for unlimited. Omitting it on edit keeps the budget. A budget-only edit
+keeps the wording revision. `pause`, `resume` and `clear` take `goal_id`.
+The receipt's `expected` echoes the owner and policy scope, action and target,
+with `objective_sha256` for supplied wording.
 Committed replies include `goal_id`, `goal_set_revision` and `watermark`.
 A no-op keeps its revision and uses sequence zero and an empty event. An
 explicit scoped create or resume can arm work after the controller detaches.
 Policy hold revokes that arm. Passive directory reads and safety pause remain
 available during the hold.
+
+An opted-in `goal_read` with `accounting: true` adds `token_budget`,
+`tokens_used` and `active_ms` for goals with managed accounting. Unavailable
+usage or elapsed coverage is null. A paused goal can report `budget_limited`
+for exhaustion or `usage_limited` for incomplete token evidence. Earlier
+owners omit the accounting fields, and the default page retains seven fields
+per row. Measurements and accounting transitions advance the set revision.
 
 ### Completed response route
 

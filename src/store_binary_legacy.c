@@ -47,7 +47,7 @@ static const char *const tool_reasons[] = {
     "turn_cancelled", "process_interaction_required", "rule_rejected", "owner_lost",
     "unreaped_after_sigkill", "user_denied", "timeout_handoff", "wait_timeout", "steering_handoff",
     "output_drain_timeout", "mcp_tool_not_in_turn_catalog", "mcp_approval_required",
-    "mcp_invalid_header_arguments", "mcp_transport", "mcp_outcome_unknown"
+    "mcp_invalid_header_arguments", "mcp_transport", "mcp_outcome_unknown", "goal_budget"
 };
 static const char *const process_causes[] = {
     NULL, "user_interrupt", "provider_failure", "protocol_failure", "tool_failure",
@@ -87,7 +87,8 @@ unsupported(void)
 static bool
 goal_kind(enum snag_binary_kind kind)
 {
-    return kind >= SNAG_BINARY_GOAL_STARTED && kind <= SNAG_BINARY_GOAL_BLOCKED_WAIT_FOR;
+    return (kind >= SNAG_BINARY_GOAL_STARTED && kind <= SNAG_BINARY_GOAL_BLOCKED_WAIT_FOR) ||
+        kind == SNAG_BINARY_GOAL_STARTED_BUDGET || kind == SNAG_BINARY_GOAL_REWORDED_BUDGET;
 }
 
 static bool
@@ -499,14 +500,27 @@ read_timer(const json_t *data, struct snag_binary_event *event)
 static int
 read_goal(const json_t *data, struct snag_binary_event *event)
 {
+    const json_t *budget = json_object_get(data, "token_budget");
+    if (budget) {
+        switch (event->kind) {
+        case SNAG_BINARY_GOAL_STARTED: event->kind = SNAG_BINARY_GOAL_STARTED_BUDGET; break;
+        case SNAG_BINARY_GOAL_REWORDED: event->kind = SNAG_BINARY_GOAL_REWORDED_BUDGET; break;
+        default: return invalid();
+        }
+        if (!json_is_null(budget) && (!json_is_integer(budget) ||
+                json_integer_value(budget) <= 0)) return invalid();
+        event->data.goal.token_budget = (uint64_t)json_integer_value(budget);
+    }
     if (event->kind == SNAG_BINARY_GOAL_BLOCKED && json_object_get(data, "wait_for")) {
         event->kind = SNAG_BINARY_GOAL_BLOCKED_WAIT_FOR;
     }
     const char *keys;
     switch (event->kind) {
     case SNAG_BINARY_GOAL_STARTED: keys = "goal_id prompt"; break;
+    case SNAG_BINARY_GOAL_STARTED_BUDGET: keys = "goal_id prompt token_budget"; break;
     case SNAG_BINARY_GOAL_REPLACED: keys = "actor goal_id new_goal_id prompt"; break;
     case SNAG_BINARY_GOAL_REWORDED: keys = "actor goal_id prompt"; break;
+    case SNAG_BINARY_GOAL_REWORDED_BUDGET: keys = "actor goal_id prompt token_budget"; break;
     case SNAG_BINARY_GOAL_LOCK_CHANGED: keys = "goal_id locked"; break;
     case SNAG_BINARY_GOAL_PAUSED: keys = "goal_id reason"; break;
     case SNAG_BINARY_GOAL_BLOCKED: keys = "actor goal_id reason"; break;
@@ -523,6 +537,7 @@ read_goal(const json_t *data, struct snag_binary_event *event)
         return -1;
     }
     if (event->kind == SNAG_BINARY_GOAL_REPLACED || event->kind == SNAG_BINARY_GOAL_REWORDED ||
+        event->kind == SNAG_BINARY_GOAL_REWORDED_BUDGET ||
         event->kind == SNAG_BINARY_GOAL_BLOCKED ||
         event->kind == SNAG_BINARY_GOAL_BLOCKED_WAIT_FOR ||
         event->kind == SNAG_BINARY_GOAL_COMPLETED) {
@@ -534,8 +549,10 @@ read_goal(const json_t *data, struct snag_binary_event *event)
     }
     switch (event->kind) {
     case SNAG_BINARY_GOAL_STARTED:
+    case SNAG_BINARY_GOAL_STARTED_BUDGET:
     case SNAG_BINARY_GOAL_REPLACED:
     case SNAG_BINARY_GOAL_REWORDED:
+    case SNAG_BINARY_GOAL_REWORDED_BUDGET:
         return read_text(data, "prompt", &event->data.goal.text);
     case SNAG_BINARY_GOAL_BLOCKED:
         return read_text(data, "reason", &event->data.goal.text);
@@ -2490,6 +2507,7 @@ put_goal(json_t *data, const struct snag_binary_event *event)
         return -1;
     }
     if (event->kind == SNAG_BINARY_GOAL_REPLACED || event->kind == SNAG_BINARY_GOAL_REWORDED ||
+        event->kind == SNAG_BINARY_GOAL_REWORDED_BUDGET ||
         event->kind == SNAG_BINARY_GOAL_BLOCKED ||
         event->kind == SNAG_BINARY_GOAL_BLOCKED_WAIT_FOR ||
         event->kind == SNAG_BINARY_GOAL_COMPLETED) {
@@ -2501,6 +2519,11 @@ put_goal(json_t *data, const struct snag_binary_event *event)
     case SNAG_BINARY_GOAL_STARTED:
     case SNAG_BINARY_GOAL_REPLACED:
     case SNAG_BINARY_GOAL_REWORDED: return put_text(data, "prompt", event->data.goal.text);
+    case SNAG_BINARY_GOAL_STARTED_BUDGET:
+    case SNAG_BINARY_GOAL_REWORDED_BUDGET:
+        if (put_text(data, "prompt", event->data.goal.text) < 0) return -1;
+        return snag_json_set_new(data, "token_budget", event->data.goal.token_budget ?
+            json_integer((json_int_t)event->data.goal.token_budget) : json_null());
     case SNAG_BINARY_GOAL_BLOCKED: return put_text(data, "reason", event->data.goal.text);
     case SNAG_BINARY_GOAL_BLOCKED_WAIT_FOR:
         if (put_text(data, "wait_for", event->data.goal.wait_for) < 0) return -1;

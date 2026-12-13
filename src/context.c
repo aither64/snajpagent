@@ -4562,13 +4562,16 @@ snag_context_build(struct snag_session *session, const char *model, const char *
     if (control && control->host_instructions &&
         append_host_input(builder.request_input, control->host_instructions) < 0)
         goto out;
+    bool wrapup = control && control->goal_budget_wrapup;
+    if (wrapup && append_host_input(builder.request_input,
+            "Finish this turn with a short summary of the work already done.") < 0) goto out;
     if (freeze_host_context(&builder, controller_start, projection) < 0) goto out;
     const char *provider_name =
         session->active_turn ? session->active_turn_provider : session->default_provider;
-    builder.tools = tool_schemas(config, session, provider_name);
-    if (control && control->mcp_tools && builder.tools &&
+    builder.tools = wrapup ? json_array() : tool_schemas(config, session, provider_name);
+    if (!wrapup && control && control->mcp_tools && builder.tools &&
         json_array_extend(builder.tools, (json_t *)control->mcp_tools) < 0) goto out;
-    if (control && control->host_tool && !session->active_read_only && builder.tools &&
+    if (!wrapup && control && control->host_tool && !session->active_read_only && builder.tools &&
         json_array_append(builder.tools, (json_t *)control->host_tool) < 0)
         goto out;
     if (builder.deferred_irc_seq && projection->irc_seq >= builder.deferred_irc_seq)
@@ -4638,8 +4641,9 @@ snag_context_build(struct snag_session *session, const char *model, const char *
     projection->create_request.value =
         json_pack("{s:O,s:s,s:b,s:{s:s},s:b,s:b,s:s,s:O,s:s,s:s}", "input", builder.request_input,
             "model", upstream_model, "parallel_tool_calls", session->parallel_tool_calls,
-            "reasoning", "effort", effort, "store", 0, "stream", 1, "tool_choice", "auto", "tools",
-            builder.tools, "truncation", "disabled", "prompt_cache_key", cache_key);
+            "reasoning", "effort", effort, "store", 0, "stream", 1, "tool_choice",
+            wrapup ? "none" : "auto", "tools", builder.tools, "truncation", "disabled",
+            "prompt_cache_key", cache_key);
     if ((max_output_known &&
             snag_json_set_new(projection->create_request.value, "max_output_tokens",
                 json_integer((json_int_t)max_output_tokens)) < 0) ||

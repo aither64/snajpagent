@@ -278,7 +278,7 @@ struct snag_view_server {
     struct snag_session_relay *relay;
     struct snag_view_callbacks callbacks;
     char session[SNAG_ID_HEX_LEN + 1u], instance[SNAG_ID_HEX_LEN + 1u];
-    json_t *state, *reports, *goals, *direct_tail;
+    json_t *state, *reports, *goals, *goal_work, *direct_tail;
     json_t *empty_draft;
     struct view_draft *drafts;
     uint64_t revision, goal_revision, direct_tail_revision;
@@ -468,6 +468,7 @@ snag_view_server_close(struct snag_view_server *server)
     json_decref(server->state);
     json_decref(server->reports);
     json_decref(server->goals);
+    json_decref(server->goal_work);
     json_decref(server->direct_tail);
     while (server->drafts) {
         struct view_draft *draft = server->drafts;
@@ -560,23 +561,27 @@ snag_view_server_direct_tail_access(struct snag_view_server *server, bool enable
 }
 
 void
-snag_view_server_goals(struct snag_view_server *server, const json_t *goals, uint64_t revision)
+snag_view_server_goals(struct snag_view_server *server, const json_t *goals,
+    const json_t *work, uint64_t revision)
 {
     if (!server || !server->goal_directory) return;
     json_t *snapshot = json_incref((json_t *)goals);
     json_decref(server->goals);
     server->goals = snapshot;
+    snapshot = json_incref((json_t *)work);
+    json_decref(server->goal_work);
+    server->goal_work = snapshot;
     server->goal_revision = revision;
 }
 
 void
 snag_view_server_goal_directory(struct snag_view_server *server, bool goal_access,
-    const json_t *goals, uint64_t revision)
+    const json_t *goals, const json_t *work, uint64_t revision)
 {
     if (!server || !server->relay || server->goal_directory) return;
     server->goal_directory = true;
     server->goal_access = goal_access;
-    snag_view_server_goals(server, goals, revision);
+    snag_view_server_goals(server, goals, work, revision);
 }
 
 static struct view_receipt *
@@ -1448,7 +1453,11 @@ static int
 goal_page(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
 {
     const json_t *after = json_object_get(message, "after");
+    const json_t *accounting = json_object_get(message, "accounting");
+    const json_t *accounts = accounting ? json_object_get(server->goal_work, "goals") : NULL;
     const char *cut = snag_json_bounded_string(after, SNAG_ID_HEX_LEN);
+    if (accounting && !json_is_true(accounting))
+        return goal_reply(server, peer, "goal_page", "invalid");
     if (!json_is_null(after) && !request_id(cut))
         return goal_reply(server, peer, "goal_page", "invalid");
 
@@ -1467,11 +1476,28 @@ goal_page(struct snag_view_server *server, struct view_peer *peer, const json_t 
         const json_t *goal = json_object_iter_value(next);
         const char *parent = snag_json_string(goal, "parent");
         const char *replacement = snag_json_string(goal, "replaced_by");
+        const json_t *account = json_object_get(accounts, last);
         const char *status = goal_row_status(goal, replacement);
+        const char *limit = !strcmp(status, "paused") ? snag_goal_limit(account) : NULL;
+        if (limit) status = limit;
         json_t *row = json_pack("{s:s,s:s,s:O,s:O,s:O,s:s?,s:s?}", "id", last,
             "status", status, "revision", json_object_get(goal, "revision"),
             "locked", json_object_get(goal, "locked"), "turns", json_object_get(goal, "turns"),
             "parent", parent && *parent ? parent : NULL, "replaced_by", replacement);
+        if (row && account) {
+            json_t *tokens = json_equal(json_object_get(account, "starts"),
+                json_object_get(account, "known")) ? json_object_get(account, "tokens") :
+                                                     json_null();
+            json_t *elapsed = json_integer_value(json_object_get(account, "time_gaps")) ?
+                json_null() : json_object_get(account, "active_ms");
+            json_t *budget = json_object_get(account, "token_budget");
+            if (json_object_set(row, "token_budget", budget) < 0 ||
+                json_object_set(row, "tokens_used", tokens) < 0 ||
+                json_object_set(row, "active_ms", elapsed) < 0) {
+                json_decref(row);
+                row = NULL;
+            }
+        }
         if (!row || json_array_append_new(rows, row) < 0) {
             json_decref(rows);
             return -1;
@@ -1657,6 +1683,7 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         snag_json_arg_keys(message, fields, "private_input", NULL, 0u) :
         !strcmp(type, "goal_mutate") ?
         snag_json_arg_keys(message, fields, "goal_id objective token_budget", NULL, 0u) :
+        !strcmp(type, "goal_read") ? snag_json_arg_keys(message, fields, "accounting", NULL, 0u) :
         !strcmp(type, "queue") ?
         snag_json_arg_keys(message, fields, "echoed capture", NULL, 0u) :
         snag_json_exact_keys(message, fields);

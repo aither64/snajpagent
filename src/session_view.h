@@ -89,9 +89,9 @@ void snag_view_server_direct_tail_guard(struct snag_view_server *, pthread_mutex
 void snag_view_server_direct_tail_access(struct snag_view_server *, bool);
 /* Freeze relay permissions before servicing peers. */
 void snag_view_server_goal_directory(struct snag_view_server *, bool goal_access,
-    const json_t *, uint64_t);
+    const json_t *, const json_t *, uint64_t);
 /* Replace the owner-private snapshot independently of coalesced state and access. */
-void snag_view_server_goals(struct snag_view_server *, const json_t *, uint64_t);
+void snag_view_server_goals(struct snag_view_server *, const json_t *, const json_t *, uint64_t);
 void snag_view_server_irc_reader(struct snag_view_server *,
     int (*)(void *, uint64_t, const json_t *));
 int snag_view_server_irc_reply(struct snag_view_server *, uint64_t, const json_t *);

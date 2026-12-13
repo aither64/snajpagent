@@ -13,7 +13,7 @@
  * copied payloads. */
 enum core_block {
     CONTROLS, ACCOUNTING, TEXTS, CALLS, PROCESSES, INPUTS, PAYLOADS, IRC,
-    ACTIVITY, GOAL_WAIT, GOALS, TIMERS, FORK, BLOCKS
+    ACTIVITY, GOAL_WAIT, GOALS, TIMERS, FORK, GOAL_WORK, BLOCKS
 };
 #define CORE_HEADER (28u + BLOCKS * 8u)
 
@@ -23,7 +23,8 @@ core_blocks(uint16_t version)
     return version == 2u ? IRC : version == 3u ? ACTIVITY :
         version == 4u ? GOAL_WAIT : version == 5u ? GOALS :
         version == SNAG_BINARY_CORE_BASE_VERSION ? FORK :
-        version == SNAG_BINARY_CORE_VERSION ? BLOCKS : 0u;
+        version == SNAG_BINARY_CORE_VERSION ? GOAL_WORK :
+        version == SNAG_BINARY_CORE_GOAL_WORK_VERSION ? BLOCKS : 0u;
 }
 
 static void
@@ -547,6 +548,26 @@ fork_read(int fd, const struct snag_binary_anchor *through,
     return 0;
 }
 
+static int
+write_goal_work(const char *text, size_t size, void *opaque)
+{
+    return snag_buf_append(opaque, text, size);
+}
+
+static int
+read_goal_work(const struct snag_binary_checkpoint_section *block, struct snag_session *state)
+{
+    if (!state->goal_work_enabled) return block->size ? snag_errno(EINVAL) : 0;
+    if (!block->size) return snag_errno(EINVAL);
+    json_t *work = json_loadb((const char *)block->data, block->size, JSON_REJECT_DUPLICATES, NULL);
+    if (!snag_goal_work_valid(state, work)) {
+        json_decref(work);
+        return snag_errno(EINVAL);
+    }
+    state->goal_work = work;
+    return 0;
+}
+
 int
 snag_binary_checkpoint_core_encode_version(struct snag_buf *out,
     const struct snag_binary_checkpoint_sources *sources, const struct snag_session *state,
@@ -555,6 +576,7 @@ snag_binary_checkpoint_core_encode_version(struct snag_buf *out,
     if (!out || !sources || !state || out->len > out->max) return snag_errno(EINVAL);
     size_t count = core_blocks(version);
     if (!count || (state->fork && version < SNAG_BINARY_CORE_VERSION) ||
+        (count > GOAL_WORK) != state->goal_work_enabled ||
         (version == 2u && (state->irc_conversations || state->irc_activity)) ||
         (count <= GOAL_WAIT && json_object_get(state->strings, "goal_wait_for"))) {
         return snag_errno(EINVAL);
@@ -588,7 +610,10 @@ snag_binary_checkpoint_core_encode_version(struct snag_buf *out,
         (count > GOAL_WAIT && goal_wait_encode(&blocks[GOAL_WAIT], sources, state) < 0) ||
         (count > GOALS && goals_encode(&blocks[GOALS], state) < 0) ||
         (count > TIMERS && timers_encode(&blocks[TIMERS], state) < 0) ||
-        (count > FORK && fork_encode(&blocks[FORK], state) < 0)) goto done;
+        (count > FORK && fork_encode(&blocks[FORK], state) < 0) ||
+        (count > GOAL_WORK && (!snag_goal_work_valid(state, state->goal_work) ||
+            json_dump_callback(state->goal_work, write_goal_work, &blocks[GOAL_WORK],
+                JSON_COMPACT | JSON_SORT_KEYS) < 0))) goto done;
     unsigned char header[CORE_HEADER] = {(unsigned char)version, 0u, (unsigned char)count, 0u};
     put_number(header + 4u, sources->active_compact);
     put_number(header + 12u, sources->response_start);
@@ -610,7 +635,8 @@ snag_binary_checkpoint_core_encode(struct snag_buf *out,
     const struct snag_binary_checkpoint_sources *sources, const struct snag_session *state)
 {
     return snag_binary_checkpoint_core_encode_version(out, sources, state,
-        SNAG_BINARY_CORE_VERSION);
+        state && state->goal_work_enabled ? SNAG_BINARY_CORE_GOAL_WORK_VERSION :
+                                           SNAG_BINARY_CORE_VERSION);
 }
 
 static int
@@ -754,6 +780,8 @@ snag_binary_checkpoint_core_read(int fd, const struct snag_binary_checkpoint_fra
     state->next_seq = frame->boundary.next_seq;
     state->log_end = (int64_t)frame->boundary.end;
     state->turn_count = frame->boundary.turns;
+    state->goal_work_enabled =
+        (frame->identity.required_read & SNAG_BINARY_FEATURE_GOAL_WORK) != 0u;
     state->active_accounting = accounting.active_accounting;
     state->usage_anchor = accounting.usage_anchor;
     state->context_meter = accounting.context_meter;
@@ -834,6 +862,7 @@ snag_binary_checkpoint_core_read(int fd, const struct snag_binary_checkpoint_fra
         snag_goals_restore(state, sources.texts.slots[SNAG_BINARY_TEXT_GOAL_PROMPT].declaration,
             sources.texts.slots[SNAG_BINARY_TEXT_GOAL_PROMPT].original.target.offset,
             sources.texts.slots[SNAG_BINARY_TEXT_GOAL_BLOCKER].declaration) < 0 ||
+        read_goal_work(&blocks[GOAL_WORK], state) < 0 ||
         copy_sources(&sources, &processes, &inputs, &payloads, state) < 0 ||
         check_sources(&sources, &payloads, state) < 0 ||
         snag_binary_checkpoint_epochs_check(fd, anchor, access, &sources, state) < 0) goto done;

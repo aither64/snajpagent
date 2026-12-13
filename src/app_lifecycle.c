@@ -438,6 +438,8 @@ change_goal(struct app_state *app, const char *command, const json_t *goal,
         type = "goal_paused";
         data = json_pack("{s:s,s:s}", "goal_id", id, "reason", "user");
     } else if (!strcmp(command, "resume")) {
+        if (snag_goal_limit(snag_goal_account(&app->session, id)))
+            return snag_fail(error, size, EINVAL, "The goal limit prevents another request.");
         if (status == SNAG_GOAL_ACTIVE) return 0;
         type = "goal_resumed";
         data = json_pack("{s:s}", "goal_id", id);

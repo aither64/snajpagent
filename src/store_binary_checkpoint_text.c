@@ -101,7 +101,9 @@ record_source(const struct snag_binary_record *record, uint64_t sequence,
     case SNAG_BINARY_TIMER_RECURRING:
     case SNAG_BINARY_TIMER_SCHEDULED: text = event->data.timer.text; break;
     case SNAG_BINARY_GOAL_STARTED:
+    case SNAG_BINARY_GOAL_STARTED_BUDGET:
     case SNAG_BINARY_GOAL_REPLACED:
+    case SNAG_BINARY_GOAL_REWORDED_BUDGET:
     case SNAG_BINARY_GOAL_REWORDED:
     case SNAG_BINARY_GOAL_BLOCKED:
     case SNAG_BINARY_GOAL_BLOCKED_WAIT_FOR: text = event->data.goal.text; break;
@@ -146,7 +148,9 @@ changed_slot(enum snag_binary_kind kind)
     case SNAG_BINARY_IRC_COMPACT_CONFIGURED: return SNAG_BINARY_TEXT_IRC_COMPACT_INSTRUCTION;
     case SNAG_BINARY_STEERING_UPDATED: return SNAG_BINARY_TEXT_STEERING;
     case SNAG_BINARY_GOAL_STARTED:
+    case SNAG_BINARY_GOAL_STARTED_BUDGET:
     case SNAG_BINARY_GOAL_REPLACED:
+    case SNAG_BINARY_GOAL_REWORDED_BUDGET:
     case SNAG_BINARY_GOAL_REWORDED: return SNAG_BINARY_TEXT_GOAL_PROMPT;
     case SNAG_BINARY_GOAL_BLOCKED:
     case SNAG_BINARY_GOAL_BLOCKED_WAIT_FOR: return SNAG_BINARY_TEXT_GOAL_BLOCKER;
@@ -195,10 +199,15 @@ snag_binary_checkpoint_texts_step(struct snag_binary_checkpoint_texts *texts,
             return snag_errno(EINVAL);
         next.slots[slot] = source;
         bool first = event.kind == SNAG_BINARY_GOAL_STARTED ||
+            event.kind == SNAG_BINARY_GOAL_STARTED_BUDGET ||
             (event.kind == SNAG_BINARY_TURN_STARTED &&
              event.data.started.origin != SNAG_BINARY_TURN_GOAL);
+        const json_t *goal = snag_goal_find(state, state->goal_id);
+        bool revised_wording = event.kind == SNAG_BINARY_GOAL_REWORDED_BUDGET &&
+            json_integer_value(json_object_get(goal, "prompt_seq")) == (json_int_t)sequence;
         bool last = first || ((event.kind == SNAG_BINARY_GOAL_REPLACED ||
-            event.kind == SNAG_BINARY_GOAL_REWORDED) && event.data.goal.actor == SNAG_BINARY_USER);
+            event.kind == SNAG_BINARY_GOAL_REWORDED || revised_wording) &&
+            event.data.goal.actor == SNAG_BINARY_USER);
         if (first && !next.slots[SNAG_BINARY_TEXT_FIRST_USER].declaration)
             next.slots[SNAG_BINARY_TEXT_FIRST_USER] = source;
         if (last) next.slots[SNAG_BINARY_TEXT_LAST_USER] = source;
@@ -320,17 +329,21 @@ slot_accepts(size_t slot, const struct snag_binary_event *event)
     case SNAG_BINARY_TEXT_FIRST_USER:
     case SNAG_BINARY_TEXT_LAST_USER:
         return event->kind == SNAG_BINARY_GOAL_STARTED ||
+            event->kind == SNAG_BINARY_GOAL_STARTED_BUDGET ||
             (event->kind == SNAG_BINARY_TURN_STARTED &&
              event->data.started.origin != SNAG_BINARY_TURN_GOAL) ||
             (slot == SNAG_BINARY_TEXT_LAST_USER &&
              (event->kind == SNAG_BINARY_GOAL_REPLACED ||
-              event->kind == SNAG_BINARY_GOAL_REWORDED) &&
+              event->kind == SNAG_BINARY_GOAL_REWORDED ||
+              event->kind == SNAG_BINARY_GOAL_REWORDED_BUDGET) &&
              event->data.goal.actor == SNAG_BINARY_USER);
     case SNAG_BINARY_TEXT_ACTIVE_PROMPT: return event->kind == SNAG_BINARY_TURN_STARTED;
     case SNAG_BINARY_TEXT_GOAL_PROMPT:
         return event->kind == SNAG_BINARY_GOAL_STARTED ||
+            event->kind == SNAG_BINARY_GOAL_STARTED_BUDGET ||
             event->kind == SNAG_BINARY_GOAL_REPLACED ||
-            event->kind == SNAG_BINARY_GOAL_REWORDED;
+            event->kind == SNAG_BINARY_GOAL_REWORDED ||
+            event->kind == SNAG_BINARY_GOAL_REWORDED_BUDGET;
     case SNAG_BINARY_TEXT_GOAL_BLOCKER:
         return (event->kind == SNAG_BINARY_GOAL_BLOCKED ||
             event->kind == SNAG_BINARY_GOAL_BLOCKED_WAIT_FOR) &&
