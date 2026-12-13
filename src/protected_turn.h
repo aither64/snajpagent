@@ -7,6 +7,8 @@
 
 struct snag_protected_turn {
     json_t *queue, *steers, *items, *calls, *fragments, *input, *responses;
+    struct snag_buf irc_sources;
+    uint64_t last_irc_input;
     const char *kind, *outcome;
     uint64_t input_seq, start, turn_started, cycle;
     char turn[SNAG_ID_HEX_LEN + 1u], response[SNAG_ID_HEX_LEN + 1u];
