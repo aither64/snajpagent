@@ -86,6 +86,9 @@
 - With two selectable profiles, an SV/1 client can require the observed
   settings and uninterrupted history protection before sending the next input.
 
+- A supervisor can now stop an idle managed session at a verified journal
+  boundary and resume it there without repeating the first prompt.
+
 - Read the protected prompt and a preview of the committed reply over SV/1.
 
 - Submit a new question over SV/1 once the original owner confirms that the

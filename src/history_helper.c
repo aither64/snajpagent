@@ -20,6 +20,7 @@
 #define SNAG_HISTORY_SETUP_BYTES (32u * 1024u)
 #define SNAG_HISTORY_REDACTIONS 32u
 #define SNAG_HISTORY_REQUEST_BYTES 512u
+#define SNAG_HISTORY_SEALED_REQUEST_BYTES 640u
 #define SNAG_HISTORY_PAGE_BYTES (512u * 1024u)
 #define SNAG_HISTORY_ROWS 100u
 
@@ -134,6 +135,21 @@ same_tail(const struct snag_journal_cursor *a, const struct snag_journal_cursor 
 {
     return a->next_seq == b->next_seq && a->offset == b->offset &&
         !strcmp(a->prev_sha256, b->prev_sha256);
+}
+
+static bool
+anchor_matches_tail(
+    const struct snag_binary_anchor *anchor, const struct snag_journal_cursor *tail)
+{
+    static const char hex[] = "0123456789abcdef";
+    char digest[SNAG_SHA256_HEX_LEN + 1u];
+    for (size_t i = 0u; i < sizeof(anchor->digest); ++i) {
+        digest[2u * i] = hex[anchor->digest[i] >> 4u];
+        digest[2u * i + 1u] = hex[anchor->digest[i] & 15u];
+    }
+    digest[SNAG_SHA256_HEX_LEN] = '\0';
+    return anchor->next_seq == tail->next_seq && anchor->end == (uint64_t)tail->offset &&
+        !strcmp(digest, tail->prev_sha256);
 }
 
 static const char *
@@ -741,10 +757,12 @@ struct protected_read {
     const char *instance;
     struct snag_binary_identity identity;
     struct snag_binary_anchor tail;
+    struct snag_journal_cursor sealed;
+    char sealed_instance[SNAG_ID_HEX_LEN + 1u];
     uint64_t last, deadline;
     json_t *proof, *proofs, *rows;
     struct protected_initial *initial;
-    bool direct, repeated;
+    bool direct, repeated, has_sealed, sealed_verified;
 };
 
 static bool
@@ -841,10 +859,11 @@ static json_t *
 projection_proof(const struct protected_read *read, const json_t *record_data,
     const struct snag_binary_anchor *terminal, const struct snag_binary_anchor *receipt)
 {
+    const char *instance = protected_id(record_data, "instance");
     json_t *terminal_bound = protection_bound(terminal);
     json_t *receipt_bound = protection_bound(receipt);
-    json_t *proof = terminal_bound && receipt_bound ?
-        json_pack("{s:i,s:s,s:O,s:O}", "policy", 1, "instance", read->instance,
+    json_t *proof = instance && terminal_bound && receipt_bound ?
+        json_pack("{s:i,s:s,s:O,s:O}", "policy", 1, "instance", instance,
             "terminal", terminal_bound, "receipt", receipt_bound) : NULL;
     json_decref(terminal_bound);
     json_decref(receipt_bound);
@@ -895,14 +914,14 @@ verify_projection(struct protected_read *read, const struct snag_binary_record *
     uint64_t created_ms;
     int rc = -1;
     const char *session = snag_json_string(record_data, "session");
-    const char *instance = snag_json_string(record_data, "instance");
+    const char *instance = protected_id(record_data, "instance");
     const char *id = snag_json_string(record_data, "response");
     const char *response_id = snag_json_string(response, "response_id");
     if (!snag_json_exact_keys(record_data, composite
             ? "session created_ms instance response policy terminal rows turn input"
             : "session created_ms instance response policy terminal rows") ||
-        !session || strcmp(session, read->view->id) || !instance ||
-        strcmp(instance, read->instance) || !id || !response_id || strcmp(id, response_id) ||
+        !session || strcmp(session, read->view->id) || !instance || !id || !response_id ||
+        strcmp(id, response_id) ||
         json_string_length(json_object_get(record_data, "session")) != SNAG_ID_HEX_LEN ||
         json_string_length(json_object_get(record_data, "instance")) != SNAG_ID_HEX_LEN ||
         json_string_length(json_object_get(record_data, "response")) != SNAG_ID_HEX_LEN ||
@@ -913,6 +932,24 @@ verify_projection(struct protected_read *read, const struct snag_binary_record *
         !json_is_array(rows) || !json_array_size(ranges) ||
         json_array_size(rows) != json_array_size(ranges))
         goto done;
+    if (read->has_sealed) {
+        bool predecessor = read->initial->seq < read->sealed.next_seq;
+        if (predecessor) {
+            if (terminal->next_seq > read->sealed.next_seq ||
+                receipt->next_seq > read->sealed.next_seq)
+                goto done;
+            if (!read->sealed_instance[0])
+                memcpy(read->sealed_instance, instance, SNAG_ID_HEX_LEN + 1u);
+            if (!strcmp(instance, read->instance) || strcmp(instance, read->sealed_instance))
+                goto done;
+        } else if (!read->sealed_verified ||
+            terminal->next_seq <= read->sealed.next_seq ||
+            receipt->next_seq <= read->sealed.next_seq || strcmp(instance, read->instance)) {
+            goto done;
+        }
+    } else if (strcmp(instance, read->instance)) {
+        goto done;
+    }
     if (!read->rows) read->rows = json_array();
     if (!read->rows) goto done;
     if (read->initial) {
@@ -1253,7 +1290,8 @@ protected_initial_event(void *opaque, const struct snag_session *state, uint64_t
             snag_json_integer_u64(data, "context_tokens", &tokens) < 0 ||
             snag_context_mode_parse(snag_json_string(data, "context_mode"), &mode) < 0 ||
             !snag_context_choice_valid(mode, tokens) ||
-            !snag_strcpy(initial->fallback_provider, sizeof(initial->fallback_provider), provider) ||
+            !snag_strcpy(initial->fallback_provider,
+                sizeof(initial->fallback_provider), provider) ||
             !snag_strcpy(initial->fallback_model, sizeof(initial->fallback_model), model) ||
             !snag_strcpy(initial->fallback_effort, sizeof(initial->fallback_effort), effort))
             return snag_errno(ENOTSUP);
@@ -1415,7 +1453,7 @@ protected_pager_close(struct protected_pager *pager)
 
 static struct protected_pager *
 protected_pager_open(struct snag_store *store, const char *id, const char *instance,
-    const struct protected_initial *initial)
+    const struct protected_initial *initial, const struct snag_journal_cursor *sealed)
 {
     struct protected_pager *pager = calloc(1u, sizeof(*pager));
     if (!pager) return NULL;
@@ -1427,6 +1465,10 @@ protected_pager_open(struct snag_store *store, const char *id, const char *insta
     pager->initial.request = pager->request;
     pager->read = (struct protected_read){.view = &pager->view, .instance = pager->instance,
         .initial = &pager->initial, .direct = true, .repeated = true};
+    if (sealed) {
+        pager->read.has_sealed = true;
+        pager->read.sealed = *sealed;
+    }
     pager->view.history_cancel = protection_timed_out;
     pager->view.history_cancel_opaque = &pager->read;
     pager->turns = json_object();
@@ -1451,9 +1493,23 @@ remember_protected_id(json_t *seen, const char *id)
 }
 
 static int
-protected_pair_close(struct protected_pager *pager, uint64_t sequence)
+protected_pair_close(struct protected_pager *pager, uint64_t sequence,
+    const struct snag_binary_anchor *after)
 {
     struct protected_initial *initial = &pager->initial;
+    if (pager->read.has_sealed) {
+        bool predecessor = initial->seq < pager->read.sealed.next_seq;
+        if (predecessor) {
+            if (sequence >= pager->read.sealed.next_seq) return snag_errno(EBADMSG);
+            if (sequence + 1u == pager->read.sealed.next_seq) {
+                if (!anchor_matches_tail(after, &pager->read.sealed))
+                    return snag_errno(EBADMSG);
+                pager->read.sealed_verified = true;
+            }
+        } else if (!pager->read.sealed_verified || sequence < pager->read.sealed.next_seq) {
+            return snag_errno(EBADMSG);
+        }
+    }
     if (remember_protected_id(pager->turns, initial->turn) < 0 ||
         remember_protected_id(pager->responses, initial->response) < 0 ||
         remember_protected_id(pager->requests,
@@ -1519,7 +1575,7 @@ protected_pair_record(void *opaque, const struct snag_binary_record *record, uin
         pager->terminal_seq = sequence;
         pager->terminal = json_incref(data);
     } else if (!strcmp(type, "turn_completed")) {
-        return protected_pair_close(pager, sequence);
+        return protected_pair_close(pager, sequence, &after->before);
     }
     return 0;
 }
@@ -1543,6 +1599,22 @@ protected_pair_row(const json_t *record, const char *role)
         "text", json_object_get(record, "text"));
 }
 
+static bool
+protected_pair_instance_matches(const struct protected_pager *pager,
+    const struct protected_pair *pair, const json_t *data)
+{
+    const char *instance = protected_id(data, "instance");
+    if (!instance) return false;
+    if (!pager->read.has_sealed) return !strcmp(instance, pager->instance);
+    if (!pager->read.sealed_verified) return false;
+    if (pair->input < pager->read.sealed.next_seq)
+        return pair->close < pager->read.sealed.next_seq &&
+            !strcmp(instance, pager->read.sealed_instance);
+    return pair->input >= pager->read.sealed.next_seq &&
+        pair->receipt >= pager->read.sealed.next_seq &&
+        pair->close >= pager->read.sealed.next_seq && !strcmp(instance, pager->instance);
+}
+
 static int
 protected_page_pair(struct protected_pager *pager, const struct protected_pair *pair,
     struct snag_buf *scratch, json_t **proof, json_t **user, json_t **assistant)
@@ -1561,7 +1633,10 @@ protected_page_pair(struct protected_pager *pager, const struct protected_pair *
      * previously checked with its input, terminal response and later close. */
     json_t *data = json_loadb((const char *)record.payload, record.size,
         JSON_REJECT_DUPLICATES, NULL);
-    if (!data) return snag_errno(EBADMSG);
+    if (!data || !protected_pair_instance_matches(pager, pair, data)) {
+        json_decref(data);
+        return snag_errno(EBADMSG);
+    }
     *proof = projection_proof(&pager->read, data, &before, &after);
     *user = protected_pair_row(json_object_get(data, "input"), "user");
     *assistant = protected_pair_row(json_array_get(json_object_get(data, "rows"), 0u), "assistant");
@@ -1685,15 +1760,20 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
     struct protected_pager **retained)
 {
     const json_t *bound = json_object_get(request, "watermark");
+    const json_t *sealed_bound = json_object_get(request, "sealed");
     const json_t *input = json_object_get(request, "initial");
     const char *instance = protected_id(request, "instance");
     struct protected_initial initial = {
         .next = 1u, .streamed = {.max = SNAG_MAX_PUBLIC_ITEM}, .turn_number = 1u};
-    struct snag_journal_cursor watermark;
+    struct snag_journal_cursor watermark, sealed = {0};
     uint64_t through, before;
-    if (!snag_json_exact_keys(request,
-            "watermark instance initial directory journal through before") ||
+    bool has_sealed = sealed_bound != NULL;
+    if (!(snag_json_exact_keys(request,
+              "watermark instance initial directory journal through before") ||
+            (has_sealed && snag_json_exact_keys(request,
+                "watermark instance initial directory journal through before sealed"))) ||
         !instance || !read_watermark(bound, &watermark) ||
+        (has_sealed && !read_watermark(sealed_bound, &sealed)) ||
         json_string_length(json_object_get(bound, "sha256")) != SNAG_SHA256_HEX_LEN ||
         !snag_json_exact_keys(input, "seq id") ||
         snag_json_integer_u64(input, "seq", &initial.seq) < 0 || !initial.seq ||
@@ -1704,6 +1784,10 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
         snag_json_integer_u64(request, "before", &before) < 0 ||
         watermark.offset < SNAG_BINARY_HEADER_SIZE || through < initial.seq ||
         through >= watermark.next_seq ||
+        (has_sealed && (sealed.offset < (int64_t)SNAG_BINARY_HEADER_SIZE ||
+            sealed.next_seq <= initial.seq || sealed.next_seq > watermark.next_seq ||
+            sealed.offset > watermark.offset ||
+            (sealed.next_seq == watermark.next_seq && !same_tail(&sealed, &watermark)))) ||
         (before ? before <= initial.seq || before > through : through + 1u != watermark.next_seq))
         return send_error("invalid");
 
@@ -1712,7 +1796,7 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
     const char *hold = "contradiction";
     struct snag_buf reply = {.max = SNAG_HISTORY_PAGE_BYTES};
     if (!pager) {
-        pager = protected_pager_open(store, id, instance, &initial);
+        pager = protected_pager_open(store, id, instance, &initial, has_sealed ? &sealed : NULL);
         *retained = pager;
         if (!pager) {
             if (errno == ENOTSUP) hold = "unsupported";
@@ -1720,7 +1804,9 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
         }
     }
     if (pager->first != initial.seq || strcmp(pager->request, initial.request) ||
-        strcmp(pager->instance, instance) || !protected_pager_source(pager, &initial, &watermark) ||
+        strcmp(pager->instance, instance) || pager->read.has_sealed != has_sealed ||
+        (has_sealed && !same_tail(&pager->read.sealed, &sealed)) ||
+        !protected_pager_source(pager, &initial, &watermark) ||
         (pager->watermark.next_seq && !same_tail(&watermark, &pager->watermark) &&
             (watermark.offset <= pager->watermark.offset ||
                 watermark.next_seq <= pager->watermark.next_seq)))
@@ -1749,6 +1835,7 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
     bool advanced = pager->staged > old_staged || pager->checked > old_checked;
     if (!rc) {
         if (!pager->count || !pager->initial.closed || pager->terminal ||
+            (has_sealed && !pager->read.sealed_verified) ||
             pager->initial.next != watermark.next_seq) {
             hold = "unsupported";
             goto done;
@@ -1885,7 +1972,7 @@ run_protected(struct snag_store *store, const char *id)
     struct protected_pager *pager = NULL;
     int rc;
     for (;;) {
-        char line[SNAG_HISTORY_REQUEST_BYTES];
+        char line[SNAG_HISTORY_SEALED_REQUEST_BYTES];
         size_t length;
         int framed = read_line(line, sizeof(line), &length);
         if (framed <= 0) {
@@ -1893,8 +1980,14 @@ run_protected(struct snag_store *store, const char *id)
             break;
         }
         json_t *request = json_loadb(line, length, JSON_REJECT_DUPLICATES, NULL);
-        rc = json_object_get(request, "through") || json_object_get(request, "before") ?
-            read_protected_pairs(store, id, request, &pager) : read_protected(store, id, request);
+        if (!request ||
+            (length >= SNAG_HISTORY_REQUEST_BYTES && !json_object_get(request, "sealed"))) {
+            rc = send_error("invalid");
+        } else {
+            rc = json_object_get(request, "through") || json_object_get(request, "before") ?
+                read_protected_pairs(store, id, request, &pager) :
+                read_protected(store, id, request);
+        }
         json_decref(request);
         if (rc < 0) break;
     }

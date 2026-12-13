@@ -714,6 +714,12 @@ class ProtectedHistoryTests(unittest.TestCase):
         self.managed_new_scenario(Path(directory.name), second="selection", selection=True)
 
     @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
+    def test_managed_prepare_shutdown_lost_reply_and_resume(self):
+        directory = tempfile.TemporaryDirectory(prefix="snag-managed-resume-")
+        self.addCleanup(directory.cleanup)
+        self.managed_new_scenario(Path(directory.name), second="lifecycle", selection=True)
+
+    @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
     def test_managed_new_subscription_primary_launch_control(self):
         gateway = "synthetic-launch-key"
         old_access = "synthetic-subscription-access"
@@ -2854,7 +2860,9 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             self.assertEqual(self.protected_reply(peer, values, scope), first)
             return
         terminal = self.wait_event(journal, "response_completed")
-        self.assertEqual(len(provider.requests), 1)
+        self.assertEqual(len(provider.requests), 1,
+                         (provider.failure, [(row["seq"], row["type"])
+                                             for row in read_events(journal)]))
         self.assertEqual(provider.catalog_requests, [])
         if not second:
             self.stop_managed(owner)
@@ -2878,6 +2886,12 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         ])
         self.assertTrue(journal.read_bytes() == raw)
         if selection:
+            if second == "lifecycle":
+                self.managed_shutdown_resume(root, dotdir, sid, configuration, digest, args,
+                    journal, owner, observer, provider, front, request_id, result, followup,
+                    [secret, other], release)
+                self.assertEqual(count_attempts, [])
+                return
             if second == "selection-fault":
                 self.managed_primary_selection_fault(
                     sid, journal, owner, observer, provider)
@@ -2916,6 +2930,144 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             self.managed_second_turn(second, root, dotdir, sid, configuration, journal, owner,
                 provider, key, followup, [secret, other], peer, request, page, entered, release)
             self.assertEqual(count_attempts, [])
+
+    def managed_shutdown_resume(self, root, dotdir, sid, configuration, digest, args, journal,
+                                owner, observer, provider, front, initial_request, initial_result,
+                                followup, values, release):
+        bound = read_boundary(journal)
+        original = journal.read_bytes()
+        request_id = uuid.uuid4().hex
+        request = {
+            "type": "prepare_shutdown", "id": request_id,
+            "generation": owner.generation, "session": sid,
+            "instance": owner.capabilities["instance"], "watermark": bound,
+        }
+        self.assertIn("prepare_shutdown", owner.capabilities["features"])
+        owner.send(**request)
+        pending = owner.until("result", lambda row: row.get("id") == request_id)
+        self.assertEqual(pending, {
+            "type": "result", "id": request_id, "status": "pending",
+            "operation": "prepare_shutdown",
+            "expected": {key: request[key]
+                         for key in ("session", "instance", "generation", "watermark")},
+        })
+        # Drop the terminal reply. The prepared result belongs to this request
+        # and remains available to a fresh passive observer on the sealed owner.
+        owner.close()
+        recovered = View(journal.parent)
+        self.addCleanup(recovered.close)
+        prepared = recovered.receipt(request_id)
+        self.assertEqual(prepared, {
+            "type": "result", "id": request_id, "status": "prepared",
+            "operation": "prepare_shutdown", "expected": pending["expected"],
+            "draft_cleared": 0, "watermark": bound, "direct_covered": True,
+            "initial_seq": initial_result["seq"],
+            "initial_request_id": initial_request,
+        })
+        self.assertEqual(recovered.receipt(request_id), prepared)
+        sealed_state = recovered.states[-1] if recovered.states else recovered.until("state")["state"]
+        self.assertEqual({key: sealed_state[key] for key in ("seq", "end", "sha256")}, bound)
+        independent = uuid.uuid4().hex
+        recovered.send(type="send", id=independent, text="must stay sealed")
+        self.assertEqual(recovered.result(independent)["status"], "rejected")
+        self.assertEqual(journal.read_bytes(), original)
+
+        blocked = View(journal.parent)
+        self.addCleanup(blocked.close)
+        blocked.send(type="reserve")
+        self.assertEqual(blocked.until("error")["message"],
+                         "session already has a controller or reservation")
+        classic = self.managed_attach(configuration, journal)
+        classic.until(b"session already has a terminal", 8)
+        classic.wait(3)
+        self.assertEqual(journal.read_bytes(), original)
+
+        directory_info = journal.parent.stat()
+        lock_info = (journal.parent / "lock").stat()
+        journal_info = journal.stat()
+        cut = ":".join(str(value) for value in (
+            directory_info.st_dev, directory_info.st_ino,
+            lock_info.st_dev, lock_info.st_ino,
+            journal_info.st_dev, journal_info.st_ino,
+            bound["seq"], bound["end"],
+        )) + ":" + bound["sha256"] + ":" + str(initial_result["seq"]) + ":" + initial_request
+
+        front.close()
+        self.assertTrue(select.select([observer.fixture_pidfd], [], [], 5)[0],
+                        "sealed owner did not drain under its original custodian")
+        self.assertEqual(journal.read_bytes(), original)
+
+        resume_args = [
+            "--internal-managed-new-v1", "--dotdir", str(dotdir),
+            "--config", str(configuration), "--auth-dir", str(root / "auth"),
+            "--resume", sid, "--config-sha256", digest, "--resume-cut", cut,
+            "--allow-primary-selection",
+        ]
+        resumed_sid, resumed_front, resumed_master = self.managed_new_frontend(
+            root, resume_args)
+        self.assertEqual(resumed_sid, sid)
+        resumed_observer = self.managed_new_observer(journal.parent, resumed_front)
+        resumed_state = resumed_observer.until("state")["state"]
+        self.assertEqual({key: resumed_state[key] for key in ("seq", "end", "sha256")}, bound)
+        self.assertEqual(resumed_state["protected_direct_revision"],
+                         resumed_state["settings_revision"])
+        self.assertNotEqual(resumed_observer.capabilities["instance"],
+                            observer.capabilities["instance"])
+        self.wait_terminal(resumed_master.fileno(), b"READY>")
+        self.assertEqual((len(provider.requests), journal.read_bytes()), (1, original))
+        resumed_master.close()
+        resumed_front.wait(timeout=8)
+
+        resumed = View(journal.parent)
+        self.addCleanup(resumed.close)
+        resumed.bind()
+        stale = resumed.direct_request(followup, bound)
+        resumed.send(**stale)
+        self.assertEqual((resumed.result(stale["id"])["status"], len(provider.requests)),
+                         ("rejected", 1))
+        self.assertEqual(journal.read_bytes(), original)
+
+        state = resumed.states[-1] if resumed.states else resumed.until("state")["state"]
+        guarded = resumed.direct_request(followup, bound,
+            protected_direct_revision=state["protected_direct_revision"])
+        release.set()
+        resumed.send(**guarded)
+        sent = resumed.result(guarded["id"])
+        self.assertEqual((sent["status"], sent["event"]), ("committed", "input_received"))
+        closed = self.wait_event(journal, "turn_completed", sent["seq"])
+        final_state = resumed.until("state", lambda row:
+            not row["state"]["active"] and row["state"]["seq"] >= closed["seq"])["state"]
+        self.assertGreater(final_state["seq"], bound["seq"])
+        self.assertEqual(len(provider.requests), 2)
+        inputs = [row for row in read_events(journal) if row["type"] == "input_received"]
+        self.assertEqual([(row["seq"], row["data"]["text"]) for row in inputs], [
+            (initial_result["seq"], f"question {values[0]} then {values[1]}"),
+            (sent["seq"], followup),
+        ])
+        scope = {
+            "instance": resumed_observer.capabilities["instance"],
+            "initial": {"seq": initial_result["seq"], "id": initial_request},
+            "directory": self.file_identity(journal.parent),
+            "journal": self.file_identity(journal),
+        }
+        final_bound = {key: final_state[key] for key in ("seq", "end", "sha256")}
+        page_request = self.pair_request(scope, final_bound)
+        page_request["sealed"] = bound
+        pager = self.open_protected(root, dotdir, sid, values)
+        page = self.protected_reply(pager, values, page_request)
+        self.assertEqual((page["type"], page["request"], page["page_watermark"]),
+                         ("protected_pairs_page", page_request, final_bound))
+        self.assertEqual([proof["instance"] for proof in page["proofs"]], [
+            observer.capabilities["instance"], resumed_observer.capabilities["instance"],
+        ])
+        self.assertEqual([(row["role"], row["text"]) for row in page["rows"]], [
+            ("user", "question <redacted:secret> then <redacted:secret>"),
+            ("assistant", "answer <redacted:secret> then <redacted:secret>"),
+            ("user", "follow up <redacted:secret> then <redacted:secret>"),
+            ("assistant", "answer <redacted:secret> then <redacted:secret>"),
+        ])
+        self.stop_managed(resumed)
+        resumed_front.close()
 
     def managed_primary_selection_fault(self, sid, journal, owner, observer, provider):
         bound = read_boundary(journal)
@@ -4934,7 +5086,7 @@ prompt = {provider}/{model}/{effort}{chat: CHAT>}{rollout-idle: READY>}{rollout-
     def protected_reply(self, child, values, request=None):
         if request is not None:
             frame = json.dumps(request, separators=(",", ":")).encode() + b"\n"
-            self.assertLessEqual(len(frame), 512)
+            self.assertLessEqual(len(frame), 640 if "sealed" in request else 512)
             child.stdin.write(frame)
             child.stdin.flush()
         line = child.stdout.readline(512 * 1024 + 1)

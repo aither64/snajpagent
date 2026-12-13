@@ -19,10 +19,18 @@ struct snag_auth_directory {
     int fd;
 };
 
+#define SNAG_AUTH_REVISION_MAX 159u
+bool snag_auth_revision_valid(const char *);
+
 int snag_auth_directory_open(const char *path, char *error, size_t error_size);
 #ifdef __linux__
 /* Private enrollment observation consumes the caller's directory at FD 3. */
 int snag_auth_enrollment_main(int argc);
+/* Sample the exact named ChatGPT login and its native-writer revision from one
+ * stable descriptor. A missing/legacy revision leaves ordinary auth usable but
+ * returns a nonzero result for managed continuity. */
+int snag_auth_sample_revision(int, const struct snag_provider_config *,
+    struct snag_auth_tokens *, char [SNAG_AUTH_REVISION_MAX + 1u]);
 #endif
 void snag_auth_clear(struct snag_auth_tokens *tokens);
 /* Snapshot every provider at owner startup or explicit configuration reload.
