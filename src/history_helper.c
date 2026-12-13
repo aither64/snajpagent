@@ -1068,6 +1068,38 @@ initial_final_item(const struct protected_initial *initial, const json_t *data)
 }
 
 static int
+initial_selection_changed(struct protected_initial *initial, const json_t *data)
+{
+    static const char *const fields[] = {"provider", "model", "effort"};
+    if (!initial->first_input ||
+        !snag_json_exact_keys(data,
+            "new_effort new_model new_provider old_effort old_model old_provider"))
+        return snag_errno(ENOTSUP);
+    for (size_t i = 0u; i < sizeof(fields) / sizeof(*fields); ++i) {
+        char old_key[32], new_key[32];
+        int old_n = snprintf(old_key, sizeof(old_key), "old_%s", fields[i]);
+        int new_n = snprintf(new_key, sizeof(new_key), "new_%s", fields[i]);
+        const json_t *old_value = old_n > 0 && (size_t)old_n < sizeof(old_key)
+            ? json_object_get(data, old_key) : NULL;
+        const json_t *new_value = new_n > 0 && (size_t)new_n < sizeof(new_key)
+            ? json_object_get(data, new_key) : NULL;
+        const char *text = json_string_value(new_value);
+        if (!json_equal(old_value, json_object_get(initial->first_input, fields[i])) ||
+            !text || !json_string_length(new_value) ||
+            strlen(text) != json_string_length(new_value))
+            return snag_errno(ENOTSUP);
+    }
+    for (size_t i = 0u; i < sizeof(fields) / sizeof(*fields); ++i) {
+        char key[32];
+        int n = snprintf(key, sizeof(key), "new_%s", fields[i]);
+        if (n <= 0 || (size_t)n >= sizeof(key) ||
+            json_object_set(initial->first_input, fields[i], json_object_get(data, key)) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int
 protected_initial_event(void *opaque, const struct snag_session *state, uint64_t seq,
     const char *type, const json_t *data, char *error, size_t error_size)
 {
@@ -1081,6 +1113,8 @@ protected_initial_event(void *opaque, const struct snag_session *state, uint64_t
     ++initial->next;
     if (seq == 1u) return !strcmp(type, "session_created") ? 0 : snag_errno(ENOTSUP);
     if (!strcmp(type, "session_checkpoint")) return 0;
+    if (read->repeated && initial->closed && !strcmp(type, "model_selection_changed"))
+        return initial_selection_changed(initial, data);
     if (read->repeated && initial->closed && strcmp(type, "input_received"))
         return snag_errno(ENOTSUP);
     if (initial->turn_number == 1u && !initial->closed && !initial->input &&

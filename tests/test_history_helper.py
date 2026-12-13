@@ -511,6 +511,26 @@ class ProtectedHistoryTests(unittest.TestCase):
         self.managed_new_scenario(Path(directory.name), substitute=True)
 
     @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
+    def test_managed_new_primary_selection_opt_in(self):
+        directory = tempfile.TemporaryDirectory(prefix="snag-managed-selection-")
+        self.addCleanup(directory.cleanup)
+        self.managed_new_scenario(Path(directory.name), second="selection", selection=True)
+
+    @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
+    def test_managed_primary_selection_append_fault_releases_detach(self):
+        directory = tempfile.TemporaryDirectory(prefix="snag-managed-selection-fault-")
+        self.addCleanup(directory.cleanup)
+        self.managed_new_scenario(
+            Path(directory.name), second="selection-fault", selection=True)
+
+    @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
+    def test_managed_primary_selection_refusal_keeps_cancelled_timer_deferred(self):
+        directory = tempfile.TemporaryDirectory(prefix="snag-managed-selection-cancel-")
+        self.addCleanup(directory.cleanup)
+        self.managed_new_scenario(
+            Path(directory.name), second="selection-cancel", selection=True)
+
+    @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
     def test_managed_auth_directory_tracks_the_opened_selector(self):
         directory = tempfile.TemporaryDirectory(prefix="snag-managed-auth-directory-")
         self.addCleanup(directory.cleanup)
@@ -807,7 +827,7 @@ base_url = https://chatgpt.com/backend-api/codex
         return end, fresh
 
     def managed_new_scenario(self, root, goals=False, substitute=False, goal_failure=0,
-                             second=None, profile="codex-lb"):
+                             second=None, profile="codex-lb", selection=False):
         secret = "synthetic-managed-first-key"
         other = secret + "-overlap" if second else "synthetic-managed-second-key"
         prompt = f"question {secret} then {other}"
@@ -883,12 +903,41 @@ base_url = https://chatgpt.com/backend-api/codex
                 else:
                     raise AssertionError("an unproved goal continued")
                 provider.reply(handler, body.encode(), close_header=True)
+            elif second == "selection-cancel":
+                users = [item["content"] for item in request["input"]
+                         if item.get("role") == "user" and isinstance(item.get("content"), str)]
+                assert users.count(prompt) == 1, "original prompt differs"
+                assert request["input"][-1]["role"] == "developer"
+                if sequence == 1:
+                    provider.reply(handler, self.split_history_response(sequence, secret, other),
+                                   close_header=True)
+                    return
+                elif sequence == 2:
+                    assert provider.latest_user(request) == "arm selection timer"
+                    body = provider.function_body(sequence, "selection-timer", "timer", {
+                        "action": "schedule", "delay_ms": 1500,
+                        "text": "deferred selection timer",
+                    })
+                elif sequence == 3:
+                    assert any(item.get("call_id") == "selection-timer" and
+                               item.get("type") == "function_call_output"
+                               for item in request["input"])
+                    body = provider.response_body(sequence, "selection timer armed")
+                elif sequence == 4:
+                    assert users.count(followup) == 1, "cancelled prompt differs"
+                    entered.set()
+                    assert release.wait(8), "cancelled selection fixture remained paused"
+                    body = provider.response_body(sequence, "cancelled selection answer")
+                else:
+                    resumed.set()
+                    body = provider.response_body(sequence, "unexpected timer answer")
+                provider.reply(handler, body.encode(), close_header=True)
             elif second:
                 users = [item["content"] for item in request["input"]
                          if item.get("role") == "user" and isinstance(item.get("content"), str)]
                 assert users.count(prompt) == 1, "original prompt differs"
                 assert request["input"][-1]["role"] == "developer"
-                if sequence == 2:
+                if sequence == 2 and second != "selection-fault":
                     assert users.count(followup) == 1, "second prompt differs"
                     assert any(item.get("role") == "assistant" and
                                item.get("content") == f"answer {secret} then {other}"
@@ -962,11 +1011,12 @@ auto_compact_input_tokens = 0
 auth = api_key
 base_url = {base}
 api_key = {spare}
+exact_token_count = false
 """
         if profile == "codex-lb":
             profiles = selected + spare_profile
         else:
-            profiles = spare_profile + "exact_token_count = false\n" + selected
+            profiles = spare_profile + selected
         text = f"""[agent]
 provider = {profile}
 model = host-model
@@ -982,12 +1032,42 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         if goals:
             text += (f"[model-limit {profile}/gpt-daybreak-local]\n"
                      'reasoning_efforts = ["medium"]\n')
+        if selection:
+            text += ('[model-limit spare/host-model]\n'
+                     'reasoning_efforts = ["medium"]\n'
+                     '[model-limit spare/cached-alias]\n'
+                     'reasoning_efforts = ["medium"]\n'
+                     f'[model-alias {profile}/initial-alias]\n'
+                     'model = initial-alias\n'
+                     f'[model-limit {profile}/initial-alias]\n'
+                     'reasoning_efforts = ["medium"]\n'
+                     '[model-alias spare/cached-alias]\n'
+                     'model = cached-alias\n')
+            cached_model = {
+                "id": "cache-only-model", "count_capability": "unsupported",
+                "default_effort": "medium", "efforts": ["medium"],
+                "observed_hard_input_tokens": 0, "observed_input_tokens": 0,
+                "observed_input_bytes": 0,
+                "limits": {name: None for name in (
+                    "auto_compact_input_tokens", "context_window_tokens",
+                    "effective_context_window_percent", "input_context_window_tokens",
+                    "max_context_window_tokens", "max_input_tokens", "max_output_tokens")},
+            }
+            cache = dotdir / "models.json"
+            cache.write_text(json.dumps({
+                "schema_version": 1, "updated_at_ms": 1,
+                "providers": [{"name": "spare", "protocol": "openai",
+                               "base_url": base, "models": [cached_model]}],
+            }))
+            cache.chmod(0o600)
         configuration.write_text(text)
         configuration.chmod(0o600)
         digest = hashlib.sha256(text.encode()).hexdigest()
         args = ["--internal-managed-new-v1", "--dotdir", str(dotdir), "--config",
                 str(configuration), "--auth-dir", str(authdir), "--name", "Synthetic New",
                 "--config-sha256", digest, "--initial-sha256", commitment]
+        if selection:
+            args.append("--allow-primary-selection")
 
         self.assertIsNone(self.managed_new_frontend(root, args, digest="0" * 64))
         self.assertFalse((dotdir / "sessions").exists())
@@ -1000,6 +1080,25 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         policy_digest = hashlib.sha256(unproved_policy.encode()).hexdigest()
         self.assertIsNone(self.managed_new_frontend(root, args, digest=policy_digest))
         self.assertFalse((dotdir / "sessions").exists())
+        if selection:
+            one_profile = text.replace(spare_profile, "", 1)
+            configuration.write_text(one_profile)
+            self.assertIsNone(self.managed_new_frontend(root, args,
+                digest=hashlib.sha256(one_profile.encode()).hexdigest()))
+            missing_key = text.replace(f"api_key = {spare}", "api_key =", 1)
+            configuration.write_text(missing_key)
+            self.assertIsNone(self.managed_new_frontend(root, args,
+                digest=hashlib.sha256(missing_key.encode()).hexdigest()))
+            configuration.write_text(text)
+            self.assertIsNone(self.managed_new_frontend(root,
+                [*args[:-1], "--allow-primary-selection-extra"], digest=digest))
+            if second == "selection":
+                aliased_initial = text.replace(
+                    "model = host-model\n", "model = initial-alias\n", 1)
+                configuration.write_text(aliased_initial)
+                self.assertIsNone(self.managed_new_frontend(root, args,
+                    digest=hashlib.sha256(aliased_initial.encode()).hexdigest()))
+            self.assertFalse((dotdir / "sessions").exists())
         if profile != "codex-lb":
             implicit = text.replace(f"provider = {profile}\n", "", 1)
             configuration.write_text(implicit)
@@ -1014,11 +1113,14 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             self.assertFalse((dotdir / "sessions").exists())
         configuration.write_text(text)
         sid, front, master = self.managed_new_frontend(
-            root, args, write_fault=second in ("direct", "repeat", "live-tail"))
+            root, args, write_fault=second in (
+                "direct", "repeat", "live-tail", "selection", "selection-fault"))
         journal = dotdir / "sessions" / sid / "journal.bin"
         observer = self.managed_new_observer(journal.parent, front)
         seen = observer.until("state")["state"]
-        self.assertEqual(seen["managed_new_off_v1"], 1)
+        marker = "managed_new_select_v1" if selection else "managed_new_off_v1"
+        self.assertEqual(seen[marker], 1)
+        self.assertNotIn("managed_new_off_v1" if selection else "managed_new_select_v1", seen)
         self.assertNotIn("managed_auth_directory_v1", seen)
         self.assertEqual(seen["active_goal_count"], 0)
         self.assertEqual(seen["name"], "Synthetic New")
@@ -1035,7 +1137,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         self.assertEqual(owner.capabilities["instance"], observer.capabilities["instance"])
         owner.bind()
         baseline = owner.states[-1] if owner.states else owner.until("state")["state"]
-        self.assertEqual(baseline["managed_new_off_v1"], 1)
+        self.assertEqual(baseline[marker], 1)
         generation = owner.generation
         if second == "direct":
             self.assertIn("submit_direct", owner.capabilities["features"])
@@ -1087,7 +1189,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         done = self.wait_event(journal, "turn_completed")
         completed = owner.until("state",
             lambda m: not m["state"]["active"] and m["state"]["seq"] >= done["seq"])
-        self.assertEqual(completed["state"]["managed_new_off_v1"], 1)
+        self.assertEqual(completed["state"][marker], 1)
         if goals:
             mutation = uuid.uuid4().hex
             owner.send(type="select_primary", id=mutation, generation=generation, session=sid,
@@ -1128,6 +1230,22 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
              "text": "answer <redacted:secret> then <redacted:secret>"},
         ])
         self.assertTrue(journal.read_bytes() == raw)
+        if selection:
+            if second == "selection-fault":
+                self.managed_primary_selection_fault(
+                    sid, journal, owner, observer, provider)
+                self.assertEqual(count_attempts, [])
+                return
+            if second == "selection-cancel":
+                self.managed_primary_selection_cancelled_timer(
+                    configuration, journal, owner, provider, followup, entered, release, resumed)
+                self.assertEqual(count_attempts, [])
+                return
+            self.managed_primary_selection(root, dotdir, sid, configuration, journal, owner,
+                observer, provider, key, spare, followup, [secret, other], peer, request, page,
+                entered, release)
+            self.assertEqual(count_attempts, [])
+            return
         if live_tail:
             self.assertEqual(page["rows"][1], {"id": preview["id"], "role": "assistant",
                                                "text": preview["text"]})
@@ -1151,6 +1269,448 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             self.managed_second_turn(second, root, dotdir, sid, configuration, journal, owner,
                 provider, key, followup, [secret, other], peer, request, page, entered, release)
             self.assertEqual(count_attempts, [])
+
+    def managed_primary_selection_fault(self, sid, journal, owner, observer, provider):
+        bound = read_boundary(journal)
+        self.wait_tail_state(observer, bound)
+        self.assertEqual(self.live_tail(observer, bound)["status"], "empty")
+        state = owner.states[-1] if owner.states else owner.until("state")["state"]
+        request = dict(type="select_primary", id=uuid.uuid4().hex,
+                       generation=owner.generation, session=sid,
+                       instance=owner.capabilities["instance"],
+                       expected_settings_revision=state["settings_revision"],
+                       provider="spare", model="host-model", effort="medium")
+        before = journal.read_bytes()
+        pid = struct.unpack("3i", owner.peer.getsockopt(socket.SOL_SOCKET,
+                                                         socket.SO_PEERCRED, 12))[0]
+        limits = resource.prlimit(pid, resource.RLIMIT_FSIZE)
+        try:
+            resource.prlimit(pid, resource.RLIMIT_FSIZE, (len(before), limits[1]))
+            owner.send(**request)
+            owner.send(type="detach", generation=owner.generation)
+            owner.until("detached")
+        finally:
+            resource.prlimit(pid, resource.RLIMIT_FSIZE, limits)
+        owner.close()
+
+        unknown = observer.receipt(request["id"])
+        self.assertEqual((unknown["operation"], unknown["status"], unknown["seq"]),
+                         ("select_primary", "unknown", 0))
+        self.assertEqual(journal.read_bytes(), before)
+        self.assertEqual(self.live_tail(observer, bound)["status"], "unavailable")
+
+        recovered = View(journal.parent)
+        self.addCleanup(recovered.close)
+        recovered.bind()
+        current = recovered.states[-1] if recovered.states else recovered.until("state")["state"]
+        held = dict(request, id=uuid.uuid4().hex, generation=recovered.generation,
+                    expected_settings_revision=current["settings_revision"])
+        recovered.send(**held)
+        self.assertEqual(recovered.result(held["id"])["event"],
+                         "previous primary selection requires fresh recovery")
+        self.assertEqual(journal.read_bytes(), before)
+        self.assertEqual(len(provider.requests), 1)
+        self.assertEqual(provider.catalog_requests, [])
+        self.stop_managed(recovered)
+
+    def managed_primary_selection_cancelled_timer(self, configuration, journal, owner, provider,
+                                                  followup, entered, release, resumed):
+        armed = owner.result(owner.submit("arm selection timer"))
+        self.assertEqual((armed["status"], armed["event"]), ("committed", "input_received"))
+        scheduled = self.wait_event(journal, "timer_scheduled", armed["seq"])
+        self.wait_event(journal, "turn_completed", scheduled["seq"])
+        active = owner.result(owner.submit(followup))
+        self.assertEqual((active["status"], active["event"]), ("committed", "input_received"))
+        self.assertTrue(entered.wait(8), "cancelled turn did not reach the provider")
+        turn = self.wait_event(journal, "turn_started", active["seq"])
+        cancel = uuid.uuid4().hex
+        owner.send(type="cancel_turn", generation=owner.generation, id=cancel,
+                   turn_id=turn["data"]["turn_id"])
+        outcome = owner.result(cancel)
+        self.assertEqual((outcome["status"], outcome["event"]),
+                         ("committed", "turn_cancel_requested"))
+        try:
+            interrupted = self.wait_event(journal, "turn_interrupted", outcome["seq"])
+        finally:
+            release.set()
+        self.assertEqual((interrupted["data"]["origin"], interrupted["data"]["reason"]),
+                         ("user", "cancelled"))
+        owner.send(type="detach", generation=owner.generation)
+        owner.until("detached")
+        owner.close()
+
+        terminal = self.managed_attach(configuration, journal)
+        terminal.until(b"READY>", 8)
+        due_ms = scheduled["data"]["due_ms"]
+        remaining = max(0.0, (due_ms - int(time.time() * 1000)) / 1000)
+        time.sleep(remaining + .1)
+        before = journal.read_bytes()
+        refusals = (
+            (b"   /model\tspare/host-model/medium save",
+             b"You can't change provider settings in this managed session.", None),
+            (b"   /model\tspare/'host-model/medium;",
+             b"command chain has an unclosed quote", b"spare/'host-model/medium;"),
+        )
+        for command, error, echo in refusals:
+            terminal.output.clear()
+            os.write(terminal.master, command + b"\r")
+            if echo:
+                terminal.until(echo, 8)
+            terminal.until_after(error, b"READY>", 8)
+            self.assertFalse(resumed.wait(1), "refused model mutation resumed the due timer")
+            self.assertEqual(journal.read_bytes(), before)
+            self.assertEqual(len(provider.requests), 4)
+            self.assertEqual(provider.catalog_requests, [])
+        os.write(terminal.master, b"/exit\r")
+        terminal.wait(0)
+
+    def managed_primary_selection(self, root, dotdir, sid, configuration, journal, owner,
+                                  observer, provider, key, spare, prompt, values, peer, first,
+                                  initial, entered, release):
+        config_before = configuration.read_bytes()
+        provider_calls = len(provider.requests)
+        selection_events = lambda: [row for row in read_events(journal)
+                                    if row["type"] == "model_selection_changed"]
+
+        def request(target, state, request_id=None, revision=None):
+            return dict(type="select_primary", id=request_id or uuid.uuid4().hex,
+                        generation=owner.generation, session=sid,
+                        instance=owner.capabilities["instance"],
+                        expected_settings_revision=revision or state["settings_revision"],
+                        **target)
+
+        def pairs(child, bound):
+            return self.protected_reply(child, values, self.pair_request(first, bound))
+
+        def warm_cold(bound):
+            warm = pairs(pager, bound)
+            cold = pairs(self.open_protected(root, dotdir, sid, values), bound)
+            self.assertEqual(cold, warm)
+            return warm
+
+        first_bound = first["watermark"]
+        pager = self.open_protected(root, dotdir, sid, values)
+        first_pairs = warm_cold(first_bound)
+        self.assertEqual(first_pairs["type"], "protected_pairs_page")
+        self.assertEqual(first_pairs["rows"], initial["rows"])
+        self.assertEqual(len(first_pairs["proofs"]), 1)
+
+        state = owner.states[-1] if owner.states else owner.until("state")["state"]
+        current = {"provider": state["provider"], "model": state["model"],
+                   "effort": state["effort"]}
+        original_target = {"provider": current["provider"], "model": current["model"],
+                           "effort": current["effort"]}
+        noop = request(current, state)
+        owner.send(**noop)
+        noop_result = owner.result(noop["id"])
+        self.assertEqual((noop_result["operation"], noop_result["status"],
+                          noop_result["changed"], noop_result["seq"]),
+                         ("select_primary", "committed", False, 0))
+        self.assertEqual(noop_result["applied"], current)
+        self.assertEqual(selection_events(), [])
+        self.assertEqual(len(provider.requests), provider_calls)
+
+        spare_target = {"provider": "spare", "model": "host-model", "effort": "medium"}
+        stale = request(spare_target, state, revision="0" * 64)
+        owner.send(**stale)
+        self.assertEqual(owner.result(stale["id"])["event"],
+                         "stale primary settings observation")
+        for unavailable in (
+            {"provider": "spare", "model": "unlisted-only", "effort": "medium"},
+            {"provider": "spare", "model": "cache-only-model", "effort": "medium"},
+            {"provider": "spare", "model": "cached-alias", "effort": "medium"},
+            {"provider": "spare-alias", "model": "host-model", "effort": "medium"},
+            {"provider": "spare", "model": "host-model", "effort": "default"},
+        ):
+            refused = request(unavailable, state)
+            owner.send(**refused)
+            self.assertEqual(owner.result(refused["id"])["event"],
+                             "primary selection target unavailable")
+        self.assertEqual(selection_events(), [])
+        self.assertEqual(len(provider.requests), provider_calls)
+
+        detached = request(spare_target, state)
+        owner.send(type="detach", generation=owner.generation)
+        owner.until("detached")
+        owner.close()
+        owner = View(journal.parent)
+        self.addCleanup(owner.close)
+        owner.bind()
+        owner.send(**detached)
+        self.assertEqual(owner.until("error", lambda row: row.get("id") == detached["id"])["id"],
+                         detached["id"])
+        observer.send(type="receipt", id=detached["id"])
+        self.assertEqual(observer.result(detached["id"]),
+                         {"type": "result", "id": detached["id"], "status": "unknown"})
+        self.assertEqual(selection_events(), [])
+        self.assertEqual(len(provider.requests), provider_calls)
+
+        owner.close()
+        terminal = self.managed_attach(configuration, journal)
+        terminal.until(b"READY>", 8)
+        os.write(terminal.master, b"/model list\r")
+        terminal.until_after(b"cache-only-model", b"READY>", 8)
+        for refused_command in (
+            "/model cache",
+            "/model spare/host-model",
+            "/model spare/host-model/medium save",
+            "/model spare/host-model/medium:max",
+            "/model spare/'host-model/medium",
+            "/model spare/host-model/medium; /help",
+        ):
+            os.write(terminal.master, (refused_command + "\r").encode())
+            terminal.until_after(b"You can't change provider settings in this managed session.",
+                                 b"READY>", 8)
+        os.write(terminal.master, b"/model spare/cached-alias/medium\r")
+        terminal.until_after(b"primary selection target unavailable", b"READY>", 8)
+        self.assertEqual(selection_events(), [])
+        self.assertEqual(len(provider.requests), provider_calls)
+        self.assertEqual(provider.catalog_requests, [])
+        os.write(terminal.master, b"/model spare/host-model/medium\r")
+        terminal.until_after(b"model for next turn: spare / host-model / medium (until changed)",
+                             b"READY>", 8)
+        first_change = self.wait_event(journal, "model_selection_changed", first_bound["seq"])
+        selected = read_boundary(journal)
+        self.assertEqual(first_change["data"], {
+            "old_provider": current["provider"], "old_model": current["model"],
+            "old_effort": current["effort"], "new_provider": "spare",
+            "new_model": "host-model", "new_effort": "medium",
+        })
+        changed_state = observer.until("state",
+            lambda message: message["state"]["seq"] >= first_change["seq"])["state"]
+        self.assertEqual({key: changed_state[key] for key in current}, spare_target)
+        self.assertNotEqual(changed_state["settings_revision"], state["settings_revision"])
+        selected_page = warm_cold(selected)
+        self.assertEqual((selected_page["rows"], selected_page["proofs"]),
+                         (first_pairs["rows"], first_pairs["proofs"]))
+        self.assertEqual(len(provider.requests), provider_calls)
+        self.assertEqual(configuration.read_bytes(), config_before)
+        predecessor = os.getenv("SNAG_TEST_HISTORY_PREDECESSOR")
+        if predecessor:
+            old_pager = self.open_protected(root, dotdir, sid, values,
+                                            binary=Path(predecessor))
+            self.assertEqual(self.protected_reply(old_pager, values,
+                self.pair_request(first, first_bound)), first_pairs)
+            self.assertEqual(self.protected_reply(old_pager, values,
+                self.pair_request(first, selected)),
+                {"type": "coverage_hold", "reason": "unsupported", "rows": []})
+
+        original_marker = (f"model for next turn: {current['provider']} / {current['model']} / "
+                           f"{current['effort']} (until changed)").encode()
+        os.write(terminal.master,
+                 f"/model {current['provider']}/{current['model']}/{current['effort']}\r".encode())
+        terminal.until_after(original_marker, b"READY>", 8)
+        back_to_a_event = self.wait_event(journal, "model_selection_changed", selected["seq"])
+        back_to_a = read_boundary(journal)
+        self.assertEqual(back_to_a_event["data"], {
+            "old_provider": "spare", "old_model": "host-model", "old_effort": "medium",
+            "new_provider": current["provider"], "new_model": current["model"],
+            "new_effort": current["effort"],
+        })
+        back_to_a_page = warm_cold(back_to_a)
+        self.assertEqual((back_to_a_page["rows"], back_to_a_page["proofs"]),
+                         (first_pairs["rows"], first_pairs["proofs"]))
+        os.write(terminal.master, b"/model spare/host-model/medium\r")
+        terminal.until_after(b"model for next turn: spare / host-model / medium (until changed)",
+                             b"READY>", 8)
+        back_to_b_event = self.wait_event(journal, "model_selection_changed", back_to_a["seq"])
+        back_to_b = read_boundary(journal)
+        self.assertEqual(back_to_b_event["data"], {
+            "old_provider": current["provider"], "old_model": current["model"],
+            "old_effort": current["effort"], "new_provider": "spare",
+            "new_model": "host-model", "new_effort": "medium",
+        })
+        back_to_b_page = warm_cold(back_to_b)
+        self.assertEqual((back_to_b_page["rows"], back_to_b_page["proofs"]),
+                         (first_pairs["rows"], first_pairs["proofs"]))
+        self.assertEqual(len(selection_events()), 3)
+        self.assertEqual(len(provider.requests), provider_calls)
+
+        terminal.close()
+        provider.credential = spare.read_text().strip()
+        owner = View(journal.parent)
+        self.addCleanup(owner.close)
+        owner.bind()
+        sent = owner.result(owner.submit(prompt))
+        self.assertEqual((sent["status"], sent["event"]), ("committed", "input_received"))
+        self.assertTrue(entered.wait(8), "selected profile request never reached loopback")
+        self.assertEqual(provider.requests[-1]["body"]["model"], "host-model")
+        active_state = owner.until("state", lambda message: message["state"]["active"])["state"]
+        busy = request(original_target, active_state)
+        owner.send(**busy)
+        busy_result = owner.result(busy["id"])
+        self.assertEqual((busy_result["operation"], busy_result["status"]),
+                         ("select_primary", "rejected"))
+        self.assertIn("owner is busy", busy_result["event"])
+        self.assertEqual(len(selection_events()), 3)
+        self.assertEqual(len(provider.requests), provider_calls + 1)
+        release.set()
+        self.wait_event(journal, "turn_completed", sent["seq"])
+        spare_bound = read_boundary(journal)
+        spare_page = warm_cold(spare_bound)
+        self.assertEqual(spare_page["type"], "protected_pairs_page")
+        self.assertEqual(len(spare_page["rows"]), 4)
+        self.assertEqual(spare_page["rows"][:2], first_pairs["rows"])
+        self.assertEqual(spare_page["proofs"][:1], first_pairs["proofs"])
+        self.assertEqual(spare_page["rows"][2:], [
+            {"id": f"event/{sent['seq']}/input_received", "role": "user",
+             "text": "follow up <redacted:secret> then <redacted:secret>"},
+            {"id": spare_page["proofs"][1]["response"] + "/0", "role": "assistant",
+             "text": "answer <redacted:secret> then <redacted:secret>"},
+        ])
+
+        end_state = owner.until("state", lambda message:
+            not message["state"]["active"] and message["state"]["seq"] >= spare_bound["seq"])["state"]
+        restore_id = uuid.uuid4().hex
+        restore = request(original_target, end_state, request_id=restore_id)
+        owner.send(**restore)
+        second_change = self.wait_event(journal, "model_selection_changed", spare_bound["seq"])
+        owner.close()
+        recovered = View(journal.parent)
+        self.addCleanup(recovered.close)
+        result = recovered.receipt(restore_id)
+        self.assertEqual((result["operation"], result["status"], result["changed"],
+                          result["seq"], result["event"]),
+                         ("select_primary", "committed", True, second_change["seq"],
+                          "model_selection_changed"))
+        self.assertEqual(recovered.receipt(restore_id), result)
+        restored = read_boundary(journal)
+        restored_page = warm_cold(restored)
+        self.assertEqual((restored_page["rows"], restored_page["proofs"]),
+                         (spare_page["rows"], spare_page["proofs"]))
+        self.assertEqual(len(provider.requests), provider_calls + 1)
+
+        recovered.bind()
+        owner = recovered
+        provider.credential = key.read_text().strip()
+        final = recovered.result(recovered.submit(prompt))
+        self.assertEqual((final["status"], final["event"]), ("committed", "input_received"))
+        final_close = self.wait_event(journal, "turn_completed", final["seq"])
+        final_state = recovered.until("state", lambda message:
+            not message["state"]["active"] and
+            message["state"]["seq"] >= final_close["seq"])["state"]
+        final_bound = read_boundary(journal)
+        final_page = warm_cold(final_bound)
+        self.assertEqual(final_page["type"], "protected_pairs_page")
+        self.assertEqual(len(final_page["rows"]), 6)
+        self.assertEqual(final_page["rows"][:4], spare_page["rows"])
+        self.assertEqual(final_page["proofs"][:2], spare_page["proofs"])
+        self.assertEqual(final_page["rows"][4:], [
+            {"id": f"event/{final['seq']}/input_received", "role": "user",
+             "text": "follow up <redacted:secret> then <redacted:secret>"},
+            {"id": final_page["proofs"][2]["response"] + "/0", "role": "assistant",
+             "text": "answer <redacted:secret> then <redacted:secret>"},
+        ])
+        self.assertFalse(final_page["more"])
+        self.assertEqual(final_page["next_before"], 0)
+        encoded_rows = json.dumps(final_page["rows"])
+        for value in values:
+            self.assertNotIn(value, encoded_rows)
+        self.assertEqual(len(selection_events()), 4)
+        self.assertEqual(len(provider.requests), provider_calls + 2)
+        self.assertEqual(provider.catalog_requests, [])
+        self.assertEqual(configuration.read_bytes(), config_before)
+        self.assertIsNone(provider.failure)
+
+        older = self.open_protected(root, dotdir, sid, values)
+        self.assertEqual(pairs(older, first_bound), first_pairs)
+        self.broken_selection_transition(root, journal, first, first_pairs, current, values)
+
+        recovered.close()
+        terminal = self.managed_attach(configuration, journal)
+        terminal.until(b"READY>", 8)
+        os.write(terminal.master, b"/configure\r")
+        terminal.until_after(b"configuration reloaded", b"READY>", 8)
+        os.write(terminal.master, b"/model spare/host-model/medium\r")
+        terminal.until_after(b"model for next turn: spare / host-model / medium (until changed)",
+                             b"READY>", 8)
+        provider.credential = spare.read_text().strip()
+        os.write(terminal.master, (prompt + "\r").encode())
+        reloaded_input = self.wait_event(journal, "input_received", final_bound["seq"])
+        self.wait_event(journal, "turn_completed", reloaded_input["seq"])
+        os.write(terminal.master,
+                 f"/model {current['provider']}/{current['model']}/{current['effort']}\r".encode())
+        restored_marker = (f"model for next turn: {current['provider']} / {current['model']} / "
+                           f"{current['effort']} (until changed)").encode()
+        terminal.until_after(restored_marker, b"READY>", 8)
+        reload_bound = read_boundary(journal)
+        self.assertEqual(pairs(pager, reload_bound),
+                         {"type": "coverage_hold", "reason": "unsupported", "rows": []})
+        original = self.open_protected(root, dotdir, sid, values)
+        self.assertEqual(pairs(original, first_bound), first_pairs)
+        self.assertEqual(len(provider.requests), provider_calls + 3)
+        terminal.close()
+
+        recovered = View(journal.parent)
+        self.addCleanup(recovered.close)
+        recovered.bind()
+        owner = recovered
+        provider.credential = key.read_text().strip()
+        final_state = (recovered.states[-1] if recovered.states else
+                       recovered.until("state")["state"])
+
+        before = journal.read_bytes()
+        pid = struct.unpack("3i", recovered.peer.getsockopt(socket.SOL_SOCKET,
+                                                             socket.SO_PEERCRED, 12))[0]
+        limits = resource.prlimit(pid, resource.RLIMIT_FSIZE)
+        uncertain = request(spare_target, final_state)
+        try:
+            resource.prlimit(pid, resource.RLIMIT_FSIZE, (len(before), limits[1]))
+            recovered.send(**uncertain)
+            unknown = recovered.result(uncertain["id"])
+        finally:
+            resource.prlimit(pid, resource.RLIMIT_FSIZE, limits)
+        self.assertEqual((unknown["operation"], unknown["status"], unknown["seq"]),
+                         ("select_primary", "unknown", 0))
+        self.assertEqual(recovered.receipt(uncertain["id"]), unknown)
+        held = request(spare_target, final_state)
+        recovered.send(**held)
+        self.assertEqual(recovered.result(held["id"])["event"],
+                         "previous primary selection requires fresh recovery")
+        self.assertEqual(journal.read_bytes(), before)
+        self.assertEqual(len(provider.requests), provider_calls + 3)
+        self.stop_managed(recovered)
+
+    def broken_selection_transition(self, root, source, first, expected, current, values):
+        sid = source.parent.name
+        dotdir = root / "broken-selection"
+        directory = dotdir / "sessions" / sid
+        directory.mkdir(mode=0o700, parents=True)
+        dotdir.chmod(0o700)
+        directory.parent.chmod(0o700)
+        journal = directory / "journal.bin"
+        with source.open("rb") as stream:
+            journal.write_bytes(stream.read(first["watermark"]["end"]))
+        journal.chmod(0o600)
+        index = directory / "history.idx"
+        index.touch(mode=0o600)
+        wrong = {
+            "old_provider": "not-the-current-provider", "old_model": current["model"],
+            "old_effort": current["effort"], "new_provider": "spare",
+            "new_model": "host-model", "new_effort": "medium",
+        }
+        restored = {
+            "old_provider": "spare", "old_model": "host-model", "old_effort": "medium",
+            "new_provider": current["provider"], "new_model": current["model"],
+            "new_effort": current["effort"],
+        }
+        payload = b"".join(json.dumps([{"type": "model_selection_changed", "data": data}],
+                                      separators=(",", ":")).encode() + b"\n"
+                           for data in (wrong, restored))
+        written = subprocess.run([str(READER), "--append-pager-fixture", str(journal),
+                                  str(index)], input=payload, capture_output=True, timeout=15)
+        self.assertEqual(written.returncode, 0, written.stderr.decode(errors="replace"))
+        bounds = [json.loads(line) for line in written.stdout.splitlines()]
+        self.assertEqual(len(bounds), 2)
+        scope = dict(first, directory=self.file_identity(directory),
+                     journal=self.file_identity(journal))
+        peer = self.open_protected(root, dotdir, sid, values)
+        self.assertEqual(self.protected_reply(peer, values, self.pair_request(scope, bounds[-1])),
+                         {"type": "coverage_hold", "reason": "unsupported", "rows": []})
+        original = self.open_protected(root, dotdir, sid, values)
+        original_request = self.pair_request(scope, first["watermark"])
+        self.assertEqual(self.protected_reply(original, values, original_request),
+                         dict(expected, request=original_request))
 
     @staticmethod
     def split_history_response(sequence, secret, other):

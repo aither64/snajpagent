@@ -84,6 +84,7 @@ struct app_state {
     bool retry_skill_binding;
     bool managed_owner;
     const char *managed_config_sha256, *managed_initial_sha256;
+    bool managed_primary_selection;
     uint64_t managed_goal_command, managed_goal_generation;
     uint64_t managed_goal_turn_generation, managed_goal_work_generation;
     json_t *pinned_errors;

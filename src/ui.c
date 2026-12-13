@@ -119,6 +119,14 @@ struct snag_ui_runtime {
 };
 
 static void
+session_attachment_store(struct snag_ui_runtime *runtime, uint64_t generation)
+{
+    (void)pthread_mutex_lock(&runtime->view_admission);
+    atomic_store(&runtime->session_attachment, generation);
+    (void)pthread_mutex_unlock(&runtime->view_admission);
+}
+
+static void
 close_direct_tail(struct snag_ui_runtime *runtime)
 {
     if (!runtime) return;
@@ -1365,9 +1373,7 @@ view_bound(void *opaque, uint64_t generation)
     }
     /* The relay excludes classic attachments while a semantic controller
      * is bound. Only semantic bind/release can change this generation. */
-    (void)pthread_mutex_lock(&runtime->view_admission);
-    atomic_store(&runtime->session_attachment, generation);
-    (void)pthread_mutex_unlock(&runtime->view_admission);
+    session_attachment_store(runtime, generation);
     atomic_store(&runtime->session_pending, 0u);
     atomic_store(&runtime->session_releasing, 0u);
     snag_wakeup_send(runtime->actions.wake[1]);
@@ -1806,7 +1812,7 @@ session_service(struct snag_ui_display *display, int timeout_ms)
         display->native_quitting = false;
         display->term.input_only = false;
         atomic_store(&display->runtime->session_releasing, 0u);
-        atomic_store(&display->runtime->session_attachment, 0u);
+        session_attachment_store(display->runtime, 0u);
         atomic_store(&display->runtime->session_pending, display->relay->generation);
         snag_wakeup_send(display->runtime->actions.wake[1]);
     } else if (event == SNAG_SESSION_BOUND) {
@@ -1815,13 +1821,13 @@ session_service(struct snag_ui_display *display, int timeout_ms)
             memcpy(display->voice_bound_offer, display->relay->voice_offer,
                 sizeof(display->voice_bound_offer));
         }
-        atomic_store(&display->runtime->session_attachment, display->relay->generation);
+        session_attachment_store(display->runtime, display->relay->generation);
         snag_wakeup_send(display->runtime->actions.wake[1]);
     } else if (event == SNAG_SESSION_COMMAND) {
         display->relay->command_admitted =
             snag_view_server_terminal(display->view, display->relay->command_reference) == 0;
     } else if (event == SNAG_SESSION_RELEASE) {
-        atomic_store(&display->runtime->session_attachment, 0u);
+        session_attachment_store(display->runtime, 0u);
         atomic_store(&display->runtime->session_releasing, display->relay->generation);
         snag_wakeup_send(display->runtime->actions.wake[1]);
     } else if (event == SNAG_SESSION_RESIZE) {
@@ -1830,7 +1836,7 @@ session_service(struct snag_ui_display *display, int timeout_ms)
     } else if (event == SNAG_SESSION_DETACH) {
         display->native_continuing = false;
         display->native_quitting = false;
-        atomic_store(&display->runtime->session_attachment, 0u);
+        session_attachment_store(display->runtime, 0u);
         atomic_store(&display->runtime->session_pending, 0u);
         atomic_store(&display->runtime->session_releasing, 0u);
         snag_wakeup_send(display->runtime->actions.wake[1]);
@@ -1876,7 +1882,7 @@ session_control_generation(struct snag_ui_display *display, enum snag_session_me
     }
     if (type == SNAG_SESSION_SUSPEND) {
         display->native_continuing = true;
-        atomic_store(&display->runtime->session_attachment, 0u);
+        session_attachment_store(display->runtime, 0u);
     }
     /* Synchronous UI completion includes the control frame, not only its
      * placement behind output. The engine can then resume producing output. */
@@ -1945,7 +1951,7 @@ apply_session(struct snag_ui_display *display, const struct snag_ui_command *com
         display->profile = display->relay->profile = display->native_process.profile;
         display->term.screen = display->profile.sty[0] != '\0';
         display->term.backend = display->profile;
-        atomic_store(&runtime->session_attachment, display->relay->generation);
+        session_attachment_store(runtime, display->relay->generation);
         display->term.suspend = session_suspend;
         display->term.suspend_opaque = display;
         return snag_term_output_prepare(&display->term);
@@ -3944,6 +3950,8 @@ snag_ui_view_state_tail(struct snag_ui *ui, const struct snag_session *session,
         session->name ? session->name : "");
     if (!state || (ui->managed_new_off &&
             json_object_set_new(state, "managed_new_off_v1", json_integer(1)) < 0) ||
+        (ui->managed_new_select &&
+            json_object_set_new(state, "managed_new_select_v1", json_integer(1)) < 0) ||
         json_object_set_new(state, "active_turn_id", session->active_turn ?
             json_string(session->active_turn_id) : json_null()) < 0 ||
         (ui->view_listening &&
