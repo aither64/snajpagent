@@ -762,7 +762,6 @@ struct protected_read {
     struct snag_binary_anchor tail;
     snag_file_info snapshot_journal;
     struct snag_journal_cursor sealed;
-    char sealed_instance[SNAG_ID_HEX_LEN + 1u];
     uint64_t last, deadline;
     json_t *proof, *proofs, *rows;
     struct protected_initial *initial;
@@ -897,6 +896,16 @@ fail:
     return NULL;
 }
 
+static bool
+protected_instance_matches(const struct protected_read *read, const char *instance,
+    uint64_t start, uint64_t last)
+{
+    bool current = !strcmp(instance, read->instance);
+    if (!read->has_sealed) return read->restoring || current;
+    if (start < read->sealed.next_seq) return last < read->sealed.next_seq && !current;
+    return read->sealed_verified && current;
+}
+
 static int
 verify_projection(struct protected_read *read, const struct snag_binary_record *record,
     const struct snag_binary_anchor *terminal, const struct snag_binary_anchor *receipt,
@@ -950,22 +959,8 @@ verify_projection(struct protected_read *read, const struct snag_binary_record *
             goto done;
         }
     }
-    if (read->has_sealed) {
-        bool predecessor = read->initial->seq < read->sealed.next_seq;
-        if (predecessor) {
-            if (terminal->next_seq > read->sealed.next_seq ||
-                receipt->next_seq > read->sealed.next_seq)
-                goto done;
-            if (!read->sealed_instance[0])
-                memcpy(read->sealed_instance, instance, SNAG_ID_HEX_LEN + 1u);
-            if (!strcmp(instance, read->instance) || strcmp(instance, read->sealed_instance))
-                goto done;
-        } else if (!read->sealed_verified ||
-            terminal->next_seq <= read->sealed.next_seq ||
-            receipt->next_seq <= read->sealed.next_seq || strcmp(instance, read->instance)) {
-            goto done;
-        }
-    } else if (!read->restoring && strcmp(instance, read->instance)) {
+    if (!protected_instance_matches(read, instance, read->initial ? read->initial->seq : 0u,
+            receipt->next_seq - 1u)) {
         goto done;
     }
     if (!read->rows) read->rows = json_array();
@@ -1470,6 +1465,7 @@ read_protected_file(const json_t *data, struct protected_file *identity)
 
 struct protected_pair {
     uint64_t input, receipt, close;
+    char instance[SNAG_ID_HEX_LEN + 1u];
 };
 
 struct protected_pager {
@@ -1612,7 +1608,7 @@ protected_fork_matches(const char *child, const json_t *event, const json_t *for
 
 static int
 protected_pair_append(struct protected_pager *pager, uint64_t input, uint64_t receipt,
-    uint64_t close)
+    uint64_t close, const char *instance)
 {
     if (pager->count == pager->capacity) {
         size_t capacity = pager->capacity ? pager->capacity * 2u : 16u;
@@ -1623,8 +1619,9 @@ protected_pair_append(struct protected_pager *pager, uint64_t input, uint64_t re
         pager->pairs = pairs;
         pager->capacity = capacity;
     }
-    pager->pairs[pager->count++] =
-        (struct protected_pair){.input = input, .receipt = receipt, .close = close};
+    struct protected_pair *pair = &pager->pairs[pager->count++];
+    *pair = (struct protected_pair){.input = input, .receipt = receipt, .close = close};
+    if (instance) memcpy(pair->instance, instance, sizeof(pair->instance));
     return 0;
 }
 
@@ -1688,8 +1685,10 @@ protected_pair_close(struct protected_pager *pager, uint64_t sequence,
             if (value && json_object_set(initial->first_input, keys[i], value) < 0) return -1;
         }
     }
-    if (protected_pair_append(pager, initial->seq, pager->terminal_seq + 1u, sequence) < 0)
+    if (protected_pair_append(pager, initial->seq, pager->terminal_seq + 1u, sequence,
+            protected_id(pager->read.proof, "instance")) < 0) {
         return -1;
+    }
     json_decref(initial->input);
     json_decref(initial->fragment);
     initial->input = initial->fragment = NULL;
@@ -1723,7 +1722,7 @@ protected_fork_record(struct protected_pager *pager, const struct snag_binary_re
             remember_protected_id(pager->turns, protected_id(data, "turn_id")) < 0 ||
             remember_protected_id(pager->responses, protected_id(data, "response_id")) < 0 ||
             remember_protected_id(pager->items, protected_id(data, "item_id")) < 0 ||
-            protected_pair_append(pager, 2u, 2u, 2u) < 0)
+            protected_pair_append(pager, 2u, 2u, 2u, NULL) < 0)
             return snag_errno(ENOTSUP);
         pager->fork_seen = true;
         initial->closed = true;
@@ -1814,17 +1813,12 @@ turn_instance_matches(struct protected_pager *pager, const char *instance,
     uint64_t start, uint64_t sequence, const struct snag_binary_anchor *after)
 {
     struct protected_read *read = &pager->read;
-    if (!read->has_sealed) return read->restoring || !strcmp(instance, pager->instance);
-    if (start >= read->sealed.next_seq)
-        return read->sealed_verified && !strcmp(instance, pager->instance);
-    if (sequence >= read->sealed.next_seq || !strcmp(instance, pager->instance) ||
-        (read->sealed_instance[0] && strcmp(instance, read->sealed_instance)))
+    if (!protected_instance_matches(read, instance, start, sequence))
         return false;
-    if (sequence + 1u == read->sealed.next_seq) {
+    if (read->has_sealed && sequence + 1u == read->sealed.next_seq) {
         if (!anchor_matches_tail(after, &read->sealed)) return false;
         read->sealed_verified = true;
     }
-    memcpy(read->sealed_instance, instance, sizeof(read->sealed_instance));
     return true;
 }
 
@@ -1872,7 +1866,7 @@ protected_turn_receipt(struct protected_pager *pager, const struct snag_binary_r
     int rc = -1;
     if (matches && remember_protected_id(pager->turns, turn->turn) == 0 &&
         remember_protected_id(pager->requests, protected_id(input, "request")) == 0) {
-        rc = protected_pair_append(pager, turn->start, sequence, sequence);
+        rc = protected_pair_append(pager, turn->start, sequence, sequence, instance);
         if (!rc) {
             const json_t *row = turn->final_row ? json_array_get(rows, turn->final_row - 1u) : NULL;
             protected_final(pager, row);
@@ -1927,7 +1921,7 @@ protected_pair_record(void *opaque, const struct snag_binary_record *record, uin
         pager->turn_close = sequence;
     }
     if (pager->read.has_sealed && !pager->read.sealed_verified && pager->count &&
-        pager->read.sealed_instance[0] && pager->turn_possible && !pager->turn_close &&
+        pager->turn_possible && !pager->turn_close &&
         !pager->turn.start && !pager->turn.input && !pager->turn.compact[0] &&
         anchor_matches_tail(&after->before, &pager->read.sealed))
         pager->read.sealed_verified = true;
@@ -1958,15 +1952,8 @@ protected_pair_instance_matches(const struct protected_pager *pager,
     const struct protected_pair *pair, const json_t *data)
 {
     const char *instance = protected_id(data, "instance");
-    if (!instance) return false;
-    if (!pager->read.has_sealed) return !strcmp(instance, pager->instance);
-    if (!pager->read.sealed_verified) return false;
-    if (pair->input < pager->read.sealed.next_seq)
-        return pair->close < pager->read.sealed.next_seq &&
-            !strcmp(instance, pager->read.sealed_instance);
-    return pair->input >= pager->read.sealed.next_seq &&
-        pair->receipt >= pager->read.sealed.next_seq &&
-        pair->close >= pager->read.sealed.next_seq && !strcmp(instance, pager->instance);
+    return instance && (!pager->read.has_sealed || pager->read.sealed_verified) &&
+        !strcmp(instance, pair->instance);
 }
 
 static int

@@ -95,6 +95,7 @@
 
 - A supervisor can now stop an idle managed session at a verified journal
   boundary and resume it there without repeating the first prompt.
+  Protected history remains available across successive managed restarts.
 
 - Start a separate managed session from one verified exchange without repeating
   the original request.

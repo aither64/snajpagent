@@ -3138,6 +3138,11 @@ receipt closes the session to new input, controllers and terminal attachments.
 The owner keeps the journal locked and answers state and receipt requests
 until the supervisor stops it. If the reply is lost, look up the original
 request ID on that owner. Save the receipt before stopping the owner.
+If a restored owner has done no further work and still holds automatic work,
+you can prepare it again at the same journal boundary.
+After cancellation, wait for the turn to close and the cancellation to
+settle before preparing the owner.
+Restart still requires verified protection through the prepared boundary.
 .PP
 For a managed restart, the launcher supplies
 .B --resume
