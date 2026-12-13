@@ -240,7 +240,7 @@ struct import_writer {
     struct snag_sha256 semantic;
     struct snag_buf *prepared_log;
     struct snag_buf index;
-    bool indexed, stream_index, compress;
+    bool indexed, stream_index, compress, forked;
     int index_fd;
     const struct snag_context_control *control;
     struct snag_binary_identity identity;
@@ -452,6 +452,8 @@ import_event(void *opaque, const struct snag_session *state, uint64_t sequence,
     if (sequence == 1u) {
         struct snag_binary_identity identity = {.created_ms = state->last_time_ms};
         hex_bytes(identity.id, state->id, sizeof(identity.id));
+        if (writer->forked)
+            identity.required_read = identity.required_write = SNAG_BINARY_FEATURE_FORK;
         unsigned char header[SNAG_BINARY_HEADER_SIZE];
         snag_binary_header_encode(header, &identity);
         if (snag_binary_header_decode(header, sizeof(header), &identity, &writer->anchor) < 0 ||
@@ -1072,6 +1074,7 @@ snag_store_seed_binary_session(struct snag_session *prepared, struct snag_sessio
     struct import_writer writer = {.fd = target->log_fd, .source_fd = -1,
         .prepared_log = prepared->pending_log, .payload = {.max = SNAG_MAX_EVENT_LINE},
         .index = {.max = index->max}, .indexed = true,
+        .forked = prepared->fork != NULL,
         .producer.field = {.max = SNAG_MAX_EVENT_LINE}};
     snag_sha256_init(&writer.semantic);
     struct snag_session *sessions = malloc(3u * sizeof(*sessions));

@@ -146,8 +146,9 @@ snag_binary_header_encode(unsigned char out[SNAG_BINARY_HEADER_SIZE],
     memcpy(out, journal_magic, sizeof(journal_magic));
     put_le(out + 10, 2u, 2u); /* Draft major 0, minor 2: zero-free batch envelope. */
     put_le(out + 12, SNAG_BINARY_HEADER_SIZE, 4u);
-    /* Required reader/writer feature bits at 16/24 and reserved bytes at 56
-     * are zero in this draft. */
+    put_le(out + 16, identity->required_read, 8u);
+    put_le(out + 24, identity->required_write, 8u);
+    /* Reserved bytes at 56 remain zero. */
     memcpy(out + 32, identity->id, sizeof(identity->id));
     put_le(out + 48, identity->created_ms, 8u);
     digest(out, 64u, out + 64);
@@ -173,11 +174,14 @@ snag_binary_header_decode(const void *data, size_t size,
         get_le(bytes + 8, 2u) != 0u ||
         (get_le(bytes + 10, 2u) != 2u && get_le(bytes + 10, 2u) != 3u) ||
         get_le(bytes + 12, 4u) != SNAG_BINARY_HEADER_SIZE ||
-        get_le(bytes + 16, 8u) || get_le(bytes + 24, 8u) ||
+        (get_le(bytes + 16, 8u) & ~SNAG_BINARY_FEATURE_FORK) ||
+        (get_le(bytes + 24, 8u) & ~SNAG_BINARY_FEATURE_FORK) ||
         get_le(bytes + 56, 8u)) return invalid();
     digest(bytes, 64u, hash);
     if (memcmp(hash, bytes + 64, sizeof(hash))) return invalid();
-    struct snag_binary_identity decoded = {.created_ms = get_le(bytes + 48, 8u)};
+    struct snag_binary_identity decoded = {.created_ms = get_le(bytes + 48, 8u),
+        .required_read = get_le(bytes + 16, 8u),
+        .required_write = get_le(bytes + 24, 8u)};
     memcpy(decoded.id, bytes + 32, sizeof(decoded.id));
     struct snag_binary_anchor start = {.end = SNAG_BINARY_HEADER_SIZE, .next_seq = 1u};
     memcpy(start.digest, hash, sizeof(hash));

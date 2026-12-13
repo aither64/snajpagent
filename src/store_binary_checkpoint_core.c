@@ -13,7 +13,7 @@
  * copied payloads. */
 enum core_block {
     CONTROLS, ACCOUNTING, TEXTS, CALLS, PROCESSES, INPUTS, PAYLOADS, IRC,
-    ACTIVITY, GOAL_WAIT, GOALS, TIMERS, BLOCKS
+    ACTIVITY, GOAL_WAIT, GOALS, TIMERS, FORK, BLOCKS
 };
 #define CORE_HEADER (28u + BLOCKS * 8u)
 
@@ -22,6 +22,7 @@ core_blocks(uint16_t version)
 {
     return version == 2u ? IRC : version == 3u ? ACTIVITY :
         version == 4u ? GOAL_WAIT : version == 5u ? GOALS :
+        version == SNAG_BINARY_CORE_BASE_VERSION ? FORK :
         version == SNAG_BINARY_CORE_VERSION ? BLOCKS : 0u;
 }
 
@@ -514,6 +515,38 @@ goal_wait_read(int fd, const struct snag_binary_anchor *through,
     return rc;
 }
 
+static int
+fork_encode(struct snag_buf *out, const struct snag_session *state)
+{
+    unsigned char bytes[8];
+    put_number(bytes, state->fork ? 2u : 0u);
+    return snag_buf_append(out, bytes, sizeof(bytes));
+}
+
+static int
+fork_read(int fd, const struct snag_binary_anchor *through,
+    const struct snag_binary_checkpoint_index *access,
+    const struct snag_binary_checkpoint_section *block, struct snag_session *state, bool forked)
+{
+    if (!block->size) return forked ? snag_errno(EINVAL) : 0;
+    if (!block->data || block->size != 8u || state->fork) return snag_errno(EINVAL);
+    uint64_t sequence = get_number(block->data);
+    if (!sequence) return forked ? snag_errno(EINVAL) : 0;
+    if (!forked || sequence != 2u || sequence >= through->next_seq) return snag_errno(EINVAL);
+    const char *type = NULL;
+    json_t *data = NULL;
+    if (snag_binary_checkpoint_projection_read(fd, through, access, sequence,
+            &type, &data) < 0) return -1;
+    bool valid = type && !strcmp(type, "session_forked") &&
+        snag_session_fork_valid(data, state->id);
+    if (!valid) {
+        json_decref(data);
+        return snag_errno(EINVAL);
+    }
+    state->fork = data;
+    return 0;
+}
+
 int
 snag_binary_checkpoint_core_encode_version(struct snag_buf *out,
     const struct snag_binary_checkpoint_sources *sources, const struct snag_session *state,
@@ -521,7 +554,8 @@ snag_binary_checkpoint_core_encode_version(struct snag_buf *out,
 {
     if (!out || !sources || !state || out->len > out->max) return snag_errno(EINVAL);
     size_t count = core_blocks(version);
-    if (!count || (version == 2u && (state->irc_conversations || state->irc_activity)) ||
+    if (!count || (state->fork && version < SNAG_BINARY_CORE_VERSION) ||
+        (version == 2u && (state->irc_conversations || state->irc_activity)) ||
         (count <= GOAL_WAIT && json_object_get(state->strings, "goal_wait_for"))) {
         return snag_errno(EINVAL);
     }
@@ -553,7 +587,8 @@ snag_binary_checkpoint_core_encode_version(struct snag_buf *out,
         (count > ACTIVITY && activity_encode(&blocks[ACTIVITY], state) < 0) ||
         (count > GOAL_WAIT && goal_wait_encode(&blocks[GOAL_WAIT], sources, state) < 0) ||
         (count > GOALS && goals_encode(&blocks[GOALS], state) < 0) ||
-        (count > TIMERS && timers_encode(&blocks[TIMERS], state) < 0)) goto done;
+        (count > TIMERS && timers_encode(&blocks[TIMERS], state) < 0) ||
+        (count > FORK && fork_encode(&blocks[FORK], state) < 0)) goto done;
     unsigned char header[CORE_HEADER] = {(unsigned char)version, 0u, (unsigned char)count, 0u};
     put_number(header + 4u, sources->active_compact);
     put_number(header + 12u, sources->response_start);
@@ -792,6 +827,8 @@ snag_binary_checkpoint_core_read(int fd, const struct snag_binary_checkpoint_fra
         goal_wait_read(fd, anchor, access, &blocks[GOAL_WAIT], &sources, state) < 0 ||
         goals_read(fd, anchor, access, &blocks[GOALS], state) < 0 ||
         timers_read(fd, anchor, access, &blocks[TIMERS], state) < 0 ||
+        fork_read(fd, anchor, access, &blocks[FORK], state,
+            (frame->identity.required_read & SNAG_BINARY_FEATURE_FORK) != 0u) < 0 ||
         snag_timers_restore(state, sources.texts.slots[SNAG_BINARY_TEXT_TIMER].declaration,
             sources.texts.slots[SNAG_BINARY_TEXT_TIMER].original.target.offset) < 0 ||
         snag_goals_restore(state, sources.texts.slots[SNAG_BINARY_TEXT_GOAL_PROMPT].declaration,

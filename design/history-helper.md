@@ -239,6 +239,37 @@ The caller supplies the authorized journal, verified watermark and original
 producer instance. Native verification authenticates membership in that
 prefix. The caller controls access and can withdraw permission to publish.
 
+### Managed fork snapshot and child pages
+
+Add `snapshot: 1` to the protected first-page request to obtain one complete
+plain prompt and final answer for a managed fork. The helper accepts only a
+closed source with exactly that exchange. It returns `protected_snapshot` with
+exactly `type`, `session`, `watermark`, `first`, `last`, `initial`, `directory`,
+`journal`, `proof` and `rows`. Each text is nonempty and at most 16 KiB. The
+caller computes `snapshot_sha256` from the exact UTF-8 byte strings `user`, the
+user text, `assistant` and the assistant text, in that order. Each string is
+prefixed by its unsigned 64-bit big-endian byte length. There is no text
+normalization.
+
+A forked child uses the ordinary protected pairs reader with a request of at
+most 768 bytes including its newline.
+The request replaces `initial` with
+`fork: {source, watermark, operation, snapshot_sha256}` and retains the child
+`watermark`, `instance`, `directory`, `journal`, `through` and `before` fields.
+The helper binds that complete fork object into its retained key and echoes it
+unchanged. It requires the fork feature in the binary header, the unique
+sequence-2 `session_forked` event and a recomputed matching role-text digest.
+
+The inherited exchange is one indivisible oldest pair. It has rows
+`fork/<request_id>/user` and `fork/<item_id>/assistant` and one proof with
+exactly `fork: 1`, `seq: 2`, `request_id`, `turn_id`, `response_id` and
+`item_id`. Those IDs describe inherited rows only; they are not an input
+receipt or an executed local turn. A seed-only newest page returns that pair
+with `more: false` and `next_before: 0`. After the first child turn, the page
+contains the inherited pair followed by the ordinary version-3 protected pair
+when they fit. Older pages never split or duplicate the seed. Ordinary parent
+requests and non-fork paging retain their existing formats and checks.
+
 ### Protected direct page
 
 Before extending the first pair to a second, the writer checks that the

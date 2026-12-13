@@ -301,6 +301,7 @@ free_session_state(struct snag_session *session)
     json_decref(session->pending_input);
     json_decref(session->active_instructions);
     json_decref(session->response_public);
+    json_decref(session->fork);
     json_decref(session->checkpoint_context);
     json_decref(session->checkpoint_state);
     json_decref(session->skills_catalog);
@@ -1349,6 +1350,44 @@ download_queue_clear(struct snag_session *session, const json_t *data)
     return session->download_queue ? 0 : -1;
 }
 
+bool
+snag_session_fork_valid(const json_t *data, const char *child)
+{
+    if (!snag_json_exact_keys(data,
+            "version child source watermark operation user assistant snapshot_sha256 "
+            "request_id turn_id response_id item_id") ||
+        !json_is_integer(json_object_get(data, "version")) ||
+        json_integer_value(json_object_get(data, "version")) != 1)
+        return false;
+    const char *names[] = {"child", "source", "operation", "request_id", "turn_id",
+        "response_id", "item_id"};
+    const char *ids[sizeof(names) / sizeof(*names)];
+    for (size_t i = 0u; i < sizeof(names) / sizeof(*names); ++i) {
+        ids[i] = snag_json_string(data, names[i]);
+        if (!ids[i] || !snag_hex_is_lower(ids[i], SNAG_ID_HEX_LEN)) return false;
+        for (size_t j = 0u; j < i; ++j)
+            if (!strcmp(ids[i], ids[j])) return false;
+    }
+    if (child && strcmp(ids[0], child)) return false;
+    const json_t *watermark = json_object_get(data, "watermark");
+    const char *source_sha256 = snag_json_string(watermark, "sha256");
+    const char *snapshot_sha256 = snag_json_string(data, "snapshot_sha256");
+    uint64_t seq, end;
+    if (!snag_json_exact_keys(watermark, "seq end sha256") ||
+        snag_json_integer_u64(watermark, "seq", &seq) < 0 || seq < 2u ||
+        snag_json_integer_u64(watermark, "end", &end) < 0 ||
+        end < SNAG_BINARY_HEADER_SIZE || end > INT64_MAX ||
+        !source_sha256 || !snag_hex_is_lower(source_sha256, SNAG_SHA256_HEX_LEN) ||
+        !snapshot_sha256 || !snag_hex_is_lower(snapshot_sha256, SNAG_SHA256_HEX_LEN))
+        return false;
+    const char *user = snag_json_string(data, "user");
+    const char *assistant = snag_json_string(data, "assistant");
+    return user && assistant && snag_text_valid(user, 1u, 16u * 1024u) &&
+        snag_text_valid(assistant, 1u, 16u * 1024u) &&
+        strlen(user) == json_string_length(json_object_get(data, "user")) &&
+        strlen(assistant) == json_string_length(json_object_get(data, "assistant"));
+}
+
 static int
 apply_event(struct snag_session *, const char *, const json_t *, uint64_t, bool, bool,
     char *, size_t);
@@ -1429,6 +1468,11 @@ apply_event_one(struct snag_session *session, const char *type, const json_t *da
             !snag_strcpy(session->default_model, sizeof(session->default_model), model) ||
             !snag_strcpy(session->default_provider, sizeof(session->default_provider), provider))
             goto invalid;
+    } else if (!strcmp(type, "session_forked")) {
+        if (seq != 2u || session->fork || session->turn_count || session->active_turn ||
+            session->pending_input || !snag_session_fork_valid(data, session->id)) goto invalid;
+        session->fork = json_deep_copy(data);
+        if (!session->fork) return -1;
     } else if (session->delete_requested) {
         goto invalid;
     } else if (strcmp(type, "session_named") == 0) {
@@ -4843,6 +4887,7 @@ clone_session_state(const struct snag_session *source, struct snag_session *stag
     staged->pending_input = json_incref(source->pending_input);
     staged->active_instructions = json_incref(source->active_instructions);
     staged->response_public = json_incref(source->response_public);
+    staged->fork = json_incref(source->fork);
     staged->checkpoint_context = json_incref(source->checkpoint_context);
     staged->checkpoint_state = json_incref(source->checkpoint_state);
     staged->skills_catalog = json_incref(source->skills_catalog);
@@ -6204,7 +6249,7 @@ snag_session_binary_snapshot_capture(const struct snag_session *session,
         .core = {.max = SIZE_MAX},
         .provider = {.max = SIZE_MAX},
         .access = {.max = SIZE_MAX},
-        .core_version = SNAG_BINARY_CORE_VERSION,
+        .core_version = session->fork ? SNAG_BINARY_CORE_VERSION : SNAG_BINARY_CORE_BASE_VERSION,
         .provider_version = 1u};
     struct snag_binary_checkpoint_sources origins = {0};
     int rc = -1;
@@ -6215,7 +6260,8 @@ snag_session_binary_snapshot_capture(const struct snag_session *session,
         goto done;
     }
     if (snag_binary_checkpoint_sources_clone(&origins, &binary->sources) < 0 ||
-        snag_binary_checkpoint_core_encode(&staged.core, &origins, session) < 0 ||
+        snag_binary_checkpoint_core_encode_version(
+            &staged.core, &origins, session, staged.core_version) < 0 ||
         snag_binary_checkpoint_provider_encode(&staged.provider, session, recent, history) < 0) {
         snag_fail(error, error_size, errno, "cannot freeze native checkpoint sections");
         goto done;
@@ -7489,18 +7535,18 @@ snag_cwd_resolve(const char *cwd, const char *label, char *error, size_t error_s
     return resolved;
 }
 
-int
-snag_session_prepare(struct snag_session *session, const char *cwd, const char *provider,
-    const char *model, const char *effort, char *error, size_t error_size)
+static int
+session_prepare_id(struct snag_session *session, const char *id, const char *cwd,
+    const char *provider, const char *model, const char *effort, const json_t *fork,
+    char *error, size_t error_size)
 {
     char *resolved = snag_cwd_resolve(cwd, NULL, error, error_size);
     int rc = -1;
 
     if (!resolved) return -1;
-    if (snag_random_id(session->id) < 0) {
-        snag_errorf(error, error_size, "cryptographic session id generation failed");
-        goto out;
-    }
+    if (!snag_hex_is_lower(id, SNAG_ID_HEX_LEN) ||
+        (fork && !snag_session_fork_valid(fork, id))) goto invalid;
+    memcpy(session->id, id, SNAG_ID_HEX_LEN + 1u);
     session->pending_log = calloc(1u, sizeof(*session->pending_log));
     if (!session->pending_log) goto out;
     snag_buf_init(session->pending_log, SNAG_PENDING_LOG_MAX);
@@ -7508,9 +7554,35 @@ snag_session_prepare(struct snag_session *session, const char *cwd, const char *
         json_pack("{s:s,s:s,s:s,s:i,s:s,s:s}", "default_effort", effort, "default_model", model,
             "default_provider", provider, "format", 4, "protocol", "responses", "cwd", resolved),
         NULL, error, error_size);
+    if (!rc && fork)
+        rc = snag_session_commit(session, "session_forked", json_deep_copy((json_t *)fork),
+            NULL, error, error_size);
+    goto out;
+invalid:
+    (void)snag_fail(error, error_size, EINVAL, "invalid prepared fork session");
 out:
     free(resolved);
     return rc;
+}
+
+int
+snag_session_prepare(struct snag_session *session, const char *cwd, const char *provider,
+    const char *model, const char *effort, char *error, size_t error_size)
+{
+    char id[SNAG_ID_HEX_LEN + 1u];
+    if (snag_random_id(id) < 0)
+        return snag_errorf(error, error_size, "cryptographic session id generation failed");
+    return session_prepare_id(session, id, cwd, provider, model, effort, NULL,
+        error, error_size);
+}
+
+int
+snag_session_prepare_fork(struct snag_session *session, const char *id, const char *cwd,
+    const char *provider, const char *model, const char *effort, const json_t *fork,
+    char *error, size_t error_size)
+{
+    return session_prepare_id(session, id, cwd, provider, model, effort, fork,
+        error, error_size);
 }
 
 int

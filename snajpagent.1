@@ -3135,6 +3135,19 @@ new request with the current input guard to continue.
 For subscription sessions, a change to the stored login can prevent a
 managed restart even when the account stays the same.
 .PP
+A supervisor can start a separate managed session from one verified
+prompt and final answer. Check
+.B snapshot_ready
+against the idle source and its exact watermark before starting the child.
+Pass the sealed snapshot on file descriptor 4 and its digest with
+.BR --fork-sha256 .
+The child shows the inherited exchange as context. It starts idle
+with no local turns or usage. The first new prompt runs in the child
+and leaves the source session unchanged. The snapshot must contain one
+plain final answer. Each prompt and answer is limited to 16 KiB, and the
+sealed snapshot is limited to 512 KiB. This private startup is available on
+Linux.
+.PP
 Typed command requests use the same serialized owner queue and reconnect receipts.
 Completed dispatch returns an immutable report containing the command and its
 immediate output. Reports stay outside model context, survive owner restarts,
@@ -7297,9 +7310,10 @@ or delay_ms=0 cancels one timer and requires omitted or null text. Omit id only
 when one timer is armed; with none, cancellation is a successful no-op. An unknown
 ID fails and leaves other timers unchanged.
 .PP
-Schedules survive restart and fork. When due, one durable input receipt consumes
-the one-shot or rearms the recurring timer and retains its stored text for an
-ordinary model turn. The transcript identifies timer input as host continuation.
+Schedules survive restart and ordinary fork. A managed snapshot carries no
+timers. When due, one durable input receipt consumes the one-shot or rearms the
+recurring timer and retains its stored text for an ordinary model turn. The
+transcript identifies timer input as host continuation.
 Recovery retains the accepted pending input instead of firing it again.
 Recurring deadlines advance to the first future interval, coalescing missed
 periods into one wakeup after delay or restart. A timer turn leaves paused or
