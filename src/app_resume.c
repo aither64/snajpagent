@@ -74,10 +74,13 @@ resume_options_collect(struct app_state *app, struct resume_options *options)
             "--no-markdown", NULL) < 0) return -1;
     for (unsigned int i = 0u; i < snag_ui_verbosity(&app->ui); ++i)
         if (option(options, "-v", NULL) < 0) return -1;
-    if (option(options, config->irc.listen_explicit ? "--listen" : "--no-listen",
-            config->irc.listen_explicit ? config->irc.listen : NULL) < 0) return -1;
-    if (!config->irc.client_count && option(options, "--no-client", NULL) < 0) return -1;
-    for (size_t i = 0u; i < config->irc.client_count; ++i)
+    bool listen = !app->irc_supervised && config->irc.listen_explicit;
+    size_t clients = app->irc_supervised ? 0u : config->irc.client_count;
+    if (option(options, listen ? "--listen" : "--no-listen",
+            listen ? config->irc.listen : NULL) < 0)
+        return -1;
+    if (!clients && option(options, "--no-client", NULL) < 0) return -1;
+    for (size_t i = 0u; i < clients; ++i)
         if (option(options, "--client", config->irc.clients[i]) < 0) return -1;
     if (config->irc.model_nick[0] && !config->irc.model_nick_implicit &&
         option(options, "--model-nick", config->irc.model_nick) < 0) return -1;

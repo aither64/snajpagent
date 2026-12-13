@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "irc_internal.h"
 #include "fs.h"
 #include "json.h"
+#include "net.h"
 #include "wake.h"
 
 #include <errno.h>
@@ -11,9 +15,11 @@
 #include <string.h>
 
 #ifdef __linux__
+#include <endian.h>
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 #endif
 
@@ -74,6 +80,7 @@ struct irc_owner {
     size_t new_history;
     bool started, stopping, finished;
     bool hosting;
+    atomic_bool streams_retired;
     struct snag_irc_event ack; /* Mailbox-protected latest durable position. */
 };
 
@@ -286,14 +293,16 @@ run_owner(void *opaque)
         owner->request = NULL;
         pthread_mutex_unlock(&irc->mutex);
         if (stopping) break;
-        if (ack.stream[0] && snag_irc_core_ack(owner->core, &ack) < 0) {
+        bool retired = snag_irc_core_stop_if_control_ready(owner->core);
+        if (!retired && ack.stream[0] && snag_irc_core_ack(owner->core, &ack) < 0) {
             pthread_mutex_lock(&irc->mutex);
             irc->failure = errno ? errno : EIO;
             pthread_mutex_unlock(&irc->mutex);
             break;
         }
         if (request) {
-            request->result = execute(owner, request);
+            request->result = !request->retire && snag_irc_core_stop_if_control_ready(owner->core) ?
+                snag_errno(ESTALE) : execute(owner, request);
             request->saved_errno = errno;
             rc = refresh_view(owner);
             pthread_mutex_lock(&irc->mutex);
@@ -510,6 +519,7 @@ add_owner(struct snag_irc *irc, const struct snag_config *config, const char *cw
     if (!owner) return -1;
 
     owner->runtime = irc;
+    atomic_init(&owner->streams_retired, false);
     owner->settings = config->irc;
     owner->hosting = hosting;
     owner->target = (struct snag_irc_target){++irc->last_destination_id, 1u};
@@ -566,19 +576,26 @@ snag_irc_add(struct snag_irc *irc, const struct snag_config *config, const char 
 
 #ifdef __linux__
 static int
-prepare_stream(int fd, struct stat *identity)
+connected_stream(int fd, struct stat *identity)
 {
     struct sockaddr_storage peer;
     socklen_t address_size = sizeof(peer);
     int type;
     socklen_t type_size = sizeof(type);
 
-    if (snag_fd_cloexec(fd) < 0 || fstat(fd, identity) < 0 ||
+    if (fstat(fd, identity) < 0 ||
         getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_size) < 0 ||
         type_size != sizeof(type) || type != SOCK_STREAM ||
         getpeername(fd, (struct sockaddr *)&peer, &address_size) < 0 ||
         address_size < sizeof(peer.ss_family) || peer.ss_family != AF_UNIX)
         return -1;
+    return 0;
+}
+
+static int
+prepare_stream(int fd, struct stat *identity)
+{
+    if (snag_fd_cloexec(fd) < 0 || connected_stream(fd, identity) < 0) return -1;
     int flags = fcntl(fd, F_GETFL);
     return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
@@ -589,6 +606,7 @@ snag_irc_attach_streams(struct snag_irc *irc, const struct snag_config *config, 
     char *error, size_t error_size)
 {
     struct stat agent, operator;
+    bool admitted = false;
     int rc;
 
     if (!irc || !irc->streams_only || !config || !cwd || !endpoint ||
@@ -601,16 +619,422 @@ snag_irc_attach_streams(struct snag_irc *irc, const struct snag_config *config, 
         (agent.st_dev == operator.st_dev && agent.st_ino == operator.st_ino)) {
         rc = snag_fail(error, error_size, EINVAL, "managed IRC needs two distinct Unix streams");
     } else {
+        admitted = true;
         rc = add_owner(irc, config, cwd, side == SNAG_IRC_STREAM_HOST, endpoint, &streams,
             error, error_size);
     }
 
     int saved = errno;
+    if (admitted && rc < 0) {
+        if (streams.agent_fd >= 0) (void)shutdown(streams.agent_fd, SHUT_RDWR);
+        if (streams.operator_fd >= 0) (void)shutdown(streams.operator_fd, SHUT_RDWR);
+    }
     if (streams.agent_fd >= 0) (void)close(streams.agent_fd);
     if (streams.operator_fd >= 0 && streams.operator_fd != streams.agent_fd)
         (void)close(streams.operator_fd);
     errno = saved;
     return rc;
+}
+
+/* Space for the valid packet. Linux discards rights beyond the available
+ * space; refusal must still account for every descriptor it installed. */
+#define CUSTODY_CONTROL_BYTES (CMSG_SPACE(sizeof(struct ucred)) + CMSG_SPACE(2u * sizeof(int)))
+#define CUSTODY_FD_MAX (CUSTODY_CONTROL_BYTES / sizeof(int))
+
+/* Linux can also install a pidfd if the inherited socket enabled SO_PASSPIDFD. */
+#ifndef SCM_PIDFD
+#define SCM_PIDFD 4
+#endif
+
+struct snag_irc_custody {
+    struct ucred creator;
+    struct stat writer_lock;
+    struct snag_irc_custody_record last_offer;
+    bool active;
+    struct snag_irc_streams held;
+    int control;
+    int deferred[CUSTODY_FD_MAX];
+    size_t deferred_count;
+};
+
+struct custody_rights {
+    int fd[CUSTODY_FD_MAX];
+    size_t count;
+};
+
+static bool
+same_custody_file(const struct stat *left, const struct stat *right)
+{
+    return left->st_dev == right->st_dev && left->st_ino == right->st_ino;
+}
+
+static uint64_t
+custody_number(const unsigned char bytes[8u])
+{
+    uint64_t value;
+    memcpy(&value, bytes, sizeof(value));
+    return le64toh(value);
+}
+
+static void
+custody_number_write(unsigned char bytes[8u], uint64_t value)
+{
+    value = htole64(value);
+    memcpy(bytes, &value, sizeof(value));
+}
+
+static bool
+custody_zero(const void *data, size_t size)
+{
+    const unsigned char *bytes = data;
+    for (size_t i = 0u; i < size; ++i)
+        if (bytes[i]) return false;
+    return true;
+}
+
+static void
+close_custody_stream(int fd)
+{
+    if (fd < 0) return;
+    (void)shutdown(fd, SHUT_RDWR);
+    (void)close(fd);
+}
+
+static void
+release_custody_pair(struct snag_irc_custody *custody)
+{
+    close_custody_stream(custody->held.agent_fd);
+    close_custody_stream(custody->held.operator_fd);
+    custody->held = (struct snag_irc_streams){-1, -1};
+}
+
+void
+snag_irc_custody_retire(struct snag_irc_custody *custody)
+{
+    if (!custody) return;
+    release_custody_pair(custody);
+    close_custody_stream(custody->control);
+    custody->control = -1;
+}
+
+void
+snag_irc_custody_free_after_unlock(struct snag_irc_custody *custody)
+{
+    if (!custody) return;
+    snag_irc_custody_retire(custody);
+    for (size_t i = 0u; i < custody->deferred_count; ++i)
+        (void)close(custody->deferred[i]);
+    free(custody);
+}
+
+static void
+refuse_custody_rights(struct snag_irc_custody *custody, const struct custody_rights *rights)
+{
+    for (size_t i = 0u; i < rights->count; ++i) {
+        int fd = rights->fd[i];
+        struct stat identity;
+
+        /* Closing any descriptor of this inode drops the process's POSIX
+         * lock. Hold aliases, including uncertain identities, until unlock.
+         * This is the only refused packet before the control is retired. */
+        if (fstat(fd, &identity) < 0 || same_custody_file(&identity, &custody->writer_lock))
+            custody->deferred[custody->deferred_count++] = fd;
+        else
+            (void)close(fd);
+    }
+}
+
+static int
+custody_send(int fd, const struct snag_irc_custody_record *record)
+{
+    ssize_t sent = send(fd, record, sizeof(*record), MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (sent < 0) return -1;
+    return (size_t)sent == sizeof(*record) ? 0 : snag_errno(EPROTO);
+}
+
+static int
+custody_creator(int fd, struct ucred *creator)
+{
+    struct sockaddr_un address;
+    socklen_t address_size = sizeof(address);
+    socklen_t size = sizeof(*creator);
+    int setting;
+    socklen_t setting_size = sizeof(setting);
+
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &setting, &setting_size) < 0 ||
+        setting_size != sizeof(setting) || setting != SOCK_SEQPACKET ||
+        getsockname(fd, (struct sockaddr *)&address, &address_size) < 0 ||
+        address_size != offsetof(struct sockaddr_un, sun_path) || address.sun_family != AF_UNIX)
+        return snag_errno(EINVAL);
+    address_size = sizeof(address);
+    setting_size = sizeof(setting);
+    if (getpeername(fd, (struct sockaddr *)&address, &address_size) < 0 ||
+        address_size != offsetof(struct sockaddr_un, sun_path) || address.sun_family != AF_UNIX ||
+        getsockopt(fd, SOL_SOCKET, SO_PASSCRED, &setting, &setting_size) < 0 ||
+        setting_size != sizeof(setting) || setting != 1)
+        return snag_errno(EINVAL);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, creator, &size) < 0 || size != sizeof(*creator) ||
+        creator->pid <= 0 || creator->uid != geteuid())
+        return snag_errno(EACCES);
+    return 0;
+}
+
+int
+snag_irc_custody_prepare(int control_fd)
+{
+    struct ucred creator;
+    if (custody_creator(control_fd, &creator) < 0) return -1;
+    return snag_fd_cloexec(control_fd);
+}
+
+int
+snag_irc_custody_open(struct snag_irc_custody **out, int control_fd, int writer_lock_fd,
+    const char *session, const char *instance)
+{
+    if (!out) return snag_errno(EINVAL);
+    *out = NULL;
+    if (!session || !instance || !snag_hex_is_lower(session, SNAG_ID_HEX_LEN) ||
+        !snag_hex_is_lower(instance, SNAG_ID_HEX_LEN))
+        return snag_errno(EINVAL);
+    struct ucred creator;
+    struct stat lock;
+    if (custody_creator(control_fd, &creator) < 0 || snag_fd_cloexec(control_fd) < 0 ||
+        fstat(writer_lock_fd, &lock) < 0)
+        return -1;
+    if (!S_ISREG(lock.st_mode) || lock.st_uid != geteuid()) return snag_errno(EINVAL);
+    struct snag_irc_custody *custody = calloc(1u, sizeof(*custody));
+    if (!custody) return -1;
+    custody->creator = creator;
+    custody->writer_lock = lock;
+    custody->control = control_fd;
+    custody->held = (struct snag_irc_streams){-1, -1};
+    custody->last_offer.version = SNAG_IRC_CUSTODY_VERSION;
+    custody->last_offer.operation = SNAG_IRC_CUSTODY_REGISTER;
+    memcpy(custody->last_offer.session, session, SNAG_ID_HEX_LEN);
+    memcpy(custody->last_offer.instance, instance, SNAG_ID_HEX_LEN);
+    if (custody_send(control_fd, &custody->last_offer) < 0) {
+        int saved = errno;
+        (void)shutdown(control_fd, SHUT_RDWR);
+        free(custody);
+        return snag_errno(saved);
+    }
+    *out = custody;
+    return 0;
+}
+
+static bool
+custody_ancillary(struct snag_irc_custody *custody, struct msghdr *msg,
+    struct custody_rights *rights)
+{
+    bool valid = !(msg->msg_flags & (MSG_TRUNC | MSG_CTRUNC));
+    bool authenticated = false;
+    bool saw_credentials = false;
+    bool saw_rights = false;
+
+    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(msg); cmsg; cmsg = CMSG_NXTHDR(msg, cmsg)) {
+        size_t offset = (unsigned char *)cmsg - (unsigned char *)msg->msg_control;
+        if (cmsg->cmsg_len < CMSG_LEN(0u) || cmsg->cmsg_len > msg->msg_controllen - offset)
+            return false;
+        size_t length = cmsg->cmsg_len - CMSG_LEN(0u);
+        if (cmsg->cmsg_level != SOL_SOCKET) {
+            valid = false;
+        } else if (cmsg->cmsg_type == SCM_RIGHTS || cmsg->cmsg_type == SCM_PIDFD) {
+            size_t count = length / sizeof(int);
+            if (count > CUSTODY_FD_MAX - rights->count) return false;
+            memcpy(rights->fd + rights->count, CMSG_DATA(cmsg), count * sizeof(int));
+            rights->count += count;
+            if (cmsg->cmsg_type != SCM_RIGHTS || saw_rights || length != 2u * sizeof(int))
+                valid = false;
+            saw_rights = true;
+        } else if (cmsg->cmsg_type == SCM_CREDENTIALS) {
+            struct ucred sender;
+            if (saw_credentials || length != sizeof(sender)) {
+                valid = false;
+            } else {
+                memcpy(&sender, CMSG_DATA(cmsg), sizeof(sender));
+                authenticated = sender.pid == custody->creator.pid &&
+                    sender.uid == custody->creator.uid && sender.gid == custody->creator.gid;
+            }
+            saw_credentials = true;
+        } else {
+            valid = false;
+        }
+    }
+    return valid && authenticated;
+}
+
+static bool
+custody_scope(const struct snag_irc_custody *custody, const struct snag_irc_custody_record *record)
+{
+    const struct snag_irc_custody_record *last = &custody->last_offer;
+    const char *end = memchr(record->endpoint, '\0', sizeof(record->endpoint));
+
+    return record->version == SNAG_IRC_CUSTODY_VERSION &&
+        !memcmp(record->session, last->session, sizeof(last->session)) &&
+        !memcmp(record->instance, last->instance, sizeof(last->instance)) &&
+        (record->side == SNAG_IRC_STREAM_HOST || record->side == SNAG_IRC_STREAM_CLIENT) &&
+        end && custody_zero(end, sizeof(record->endpoint) - (size_t)(end - record->endpoint)) &&
+        snag_irc_stream_endpoint_valid(record->endpoint) &&
+        custody_zero(record->streams, sizeof(record->streams));
+}
+
+static int
+accept_custody_offer(struct snag_irc_custody *custody, struct snag_irc_custody_record *record,
+    struct custody_rights *rights)
+{
+    struct stat agent;
+    struct stat operator;
+
+    if (rights->count != 2u || custody->held.agent_fd >= 0 || custody->active ||
+        custody_number(record->transfer) <= custody_number(custody->last_offer.transfer) ||
+        connected_stream(rights->fd[0], &agent) < 0 ||
+        connected_stream(rights->fd[1], &operator) < 0 ||
+        same_custody_file(&agent, &operator))
+        return snag_errno(EPROTO);
+    custody->held = (struct snag_irc_streams){rights->fd[0], rights->fd[1]};
+    rights->count = 0;
+    custody->last_offer = *record;
+    record->operation = SNAG_IRC_CUSTODY_ACCEPTED;
+    custody_number_write(record->streams[0].device, (uint64_t)agent.st_dev);
+    custody_number_write(record->streams[0].inode, (uint64_t)agent.st_ino);
+    custody_number_write(record->streams[1].device, (uint64_t)operator.st_dev);
+    custody_number_write(record->streams[1].inode, (uint64_t)operator.st_ino);
+    return custody_send(custody->control, record);
+}
+
+static bool
+custody_exact_offer(const struct snag_irc_custody *custody,
+    const struct snag_irc_custody_record *record, const struct custody_rights *rights)
+{
+    const struct snag_irc_custody_record *last = &custody->last_offer;
+    return !rights->count && record->side == last->side &&
+        !memcmp(record->transfer, last->transfer, sizeof(last->transfer)) &&
+        !memcmp(record->endpoint, last->endpoint, sizeof(last->endpoint));
+}
+
+static int
+accept_custody_release(struct snag_irc_custody *custody, struct snag_irc_custody_record *record,
+    const struct custody_rights *rights)
+{
+    if ((!custody->active && custody->held.agent_fd < 0) ||
+        !custody_exact_offer(custody, record, rights)) {
+        return snag_errno(EPROTO);
+    }
+    release_custody_pair(custody);
+    custody->active = false;
+    record->operation = SNAG_IRC_CUSTODY_RELEASED;
+    return custody_send(custody->control, record);
+}
+
+static int
+activate_custody(struct snag_irc_custody *custody, struct snag_irc_custody_record *record,
+    const struct custody_rights *rights, struct snag_irc *irc, const struct snag_config *config,
+    const char *cwd)
+{
+    if (custody->active || custody->held.agent_fd < 0 ||
+        !custody_exact_offer(custody, record, rights)) {
+        return snag_errno(EPROTO);
+    }
+    struct snag_irc_streams streams = custody->held;
+    custody->held = (struct snag_irc_streams){-1, -1};
+    char error[128] = {0};
+    if (snag_irc_attach_streams(irc, config, cwd, record->side, record->endpoint,
+            streams, error, sizeof(error)) < 0) {
+        return -1;
+    }
+    struct irc_owner *owner = irc->owners[0];
+    snag_irc_core_watch_streams(owner->core, custody->control, &owner->streams_retired);
+    custody->active = true;
+    record->operation = SNAG_IRC_CUSTODY_ACTIVATED;
+    return custody_send(custody->control, record);
+}
+
+static bool
+custody_pending(const struct snag_irc_custody *custody)
+{
+    if (custody->control < 0) return false;
+    snag_socket_event fd = {.fd = custody->control, .events = SNAG_NET_READ};
+    int rc;
+    do {
+        rc = snag_socket_poll(&fd, 1u, 0);
+    } while (rc < 0 && errno == EINTR);
+    return rc != 0;
+}
+
+int
+snag_irc_custody_fd(const struct snag_irc_custody *custody)
+{
+    return custody ? custody->control : -1;
+}
+
+bool
+snag_irc_custody_live(const struct snag_irc_custody *custody, const struct snag_irc *irc)
+{
+    return custody && custody->active && custody->control >= 0 && irc && irc->owner_count &&
+        !atomic_load(&irc->owners[0]->streams_retired) && !custody_pending(custody);
+}
+
+static int
+retire_custody_owner(struct snag_irc_custody *custody, struct snag_irc *irc)
+{
+    if (!irc || !irc->owner_count) return 0;
+    const struct snag_irc_custody_record *last = &custody->last_offer;
+    return snag_irc_remove(irc, last->side == SNAG_IRC_STREAM_HOST, last->endpoint, NULL, 0u);
+}
+
+int
+snag_irc_custody_service(struct snag_irc_custody *custody, struct snag_irc *irc,
+    const struct snag_config *config, const char *cwd, bool idle)
+{
+    if (!custody || custody->control < 0) return snag_errno(EBADF);
+    bool pending = custody_pending(custody);
+    /* Keep unread control visible to the stream owner until its thread joins. */
+    if (custody->active && (pending || !snag_irc_custody_live(custody, irc)) &&
+        retire_custody_owner(custody, irc) < 0) {
+        return -1;
+    }
+    if (!pending) return 0;
+    struct snag_irc_custody_record record;
+    struct custody_rights rights = {0};
+    union {
+        struct cmsghdr align;
+        unsigned char bytes[CUSTODY_CONTROL_BYTES];
+    } control;
+    struct iovec data = {.iov_base = &record, .iov_len = sizeof(record)};
+    struct msghdr msg = {.msg_iov = &data, .msg_iovlen = 1u, .msg_control = control.bytes,
+        .msg_controllen = sizeof(control.bytes)};
+    ssize_t count = recvmsg(custody->control, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+    if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
+
+    int rc = -1;
+    if (count >= 0) {
+        bool valid = custody_ancillary(custody, &msg, &rights);
+        if (!count && !msg.msg_controllen)
+            errno = ECONNRESET;
+        else if (!valid || (size_t)count != sizeof(record) || !custody_scope(custody, &record))
+            errno = EPROTO;
+        else if (record.operation == SNAG_IRC_CUSTODY_OFFER && idle)
+            rc = accept_custody_offer(custody, &record, &rights);
+        else if (record.operation == SNAG_IRC_CUSTODY_RELEASE)
+            rc = accept_custody_release(custody, &record, &rights);
+        else if (record.operation == SNAG_IRC_CUSTODY_ACTIVATE && idle && irc)
+            rc = activate_custody(custody, &record, &rights, irc, config, cwd);
+        else
+            errno = EPROTO;
+    }
+    if (rc == 0) return 1;
+    int saved = errno;
+    refuse_custody_rights(custody, &rights);
+    (void)shutdown(custody->control, SHUT_RDWR);
+    if (retire_custody_owner(custody, irc) < 0) return -1;
+    snag_irc_custody_retire(custody);
+    return snag_errno(saved);
+}
+
+int
+snag_irc_custody_dispatch(struct snag_irc_custody *custody)
+{
+    return snag_irc_custody_service(custody, NULL, NULL, NULL, true);
 }
 #endif /* __linux__ */
 

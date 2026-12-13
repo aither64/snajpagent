@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Exercise the inherited control on a detached native owner."""
+import array
+import fcntl
+import hashlib
+import os
+import pty
+import select
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import unittest
+import uuid
+from pathlib import Path
+
+from store_history import read_events
+import test_history_helper as history
+from test_session_view import BINARY, View, exact
+from tmux_terminal import FakeResponses
+
+
+RECORD = struct.Struct("<BBB32s32sQ256sQQQQ")
+CREDS = struct.Struct("3i")
+ENDPOINT = b"fixture/0123456789abcdef0123456789abcdef".ljust(256, b"\0")
+REGISTER, OFFER, RELEASE, ACCEPTED, RELEASED, ACTIVATE, ACTIVATED = range(1, 8)
+
+
+def sha256(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+@unittest.skipUnless(sys.platform == "linux", "managed IRC requires Linux VM")
+class ManagedIRCTests(unittest.TestCase):
+    wait_terminal = history.ProtectedHistoryTests.wait_terminal
+    stop_managed = history.ProtectedHistoryTests.stop_managed
+    managed_new_observer = history.ProtectedHistoryTests.managed_new_observer
+    terminate_fixture_owner = staticmethod(history.ProtectedHistoryTests.terminate_fixture_owner)
+
+    def pair(self, kind=socket.SOCK_STREAM):
+        pair = socket.socketpair(type=kind)
+        for sock in pair:
+            sock.settimeout(8)
+            self.addCleanup(sock.close)
+        return pair
+
+    def launch(self, name, opt_in=True, invalid_fd=False):
+        temporary = tempfile.TemporaryDirectory(prefix="sjirc-")
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        state = root / "state"
+        auth = root / "auth"
+        for directory in (state, auth):
+            directory.mkdir(mode=0o700)
+        request = uuid.uuid4().hex
+        prompt = f"synthetic {name} assignment"
+        provider = FakeResponses()
+        self.addCleanup(provider.close)
+        busy, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def respond(handler, wire, sequence):
+            if provider.latest_user(wire) == "synthetic busy release":
+                busy.set()
+                assert release.wait(8), "fixture did not release its response"
+            body = provider.response_body(sequence, "synthetic completion").encode()
+            provider.reply(handler, body, close_header=True)
+
+        provider.runtime_handler = respond
+        config = f"""[agent]
+provider = codex-lb
+model = host-model
+reasoning_effort = medium
+auto_update = false
+read_agents_md = false
+[provider codex-lb]
+auth = api_key
+base_url = http://127.0.0.1:{provider.port}/v1
+api_key = "{provider.credential}"
+exact_token_count = false
+[irc]
+room_name = lab
+model_nick = {name}_agent
+operator_nick = {name}_operator
+[ui]
+color = never
+prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}}{{rollout-active: BUSY>}}
+"""
+        frozen = root / "frozen.ini"
+        frozen.write_text(config)
+        frozen.chmod(0o600)
+        ready, child_ready = self.pair()
+        kind = socket.SOCK_STREAM if invalid_fd else socket.SOCK_SEQPACKET
+        irc, child_irc = self.pair(kind)
+        for sock in (irc, child_irc):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        control, child_control = self.pair()
+        status, child_status = self.pair(socket.SOCK_DGRAM)
+        master, slave = pty.openpty()
+        with os.fdopen(master, "rb", buffering=0) as terminal, os.fdopen(slave, "rb") as tty:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
+            setup = "import os,sys; os.dup2(4,5); os.close(4); os.execv(sys.argv[1],sys.argv[1:])"
+            command = [sys.executable, "-c", history.MANAGED_FRONTEND_CUSTODIAN,
+                       str(child_control.fileno()), str(child_status.fileno()),
+                       str(child_ready.fileno()), str(child_irc.fileno()), "0", "0",
+                       sys.executable, "-c", setup, str(BINARY), "--internal-managed-new-v1",
+                       "--dotdir", str(state), "--config", str(frozen), "--auth-dir", str(auth),
+                       "--name", name, "--config-sha256", sha256(config),
+                       "--initial-sha256", sha256(request + sha256(prompt))]
+            if opt_in:
+                command.append("--irc-control-v1")
+            inherited = (child_control, child_status, child_ready, child_irc)
+            process = subprocess.Popen(command, stdin=tty, stdout=tty, stderr=tty, cwd=root,
+                pass_fds=tuple(sock.fileno() for sock in inherited),
+                env={"HOME": str(root), "LANG": "C.UTF-8", "TERM": "xterm-256color",
+                     "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"})
+            for sock in inherited:
+                sock.close()
+            try:
+                front = history.ManagedFrontend(process, control, status)
+            except BaseException:
+                control.close()
+                process.wait(timeout=12)
+                raise
+            self.addCleanup(front.close)
+            if invalid_fd:
+                self.assertEqual(front.wait(8), 2)
+                self.assertEqual(ready.recv(1), b"")
+                self.assertFalse((state / "sessions").exists())
+                return None
+            self.assertEqual(exact(ready, 8), b"SA\x05\x02 \x00\x00\x00")
+            session = exact(ready, 32)
+            self.assertEqual(ready.recv(1), b"")
+            journal = state / "sessions" / session.decode() / "journal.bin"
+            observer = self.managed_new_observer(journal.parent, front)
+            observer.until("state")
+            self.wait_terminal(master, b"READY>")
+            os.write(master, b"unauthorized terminal input\r")
+            self.wait_terminal(master, b"READY>")
+        front.wait(8)
+        view = View(journal.parent)
+        self.addCleanup(view.close)
+        self.assertEqual(view.capabilities["instance"], observer.capabilities["instance"])
+        view.bind()
+        instance = view.capabilities["instance"].encode()
+        pid, uid, gid = CREDS.unpack(view.peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        self.assertNotEqual(pid, front.pid)
+        if opt_in:
+            record = self.reply(irc, (pid, uid, gid))
+            self.assertEqual(record, (1, REGISTER, 0, session, instance, 0, bytes(256), 0, 0, 0, 0))
+        self.assertEqual(provider.requests, [])
+        return view, journal, irc, (pid, uid, gid), (session, instance), request, prompt, busy, release
+
+    def reply(self, sock, creds):
+        packet, ancillary, flags, _ = sock.recvmsg(RECORD.size, socket.CMSG_SPACE(CREDS.size),
+                                                  socket.MSG_CMSG_CLOEXEC)
+        self.assertFalse(flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC))
+        self.assertEqual(ancillary, [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, CREDS.pack(*creds))])
+        return RECORD.unpack(packet)
+
+    def send(self, sock, ids, operation, side, transfer, streams=()):
+        record = (1, operation, side, *ids, transfer, ENDPOINT, 0, 0, 0, 0)
+        rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                   array.array("i", [item.fileno() for item in streams]))] if streams else []
+        self.assertEqual(sock.sendmsg([RECORD.pack(*record)], rights), RECORD.size)
+        return record
+
+    def offer(self, sock, ids, creds, side, transfer, streams):
+        record = self.send(sock, ids, OFFER, side, transfer, streams)
+        topology = []
+        for stream in streams:
+            info = os.fstat(stream.fileno())
+            topology.extend((info.st_dev, info.st_ino))
+        self.assertEqual(self.reply(sock, creds), (1, ACCEPTED, *record[2:7], *topology))
+
+    def command(self, sock, ids, creds, operation, side, transfer, result):
+        record = self.send(sock, ids, operation, side, transfer)
+        self.assertEqual(self.reply(sock, creds), (1, result, *record[2:]))
+
+    def completed(self, view, after=0):
+        return view.until("state", lambda msg: not msg["state"]["active"] and
+                          msg["state"]["seq"] > after)["state"]["seq"]
+
+    def test_default_and_invalid_descriptor(self):
+        self.launch("invalid", invalid_fd=True)
+        view, journal, irc, _, ids, request, prompt, _, _ = self.launch("default", opt_in=False)
+        agent, operator = self.pair(), self.pair()
+        before = journal.read_bytes()
+        self.send(irc, ids, OFFER, 1, 1, (agent[0], operator[0]))
+        self.assertFalse(select.select([irc, agent[1], operator[1]], [], [], 0)[0])
+        self.assertEqual(journal.read_bytes(), before)
+        result = view.result(view.submit(prompt, request=request))
+        self.assertEqual(result["status"], "committed")
+        self.completed(view, result["seq"])
+        self.stop_managed(view)
+
+    def test_early_offer_is_retired_without_activity(self):
+        view, journal, irc, _, ids, request, prompt, _, _ = self.launch("early")
+        agent, operator = self.pair(), self.pair()
+        before = journal.read_bytes()
+        self.send(irc, ids, OFFER, 1, 1, (agent[0], operator[0]))
+        agent[0].close()
+        operator[0].close()
+        for sock in (irc, agent[1], operator[1]):
+            self.assertEqual(sock.recv(1), b"")
+        self.assertEqual(journal.read_bytes(), before)
+        result = view.result(view.submit(prompt, request=request))
+        self.assertEqual(result["status"], "committed")
+        self.completed(view, result["seq"])
+        self.stop_managed(view)
+
+    def test_detached_roles_release_and_reconnect(self):
+        lead = self.launch("lead")
+        member = self.launch("member")
+        for view, _, _, _, _, request, prompt, _, _ in (lead, member):
+            result = view.result(view.submit(prompt, request=request))
+            self.assertEqual((result["status"], result["event"]), ("committed", "input_received"))
+            self.completed(view, result["seq"])
+        for transfer in (1, 2):
+            agent, operator = self.pair(), self.pair()
+            after = read_events(lead[1])[-1]["seq"]
+            for side, (_, journal, irc, creds, ids, *_) in enumerate((lead, member)):
+                before = journal.read_bytes()
+                self.offer(irc, ids, creds, side, transfer, (agent[side], operator[side]))
+                self.assertEqual(journal.read_bytes(), before)
+            self.assertFalse(select.select([*agent, *operator], [], [], 0)[0])
+            for side, (_, _, irc, creds, ids, *_) in enumerate((lead, member)):
+                self.command(irc, ids, creds, ACTIVATE, side, transfer, ACTIVATED)
+
+            deadline = time.monotonic() + 8
+            while True:
+                events = [row["data"] for row in read_events(lead[1]) if row["seq"] > after and
+                          row["type"] in ("irc_event", "irc_event_v2")]
+                joined = {row["nick"] for row in events if row["kind"] == "join"}
+                modes = [row["text"] for row in events if row["kind"] == "mode"]
+                if {"member_agent", "member_operator"} <= joined and "+o member_operator" in modes:
+                    self.assertNotIn("+o member_agent", modes)
+                    break
+                self.assertLess(time.monotonic(), deadline, "both inherited roles must join")
+                time.sleep(.02)
+            lead_owner, _, lead_ctl, lead_creds, lead_ids, _, _, busy, release = lead
+            if transfer == 1:
+                result = lead_owner.result(lead_owner.submit("synthetic busy release"))
+                self.assertEqual(result["status"], "committed")
+                self.assertTrue(busy.wait(8))
+                self.command(lead_ctl, lead_ids, lead_creds, RELEASE, 0, transfer, RELEASED)
+                release.set()
+                self.completed(lead_owner, result["seq"])
+            else:
+                lead_ctl.close()
+            for stream in (*agent, *operator):
+                while stream.recv(4096):
+                    pass
+            self.command(member[2], member[4], member[3], RELEASE, 1, transfer, RELEASED)
+        for view, *_ in (lead, member):
+            recovered = View(lead[1].parent if view is lead[0] else member[1].parent)
+            self.addCleanup(recovered.close)
+            self.assertEqual(recovered.capabilities["instance"], view.capabilities["instance"])
+            self.stop_managed(view)
+
+
+if __name__ == "__main__":
+    unittest.main()

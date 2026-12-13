@@ -41,6 +41,12 @@ struct snag_ui {
     /* Engine-only semantic output acknowledgement. Borrowed text, no terminal frames. */
     void (*observe)(void *, const char *, const char *, const char *);
     void *observe_opaque;
+#if defined(__linux__) && SNAJPAGENT_VM
+    /* Engine-owned managed control. Presentation never reads the descriptor. */
+    int irc_control_fd;
+    int (*irc_control_service)(void *, bool idle);
+    void *irc_control_opaque;
+#endif
     uint64_t turn_generation;
     uint64_t input_received_ms, input_turn_generation;
     char label[SNAG_TERM_LABEL_BYTES];

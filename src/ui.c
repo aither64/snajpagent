@@ -3,6 +3,7 @@
 #include "unicode.h"
 #include "irc.h"
 #include "irc_address.h"
+#include "net.h"
 #include "presentation.h"
 #include "session_relay.h"
 #include "session_view.h"
@@ -4697,6 +4698,12 @@ poll_action(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, c
         snag_ui_view_result(ui, ui->view_request, "rejected", 0u, "input was not admitted") < 0)
         return -1;
     for (;;) {
+#if defined(__linux__) && SNAJPAGENT_VM
+        if (ui->irc_control_service) {
+            int serviced = ui->irc_control_service(ui->irc_control_opaque, owner_loop);
+            if (serviced) return serviced < 0 ? -1 : 0;
+        }
+#endif
         bool notified = snag_wakeup_drain(runtime->actions.wake[0]);
         int fatal = atomic_load(&runtime->fatal);
         if (fatal) {
@@ -4741,7 +4748,21 @@ poll_action(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, c
         uint64_t now = snag_monotonic_ms();
         if (timeout_ms >= 0 && now >= deadline) return 0;
         int remaining = timeout_ms < 0 ? -1 : (int)(deadline - now);
-        if (snag_wakeup_wait(runtime->actions.wake[0], remaining) < 0) {
+        int ready;
+#if defined(__linux__) && SNAJPAGENT_VM
+        if (ui->irc_control_service && ui->irc_control_fd >= 0) {
+            snag_socket_event fds[] = {
+                {runtime->actions.wake[0], SNAG_NET_READ, 0},
+                {ui->irc_control_fd, SNAG_NET_READ, 0},
+            };
+            ready = snag_socket_poll(fds, 2u, remaining);
+            if (ready > 0 && fds[1].revents) {
+                return ui->irc_control_service(ui->irc_control_opaque, owner_loop) < 0 ? -1 : 0;
+            }
+        } else
+#endif
+            ready = snag_wakeup_wait(runtime->actions.wake[0], remaining);
+        if (ready < 0) {
             if (errno == EINTR) return 0;
             return -1;
         }

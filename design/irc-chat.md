@@ -795,8 +795,8 @@ fence Team-coupled cores before writing another opaque identity.
 
 The caller closes a failed runtime to join its owner and release descriptors.
 On a partial transfer, the supervisor shuts down all prepared streams and
-disposes of its retained and untransferred copies. The supervisor and managed
-bootstrap own descriptor handoff, Team grant checks and revocation.
+disposes of its retained and untransferred copies. Membership and admission
+are the supervisor's responsibility.
 
 Failure to start the explicitly requested local listener is a startup error.
 An address-in-use collision stops startup with the endpoint and reason visible
@@ -806,6 +806,63 @@ when an address family is unavailable.
 Failure of one outgoing connection is recoverable and visible. If every
 network link is down, the local UI and agent session remain usable and queued
 outbound chat is bounded rather than allowed to grow without limit.
+
+### Private Linux stream custody
+
+A VM-enabled Linux build accepts a trailing `--irc-control-v1` on
+`--internal-managed-new-v1` with `--name`. Pass the control socket on FD 5.
+The frozen configuration supplies the room and distinct, explicit model and
+operator nicknames with the TCP roles disabled. Fresh managed startup keeps
+its input commitment, and FD 3 still reports READY then closes. The frontend
+closes its control copy after the fork. The owner registers on FD 5 after
+the READY report. The control and transferred descriptors use close-on-exec.
+Omitting the flag leaves the ordinary startup behavior in effect.
+
+A local launcher creates a Unix seqpacket socketpair with `SO_PASSCRED`
+enabled at both ends. The terminal inherits one end and registers its
+session and instance over that socket. On registration and on every ACCEPTED
+ACTIVATED and RELEASED reply, the supervisor checks the PID, UID and GID in
+`SCM_CREDENTIALS` against the admitted writer before using any fields or
+comparing stream identities. It rejects any of these packets that carry file
+descriptors. The terminal compares credentials on every command with the
+socketpair creator's PID, UID and GID.
+
+Each packet is one `snag_irc_custody_record` at version 1. Its one-byte
+version, operation and side precede the 32-byte session and instance IDs,
+the eight-byte transfer number, the 256-byte opaque endpoint, and two
+ordered device/inode pairs. Numbers use little-endian bytes. The endpoint
+is zero-padded. Side 0 is host and side 1 is client. Operations are
+REGISTER (1), OFFER (2), RELEASE (3), ACCEPTED (4), RELEASED (5),
+ACTIVATE (6) and ACTIVATED (7). Registration leaves the transfer, side, endpoint and
+identity fields zero. An offer carries two connected Unix stream rights in
+agent, operator order and uses an increasing transfer number. The terminal
+acknowledges the offer with the device and inode of each stream in the order
+received. The supervisor checks them against the agent and operator sockets
+it created for that side. The terminal holds both streams without reading
+or writing IRC data.
+
+The engine accepts offers and activation while idle after the committed
+first input. Activate repeats the held transfer, side and endpoint with
+no rights. The supervisor activates the host before the client. ACTIVATED
+acknowledges local attachment. IRC registration, joining and delivery use
+their own protocol evidence. Commands and activation and release replies
+leave the device and inode fields zero.
+
+Release repeats the exact transfer, side and endpoint with no rights.
+It works during a turn. While a pair is active, release is the only next
+command. Control readiness and loss take priority over stream I/O. Both
+streams shut down before the owner drains its accepted records and
+acknowledges release. Pending peer-triggered work and queued sends are
+discarded. A refused packet, failed reply or EOF also retires the control.
+The terminal keeps received aliases of its POSIX writer lock until unlock.
+The supervisor retains shutdown handles through the exchange.
+
+Reconnect uses a fresh pair and a higher transfer after release. Public
+catch-up uses the room's stream ID and last durably accepted sequence,
+deduplicates replay and reports a history gap when coverage was lost or
+the stream changed. Saved options keep both TCP roles disabled, and an
+ordinary resume cannot restore the control or start work from old stream
+events.
 
 ## Compatibility And Non-Goals
 
