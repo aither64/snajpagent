@@ -106,6 +106,7 @@ struct app_state {
 #if SNAJPAGENT_VM
     bool managed_subscription_primary, managed_subscription_protection_failed;
     bool managed_subscription_transition, managed_subscription_gateway_covered;
+    uint64_t managed_resume_hold_seq;
     char managed_subscription_account[SNAG_ACCOUNT_ID_MAX + 1u];
     char managed_subscription_auth_revision[SNAG_AUTH_REVISION_MAX + 1u];
     struct snag_secret_set managed_subscription_secrets;
