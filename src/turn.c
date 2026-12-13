@@ -654,6 +654,8 @@ snag_tool_result_not_run(const char *reason)
     else if (!strcmp(reason, "rule_rejected"))
         help = "A configured rule denied this call. Follow the stated policy or choose an allowed "
                "action.";
+    else if (!strcmp(reason, "goal_budget"))
+        help = "Summarize the work already done. The goal has no available budget for tools.";
     else if (!strcmp(reason, "recovery_unstarted"))
         help = "The previous agent process ended before this proposal started. Inspect current "
                "state before deciding whether to repeat the work.";
@@ -712,7 +714,7 @@ reason_is_not_run(const char *reason)
         "stdin_busy "
         "stdin_closed invalid_arguments managed_process_conflict "
         "managed_process_handle_mismatch recovery_unstarted superseded_by_steering "
-        "turn_cancelled process_interaction_required rule_rejected "
+        "turn_cancelled process_interaction_required rule_rejected goal_budget "
         "mcp_tool_not_in_turn_catalog mcp_approval_required "
         "mcp_invalid_header_arguments mcp_transport");
 }

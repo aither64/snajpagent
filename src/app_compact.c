@@ -770,6 +770,7 @@ snag_app_compact_after_turn(struct app_state *app, char *error, size_t error_siz
 
     if (!app || !app->config || !app->turn_provider)
         return snag_fail(error, error_size, EINVAL, "invalid proactive compaction state");
+    if (app->goal_budget_wrapup) return 0;
     threshold = snag_model_compact_threshold(app->turn_provider, &app->turn_capacity);
     if (!snag_app_measured_input(app, &input_tokens) || !threshold || input_tokens < threshold)
         return 0;
@@ -785,6 +786,7 @@ snag_app_compact_before_response(struct app_state *app, const struct snag_creden
     if (!app || !app->config || !app->turn_provider || !compacted ||
         !count_method_valid(count_method))
         return snag_fail(error, error_size, EINVAL, "invalid pre-response compaction state");
+    if (app->goal_budget_wrapup) return SNAG_PROVIDER_UNSUPPORTED;
     {
         uint64_t threshold = snag_model_compact_threshold(app->turn_provider, &app->turn_capacity);
         uint64_t measured = input_tokens_bound;
@@ -829,6 +831,7 @@ snag_app_compact_for_capacity(struct app_state *app, const char *reason,
     if (compacted) *compacted = false;
     if (!app || !credential || !compacted)
         return snag_fail(error, error_size, EINVAL, "invalid oversized-request compaction state");
+    if (app->goal_budget_wrapup) return SNAG_PROVIDER_UNSUPPORTED;
     return run_compaction(
         app, reason, true, credential, compacted, error, error_size);
 }

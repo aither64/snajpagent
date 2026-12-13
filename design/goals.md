@@ -190,6 +190,39 @@ membership. Startup, append, dispatch and goal paging perform no additional
 work. These are overlapping per-goal observations. The session row is the
 independent session total.
 
+### Incremental managed accounting
+
+Fresh goal-policy owners require the native goal-work feature in the journal
+header. Core checkpoint version 8 preserves the counters and the frozen turn
+membership. Existing owners keep their original header and checkpoint format.
+
+A local turn counts once for the session. A goal turn also counts once for each
+goal active at its start. Each accepted response start and completion updates
+those same accounts. A same-ID edit leaves the account intact. Replacement
+carries it to the successor and moves any open membership to that ID.
+
+Only complete, possible input, cache and output counts contribute to the
+measured uncached-input-plus-output sum. Starts, completions and measured
+reports are stored separately. An interrupted or missing report remains a gap
+through checkpoint and reopen. The ordinary session meter continues to use
+its existing cache fallback. The per-goal counts overlap.
+
+The native owner records a monotonic active-time delta on each acknowledged
+response completion and turn close. Retry waits outside active work are
+excluded. A missing clock span leaves elapsed coverage incomplete across
+recovery. The delta is authenticated with its event, at the same sequence.
+It stays separate from the event's wall-clock timestamp and text projection.
+
+A positive token budget applies to the measured uncached-input-plus-output sum.
+A missing or impossible report holds further budgeted work. Each member keeps
+its own budget, and its accounting continues through the end of the turn.
+Crossing a limit pauses that goal and skips unstarted calls. A single tool-free
+summary can finish the same turn if usage is known and the serving route
+preserves the output limit. The summary uses at most 512 output tokens and
+charges the same frozen membership. A route that strips the limit ends the turn
+without a summary. Ordinary authorization and budget checks apply again to the
+next turn. Editing a budget never reactivates a paused goal.
+
 ## Independent model timers
 
 The `timer` tool schedules a new ID when `id` is omitted, replaces a named armed

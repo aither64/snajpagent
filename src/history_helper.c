@@ -1531,8 +1531,8 @@ protected_pager_open(struct snag_store *store, const char *id, const char *insta
     pager->scan = snag_history_scan_open(store, &pager->view, id, &pager->read.identity);
     if (!pager->scan || !pager->turns || !pager->responses || !pager->requests || !pager->items ||
         (fork && !pager->fork) ||
-        (fork && (pager->read.identity.required_read != SNAG_BINARY_FEATURE_FORK ||
-                     pager->read.identity.required_write != SNAG_BINARY_FEATURE_FORK))) {
+        (fork && (!(pager->read.identity.required_read & SNAG_BINARY_FEATURE_FORK) ||
+                     !(pager->read.identity.required_write & SNAG_BINARY_FEATURE_FORK)))) {
         int saved = pager->scan ? ENOMEM : errno;
         if (fork && pager->scan && pager->turns && pager->responses && pager->requests &&
             pager->items && pager->fork)
@@ -2188,8 +2188,8 @@ protected_pager_source(struct protected_pager *pager, const struct protected_ini
 {
     return protected_source_matches(&pager->view, initial, NULL) &&
         (!pager->fork || (
-            pager->read.identity.required_read == SNAG_BINARY_FEATURE_FORK &&
-            pager->read.identity.required_write == SNAG_BINARY_FEATURE_FORK)) &&
+            (pager->read.identity.required_read & SNAG_BINARY_FEATURE_FORK) &&
+            (pager->read.identity.required_write & SNAG_BINARY_FEATURE_FORK))) &&
         snag_history_scan_check(pager->scan, watermark->offset) == 0;
 }
 

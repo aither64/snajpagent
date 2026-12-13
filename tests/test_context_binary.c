@@ -2417,7 +2417,9 @@ live_snapshot_capture(void)
     const json_t *recent, *history;
     assert(!snag_context_capture_seam(&state, &recent, &history));
     struct snag_buf expected_core = {.max = SIZE_MAX}, expected_provider = {.max = SIZE_MAX};
-    assert(!snag_binary_checkpoint_core_encode(&expected_core, &origins, &state));
+    assert(snapshot.core_version == SNAG_BINARY_CORE_BASE_VERSION);
+    assert(!snag_binary_checkpoint_core_encode_version(&expected_core, &origins, &state,
+        SNAG_BINARY_CORE_BASE_VERSION));
     assert(!snag_binary_checkpoint_provider_encode(&expected_provider, &state, recent, history));
     assert(expected_core.len == snapshot.core.len &&
         !memcmp(expected_core.data, snapshot.core.data, expected_core.len));

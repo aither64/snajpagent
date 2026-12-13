@@ -529,7 +529,7 @@ choose_action(struct app_state *app, struct turn_retry *retry,
     if (failure->new_input || app->stream_failed || action == RECOVER_TURN)
         return SNAG_CALL_FINISHED;
     if (action == TRY_FALLBACK) {
-        if (app->interrupt_requested || app->input_closed || app->model_switch_requested ||
+        if (snag_goal_turn_budgeted(&app->session) || app->interrupt_requested || app->input_closed || app->model_switch_requested ||
             app->control_requested || !strcmp(snag_app_fallback_model(app), "off")) {
             return SNAG_CALL_FINISHED;
         }
@@ -572,7 +572,8 @@ snag_app_recover_call(struct app_state *app, struct turn_retry *retry, const cha
         (failure->http_status == 502 || failure->http_status == 503 ||
             failure->http_status == 504);
     struct snag_model_selection selected = {0};
-    if (available && !app->session.turn_fallback_active && !failure->new_input &&
+    if (available && !snag_goal_turn_budgeted(&app->session) &&
+        !app->session.turn_fallback_active && !failure->new_input &&
         !app->stream_failed && !app->interrupt_requested && !app->input_closed &&
         !app->model_switch_requested && !app->control_requested && strcmp(fallback, "off")) {
         if (managed) {
