@@ -101,7 +101,7 @@ struct app_state {
     bool retry_skill_binding;
     bool managed_owner;
     const char *managed_config_sha256, *managed_initial_sha256;
-    bool managed_primary_selection, managed_resume;
+    bool managed_primary_selection, managed_resume, member_resume_held;
 #if SNAJPAGENT_VM
     bool managed_subscription_primary, managed_subscription_protection_failed;
     bool managed_subscription_transition, managed_subscription_gateway_covered;

@@ -766,7 +766,7 @@ struct protected_read {
     uint64_t last, deadline;
     json_t *proof, *proofs, *rows;
     struct protected_initial *initial;
-    bool direct, repeated, snapshot, has_sealed, sealed_verified;
+    bool direct, repeated, snapshot, has_sealed, sealed_verified, restoring;
 };
 
 static bool
@@ -964,7 +964,7 @@ verify_projection(struct protected_read *read, const struct snag_binary_record *
             receipt->next_seq <= read->sealed.next_seq || strcmp(instance, read->instance)) {
             goto done;
         }
-    } else if (strcmp(instance, read->instance)) {
+    } else if (!read->restoring && strcmp(instance, read->instance)) {
         goto done;
     }
     if (!read->rows) read->rows = json_array();
@@ -1473,7 +1473,7 @@ struct protected_pager {
     size_t count, capacity;
     struct snag_protected_turn turn;
     uint64_t turn_close;
-    bool fork_seen, negotiated_turns, rich_after_clean, clean_possible, turn_possible;
+    bool fork_seen, negotiated_turns, clean_possible, turn_possible;
 };
 
 static void
@@ -1751,7 +1751,8 @@ turn_input_matches(struct protected_pager *pager, const json_t *input, const cha
         return !turn->input_irc &&
             snag_json_exact_keys(input, private_digest ?
                 "seq source request private_input_sha256" : "seq source request") &&
-            (!private_digest || (digest && strlen(digest) == SNAG_SHA256_HEX_LEN &&
+            (!private_digest || (!pager->read.restoring && digest &&
+                strlen(digest) == SNAG_SHA256_HEX_LEN &&
                 snag_hex_is_lower(digest, SNAG_SHA256_HEX_LEN))) &&
             request && (first ? !strcmp(pager->request, request) : strcmp(pager->request, request));
     }
@@ -1764,7 +1765,7 @@ turn_instance_matches(struct protected_pager *pager, const char *instance,
     uint64_t start, uint64_t sequence, const struct snag_binary_anchor *after)
 {
     struct protected_read *read = &pager->read;
-    if (!read->has_sealed) return !strcmp(instance, pager->instance);
+    if (!read->has_sealed) return read->restoring || !strcmp(instance, pager->instance);
     if (start >= read->sealed.next_seq)
         return read->sealed_verified && !strcmp(instance, pager->instance);
     if (sequence >= read->sealed.next_seq || !strcmp(instance, pager->instance) ||
@@ -1845,7 +1846,6 @@ protected_pair_record(void *opaque, const struct snag_binary_record *record, uin
         snag_protected_turn_advance(&pager->turn);
         pager->turn_close = 0u;
         pager->clean_possible = false;
-        pager->rich_after_clean = true;
         return 0;
     }
     if (pager->turn_possible && type &&
@@ -1872,6 +1872,11 @@ protected_pair_record(void *opaque, const struct snag_binary_record *record, uin
             return snag_errno(ENOTSUP);
         pager->turn_close = sequence;
     }
+    if (pager->read.has_sealed && !pager->read.sealed_verified && pager->count &&
+        pager->read.sealed_instance[0] && pager->turn_possible && !pager->turn_close &&
+        !pager->turn.start && !pager->turn.input && !pager->turn.compact[0] &&
+        anchor_matches_tail(&after->before, &pager->read.sealed))
+        pager->read.sealed_verified = true;
     return pager->clean_possible || pager->turn_possible ? 0 : snag_errno(ENOTSUP);
 }
 
@@ -2150,6 +2155,95 @@ protected_pager_source(struct protected_pager *pager, const struct protected_ini
         snag_history_scan_check(pager->scan, watermark->offset) == 0;
 }
 
+struct protected_restore {
+    struct protected_pager *pager;
+    snag_protected_scope_fn scope;
+    void *opaque;
+    char provider[SNAG_CONFIG_PROVIDER_NAME_MAX + 1u], model[SNAG_MODEL_MAX_BYTES];
+    bool completed;
+};
+
+static int
+protected_restore_record(void *opaque, const struct snag_binary_record *record, uint64_t seq,
+    const struct snag_binary_cursor *before, const struct snag_binary_cursor *after,
+    const char *type, json_t *data)
+{
+    struct protected_restore *restore = opaque;
+    if (type && !strcmp(type, "response_started")) {
+        if (!snag_strcpy(restore->provider, sizeof(restore->provider),
+                snag_json_string(data, "provider")) ||
+            !snag_strcpy(restore->model, sizeof(restore->model), snag_json_string(data, "model")))
+            return snag_errno(ENOTSUP);
+    } else if (type && !strcmp(type, "response_completed")) {
+        if (!restore->scope(restore->opaque, restore->provider, restore->model,
+                snag_json_string(data, "continuation_scope")))
+            return snag_errno(ENOTSUP);
+        restore->completed = true;
+    } else if (type && !strcmp(type, "compaction_started")) {
+        const char *model = snag_json_string(data, "compaction_model");
+        if (!restore->scope(restore->opaque, NULL, model,
+                snag_json_string(data, "continuation_scope")))
+            return snag_errno(ENOTSUP);
+    }
+    return protected_pair_record(restore->pager, record, seq, before, after, type, data);
+}
+
+static bool
+writer_at_cut(const struct snag_session *writer, const struct snag_journal_cursor *cut)
+{
+    return writer->lock_fd >= 0 && !writer->snapshot_read_only &&
+        !writer->append_rollback_pending &&
+        !writer->active_turn && !writer->pending_input &&
+        writer->next_seq == cut->next_seq && writer->log_end == cut->offset &&
+        writer->committed_end <= writer->log_end &&
+        !strcmp(writer->prev_sha256, cut->prev_sha256);
+}
+
+int
+snag_history_restore_protected_turns(struct snag_store *store, struct snag_session *writer,
+    const struct snag_journal_cursor *cut, uint64_t original, const char *request,
+    snag_protected_scope_fn scope, void *opaque, struct snag_protected_turn *restored)
+{
+    snag_file_info directory, journal;
+    if (!writer_at_cut(writer, cut) || !scope ||
+        snag_fstat(writer->dir_fd, &directory) < 0 ||
+        snag_fstat(writer->log_fd, &journal) < 0 || journal.st_size != cut->offset)
+        return snag_errno(ESTALE);
+    struct protected_initial input = {
+        .seq = original, .next = 1u, .request = request, .turn_number = 1u,
+        .directory = {(uint64_t)directory.st_dev, (uint64_t)directory.st_ino},
+        .journal = {(uint64_t)journal.st_dev, (uint64_t)journal.st_ino},
+        .streamed = {.max = SNAG_MAX_PUBLIC_ITEM},
+    };
+    char instance[SNAG_ID_HEX_LEN + 1u] = "";
+    struct protected_pager *pager = protected_pager_open(store, writer->id, instance,
+        &input, NULL, NULL, true);
+    if (!pager) return -1;
+    pager->read.restoring = true;
+    pager->read.deadline = snag_monotonic_ms() + 5000u;
+    pager->read.last = cut->next_seq - 1u;
+    struct protected_restore restore = {.pager = pager, .scope = scope, .opaque = opaque};
+    uint64_t staged = 0u, checked = 0u;
+    int rc = 1;
+    for (unsigned int pass = 0u; rc == 1 && pass < 4u; ++pass)
+        rc = snag_history_scan_stage(pager->scan, cut, SNAG_HISTORY_STAGE_BYTES, &staged);
+    for (unsigned int pass = 0u; rc >= 0 && pass < 4u; ++pass) {
+        rc = snag_history_scan_records(
+            pager->scan, SNAG_HISTORY_STAGE_BYTES, protected_restore_record, &restore, &checked);
+        if (!rc) break;
+    }
+    bool closed = rc == 0 && restore.completed && pager->turn_possible && !pager->turn_close &&
+        !pager->turn.start && !pager->turn.input && !pager->turn.compact[0] &&
+        pager->count == writer->turn_count && pager->count && checked == cut->next_seq - 1u &&
+        writer_at_cut(writer, cut) && protected_pager_source(pager, &input, cut);
+    if (closed) {
+        *restored = pager->turn;
+        pager->turn = (struct snag_protected_turn){0};
+    }
+    protected_pager_close(pager);
+    return closed ? 0 : snag_errno(ENOTSUP);
+}
+
 static int
 read_protected_pairs(struct snag_store *store, const char *id, const json_t *request,
     struct protected_pager **retained)
@@ -2262,7 +2356,7 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
     if (!rc) {
         bool closed = pager->clean_possible && pager->initial.closed && !pager->terminal &&
             pager->initial.next == watermark.next_seq;
-        if (pager->rich_after_clean)
+        if (!closed && pager->negotiated_turns)
             closed = pager->turn_possible && !pager->turn_close && !pager->turn.start &&
                 !pager->turn.input && !pager->turn.compact[0];
         if (!pager->count || !closed || (has_fork && !pager->fork_seen) ||
