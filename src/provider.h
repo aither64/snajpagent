@@ -47,6 +47,10 @@ typedef int (*snag_provider_progress_fn)(void *opaque, size_t output_bytes);
 struct snag_provider_transport {
     CURLM *multi;
     bool busy;
+    /* A mixed subscription owner binds all reused response requests to the
+     * launch account and withholds provider-authored diagnostics. */
+    const char *expected_account;
+    bool private_mixed_diagnostics;
 };
 void snag_provider_transport_close(struct snag_provider_transport *);
 

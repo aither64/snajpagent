@@ -316,6 +316,17 @@ values. An uncertain append, a reload attempt or a broken transition
 permanently ends coverage for later pairs on that owner. Earlier verified pages
 remain readable at their original bounds.
 
+For a managed owner selecting between one API-key profile and one pinned Codex
+subscription profile, the writer masks each plain pair with the complete
+owner-private union captured across credential renewal and selection. The
+helper still opens no credential source: it verifies only the acknowledged
+redacted projection and its existing pair proof. A nonempty continuation,
+reasoning or auxiliary output, a changed account, incomplete capture, automatic
+compaction or lost lineage holds the later suffix without affecting an earlier
+proved bound. The writer then erases the union and does not grow it again. The
+original account fence and mixed diagnostic suppression remain active for the
+owner.
+
 At a safe cut, `protected_progress` echoes `session` and `request` and carries
 `staged`, `checked` and empty `rows`. These sequence counters are monotonic,
 with `checked` at or below `staged`. Closure may require one final deferral

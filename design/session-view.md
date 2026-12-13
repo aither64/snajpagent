@@ -755,9 +755,12 @@ API-key provider and a concrete model. Exact token counting, fallback,
 Daybreak and IRC must be off, with an empty MCP server list. The launcher
 chooses the profile it authorizes. This entry creates a new named session.
 
-With the optional final argument, the launcher supplies exactly two API-key
-profiles. Exact token counting and fallback stay off. The owner accepts the
-configured primary tuple. Every other choice requires a literal
+With the optional final argument, the launcher supplies exactly two profiles.
+They are either two API-key profiles, or an initial API-key profile followed by
+the literal `codex` ChatGPT profile at its standard endpoint. The mixed form
+requires an already loaded credential for one nonempty account. Exact token
+counting and fallback stay off. The owner accepts the configured primary tuple.
+Every other choice requires a literal
 `[model-limit PROVIDER/MODEL]` entry listing the requested effort in
 `reasoning_efforts`. The initial and selected model names must be literal. A
 model alias is ineligible even with a matching limit entry. A wildcard or
@@ -765,6 +768,20 @@ cached catalog entry alone cannot authorize a choice. After the initial input,
 an idle owner can accept
 `select_primary` or one unsaved `/model PROVIDER/MODEL/EFFORT` command from the
 attached terminal.
+
+For the mixed form, the owner retains a bounded private union of the access
+credentials it actually uses before and after renewal. It requires the same
+account throughout and rejects a replacement account before adopting a reload
+or sending a request. Only plain final answers with an empty continuation can
+extend protected history, including on the first turn. A missing capture,
+ambiguous account, overflow, reload or uncertain transition erases the private
+union and permanently holds the later suffix. The mixed mode and original
+account fence remain in force, so later provider diagnostics stay withheld.
+Local capture, matching and rescanning share one five-second pair budget;
+provider waits do not consume it. The owner erases the union at exit. It does
+not publish `direct_tail` for this form and does not arm a live assistant
+preview, including after switching back to the API-key profile. These
+restrictions do not alter the ordinary terminal input or raw provider context.
 
 The configuration editor is held in this mode. An attached terminal can ask
 to reload with `/configure`. Reload requires the same INI byte digest and can

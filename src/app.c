@@ -48,6 +48,7 @@
 #include <unistd.h>
 
 #define RESUME_COMMAND_MAX (4u * 1024u * 1024u)
+#define MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS 5000u
 
 static const char managed_provider_settings[] =
     "You can't change provider settings in this managed session.";
@@ -65,6 +66,13 @@ struct snag_app_direct {
 };
 
 static atomic_bool direct_busy;
+
+static bool managed_subscription_capture(struct app_state *, const struct snag_credential *,
+    const struct snag_secret_set *);
+static bool managed_subscription_charge(struct app_state *, uint64_t);
+static uint64_t managed_subscription_deadline(const struct app_state *);
+static bool managed_subscription_account_valid(struct app_state *,
+    const struct snag_provider_config *, char *, size_t);
 
 struct app_view_command {
     const char *line;
@@ -201,6 +209,8 @@ struct turn_retry {
     char last_failure_code[64];
     char last_failure_type[64];
     char last_failure_message[256];
+    unsigned char last_failure_key[32];
+    bool last_failure_key_present;
 };
 
 static const char *
@@ -966,7 +976,7 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
         !snag_string_in(type, "input_received turn_started input_admitted response_started "
                              "response_output response_completed turn_completed") &&
         (app->session.turn_count || !snag_string_in(type, "session_named session_options"))) {
-        app->direct_history.ineligible = true;
+        managed_subscription_protection_lost(app);
     }
 #endif
     json_t *voice_event = app->voice ? json_incref(data) : NULL;
@@ -1029,7 +1039,7 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
 #if SNAJPAGENT_VM
     if (submit_lease) snag_ui_view_admission_release(&app->ui);
     if (committed < 0 && (!direct || (admission && admission->attempted)))
-        app->direct_history.ineligible = true;
+        managed_subscription_protection_lost(app);
     if (tail_lost) revoke_direct_tail(app);
     if (app->direct_tail.input_seq) {
         if (!committed) advance_direct_tail(app, tail_event, seq);
@@ -3672,7 +3682,7 @@ reload_config(struct app_state *app, char *error, size_t error_size)
 
 #if SNAJPAGENT_VM
     revoke_direct_tail(app);
-    app->direct_history.ineligible = true;
+    managed_subscription_protection_lost(app);
 #endif
     snag_config_init(&candidate);
     if (!candidate.shell) {
@@ -3711,6 +3721,12 @@ reload_config(struct app_state *app, char *error, size_t error_size)
             &candidate, error, error_size) < 0) {
         goto out;
     }
+#if SNAJPAGENT_VM
+    if (app->managed_subscription_primary &&
+        !managed_subscription_account_valid(
+            app, snag_config_provider(&candidate, "codex"), error, error_size))
+        goto out;
+#endif
 #ifndef SNAJPAGENT_TEST_FIXTURE
     if (snag_auth_config_check(
             snag_config_provider(&candidate, selected_provider), error, error_size) < 0 ||
@@ -5902,14 +5918,23 @@ record_response_failure(struct app_state *app, struct turn_retry *retry, const c
         json_decref(data);
         data = NULL;
     }
-    if (data && provider_failure &&
-        snag_provider_failure_classify(provider_failure).policy &&
-        snag_json_set_new(data, "policy",
-            json_pack("{s:s,s:s,s:s}", "code", provider_failure->code, "type",
-                provider_failure->type, "clarification_skipped",
-                provider_failure->clarification_skipped)) < 0) {
-        json_decref(data);
-        data = NULL;
+    const struct snag_provider_failure_classification classification =
+        snag_provider_failure_classify(provider_failure);
+    if (data && classification.policy) {
+        const char *code = provider_failure->code;
+        const char *type = provider_failure->type;
+#if SNAJPAGENT_VM
+        if (app->managed_subscription_primary) {
+            code = classification.cyber_policy ? "cyber_policy" : "provider_policy";
+            type = "policy";
+        }
+#endif
+        if (snag_json_set_new(data, "policy",
+                json_pack("{s:s,s:s,s:s}", "code", code, "type", type,
+                    "clarification_skipped", provider_failure->clarification_skipped)) < 0) {
+            json_decref(data);
+            data = NULL;
+        }
     }
     if (!data) return snag_errorf(error, error_size, "cannot allocate response failure event");
     return commit_event(app, "response_failed", data, error, error_size);
@@ -6687,26 +6712,37 @@ direct_public_response(const struct app_state *app,
 /* Use the serving provider record from the fixed configuration. Auth setup
  * owns the snapshots that transport reacquires and enumerates on each request. */
 static bool
-direct_protection_sources(const struct app_state *app)
+direct_protection_sources(const struct app_state *app, uint64_t deadline)
 {
     const struct snag_provider_config *provider = app->turn_provider;
     const struct snag_config *config = app->config;
     if (!app->managed_config_sha256 || app->direct_history.ineligible ||
         !provider || provider != snag_config_provider(config, app->session.default_provider) ||
-        provider->auth != SNAG_AUTH_API_KEY ||
-        !provider->auth_state || !provider->api_key.retained || !provider->api_key.snapshot ||
+        !provider->auth_state ||
         json_array_size(config->mcp_credentials))
         return false;
+    if (app->managed_subscription_primary) {
+        if (app->managed_subscription_protection_failed ||
+            !app->managed_subscription_secrets.checked_config ||
+            app->managed_subscription_secrets.unresolved_sources ||
+            (provider->auth != SNAG_AUTH_API_KEY && provider->auth != SNAG_AUTH_CHATGPT))
+            return false;
+    } else if (provider->auth != SNAG_AUTH_API_KEY || !provider->api_key.retained ||
+               !provider->api_key.snapshot) {
+        return false;
+    }
     for (size_t i = 0u; i < config->provider_count; ++i) {
+        if (deadline != UINT64_MAX && snag_monotonic_ms() >= deadline) return false;
         const struct snag_secret_source *source = &config->providers[i].api_key;
         if (source->kind != SNAG_SECRET_NONE && (!source->retained || !source->snapshot))
             return false;
     }
     for (size_t i = 0u; i < config->secret_count; ++i) {
+        if (deadline != UINT64_MAX && snag_monotonic_ms() >= deadline) return false;
         const struct snag_secret_source *source = &config->secrets[i];
         if (!source->retained || !source->snapshot) return false;
     }
-    return true;
+    return deadline == UINT64_MAX || snag_monotonic_ms() < deadline;
 }
 
 /* Retain only a chained digest of the exact prior user and final text pairs.
@@ -6723,7 +6759,7 @@ direct_protection_pair(unsigned char pairs[32], const char *prompt, const char *
 }
 
 static bool
-direct_protection_request(const struct app_state *app, const json_t *request)
+direct_protection_request(const struct app_state *app, const json_t *request, uint64_t deadline)
 {
     static const char metadata[] = SNAG_INPUT_METADATA_PREFIX;
     static const char host[] = SNAG_HOST_CONTINUATION_PREFIX;
@@ -6734,10 +6770,13 @@ direct_protection_request(const struct app_state *app, const json_t *request)
     bool pending = false;
     size_t i;
     json_t *item;
-    if (!prompt || json_object_get(request, "conversation")) return false;
+    if (!prompt || json_object_get(request, "conversation") ||
+        (deadline != UINT64_MAX && snag_monotonic_ms() >= deadline))
+        return false;
     /* Check the actual wire projection, including the reducer's prior pair and
      * known host framing. Input provenance comes from action admission. */
     json_array_foreach((json_t *)input, i, item) {
+        if (deadline != UINT64_MAX && snag_monotonic_ms() >= deadline) return false;
         const char *role = snag_json_string(item, "role");
         const char *text = snag_json_string(item, "content");
         if (!text || strlen(text) != json_string_length(json_object_get(item, "content")))
@@ -6767,7 +6806,8 @@ direct_protection_request(const struct app_state *app, const json_t *request)
             }
         }
     }
-    return !pending && users == turns && assistants + 1u == turns &&
+    return (deadline == UINT64_MAX || snag_monotonic_ms() < deadline) && !pending &&
+        users == turns && assistants + 1u == turns &&
         (!assistants || !memcmp(pairs, app->direct_history.covered_pairs, sizeof(pairs)));
 }
 
@@ -6786,21 +6826,24 @@ arm_assistant_preview(struct app_state *app, const char *turn, const char *respo
 }
 
 static bool
-checked_direct_literals(const struct snag_secret_set *protection)
+checked_direct_literals(const struct snag_secret_set *protection, uint64_t deadline)
 {
-    if (!protection->checked_config || protection->unresolved_sources) return false;
+    if (!protection->checked_config || protection->unresolved_sources ||
+        (deadline != UINT64_MAX && snag_monotonic_ms() >= deadline))
+        return false;
     for (size_t i = 0u; i < protection->wire.count; ++i) {
+        if (deadline != UINT64_MAX && snag_monotonic_ms() >= deadline) return false;
         const char *secret = protection->wire.values[i];
         if (!snag_utf8_valid((const unsigned char *)secret, strlen(secret), true)) return false;
     }
-    return true;
+    return deadline == UINT64_MAX || snag_monotonic_ms() < deadline;
 }
 
 static json_t *
 protected_response_rows(const json_t *response, const struct snag_secret_set *protection,
     uint64_t deadline)
 {
-    if (!checked_direct_literals(protection)) return NULL;
+    if (!checked_direct_literals(protection, deadline)) return NULL;
     return snag_vm_terminal_rows(response, &protection->wire, deadline);
 }
 static json_t *
@@ -6840,6 +6883,11 @@ activate_direct_tail(struct app_state *app, const char *turn, const char *respon
     struct snag_app_direct_tail *tail = &app->direct_tail;
     if (!tail->input_seq) return;
 
+    if (app->managed_subscription_primary) {
+        clear_direct_tail(app);
+        return;
+    }
+
     uint64_t seq = later ? app->direct_history.sequence : app->initial_input.sequence;
     if (!direct || seq != tail->input_seq || strcmp(tail->turn, turn) ||
         !credential->len || strcmp(credential->value, app->turn_provider->api_key.snapshot)) {
@@ -6853,8 +6901,9 @@ activate_direct_tail(struct app_state *app, const char *turn, const char *respon
     uint64_t now = snag_monotonic_ms();
     uint64_t deadline = now + 5000u;
     int saved = errno;
-    if (now && snag_secret_set_build(&protection, app->config, credential, NULL, 0u) == 0 &&
-        checked_direct_literals(&protection) && snag_monotonic_ms() < deadline) {
+    if (now && snag_secret_set_build_until(
+                   &protection, app->config, credential, deadline, NULL, 0u) == 0 &&
+        checked_direct_literals(&protection, deadline) && snag_monotonic_ms() < deadline) {
         json_t *prompt = protected_direct_input(app, turn, &protection, deadline, later);
         if (prompt) {
             tail->user = json_pack("{s:O,s:s,s:O}", "id", json_object_get(prompt, "id"),
@@ -7124,6 +7173,16 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 result = initial_auth ? 2 : 3;
                 goto report;
             }
+        }
+#endif
+
+#if SNAJPAGENT_VM
+        if (app->managed_subscription_primary &&
+            !managed_subscription_capture(app, &credential, NULL)) {
+            (void)snag_errorf(
+                error, sizeof(error), "subscription account is unavailable or changed");
+            result = 3;
+            goto report;
         }
 #endif
 
@@ -7433,7 +7492,11 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 goto out;
             }
         }
-        if (snag_app_request_diagnostics(app, &credential, &projection.create_request,
+        if (
+#if SNAJPAGENT_VM
+            !app->managed_subscription_primary &&
+#endif
+            snag_app_request_diagnostics(app, &credential, &projection.create_request,
                 &request_body, error, sizeof(error)) < 0) {
             report_message = "request diagnostics could not be prepared";
             goto output_fail;
@@ -7450,6 +7513,9 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         bool capture_protection = false;
 #if SNAJPAGENT_VM
         bool later = app->session.turn_count > 1u;
+        uint64_t protection_started = snag_monotonic_ms();
+        uint64_t protection_deadline = app->managed_subscription_primary
+            ? managed_subscription_deadline(app) : UINT64_MAX;
         bool clean = !continuing && !timer_turn && !content && !pure_history_recovery &&
             !compacted_before_response && cycle == 1u && !fallback_call &&
             direct_public_response(app, &projection, steering);
@@ -7457,9 +7523,16 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             (app->session.turn_count == 1u || (later && app->direct_history.sequence &&
                 app->direct_history.covered_turns == app->session.turn_count - 1u &&
                 !strcmp(app->direct_history.turn, turn_id))) &&
-            direct_protection_sources(app) &&
-            direct_protection_request(app, projection.create_request.value);
-        capture_protection = (clean && app->session.turn_count == 1u) || (later && direct);
+            direct_protection_sources(app, protection_deadline) &&
+            direct_protection_request(
+                app, projection.create_request.value, protection_deadline);
+        if (app->managed_subscription_primary &&
+            !managed_subscription_charge(app, protection_started))
+            direct = false;
+        capture_protection =
+            (clean && app->session.turn_count == 1u &&
+                (!app->managed_subscription_primary || direct)) ||
+            (later && direct);
 #endif
         /* Closing responses use the turn's attachment even after goal status changes. */
         if (snag_app_hold_lost_goal_lease(app)) goto user_interrupted;
@@ -7472,6 +7545,8 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             goto fail;
         }
 #if SNAJPAGENT_VM
+        if (app->managed_subscription_primary && !direct)
+            managed_subscription_protection_lost(app);
         activate_direct_tail(app, turn_id, response_id, &credential, direct, later);
 #endif
         /* Preparation can loop before sending; consume the override only here.
@@ -7520,11 +7595,16 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             snag_app_irc_summary_start(app, &projection, &credential);
         }
 #if SNAJPAGENT_VM
-        if (direct) arm_assistant_preview(app, turn_id, response_id, later);
+        if (direct && !app->managed_subscription_primary)
+            arm_assistant_preview(app, turn_id, response_id, later);
 #endif
         provider_rc = snag_app_provider_run(app, prompt, steering, cycle,
             projection.create_request.value, &credential, &graph, &provider_failure,
             capture_protection ? &protection : NULL, error, sizeof(error), &provider_retry_count);
+#if SNAJPAGENT_VM
+        if (app->managed_subscription_primary && capture_protection)
+            (void)managed_subscription_capture(app, NULL, &protection);
+#endif
         app->provider_request_ready = false;
         if (snag_app_provider_activity(app, false) < 0) goto fail;
         if (provider_rc != 0 && snag_app_hold_lost_goal_lease(app)) provider_rc = 2;
@@ -7720,17 +7800,34 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 provider_failure.output_correction == SNAG_OUTPUT_CORRECTION_NONE &&
                 (provider_failure.code[0] || provider_failure.type[0]) &&
                 !snag_provider_failure_retryable(0, provider_failure.code, provider_failure.type)) {
-                if (!strcmp(retry->last_failure_code, provider_failure.code) &&
+                bool repeated = !strcmp(retry->last_failure_code, provider_failure.code) &&
                     !strcmp(retry->last_failure_type, provider_failure.type) &&
-                    !strcmp(retry->last_failure_message, provider_failure.message))
+                    (provider_failure.private_decision_key_present
+                            ? retry->last_failure_key_present &&
+                                !memcmp(retry->last_failure_key,
+                                    provider_failure.private_decision_key,
+                                    sizeof(retry->last_failure_key))
+                            : !retry->last_failure_key_present &&
+                                !strcmp(retry->last_failure_message, provider_failure.message));
+                if (repeated)
                     retry->limit = retry->attempts;
                 else {
                     (void)snag_strcpy(retry->last_failure_code, sizeof(retry->last_failure_code),
                         provider_failure.code);
                     (void)snag_strcpy(retry->last_failure_type, sizeof(retry->last_failure_type),
                         provider_failure.type);
-                    (void)snag_strcpy(retry->last_failure_message,
-                        sizeof(retry->last_failure_message), provider_failure.message);
+                    if (provider_failure.private_decision_key_present) {
+                        retry->last_failure_message[0] = '\0';
+                        memcpy(retry->last_failure_key, provider_failure.private_decision_key,
+                            sizeof(retry->last_failure_key));
+                        retry->last_failure_key_present = true;
+                    } else {
+                        (void)snag_strcpy(retry->last_failure_message,
+                            sizeof(retry->last_failure_message), provider_failure.message);
+                        snag_secret_clear(
+                            retry->last_failure_key, sizeof(retry->last_failure_key));
+                        retry->last_failure_key_present = false;
+                    }
                 }
             }
             if (fail_response(app, retry, turn_id, response_id, cycle, class_name, failure, partial,
@@ -7821,18 +7918,42 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
 #if SNAJPAGENT_VM
         direct = direct && !app->direct_history.ineligible && !provider_retry_count &&
             !provider_failure.output_correction && !json_array_size(graph.continuation);
-        if (capture_protection && (!later || direct) && !graph.observed_auxiliary_output &&
-            (decision.outcome == SNAG_GRAPH_FINAL || decision.outcome == SNAG_GRAPH_REFUSAL)) {
-            uint64_t deadline = snag_monotonic_ms() + 5000u;
-            rows = protected_response_rows(completed, &protection, deadline);
+        const struct snag_secret_set *projection_protection =
+            app->managed_subscription_primary ? &app->managed_subscription_secrets : &protection;
+        bool protected_outcome = decision.outcome == SNAG_GRAPH_FINAL ||
+            (!app->managed_subscription_primary && decision.outcome == SNAG_GRAPH_REFUSAL);
+        bool mixed_proof = false;
+        if (capture_protection &&
+            (app->managed_subscription_primary ? direct : (!later || direct)) &&
+            !graph.observed_auxiliary_output && protected_outcome) {
+            uint64_t started = snag_monotonic_ms();
+            uint64_t remaining = MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
+            if (app->managed_subscription_primary)
+                remaining = app->managed_subscription_local_ms <
+                        MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS
+                    ? MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS -
+                        app->managed_subscription_local_ms
+                    : 0u;
+            uint64_t deadline = started > UINT64_MAX - remaining
+                ? UINT64_MAX : started + remaining;
+            rows = protected_response_rows(completed, projection_protection, deadline);
             if (json_array_size(rows) == 1u)
-                input = protected_direct_input(app, turn_id, &protection, deadline, later);
+                input = protected_direct_input(
+                    app, turn_id, projection_protection, deadline, later);
             later_projection = later && input;
-            if (later && !later_projection) {
+            mixed_proof = app->managed_subscription_primary && input &&
+                json_array_size(rows) == 1u &&
+                managed_subscription_charge(app, started);
+            if ((later && !later_projection) ||
+                (app->managed_subscription_primary && !mixed_proof)) {
                 json_decref(rows);
                 rows = NULL;
+                json_decref(input);
+                input = NULL;
             }
         }
+        if (app->managed_subscription_primary && !mixed_proof)
+            managed_subscription_protection_lost(app);
 #endif
         struct snag_app_admission terminal = {0};
         int completed_rc = commit_event_with_request(app, "response_completed", completed, NULL,
@@ -7843,10 +7964,13 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 app->ui.view_instance, response_id, rows, turn_id, input, later_projection);
 #if SNAJPAGENT_VM
         bool arm_direct = direct && input && projection_rc == 0;
+        if (app->managed_subscription_primary && mixed_proof && projection_rc == 0)
+            app->managed_subscription_local_ms = 0u;
 #endif
         if (projection_rc < 0) {
 #if SNAJPAGENT_VM
             revoke_direct_tail(app);
+            managed_subscription_protection_lost(app);
 #endif
             /* The provider response is already durable. Stop at this journal
              * boundary and leave any disputed projection to native recovery. */
@@ -7981,6 +8105,8 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             retry->last_failure_code[0] = '\0';
             retry->last_failure_type[0] = '\0';
             retry->last_failure_message[0] = '\0';
+            snag_secret_clear(retry->last_failure_key, sizeof(retry->last_failure_key));
+            retry->last_failure_key_present = false;
             app->recovery_delay_ms = 0u;
         }
         if (app->networked && !app->session.active_read_only && !app->session.steering_deferred &&
@@ -8432,6 +8558,7 @@ run_tracked_turn(struct app_state *app, const char *prompt, const struct snag_qu
     app->irc_turn_replies.count = 0u;
     json_decref(app->irc_turn_conversations);
     app->irc_turn_conversations = NULL;
+    snag_secret_clear(retry.last_failure_key, sizeof(retry.last_failure_key));
     free(retained);
     /* Goal pause and retained-turn cleanup must precede the next idle prompt. */
     if (!app->execute && rc != 6 && set_input_prompt(app, false) < 0) rc = 6;
@@ -8973,7 +9100,7 @@ snag_app_hold_work(struct app_state *app)
     app->automatic_work_held = true;
 #if SNAJPAGENT_VM
     revoke_direct_tail(app);
-    app->direct_history.ineligible = true;
+    managed_subscription_protection_lost(app);
 #endif
     app->ui.input_received_ms = 0u;
 }
@@ -9121,6 +9248,12 @@ primary_selection_apply(struct app_state *app, const char *provider_name, const 
     } else if (app->managed_primary_selection &&
         snag_auth_config_check(provider, result->error, sizeof(result->error)) < 0) {
         result->detail = result->error;
+#if SNAJPAGENT_VM
+    } else if (app->managed_subscription_primary &&
+        !managed_subscription_account_valid(
+            app, provider, result->error, sizeof(result->error))) {
+        result->detail = result->error;
+#endif
     } else if (snag_model_capacity_resolve(capacity_cache, app->config, provider, model,
             snag_provider_catalog_protocol(provider), &choice, &capacity, result->error,
             sizeof(result->error)) < 0) {
@@ -9140,7 +9273,7 @@ primary_selection_apply(struct app_state *app, const char *provider_name, const 
                 app->settings_write_uncertain = true;
                 result->status = "unknown";
 #if SNAJPAGENT_VM
-                app->direct_history.ineligible = true;
+                managed_subscription_protection_lost(app);
                 snag_ui_direct_tail_close(&app->ui);
                 result->revoke_tail = true;
 #endif
@@ -9757,12 +9890,25 @@ managed_gateway_config(const struct snag_config *config)
 }
 
 static bool
-managed_selection_config(const struct snag_config *config)
+managed_selection_config(const struct snag_config *config, bool *subscription)
 {
     if (!managed_gateway_config(config) || config->provider_count != 2u) return false;
     const struct snag_provider_config *initial =
         snag_config_provider(config, config->provider);
     if (provider_model_is_alias(initial, config->model)) return false;
+    *subscription = false;
+    if (initial == &config->providers[0] && initial->auth == SNAG_AUTH_API_KEY &&
+        initial->api_key.kind != SNAG_SECRET_NONE &&
+        initial->exact_token_count == SNAG_TOKEN_COUNT_OFF && !initial->fallback_daybreak) {
+        const struct snag_provider_config *codex = &config->providers[1];
+        if (!strcmp(codex->name, "codex") && codex->auth == SNAG_AUTH_CHATGPT &&
+            !strcmp(codex->base_url, SNAG_CHATGPT_BASE) &&
+            codex->api_key.kind == SNAG_SECRET_NONE &&
+            codex->exact_token_count == SNAG_TOKEN_COUNT_OFF && !codex->fallback_daybreak) {
+            *subscription = true;
+            return true;
+        }
+    }
     for (size_t i = 0u; i < config->provider_count; ++i) {
         const struct snag_provider_config *provider = &config->providers[i];
         if (provider->auth != SNAG_AUTH_API_KEY ||
@@ -9773,6 +9919,157 @@ managed_selection_config(const struct snag_config *config)
     }
     return true;
 }
+
+#if SNAJPAGENT_VM
+bool
+snag_app_managed_subscription_budget_charge(
+    uint64_t *used_ms, uint64_t started_ms, uint64_t now_ms)
+{
+    if (!used_ms || now_ms < started_ms) return false;
+    uint64_t elapsed = now_ms - started_ms;
+    if (!elapsed) elapsed = 1u;
+    if (*used_ms > MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS ||
+        elapsed > MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS - *used_ms)
+        return false;
+    *used_ms += elapsed;
+    return true;
+}
+
+static bool
+managed_subscription_charge(struct app_state *app, uint64_t started)
+{
+    if (!app->managed_subscription_primary || app->managed_subscription_protection_failed)
+        return !app->managed_subscription_protection_failed;
+    if (!snag_app_managed_subscription_budget_charge(
+            &app->managed_subscription_local_ms, started, snag_monotonic_ms())) {
+        managed_subscription_protection_lost(app);
+        return false;
+    }
+    return true;
+}
+
+static uint64_t
+managed_subscription_deadline(const struct app_state *app)
+{
+    uint64_t now = snag_monotonic_ms();
+    uint64_t remaining = app->managed_subscription_local_ms <
+            MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS
+        ? MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS - app->managed_subscription_local_ms : 0u;
+    return now > UINT64_MAX - remaining ? UINT64_MAX : now + remaining;
+}
+
+static bool
+managed_subscription_account_valid(struct app_state *app,
+    const struct snag_provider_config *provider, char *error, size_t error_size)
+{
+    if (!app->managed_subscription_primary || (provider && provider->auth != SNAG_AUTH_CHATGPT))
+        return true;
+    struct snag_auth_tokens tokens;
+    snag_auth_clear(&tokens);
+    bool valid = provider && provider->auth_state &&
+        snag_auth_load(app->store.root_fd, provider, &tokens, NULL, 0u) == 0 &&
+        tokens.credential.len && tokens.credential.account_id[0] &&
+        !strcmp(tokens.credential.account_id, app->managed_subscription_account);
+    snag_auth_clear(&tokens);
+    if (!valid)
+        (void)snag_errorf(error, error_size, "subscription account is unavailable or changed");
+    return valid;
+}
+
+static int
+managed_subscription_protection_open(
+    struct app_state *app, char *error, size_t error_size)
+{
+    const struct snag_provider_config *gateway = &app->config->providers[0];
+    const struct snag_provider_config *codex = &app->config->providers[1];
+    struct snag_auth_tokens tokens;
+    uint64_t started = snag_monotonic_ms();
+    uint64_t deadline = managed_subscription_deadline(app);
+    int rc;
+
+    snag_auth_clear(&tokens);
+    if (snag_secret_set_limit(&app->managed_subscription_secrets, SNAG_WIRE_BODY_MAX) < 0 ||
+        snag_auth_config_check(gateway, error, error_size) < 0 ||
+        !codex->auth_state || snag_auth_load(app->store.root_fd, codex, &tokens, error,
+                                  error_size) != 0 ||
+        !tokens.credential.len || !tokens.credential.account_id[0] ||
+        snag_secret_set_build_retained_until(&app->managed_subscription_secrets, app->config,
+            &tokens.credential, deadline, error, error_size) < 0 ||
+        !app->managed_subscription_secrets.checked_config ||
+        app->managed_subscription_secrets.unresolved_sources ||
+        !snag_strcpy(app->managed_subscription_account,
+            sizeof(app->managed_subscription_account), tokens.credential.account_id)) {
+        if (!error || !error_size || !error[0])
+            (void)snag_errorf(
+                error, error_size, "subscription credential snapshot is unavailable");
+        rc = -1;
+        snag_secret_set_free(&app->managed_subscription_secrets);
+    } else {
+        rc = managed_subscription_charge(app, started) ? 0 : -1;
+    }
+    snag_auth_clear(&tokens);
+    return rc;
+}
+
+void
+managed_subscription_protection_lost(struct app_state *app)
+{
+    app->direct_history.ineligible = true;
+    if (!app->managed_subscription_primary || app->managed_subscription_protection_failed) return;
+    app->managed_subscription_protection_failed = true;
+    app->managed_subscription_local_ms = 0u;
+    snag_secret_set_free(&app->managed_subscription_secrets);
+}
+
+static bool
+managed_subscription_capture(struct app_state *app, const struct snag_credential *credential,
+    const struct snag_secret_set *transport)
+{
+    struct snag_auth_tokens tokens;
+    bool subscription;
+
+    if (!app->managed_subscription_primary) return true;
+    subscription = app->turn_provider->auth == SNAG_AUTH_CHATGPT;
+    if (credential && credential->len && subscription &&
+        (!credential->account_id[0] ||
+            strcmp(credential->account_id, app->managed_subscription_account))) {
+        managed_subscription_protection_lost(app);
+        return false;
+    }
+    uint64_t started = snag_monotonic_ms();
+    uint64_t deadline = managed_subscription_deadline(app);
+    snag_auth_clear(&tokens);
+    if (subscription &&
+        (snag_auth_load(app->store.root_fd, app->turn_provider, &tokens, NULL, 0u) != 0 ||
+            !tokens.credential.len ||
+            strcmp(tokens.credential.account_id, app->managed_subscription_account))) {
+        snag_auth_clear(&tokens);
+        managed_subscription_protection_lost(app);
+        return false;
+    }
+    if (app->managed_subscription_protection_failed) {
+        snag_auth_clear(&tokens);
+        return true;
+    }
+    if (credential && credential->len &&
+        snag_secret_set_build_until(&app->managed_subscription_secrets, NULL, credential,
+            deadline, NULL, 0u) < 0)
+        goto retention_lost;
+    if (transport && snag_secret_set_merge_until(&app->managed_subscription_secrets,
+                         transport, deadline, NULL, 0u) < 0)
+        goto retention_lost;
+    if (subscription && snag_secret_set_build_until(&app->managed_subscription_secrets, NULL,
+                            &tokens.credential, deadline, NULL, 0u) < 0)
+        goto retention_lost;
+    snag_auth_clear(&tokens);
+    (void)managed_subscription_charge(app, started);
+    return true;
+retention_lost:
+    snag_auth_clear(&tokens);
+    managed_subscription_protection_lost(app);
+    return true;
+}
+#endif
 
 #ifdef __linux__
 static void
@@ -9810,6 +10107,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     const char *new_effort;
     struct snag_model_selection selection = {0};
     bool signal_handlers_installed = false;
+    bool managed_subscription = false;
     int rc = 3;
     memset(&app, 0, sizeof(app));
     app.program = program;
@@ -9911,13 +10209,17 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     if (managed) {
         if (snag_config_load_snapshot(&config, cli->config_path, dotdir, managed->config_sha256,
                 error, sizeof(error)) < 0 ||
-            !(managed->allow_primary_selection ? managed_selection_config(&config)
+            !(managed->allow_primary_selection ?
+                    managed_selection_config(&config, &managed_subscription)
                                                 : managed_gateway_config(&config)))
             goto invalid;
         config.auto_update = false;
         config.allow_model_change = false;
         app.ui.managed_new_select = managed->allow_primary_selection;
         app.ui.managed_new_off = !managed->allow_primary_selection;
+#if SNAJPAGENT_VM
+        app.managed_subscription_primary = managed_subscription;
+#endif
         snag_ui_managed_initial_pending(&app.ui, true);
     } else if (snag_config_load(&config, cli->config_path, dotdir, error, sizeof(error)) < 0) {
         goto invalid;
@@ -9941,6 +10243,15 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
             &config, error, sizeof(error)) < 0) {
         goto invalid;
     }
+#if SNAJPAGENT_VM
+    if (app.managed_subscription_primary &&
+        managed_subscription_protection_open(&app, error, sizeof(error)) < 0)
+        goto invalid;
+    if (app.managed_subscription_primary) {
+        app.provider_transport.expected_account = app.managed_subscription_account;
+        app.provider_transport.private_mixed_diagnostics = true;
+    }
+#endif
 #ifdef __linux__
     if (managed) capture_managed_auth_directory(&app, &config);
 #endif
@@ -10124,7 +10435,8 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     app.ui.goal_access = app.ui.native && !managed && !app.managed_config_sha256;
 #if SNAJPAGENT_VM
     app.ui.direct_tail_access = app.ui.native && managed && app.managed_config_sha256 &&
-        !cli->resume && app.session.binary && app.auth_directory.fd >= 0;
+        !app.managed_subscription_primary && !cli->resume && app.session.binary &&
+        app.auth_directory.fd >= 0;
 #endif
 #ifdef SNAJPAGENT_TEST_TRANSPORT_ENDPOINTS
     /* Exercise the same admission on a standalone relay in the transport fixture. */
@@ -10245,6 +10557,9 @@ out:
     free(cwd);
     snag_instructions_free(&app.turn_instructions);
     snag_model_cache_free(&app.model_cache);
+#if SNAJPAGENT_VM
+    snag_secret_set_free(&app.managed_subscription_secrets);
+#endif
     json_decref(app.draft_content);
     snag_mcp_close(app.mcp);
     snag_session_close(&app.session);

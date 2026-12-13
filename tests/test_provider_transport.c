@@ -112,6 +112,8 @@ enum model_fixture {
     MODEL_CODEX_FAILURE,
     MODEL_LIMIT_CONFLICT,
     MODEL_CREATE_HTTP_FAILURE,
+    MODEL_CREATE_MESSAGE_FAILURE,
+    MODEL_CREATE_EMPTY_FAILURE,
     MODEL_CREATE_SSE_FAILURE,
     MODEL_CREATE_LARGE_COMPLETION,
     MODEL_CREATE_TYPELESS,
@@ -1835,6 +1837,10 @@ server_child(int listen_fd, enum model_fixture models, bool transport)
                        "{\"error\":{\"code\":\"context_length_exceeded\","
                        "\"message\":\"too large\",\"max_context_tokens\":272000,"
                        "\"requested_input_tokens\":300000}}"},
+        {MODEL_CREATE_MESSAGE_FAILURE, 400u, "POST", "/v1/responses", "application/json",
+            "{\"error\":{\"message\":\"message-only transport-secret\"}}"},
+        {MODEL_CREATE_EMPTY_FAILURE, 400u, "POST", "/v1/responses", "application/json",
+            "{\"error\":{}}"},
         {MODEL_CREATE_SSE_FAILURE, 200u, "POST", "/v1/responses", "text/event-stream",
             "event: response.failed\n"
             "data: {\"type\":\"response.failed\",\"response\":{"
@@ -1865,8 +1871,9 @@ server_child(int listen_fd, enum model_fixture models, bool transport)
         if (replies[i].fixture == models) reply = i;
     serve_one(listen_fd, replies[reply].status, replies[reply].method, replies[reply].path, NULL,
         replies[reply].content_type, replies[reply].body);
-    if (!transport || models == MODEL_CREATE_HTTP_FAILURE || models == MODEL_CREATE_SSE_FAILURE ||
-        models == MODEL_CODEX_FAILURE)
+    if (!transport || models == MODEL_CREATE_HTTP_FAILURE ||
+        models == MODEL_CREATE_MESSAGE_FAILURE || models == MODEL_CREATE_EMPTY_FAILURE ||
+        models == MODEL_CREATE_SSE_FAILURE || models == MODEL_CODEX_FAILURE)
         _exit(0);
     serve_one(listen_fd, 200u, "POST", "/v1/responses/input_tokens", "transport-count",
         "application/json", "{\"object\":\"response.input_tokens\",\"input_tokens\":7}");
@@ -2335,6 +2342,7 @@ test_structured_create_failures(void)
     const enum model_fixture fixtures[] = {MODEL_CREATE_HTTP_FAILURE, MODEL_CREATE_SSE_FAILURE};
 
     for (size_t i = 0; i < sizeof(fixtures) / sizeof(fixtures[0]); ++i) {
+      for (unsigned int private_mixed = 0u; private_mixed < 2u; ++private_mixed) {
         struct local_server server;
         struct snag_config config;
         struct snag_credential credential;
@@ -2345,6 +2353,10 @@ test_structured_create_failures(void)
         start_server(&server, fixtures[i], false, "/v1");
         struct snag_provider_connection connection =
             transport_connection(&config, &credential, server.endpoint);
+        struct snag_provider_transport mixed_transport = {
+            .private_mixed_diagnostics = private_mixed != 0u,
+        };
+        connection.transport = &mixed_transport;
         struct snag_response_graph graph = {0};
         memset(&failure, 0, sizeof(failure));
         assert(snag_provider_responses_create(&connection, request, NULL, NULL, NULL, NULL, NULL,
@@ -2352,17 +2364,87 @@ test_structured_create_failures(void)
         assert(snag_provider_failure_classify(&failure).capacity);
         assert(!strstr(error, "transport-secret"));
         assert(!strstr(failure.message, "transport-secret"));
+        assert(failure.private_decision_key_present == (private_mixed != 0u));
+        if (private_mixed) {
+            assert(!strcmp(error, fixtures[i] == MODEL_CREATE_HTTP_FAILURE
+                    ? "provider HTTP 400" : "provider request failed"));
+            assert(!failure.message[0]);
+        } else {
+            assert(failure.message[0]);
+        }
         assert(failure.context_limit_tokens ==
                (fixtures[i] == MODEL_CREATE_HTTP_FAILURE ? 272000u : 872000u));
         if (fixtures[i] == MODEL_CREATE_HTTP_FAILURE) {
             assert(failure.requested_input_tokens == 300000u);
         }
         snag_response_graph_free(&graph);
+        snag_provider_transport_close(&mixed_transport);
         json_decref(request);
         snag_config_free(&config);
         stop_server(&server);
+      }
     }
 }
+
+static void
+test_mixed_message_only_failure(void)
+{
+    const enum model_fixture fixtures[] = {
+        MODEL_CREATE_MESSAGE_FAILURE, MODEL_CREATE_EMPTY_FAILURE};
+
+    for (size_t i = 0u; i < sizeof(fixtures) / sizeof(fixtures[0]); ++i) {
+      for (unsigned int private_mixed = 0u; private_mixed < 2u; ++private_mixed) {
+        struct local_server server;
+        struct snag_config config;
+        struct snag_credential credential;
+        struct snag_provider_failure failure = {0};
+        struct snag_response_graph graph = {0};
+        json_t *request = request_with_marker("message-only-failure");
+        char error[256] = {0};
+
+        start_server(&server, fixtures[i], false, "/v1");
+        struct snag_provider_connection connection =
+            transport_connection(&config, &credential, server.endpoint);
+        struct snag_provider_transport mixed_transport = {
+            .private_mixed_diagnostics = private_mixed != 0u,
+        };
+        connection.transport = &mixed_transport;
+        assert(snag_provider_responses_create(&connection, request, NULL, NULL, NULL, NULL, NULL,
+                   NULL, &graph, &failure, NULL, error, sizeof(error), NULL) < 0);
+        assert(!failure.code[0] && !failure.type[0]);
+        assert((failure.message[0] == '\0') ==
+               (private_mixed != 0u || fixtures[i] == MODEL_CREATE_EMPTY_FAILURE));
+        assert(failure.private_decision_key_present == (private_mixed != 0u &&
+               fixtures[i] == MODEL_CREATE_MESSAGE_FAILURE));
+        assert(snag_app_provider_failure_has_facts(&failure) ==
+               (fixtures[i] == MODEL_CREATE_MESSAGE_FAILURE));
+        assert(!strstr(error, "transport-secret"));
+        snag_response_graph_free(&graph);
+        snag_provider_transport_close(&mixed_transport);
+        json_decref(request);
+        snag_config_free(&config);
+        stop_server(&server);
+      }
+    }
+}
+
+#if SNAJPAGENT_VM
+static void
+test_managed_subscription_budget(void)
+{
+    uint64_t used = 0u;
+
+    assert(snag_app_managed_subscription_budget_charge(&used, 10u, 10u));
+    assert(used == 1u);
+    assert(snag_app_managed_subscription_budget_charge(&used, 100u, 5099u));
+    assert(used == 5000u);
+    assert(!snag_app_managed_subscription_budget_charge(&used, 20u, 20u));
+    assert(used == 5000u);
+    used = 0u;
+    assert(!snag_app_managed_subscription_budget_charge(&used, 20u, 19u));
+    assert(used == 0u);
+}
+#endif
 
 static void
 test_large_completion_transport(void)
@@ -3080,6 +3162,14 @@ test_native_compaction_probe(void)
     assert(unsetenv("SNAJPAGENT_TEST_OPENAI_BASE") == 0);
     snag_config_free(&config);
 }
+
+#if SNAJPAGENT_VM
+static void
+test_managed_subscription_compaction_guard(void)
+{
+    assert(snag_app_compaction_fixture_preserves_nonmixed());
+}
+#endif
 
 static int
 cancel_compact_after_output(void *opaque, unsigned int wait_ms)
@@ -13449,6 +13539,14 @@ main(int argc, char **argv)
 {
     if (argc == 5 && !strcmp(argv[1], "--idle-voice-owner"))
         return idle_voice_owner(argv[2], argv[3], argv[4]);
+    if (argc == 2 && !strcmp(argv[1], "--structured-create-failures")) {
+        test_structured_create_failures();
+#if SNAJPAGENT_VM
+        test_managed_subscription_budget();
+#endif
+        puts("test_provider_transport structured create failures: ok");
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--voice-empty-delegation")) {
         test_native_voice_empty_delegation();
         test_native_terminal_owner();
@@ -13717,6 +13815,9 @@ main(int argc, char **argv)
     test_provider_auth();
     test_media_count_fallback();
     test_native_compaction_probe();
+#if SNAJPAGENT_VM
+    test_managed_subscription_compaction_guard();
+#endif
     test_codex_streaming_compaction();
     test_local_audio_admission();
     test_ui_output_order_and_failure();
@@ -13731,6 +13832,7 @@ main(int argc, char **argv)
     test_openrouter_search_transport();
     test_codex_path_selection();
     test_structured_create_failures();
+    test_mixed_message_only_failure();
     test_large_completion_transport();
     test_typeless_create_diagnostic();
     test_create_retries();

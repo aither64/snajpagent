@@ -89,6 +89,7 @@ struct provider_ctx {
     const struct snag_config *config;
     const struct snag_secret_set *protection_in;
     const struct snag_provider_config *provider;
+    const char *expected_account;
     const char *session_id;
     struct snag_ui *render;
     snag_provider_pump_fn pump;
@@ -123,6 +124,7 @@ struct provider_ctx {
     bool semantic_body_seen;
     bool request_may_have_been_sent;
     bool request_started;
+    bool private_mixed_diagnostics;
     bool implicit_retry;
     bool new_input;
     uint64_t attempt_started_ms;
@@ -290,7 +292,8 @@ header_cb(char *buffer, size_t size, size_t nmemb, void *opaque)
         memcpy(ctx->location, line + begin, clean_len - begin);
         ctx->location[clean_len - begin] = 0;
     }
-    if (snag_ui_enabled(ctx->render, SNAG_PRESENT_WIRE)) {
+    if (snag_ui_enabled(ctx->render, SNAG_PRESENT_WIRE) &&
+        !ctx->private_mixed_diagnostics) {
         if (status_line) {
             if (!ascii_printable(line, clean_len) ||
                 snag_ui_send(ctx->render, (struct snag_ui_command){.kind = SNAG_UI_TRANSPORT,
@@ -364,8 +367,12 @@ process_controls(void *opaque, unsigned int timeout_ms)
 void
 snag_provider_transport_close(struct snag_provider_transport *transport)
 {
+    const char *expected_account = transport->expected_account;
+    bool private_mixed_diagnostics = transport->private_mixed_diagnostics;
     if (transport->multi) curl_multi_cleanup(transport->multi);
     memset(transport, 0, sizeof(*transport));
+    transport->expected_account = expected_account;
+    transport->private_mixed_diagnostics = private_mixed_diagnostics;
 }
 
 static CURLcode
@@ -798,6 +805,8 @@ retryable_attempt(struct provider_ctx *ctx, CURLcode code)
 static int
 retry_reason(struct provider_ctx *ctx, CURLcode code, char *reason, size_t reason_size)
 {
+    if (ctx->private_mixed_diagnostics)
+        return snprintf(reason, reason_size, "provider failure") > 0 ? 0 : -1;
     if (ctx->stream.failed) {
         const struct snag_provider_failure *failure = &ctx->stream.provider_failure;
         return snprintf(
@@ -923,14 +932,16 @@ classify_non2xx(struct provider_ctx *ctx, char *error, size_t error_size)
         memset(&ctx->provider_failure, 0, sizeof(ctx->provider_failure));
     json_decref(failure);
     struct snag_buf redacted = {.max = SNAG_WIRE_BODY_MAX};
-    rc = snag_wire_json_redact(ctx->error_body.data, ctx->error_body.len, &ctx->secrets.wire,
-        &redacted, NULL, 0u);
+    rc = ctx->private_mixed_diagnostics ? -1 : snag_wire_json_redact(ctx->error_body.data,
+        ctx->error_body.len, &ctx->secrets.wire, &redacted, NULL, 0u);
     if (rc == 0 && snag_ui_enabled(ctx->render, SNAG_PRESENT_PROTOCOL))
         (void)snag_ui_send(ctx->render, (struct snag_ui_command){.kind = SNAG_UI_PROTOCOL,
                                             .label = "response.error.body",
                                             .text = (const char *)redacted.data,
                                             .len = redacted.len});
-    if (ctx->error_body.len) {
+    if (ctx->private_mixed_diagnostics) {
+        (void)snprintf(error, error_size, "provider HTTP %ld", ctx->http_status);
+    } else if (ctx->error_body.len) {
         if (rc == 0 && redacted.len <= 160u)
             (void)snprintf(error, error_size, "provider HTTP %ld: %.*s", ctx->http_status,
                 (int)redacted.len, (const char *)redacted.data);
@@ -1409,6 +1420,8 @@ provider_ctx_init(struct provider_ctx *ctx, const struct snag_provider_connectio
     ctx->config = connection->config;
     ctx->protection_in = connection->protection;
     ctx->provider = connection->provider;
+    ctx->expected_account = connection->transport
+        ? connection->transport->expected_account : NULL;
     ctx->session_id = connection->session_id;
     ctx->transport = connection->transport;
     ctx->render = connection->render;
@@ -1417,6 +1430,8 @@ provider_ctx_init(struct provider_ctx *ctx, const struct snag_provider_connectio
     ctx->retry_allowed = connection->retry_allowed;
     ctx->pump_opaque = connection->pump_opaque;
     ctx->low_speed_ms = connection->low_speed_override_ms;
+    ctx->private_mixed_diagnostics = connection->transport &&
+        connection->transport->private_mixed_diagnostics;
     ctx->credential = *connection->credential;
     snag_buf_init(&ctx->body, body_max);
     snag_buf_init(&ctx->error_body, response_max);
@@ -1454,7 +1469,13 @@ provider_ctx_finish(struct provider_ctx *ctx, int rc, char *error, size_t error_
 {
     if (ctx->cancel_code == 1 || ctx->cancel_code == 2) rc = ctx->cancel_code;
     unbind_preview(ctx);
-    if (rc != 0) redact_diagnostic(&ctx->secrets, error, error_size);
+    if (rc != 0) {
+        if (ctx->private_mixed_diagnostics && error && error_size)
+            (void)snprintf(error, error_size, ctx->http_status >= 300
+                    ? "provider HTTP %ld" : "provider request failed", ctx->http_status);
+        else
+            redact_diagnostic(&ctx->secrets, error, error_size);
+    }
     if (ctx->curl) curl_easy_cleanup(ctx->curl);
     curl_slist_free_all(ctx->headers);
     snag_buf_free(&ctx->body);
@@ -1559,6 +1580,10 @@ provider_request_setup(struct provider_ctx *ctx, const struct snag_credential *c
     if (credential->root_fd >= 0 && snag_auth_read(credential->root_fd, ctx->provider, false, NULL,
                                         &ctx->credential, auth_pump, ctx, error, error_size) < 0)
         return -1;
+    if (ctx->expected_account && ctx->provider->auth == SNAG_AUTH_CHATGPT &&
+        (!ctx->credential.account_id[0] ||
+            strcmp(ctx->credential.account_id, ctx->expected_account)))
+        return snag_errorf(error, error_size, "subscription account is unavailable or changed");
     if (snag_secret_set_build(&ctx->secrets, ctx->config, &ctx->credential, error, error_size) < 0)
         return -1;
     if (has_body && snag_json_diagnostic(request, &ctx->body) < 0)
@@ -1641,6 +1666,12 @@ provider_request_perform(struct provider_ctx *ctx, const char *failure, char *er
                 return ctx->cancel_code;
             }
             return -1;
+        }
+        if (ctx->expected_account &&
+            (!refreshed.account_id[0] || strcmp(refreshed.account_id, ctx->expected_account))) {
+            snag_credential_clear(&refreshed);
+            return snag_errorf(
+                error, error_size, "subscription account is unavailable or changed");
         }
         ctx->credential = refreshed;
         snag_credential_clear(&refreshed);
@@ -2037,6 +2068,23 @@ snag_provider_responses_create(const struct snag_provider_connection *connection
         error_size, retry_count);
 }
 
+static void
+failure_decision_key(struct snag_provider_failure *failure, bool wipe_message)
+{
+    bool present = failure->code[0] || failure->type[0] || failure->message[0];
+
+    if (present) {
+        struct snag_sha256 hash;
+        snag_sha256_init(&hash);
+        snag_sha256_update(&hash, failure->code, strlen(failure->code) + 1u);
+        snag_sha256_update(&hash, failure->type, strlen(failure->type) + 1u);
+        snag_sha256_update(&hash, failure->message, strlen(failure->message) + 1u);
+        snag_sha256_final(&hash, failure->private_decision_key);
+        failure->private_decision_key_present = true;
+    }
+    if (wipe_message) snag_secret_clear(failure->message, sizeof(failure->message));
+}
+
 int
 snag_provider_responses_create_observed(const struct snag_provider_connection *connection,
     const json_t *create_request, snag_responses_emit_fn emit, void *emit_opaque,
@@ -2074,7 +2122,8 @@ snag_provider_responses_create_observed(const struct snag_provider_connection *c
     }
     rc = 0;
 out:
-    if (ctx.stream.failed) (void)snag_strcpy(diagnostic, sizeof(diagnostic), ctx.stream.diagnostic);
+    if (ctx.stream.failed && !ctx.private_mixed_diagnostics)
+        (void)snag_strcpy(diagnostic, sizeof(diagnostic), ctx.stream.diagnostic);
     if (failure) {
         if (ctx.stream.failed)
             *failure = ctx.stream.provider_failure;
@@ -2108,6 +2157,7 @@ out:
         failure->new_input = ctx.new_input;
         failure->retry_after_ms = ctx.retry_after_present ? ctx.retry_after_ms : 0u;
         redact_diagnostic(&ctx.secrets, failure->message, sizeof(failure->message));
+        if (ctx.private_mixed_diagnostics) failure_decision_key(failure, true);
     }
     rc = provider_ctx_finish(&ctx, rc, error, error_size);
     if (rc < 0 && diagnostic[0] && error && error_size) {
