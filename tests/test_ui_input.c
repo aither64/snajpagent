@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "ui.h"
 #include "irc.h"
+#include "update.h"
 
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -18,6 +20,70 @@ static _Atomic bool pending_render_exit, pending_render_seen;
 
 static bool render_pending_fixture(const struct snag_render *);
 static int render_flush_fixture(struct snag_render *, size_t);
+
+#ifndef _WIN32
+static _Thread_local snag_wake_fd signal_before_wait = SNAG_WAKE_INVALID;
+static atomic_int signal_before_ready_wait = SNAG_WAKE_INVALID;
+static atomic_bool sample_update_mask, update_sigint_blocked;
+static volatile sig_atomic_t restored_interrupt;
+
+static struct {
+    snag_wake_fd control;
+    snag_wake_fd ready[2], resume[2];
+    bool sampled, pending;
+} cooked_worker = {.control = SNAG_WAKE_INVALID};
+
+static int
+input_native_wait_fixture(struct snag_term_host *host, snag_wake_fd wake, int timeout_ms)
+{
+    if (wake == cooked_worker.control && !cooked_worker.sampled) {
+        cooked_worker.sampled = true;
+        snag_wakeup_send(cooked_worker.ready[1]);
+        int rc;
+        do {
+            rc = snag_wakeup_wait(cooked_worker.resume[0], -1);
+        } while (rc < 0 && errno == EINTR);
+        assert(rc > 0);
+        sigset_t pending;
+        assert(sigpending(&pending) == 0);
+        cooked_worker.pending = sigismember(&pending, SIGINT) == 1;
+    }
+    return snag_term_input_native_wait(host, wake, timeout_ms);
+}
+
+static int
+input_wait_fixture(snag_wake_fd reader, int timeout_ms)
+{
+    if (reader == signal_before_wait && timeout_ms == -1) {
+        signal_before_wait = SNAG_WAKE_INVALID;
+        assert(raise(SIGINT) == 0);
+        assert(snag_wakeup_wait(reader, 0) > 0);
+    }
+    if (timeout_ms == 0 && reader == atomic_load(&signal_before_ready_wait)) {
+        atomic_store(&signal_before_ready_wait, SNAG_WAKE_INVALID);
+        assert(raise(SIGINT) == 0);
+        assert(raise(SIGINT) == 0);
+    }
+    return snag_wakeup_wait(reader, timeout_ms);
+}
+
+static struct snag_update *
+update_start_fixture(const char *program, const char *url, snag_wake_fd wake)
+{
+    if (!atomic_exchange(&sample_update_mask, false)) return snag_update_start(program, url, wake);
+    sigset_t mask;
+    assert(pthread_sigmask(SIG_SETMASK, NULL, &mask) == 0);
+    atomic_store(&update_sigint_blocked, sigismember(&mask, SIGINT) == 1);
+    return NULL;
+}
+
+static void
+record_restored_interrupt(int number)
+{
+    (void)number;
+    restored_interrupt = 1;
+}
+#endif /* !_WIN32 */
 
 static void *
 input_malloc(size_t size)
@@ -75,7 +141,15 @@ input_scopes(const struct snag_irc_destinations *destinations, struct snag_irc_s
 #define snag_render_view_pending render_pending_fixture
 #define snag_render_flush_pending render_flush_fixture
 #define snag_irc_capture_scopes input_scopes
+#ifndef _WIN32
+#define snag_wakeup_wait input_wait_fixture
+#define snag_term_input_native_wait input_native_wait_fixture
+#define snag_update_start update_start_fixture
+#endif
 #include "../src/ui.c"
+#undef snag_update_start
+#undef snag_term_input_native_wait
+#undef snag_wakeup_wait
 #undef snag_irc_capture_scopes
 #undef free
 #undef snag_strdup_checked
@@ -355,6 +429,188 @@ test_editor_close_stops_drafts_before_releasing_storage(void)
     }
 }
 #endif
+
+#ifndef _WIN32
+static void
+test_cooked_interrupt_worker(void)
+{
+    struct snag_ui_runtime runtime = {0};
+    struct snag_ui_display display = {.runtime = &runtime};
+    struct snag_term *term = &display.term;
+    char error[128];
+    sigset_t before, after;
+    assert(pthread_sigmask(SIG_SETMASK, NULL, &before) == 0);
+    assert(snag_wakeup_create(runtime.commands) == 0);
+    assert(queue_open(&runtime.actions) == 0 && snag_wakeup_create(runtime.input.control) == 0);
+    assert(pthread_mutex_init(&runtime.input.lock, NULL) == 0);
+    assert(snag_wakeup_create(cooked_worker.ready) == 0);
+    assert(snag_wakeup_create(cooked_worker.resume) == 0);
+    cooked_worker.control = runtime.input.control[0];
+    snag_term_init(term);
+    assert(snag_term_open(term, runtime.commands[1], error, sizeof(error)) == 0);
+    assert(input_start(&display, NULL, 0u) == 0);
+    assert(pthread_sigmask(SIG_SETMASK, NULL, &after) == 0);
+    assert(sigismember(&before, SIGINT) == sigismember(&after, SIGINT));
+    assert(sigismember(&before, SIGWINCH) == sigismember(&after, SIGWINCH));
+    assert(snag_wakeup_wait(cooked_worker.ready[0], 1000) > 0);
+    assert(pthread_kill(runtime.input.thread, SIGINT) == 0);
+    snag_wakeup_send(cooked_worker.resume[1]);
+    input_stop(&display);
+    bool admitted = snag_term_take_sigint();
+    snag_term_close(term);
+
+    /* A reused writer must not receive any wake from the retired handler. */
+    snag_wake_fd retired = runtime.commands[1], replacement[2];
+    snag_wakeup_close(runtime.commands);
+    assert(snag_wakeup_create(replacement) == 0 && replacement[1] == retired);
+    restored_interrupt = 0;
+    assert(raise(SIGINT) == 0 && restored_interrupt);
+    assert(snag_wakeup_wait(replacement[0], 0) == 0);
+    snag_wakeup_close(replacement);
+    snag_wakeup_close(cooked_worker.ready);
+    snag_wakeup_close(cooked_worker.resume);
+    cooked_worker.control = SNAG_WAKE_INVALID;
+    snag_wakeup_close(runtime.actions.wake);
+    snag_wakeup_close(runtime.input.control);
+    assert(pthread_mutex_destroy(&runtime.input.lock) == 0);
+    free(runtime.input.bytes);
+    assert(cooked_worker.pending && !admitted);
+}
+
+static void
+test_cooked_interrupt_before_ready(int master)
+{
+    for (unsigned int successor = 0u; successor < 2u; ++successor) {
+        struct snag_ui ui;
+        char error[128], *text = NULL;
+        enum snag_term_action action;
+        assert(snag_ui_init(&ui) == 0);
+        atomic_store(&sample_update_mask, true);
+        assert(snag_ui_update(&ui, "fixture", "fixture") == 0);
+        assert(!atomic_load(&sample_update_mask) && atomic_load(&update_sigint_blocked));
+        assert(snag_ui_open(&ui, error, sizeof(error)) == 0);
+        assert(snag_ui_simple_prompt(&ui, true) == 0);
+        assert(snag_ui_insert_draft(&ui, "draft") == 0);
+        assert(snag_ui_hold(&ui, false) == 0);
+        uint64_t held_generation = ui.turn_generation;
+        assert(held_generation > 0u);
+
+        /* The readiness request makes the next held wait nonblocking. */
+        atomic_store(&signal_before_ready_wait, ui.runtime->commands[0]);
+        assert(snag_ui_simple_prompt(&ui, successor != 0u) == 0);
+        assert(atomic_load(&signal_before_ready_wait) == SNAG_WAKE_INVALID);
+        assert(ui.turn_generation == held_generation + successor);
+        uint64_t interrupted = atomic_load(&ui.runtime->interrupt);
+        int interrupt_rc = snag_ui_poll(&ui, 0, &action, &text);
+        bool interrupt_matches = successor ? interrupt_rc == 0 :
+            interrupt_rc == 1 && action == SNAG_TERM_INTERRUPT && !text;
+        free(text);
+        text = NULL;
+
+        assert(write(master, "\n", 1u) == 1);
+        int rc = 0;
+        uint64_t deadline = snag_monotonic_ms() + 1000u;
+        while (!rc && snag_monotonic_ms() < deadline)
+            rc = snag_ui_poll(&ui, 100, &action, &text);
+        bool draft_retained = rc == 1 && action == SNAG_TERM_SUBMIT &&
+                              text && !strcmp(text, "draft");
+        free(text);
+        snag_ui_free(&ui);
+        assert(interrupted == held_generation);
+        assert(interrupt_matches && draft_retained);
+    }
+}
+
+static void
+test_cooked_interrupt_while_held(void)
+{
+    struct snag_ui_runtime runtime = {.engine = pthread_self()};
+    struct snag_ui_display display = {.runtime = &runtime, .turn_generation = 3u};
+    struct snag_ui ui = {.runtime = &runtime, .turn_generation = 3u};
+    struct snag_term *term = &display.term;
+    enum snag_term_action action;
+    char *text;
+    char error[128];
+    unsigned char bytes[9];
+    struct sigaction previous, restored = {.sa_handler = record_restored_interrupt};
+    int saved_stdin = dup(STDIN_FILENO);
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    assert(saved_stdin >= 0 && master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0);
+    const char *path = ptsname(master);
+    assert(path);
+    int slave = open(path, O_RDWR | O_NOCTTY);
+    assert(slave >= 0 && dup2(slave, STDIN_FILENO) >= 0);
+    assert(close(slave) == 0);
+    const char *env = getenv("TERM");
+    char *previous_term = env ? strdup(env) : NULL;
+    assert(!env || previous_term);
+    assert(setenv("TERM", "dumb", 1) == 0);
+    assert(sigemptyset(&restored.sa_mask) == 0 && sigaction(SIGINT, &restored, &previous) == 0);
+    assert(snag_wakeup_create(runtime.commands) == 0 && queue_open(&runtime.actions) == 0);
+    assert(pthread_mutex_init(&runtime.input.lock, NULL) == 0);
+    snag_term_init(term);
+    assert(snag_term_open(term, runtime.commands[1], error, sizeof(error)) == 0 && !term->raw);
+    assert(snag_term_restore_draft(term, "draft") == 0);
+    term->prompt_wanted = false;
+    input_enqueue(&runtime, (const unsigned char *)"typeahead", sizeof(bytes));
+    runtime.input.overflow = true;
+    atomic_store(&runtime.pause_until, 123u);
+
+    /* A signal arriving after the held scan must make the real wait readable. */
+    assert(snag_wakeup_drain(runtime.commands[0]));
+    signal_before_wait = runtime.commands[0];
+    assert(read_input(&display, -1) == 0 && signal_before_wait == SNAG_WAKE_INVALID);
+    assert(!atomic_load(&runtime.interrupt));
+    assert(snag_wakeup_drain(runtime.commands[0]));
+    assert(read_input(&display, 0) == 0);
+    assert(snag_ui_poll(&ui, 0, &action, &text) == 1 && action == SNAG_TERM_INTERRUPT);
+    assert(!text && !snag_term_take_sigint());
+    assert(atomic_load(&runtime.pause_until) == 123u && term->draft.len == 5u);
+    assert(runtime.input.overflow && runtime.input.len == sizeof(bytes));
+    runtime.input.overflow = false;
+    assert(input_read(&runtime.input, bytes, sizeof(bytes)) == (ssize_t)sizeof(bytes));
+    assert(!memcmp(bytes, "typeahead", sizeof(bytes)));
+
+    snag_wakeup_send(runtime.commands[1]);
+    assert(snag_wakeup_drain(runtime.commands[0]));
+    assert(read_input(&display, 0) == 0);
+    assert(snag_ui_poll(&ui, 0, &action, &text) == 0 && !text);
+    ++ui.turn_generation;
+    assert(raise(SIGINT) == 0 && snag_wakeup_drain(runtime.commands[0]));
+    assert(read_input(&display, 0) == 0 && atomic_load(&runtime.interrupt) == 3u);
+    assert(snag_ui_poll(&ui, 0, &action, &text) == 0 && !text);
+
+    term->prompt_wanted = true;
+    snag_wakeup_send(runtime.commands[1]);
+    assert(snag_wakeup_drain(runtime.commands[0]));
+    assert(read_input(&display, 0) == 0);
+    assert(snag_ui_poll(&ui, 0, &action, &text) == 0 && !text && term->draft.len == 5u);
+
+    /* Painting a visible draft does not turn its cancellation into an interrupt. */
+    term->active = true;
+    display.painting_feedback = true;
+    assert(raise(SIGINT) == 0 && snag_wakeup_drain(runtime.commands[0]));
+    assert(read_input(&display, 0) == 0 && !atomic_load(&runtime.interrupt));
+    display.painting_feedback = false;
+    assert(read_input(&display, 0) == 0);
+    assert(snag_ui_poll(&ui, 0, &action, &text) == 1 && action == SNAG_TERM_CANCEL);
+    assert(!text && !term->draft.len && !snag_term_take_sigint());
+    snag_term_close(term);
+    (void)snag_wakeup_drain(runtime.commands[0]);
+    assert(raise(SIGINT) == 0 && restored_interrupt);
+    assert(snag_wakeup_wait(runtime.commands[0], 0) == 0);
+    test_cooked_interrupt_worker();
+    test_cooked_interrupt_before_ready(master);
+    assert(sigaction(SIGINT, &previous, NULL) == 0);
+    assert((previous_term ? setenv("TERM", previous_term, 1) : unsetenv("TERM")) == 0);
+    free(previous_term);
+    assert(dup2(saved_stdin, STDIN_FILENO) >= 0 && close(saved_stdin) == 0);
+    assert(close(master) == 0 && pthread_mutex_destroy(&runtime.input.lock) == 0);
+    free(runtime.input.bytes);
+    snag_wakeup_close(runtime.actions.wake);
+    snag_wakeup_close(runtime.commands);
+}
+#endif /* !_WIN32 */
 
 static void
 test_input_storage_follows_actual_input(void)
@@ -1645,6 +1901,9 @@ main(void)
     test_capture_waits_for_the_matching_presented_epoch();
 #endif /* SNAJPAGENT_VM */
     test_audio_state_uses_the_ordinary_terminal_and_preserves_capture_guard();
+#ifndef _WIN32
+    test_cooked_interrupt_while_held();
+#endif
     test_input_storage_follows_actual_input();
     test_ui_initialization_does_not_reserve_owner_transports();
     test_prompt_fields_share_owned_storage();
