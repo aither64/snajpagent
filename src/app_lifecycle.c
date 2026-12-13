@@ -209,7 +209,7 @@ commit_goal_event(struct app_state *app, const char *type, json_t *data,
     if (!data) return snag_errorf(error, error_size, "cannot allocate %s event", type);
     int rc = snag_app_commit_event(app, type, data, error, error_size);
     if (!rc) app->goal_armed = snag_goals_status(&app->session) == SNAG_GOAL_ACTIVE &&
-        (!app->managed_config_sha256 ||
+        (!app->managed_config_sha256 || snag_app_scoped_goal_armed(app) ||
             (app->managed_goal_generation &&
                 app->managed_goal_generation == snag_ui_session_attachment(&app->ui)));
     return rc;
@@ -512,6 +512,7 @@ snag_app_goal_command(struct app_state *app, const char *line, bool active)
                     return goal_error(app,
                         "This goal cannot continue without the original terminal attachment.");
                 app->managed_goal_generation = app->managed_goal_command;
+                app->managed_scoped_goal_arm = false;
                 app->goal_armed = true;
                 snag_ui_view_admission_release(&app->ui);
             } else if (snag_app_goal_resume_input(app, active, error, sizeof(error)) < 0) {

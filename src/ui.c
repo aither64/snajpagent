@@ -1733,7 +1733,7 @@ view_turn_input(void *opaque, enum snag_term_action action, uint64_t generation,
     if (action == SNAG_TERM_PAUSE_ACTIVE_GOALS || action == SNAG_TERM_SELECT_PRIMARY ||
         action == SNAG_TERM_SUBMIT_DIRECT || action == SNAG_TERM_GOAL_REPLACE ||
         action == SNAG_TERM_PREPARE_SHUTDOWN || action == SNAG_TERM_SNAPSHOT_READY ||
-        action == SNAG_TERM_GOAL_POLICY)
+        action == SNAG_TERM_GOAL_POLICY || action == SNAG_TERM_GOAL_MUTATE)
         item->frontend_message = json_incref((json_t *)request);
     item->received_ms = snag_time_ms();
     item->attachment = generation;
@@ -4837,16 +4837,18 @@ poll_action(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, c
     }
 #endif
     /* Nested pumps have no idle admission boundary. */
+    bool scoped_goal = item->action == SNAG_TERM_GOAL_POLICY ||
+        item->action == SNAG_TERM_GOAL_MUTATE;
     bool idle_only = item->action == SNAG_TERM_SELECT_PRIMARY ||
         item->action == SNAG_TERM_SUBMIT_DIRECT || item->action == SNAG_TERM_GOAL_REPLACE ||
         item->action == SNAG_TERM_PREPARE_SHUTDOWN ||
-        item->action == SNAG_TERM_SNAPSHOT_READY || item->action == SNAG_TERM_GOAL_POLICY;
+        item->action == SNAG_TERM_SNAPSHOT_READY || scoped_goal;
     if (idle_only && !owner_loop) {
         json_t *result = item->action == SNAG_TERM_SNAPSHOT_READY
             ? json_pack("{s:s,s:s}", "type", "snapshot_ready", "status", "busy") : NULL;
         int rc = result ? snag_ui_snapshot_ready_result(ui, result) :
             snag_ui_view_result(ui, item->view_request, "rejected", 0u,
-                item->action == SNAG_TERM_GOAL_POLICY ? "busy" :
+                scoped_goal ? "busy" :
                     "owner is busy with foreground work");
         json_decref(result);
         json_decref(item->frontend_message);
@@ -4861,7 +4863,7 @@ poll_action(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, c
         if (item->steering) atomic_fetch_sub(&runtime->steering_pending, 1u);
         int rc = snag_ui_view_result(
             ui, item->view_request, "rejected", 0u,
-            item->action == SNAG_TERM_GOAL_POLICY ? "conflict" : "originating controller detached");
+            scoped_goal ? "conflict" : "originating controller detached");
         json_decref(item->frontend_message);
         free(item->text);
         free(item);

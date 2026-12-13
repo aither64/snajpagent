@@ -102,6 +102,7 @@ struct app_state {
     bool managed_owner;
     const char *managed_config_sha256, *managed_initial_sha256;
     bool managed_primary_selection, managed_resume, member_resume_held;
+    bool managed_scoped_goal_arm, managed_scoped_goal_work;
 #if SNAJPAGENT_VM
     bool managed_subscription_primary, managed_subscription_protection_failed;
     bool managed_subscription_transition, managed_subscription_gateway_covered;
@@ -615,6 +616,7 @@ enum snag_call_action snag_app_recover_preflight(struct app_state *, struct turn
     const char *, int, char *, size_t);
 bool snag_app_provider_retry_allowed(const void *opaque);
 bool snag_app_goal_policy_pending(const struct app_state *);
+bool snag_app_scoped_goal_armed(const struct app_state *);
 bool snag_app_hold_lost_goal_lease(struct app_state *app);
 int snag_app_provider_activity(struct app_state *app, bool active);
 int snag_app_request_ready(void *opaque);
