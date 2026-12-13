@@ -3872,6 +3872,7 @@ merge_file_network(struct app_state *app, struct snag_config *candidate)
 static int
 reload_config(struct app_state *app, char *error, size_t error_size)
 {
+    if (app->irc_supervised) app->irc_history_sources_changed = true;
     struct snag_config candidate;
     struct snag_config previous;
     struct snag_mcp *mcp_candidate = NULL;
@@ -11853,6 +11854,10 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
                 snag_app_irc_trace, &app, error, sizeof(error)) < 0 ||
             snag_irc_bind_conversations(app.irc, app.session.irc_conversations) < 0)) {
         goto fail;
+    }
+    if (app.irc_supervised) {
+        app.ui.irc_history_read = snag_app_irc_history_read;
+        app.ui.irc_control_opaque = &app;
     }
 #endif
     if (cli->execute) {
