@@ -390,6 +390,29 @@ attempt for reconciliation. Clients without the capability leave conditional
 submission unavailable. Ordinary input and existing journal formats are
 unchanged.
 
+### Managed member resume
+
+An exact private Resume can carry a fresh host-tool definition on FD 4 and
+an independent inert IRC control on FD 5. The final options are
+`--host-tool-v1 SHA256` followed by `--irc-control-v1` when supplied.
+FD 3 continues to report READY and close. A host-tool member uses its
+frozen selection. Fork reserves FD 4 for the seed.
+
+A fixed gateway owner with either descriptor uses the typed coding-turn
+proof at preparation and restart. It requires the complete protected journal
+prefix, the original Submit, a scoped gateway completion, and the unchanged
+gateway key as the entire mask set. An unused subscription stanza with no
+key or fallback may coexist with that gateway. Resume restores the rich
+producer frontier with a fresh instance. A fresh explicit Direct can
+continue the verified owner while idle work stays held.
+
+A selectable lead still uses the protected direct-pair proof when its IRC
+descriptor is inert. Mixed providers also require the original login
+revision, the unchanged gateway key, and a proved gateway completion.
+Both paths check their exact prefix through the sealed watermark and
+withhold Resume if fields were privately annotated or a source cannot be
+verified.
+
 ### Managed goal policy
 
 A qualified owner starts a new session with generation zero, disabled, and
@@ -457,7 +480,8 @@ Admission first returns a scoped `pending` result. A successful terminal result
 has `status: "prepared"`, `operation: "prepare_shutdown"`, the original
 `expected` object, `draft_cleared: 0`, the prepared `watermark`,
 `direct_covered`, `initial_seq`, and `initial_request_id`. A selectable mixed
-subscription owner also includes `auth_revision`. The presenter installs this
+subscription owner also includes `auth_revision` when `direct_covered` is true.
+The presenter installs this
 preallocated result and seals the relay in one step. The seal rejects new
 controllers, terminal attachments, direct input, independent input, commands,
 and draft mutation. Passive state and receipt requests remain available. A

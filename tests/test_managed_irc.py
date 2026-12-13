@@ -42,6 +42,8 @@ class ManagedIRCTests(unittest.TestCase):
     wait_event = history.ProtectedHistoryTests.wait_event
     stop_managed = history.ProtectedHistoryTests.stop_managed
     managed_new_observer = history.ProtectedHistoryTests.managed_new_observer
+    managed_new_frontend = history.ProtectedHistoryTests.managed_new_frontend
+    close_new_frontend = staticmethod(history.ProtectedHistoryTests.close_new_frontend)
     terminate_fixture_owner = staticmethod(history.ProtectedHistoryTests.terminate_fixture_owner)
 
     def pair(self, kind=socket.SOCK_STREAM):
@@ -52,7 +54,7 @@ class ManagedIRCTests(unittest.TestCase):
         return pair
 
     def launch(self, name, opt_in=True, invalid_fd=False, host_packet=None, host_digest=None,
-               respond_with=None, mixed=False):
+               respond_with=None, mixed=False, login_first=False, tagged_login=False):
         temporary = tempfile.TemporaryDirectory(prefix="sjirc-")
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name).resolve()
@@ -95,12 +97,15 @@ operator_nick = {name}_operator
 color = never
 prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}}{{rollout-active: BUSY>}}
 """
-        if mixed:
-            config += """[provider codex]
+        login = """[provider codex]
 auth = chatgpt
 base_url = https://chatgpt.com/backend-api/codex
 exact_token_count = false
 """
+        if login_first:
+            config = config.replace("[provider codex-lb]", login + "[provider codex-lb]")
+        if mixed:
+            config += login
             credential = auth / "codex.chatgpt.json"
             credential.write_text(json.dumps({
                 "kind": "chatgpt", "base_url": "https://chatgpt.com/backend-api/codex",
@@ -108,6 +113,13 @@ exact_token_count = false
                 "refresh_token": "fixture-subscription-refresh", "account_id": "fixture-account",
                 "expires_at_ms": int(time.time() * 1000) + 3600000}))
             credential.chmod(0o600)
+            if tagged_login:
+                os.setxattr(credential, "user.snajpagent.auth-revision", uuid.uuid4().hex.encode())
+                gateway_key = root / "gateway.key"
+                gateway_key.write_text(provider.credential + "\n")
+                gateway_key.chmod(0o600)
+                config = config.replace(f'api_key = "{provider.credential}"',
+                                        f"api_key = {gateway_key}")
         frozen = root / "frozen.ini"
         frozen.write_text(config)
         frozen.chmod(0o600)
@@ -145,7 +157,8 @@ exact_token_count = false
             process = subprocess.Popen(command, stdin=tty, stdout=tty, stderr=tty, cwd=root,
                 pass_fds=tuple(sock.fileno() for sock in inherited),
                 env={"HOME": str(root), "LANG": "C.UTF-8", "TERM": "xterm-256color",
-                     "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"})
+                     "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1",
+                     "https_proxy": "http://127.0.0.1:1", "ALL_PROXY": "http://127.0.0.1:1"})
             for sock in inherited:
                 sock.close()
             try:
@@ -172,6 +185,9 @@ exact_token_count = false
         front.wait(8)
         view = View(journal.parent)
         self.addCleanup(view.close)
+        view.fixture_frontend = front
+        view.fixture_pidfd = observer.fixture_pidfd
+        view.fixture_provider = provider
         self.assertEqual(view.capabilities["instance"], observer.capabilities["instance"])
         view.bind()
         instance = view.capabilities["instance"].encode()
@@ -466,12 +482,14 @@ exact_token_count = false
     def test_host_tool_loses_mismatched_reply_without_reissue(self):
         self.host_result(mismatch=True)
 
-    def protected_turns(self, view, journal, initial, request):
+    def protected_turns(self, view, journal, initial, request, sealed=None):
         bound = read_boundary(journal)
         identify = history.ProtectedHistoryTests.file_identity
         scope = {"watermark": bound, "through": bound["seq"], "before": 0, "turns": 1,
                  "instance": view.capabilities["instance"], "initial": {"seq": initial, "id": request},
                  "directory": identify(journal.parent), "journal": identify(journal)}
+        if sealed is not None:
+            scope["sealed"] = sealed
         dotdir = journal.parents[2]
         helper = subprocess.run(
             [str(BINARY), "--internal-history-v1", str(dotdir), journal.parent.name, "protected"],
@@ -482,7 +500,10 @@ exact_token_count = false
         self.assertEqual(ready, {"type": "protected_ready", "session": journal.parent.name})
         return page
 
-    def host_result(self, mismatch):
+    def test_member_resumes_from_host_tool_turn_without_new_work(self):
+        self.host_result(mismatch=False, resume=True)
+
+    def host_result(self, mismatch, resume=False):
         def respond(provider, wire, sequence):
             names = [tool.get("name") for tool in wire["tools"]]
             assert names.count("host_record_result") == (0 if sequence == 2 and mismatch else 1)
@@ -490,13 +511,16 @@ exact_token_count = false
             if sequence == 1:
                 return provider.function_body(sequence, "one-host-tool", "host_record_result",
                                               {"detail": "fixture evidence"})
-            assert sequence == 2
             assert ("unknown" if mismatch else "committed") in json.dumps(wire["input"])
+            if sequence == 3 and resume:
+                assert provider.latest_user(wire) == "explicit resumed assignment"
+                return provider.response_body(sequence, "resumed work completed")
+            assert sequence == 2
             return provider.response_body(sequence, "host tool completed")
 
         packet = self.host_definition()
         view, journal, tool, creds, ids, request, prompt, _, _ = self.launch(
-            "tool", opt_in=False, host_packet=packet, respond_with=respond)
+            "tool", opt_in=False, host_packet=packet, respond_with=respond, login_first=resume)
         self.assertFalse(select.select([tool], [], [], 0)[0])
         result = view.result(view.submit(prompt, request=request))
         self.assertEqual(result["status"], "committed")
@@ -524,7 +548,146 @@ exact_token_count = false
             self.assertEqual([row["text"] for row in protected["rows"]],
                              [prompt, "Tool started", "Tool finished", "host tool completed"])
             self.assertNotIn("fixture evidence", json.dumps(protected["rows"]))
-        self.stop_managed(view)
+        if resume:
+            self.resume_member(view, journal, result["seq"], request, packet)
+        else:
+            self.stop_managed(view)
+
+    def prepare_resume(self, view, journal, bound):
+        seal = uuid.uuid4().hex
+        view.send(type="prepare_shutdown", id=seal, generation=view.generation,
+                  session=journal.parent.name, instance=view.capabilities["instance"],
+                  watermark=bound)
+        return view.result(seal)
+
+    def sealed_resume(self, view, journal, initial, request, bound, original):
+        prepared = self.prepare_resume(view, journal, bound)
+        self.assertEqual(prepared["status"], "prepared", prepared)
+        self.assertTrue(prepared["direct_covered"])
+        self.assertEqual((prepared["initial_seq"], prepared["initial_request_id"]),
+                         (initial, request))
+        view.fixture_frontend.close()
+        self.assertTrue(select.select([view.fixture_pidfd], [], [], 5)[0])
+        self.assertEqual(journal.read_bytes(), original)
+
+        dotdir = journal.parents[2]
+        root = dotdir.parent
+        config = root / "frozen.ini"
+        stats = [path.stat() for path in (journal.parent, journal.with_name("lock"), journal)]
+        cut = ":".join(str(value) for info in stats for value in (info.st_dev, info.st_ino))
+        cut += f":{bound['seq']}:{bound['end']}:{bound['sha256']}:{initial}:{request}"
+        if revision := prepared.get("auth_revision"):
+            cut += ":" + revision
+        return prepared, [
+            "--internal-managed-new-v1", "--dotdir", str(dotdir),
+            "--config", str(config), "--auth-dir", str(root / "auth"),
+            "--resume", journal.parent.name, "--config-sha256", sha256(config.read_text()),
+            "--resume-cut", cut,
+        ]
+
+    def test_selectable_lead_resumes_with_inert_irc_on_direct_proof(self):
+        def respond(provider, wire, sequence):
+            if sequence == 2:
+                self.assertEqual(provider.latest_user(wire), "explicit lead follow-up")
+            return provider.response_body(sequence, "synthetic completion")
+
+        view, journal, _, _, _, request, prompt, _, _ = self.launch(
+            "selectable", mixed=True, tagged_login=True, respond_with=respond)
+        first = view.result(view.submit(prompt, request=request))
+        self.assertEqual(first["status"], "committed")
+        self.completed(view, first["seq"])
+        bound, original = read_boundary(journal), journal.read_bytes()
+        root = journal.parents[3]
+        key = root / "gateway.key"
+        key_value = key.read_bytes()
+        key.write_bytes(b"synthetic-changed-gateway-key\n")
+        denied = self.prepare_resume(view, journal, bound)
+        self.assertEqual(denied["status"], "rejected", denied)
+        self.assertEqual((journal.read_bytes(), len(view.fixture_provider.requests)), (original, 1))
+        key.write_bytes(key_value)
+        prepared, args = self.sealed_resume(view, journal, first["seq"], request, bound, original)
+        self.assertIn("auth_revision", prepared)
+        args += ["--allow-primary-selection", "--irc-control-v1"]
+
+        control, inherited = self.pair(socket.SOCK_SEQPACKET)
+        for endpoint in (control, inherited):
+            endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        fd_layout = "import os,sys; os.dup2(4,5); os.close(4); os.execv(sys.argv[1],sys.argv[1:])"
+        sid, front, master = self.managed_new_frontend(root, ["-c", fd_layout, str(BINARY), *args],
+            binary=sys.executable, auxiliary_fd=inherited.fileno())
+        inherited.close()
+        self.assertEqual(sid, journal.parent.name)
+        observer = self.managed_new_observer(journal.parent, front)
+        state = observer.until("state")["state"]
+        self.assertEqual({key: state[key] for key in bound}, bound)
+        self.assertEqual(state["protected_direct_revision"], state["settings_revision"])
+        self.assertNotEqual(view.capabilities["instance"], observer.capabilities["instance"])
+        creds = CREDS.unpack(observer.peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        self.assertEqual(self.reply(control, creds), (1, REGISTER, 0, sid.encode(),
+            observer.capabilities["instance"].encode(), 0, bytes(256), 0, 0, 0, 0))
+        self.wait_terminal(master.fileno(), b"READY>")
+        master.close()
+        front.wait(timeout=8)
+
+        owner = View(journal.parent)
+        self.addCleanup(owner.close)
+        owner.bind()
+        plain = owner.direct_request("explicit lead follow-up", bound)
+        owner.send(**plain)
+        self.assertEqual(owner.result(plain["id"])["status"], "rejected")
+        self.assertEqual((journal.read_bytes(), len(view.fixture_provider.requests)), (original, 1))
+        followup = owner.direct_request("explicit lead follow-up", bound,
+            protected_direct_revision=state["protected_direct_revision"])
+        owner.send(**followup)
+        result = owner.result(followup["id"])
+        self.assertEqual(result["status"], "committed", result)
+        self.completed(owner, result["seq"])
+        page = self.protected_turns(owner, journal, first["seq"], request, sealed=bound)
+        self.assertEqual(page["type"], "protected_turns_page", page)
+        self.assertEqual(len(view.fixture_provider.requests), 2)
+        self.stop_managed(owner)
+
+    def resume_member(self, view, journal, initial, request, packet):
+        bound, original = read_boundary(journal), journal.read_bytes()
+        prepared, resume_args = self.sealed_resume(view, journal, initial, request, bound, original)
+        self.assertNotIn("auth_revision", prepared)
+        root = journal.parents[3]
+        resume_args += ["--host-tool-v1", hashlib.sha256(packet).hexdigest()]
+        for invalid in True, False:
+            tool, inherited = self.pair(socket.SOCK_SEQPACKET)
+            for socket_end in (tool, inherited):
+                socket_end.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            tool.send(self.host_definition("changed_definition") if invalid else packet)
+            starting = self.managed_new_frontend(
+                root, resume_args, auxiliary_fd=inherited.fileno(), expected_failure=invalid)
+            inherited.close()
+            self.assertEqual(journal.read_bytes(), original)
+            self.assertEqual(len(view.fixture_provider.requests), 2)
+        sid, front, master = starting
+        self.assertEqual(sid, journal.parent.name)
+        observer = self.managed_new_observer(journal.parent, front)
+        state = observer.until("state")["state"]
+        self.assertEqual({key: state[key] for key in bound}, bound)
+        self.assertNotIn("last_completed_response", state)
+        self.assertNotEqual(view.capabilities["instance"], observer.capabilities["instance"])
+        self.wait_terminal(master.fileno(), b"READY>")
+        master.close()
+        front.wait(timeout=8)
+        owner = View(journal.parent)
+        self.addCleanup(owner.close)
+        owner.bind()
+        followup = owner.direct_request("explicit resumed assignment", bound)
+        owner.send(**followup)
+        receipt = owner.result(followup["id"])
+        self.assertEqual(receipt["status"], "committed", receipt)
+        self.completed(owner, receipt["seq"])
+        page = self.protected_turns(owner, journal, initial, request, sealed=bound)
+        self.assertEqual(page["type"], "protected_turns_page", page.get("reason"))
+        self.assertEqual(page["proofs"][-1]["instance"], owner.capabilities["instance"])
+        self.assertEqual(page["rows"][-1]["text"], "resumed work completed")
+        self.assertFalse(select.select([tool], [], [], 0)[0])
+        self.assertEqual(len(view.fixture_provider.requests), 3)
+        self.stop_managed(owner)
 
     def test_host_tool_refuses_wrong_digest_and_collision(self):
         self.launch("digest", opt_in=False, invalid_fd=True, host_packet=self.host_definition(),

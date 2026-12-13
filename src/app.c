@@ -23,6 +23,7 @@
 #include "turn.h"
 #include "tools.h"
 #if SNAJPAGENT_VM
+#include "history_helper.h"
 #include "session_view.h"
 #include "store_binary.h"
 #include "vm_public.h"
@@ -7280,7 +7281,7 @@ managed_resume_record(void *opaque, const struct snag_binary_record *record, uin
             !managed_resume_string(data, "final_response_id", scan->response))
             return snag_errno(ENOTSUP);
         direct_protection_pair(scan->pairs, scan->prompt, scan->final);
-        if (!strcmp(scan->provider, scan->app->config->providers[0].name))
+        if (!strcmp(scan->provider, scan->app->config->provider))
             scan->gateway_covered = true;
         ++scan->turns;
         managed_resume_scan_reset(scan);
@@ -7289,9 +7290,106 @@ managed_resume_record(void *opaque, const struct snag_binary_record *record, uin
     return snag_errno(ENOTSUP);
 }
 
-static int
-managed_resume_restore_protection(struct app_state *app, const struct managed_resume *resume,
-    char *error, size_t error_size)
+static bool
+managed_typed_resume_lane(const struct app_state *app)
+{
+    return !app->managed_primary_selection && (app->host_tool || app->irc_supervised);
+}
+
+static bool
+managed_gateway_key_current(const struct snag_provider_config *gateway)
+{
+    if (!gateway || gateway->auth != SNAG_AUTH_API_KEY || !gateway->api_key.retained ||
+        !gateway->api_key.snapshot)
+        return false;
+    struct snag_secret_source source = gateway->api_key;
+    const char *saved = source.snapshot;
+    source.retained = false;
+    source.snapshot = NULL;
+    char *fresh = NULL;
+    bool same = snag_secret_source_resolve(&source, &fresh, NULL, 0u) == 0 &&
+        fresh && !strcmp(fresh, saved);
+    snag_secret_bytes_free(fresh);
+    return same;
+}
+
+static bool
+managed_gateway_masks(const struct app_state *app, const struct snag_secret_set *masks)
+{
+    const struct snag_config *config = app->config;
+    const struct snag_provider_config *gateway = config->provider[0]
+        ? snag_config_provider(config, config->provider) : NULL;
+    if (!gateway || config->provider_count > 2u || strcmp(snag_app_fallback_model(app), "off") ||
+        strcmp(gateway->name, app->session.default_provider) ||
+        config->secret_count || json_array_size(config->mcp_credentials) ||
+        json_object_size(config->mcp_servers) ||
+        !masks->checked_config || masks->unresolved_sources || masks->wire.count != 1u)
+        return false;
+
+    /* A fixed gateway profile also permits its unused subscription stanza. */
+    for (size_t i = 0u; i < config->provider_count; ++i) {
+        const struct snag_provider_config *provider = &config->providers[i];
+        if (provider != gateway && (strcmp(provider->name, "codex") ||
+                provider->auth != SNAG_AUTH_CHATGPT ||
+                strcmp(provider->base_url, SNAG_CHATGPT_BASE) ||
+                provider->api_key.kind != SNAG_SECRET_NONE || provider->fallback_daybreak))
+            return false;
+    }
+    return managed_gateway_key_current(gateway) &&
+        !strcmp(gateway->api_key.snapshot, masks->wire.values[0]);
+}
+
+static bool
+member_resume_scope(void *opaque, const char *provider, const char *model, const char *scope)
+{
+    struct app_state *app = opaque;
+    const char *gateway = app->config->provider;
+    return model && (!provider || !strcmp(provider, gateway)) &&
+        managed_resume_scope(app, gateway, model, scope);
+}
+
+static bool
+member_resume_prefix(struct app_state *app, const struct managed_resume *resume,
+    const struct snag_secret_set *masks, struct snag_protected_turn *restored)
+{
+    struct snag_journal_cursor cut = {
+        .offset = (int64_t)resume->cut.end, .next_seq = resume->cut.seq + 1u,
+    };
+    memcpy(cut.prev_sha256, resume->cut.sha256, sizeof(cut.prev_sha256));
+    return managed_gateway_masks(app, masks) &&
+        snag_history_restore_protected_turns(&app->store, &app->session, &cut,
+            resume->initial_seq, resume->initial_request, member_resume_scope, app, restored) ==
+            0 &&
+        managed_gateway_masks(app, masks);
+}
+
+static bool
+member_resume_restore(struct app_state *app, const struct managed_resume *resume)
+{
+    struct snag_secret_set masks = {0};
+    struct snag_protected_turn restored = {0};
+    uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
+    bool verified = snag_secret_set_limit(&masks, SNAG_WIRE_BODY_MAX) == 0 &&
+        snag_secret_set_build_retained_until(&masks, app->config, NULL, deadline, NULL, 0u) == 0 &&
+        member_resume_prefix(app, resume, &masks, &restored);
+    if (!verified) {
+        snag_protected_turn_close(&restored);
+        snag_secret_set_free(&masks);
+        return false;
+    }
+    app->protected_turn.turn = restored;
+    app->protected_turn.secrets = masks;
+    app->protected_turn.enabled = true;
+    app->protected_turn.rich = true;
+    app->protected_turn.covered_turns = app->session.turn_count;
+    app->direct_history.ineligible = true;
+    app->member_resume_held = true;
+    return true;
+}
+
+static bool
+managed_resume_direct_prefix(struct app_state *app, const struct managed_resume *resume,
+    struct managed_resume_scan *scan)
 {
     struct snag_session view;
     struct snag_binary_identity identity;
@@ -7301,12 +7399,13 @@ managed_resume_restore_protection(struct app_state *app, const struct managed_re
     snag_session_init(&view);
     struct snag_history_scan *history = snag_history_scan_open(
         &app->store, &view, app->session.id, &identity);
-    if (!history) goto failed;
+    bool valid = false;
+    if (!history) goto done;
     if (snag_pread(app->session.log_fd, header, sizeof(header), 0) != (ssize_t)sizeof(header) ||
         snag_binary_header_decode(header, sizeof(header), &current_identity, &current_anchor) < 0 ||
         identity.created_ms != current_identity.created_ms ||
         memcmp(identity.id, current_identity.id, sizeof(identity.id)))
-        goto failed;
+        goto done;
     struct snag_journal_cursor tail = {.offset = (int64_t)resume->cut.end,
         .next_seq = resume->cut.seq + 1u};
     memcpy(tail.prev_sha256, resume->cut.sha256, sizeof(tail.prev_sha256));
@@ -7314,31 +7413,50 @@ managed_resume_restore_protection(struct app_state *app, const struct managed_re
     int rc = 1;
     for (unsigned int pass = 0u; rc == 1 && pass < 4u; ++pass)
         rc = snag_history_scan_stage(history, &tail, 32u * 1024u * 1024u, &checked);
-    struct managed_resume_scan scan = {.app = app, .resume = resume, .expected = 1u};
+    if (rc) goto done;
+    *scan = (struct managed_resume_scan){.app = app, .resume = resume, .expected = 1u};
     for (unsigned int pass = 0u; rc >= 0 && pass < 4u; ++pass) {
         rc = snag_history_scan_records(
-            history, 32u * 1024u * 1024u, managed_resume_record, &scan, &checked);
-        if (rc == 0) break;
+            history, 32u * 1024u * 1024u, managed_resume_record, scan, &checked);
+        if (!rc) break;
     }
-    bool valid = rc == 0 && checked == resume->cut.seq && scan.expected == resume->cut.seq + 1u &&
-        !scan.prompt && scan.turns && scan.turns == app->session.turn_count &&
-        (!app->managed_subscription_primary || scan.gateway_covered);
-    if (valid) {
-        app->direct_history.armed = true;
-        app->direct_history.ineligible = false;
-        app->direct_history.covered_turns = scan.turns;
-        memcpy(app->direct_history.covered_pairs, scan.pairs, sizeof(scan.pairs));
-        app->managed_subscription_gateway_covered = scan.gateway_covered;
-    }
-    managed_resume_scan_reset(&scan);
+    valid = rc == 0 && checked == resume->cut.seq && scan->expected == resume->cut.seq + 1u &&
+        !scan->prompt && scan->turns && scan->turns == app->session.turn_count &&
+        (!app->managed_subscription_primary || scan->gateway_covered);
+done:
+    managed_resume_scan_reset(scan);
     snag_history_scan_close(history);
     snag_session_close(&view);
-    if (valid) return 0;
-    return snag_fail(error, error_size, ENOTSUP,
-        "managed resume protected history could not be verified");
-failed:
-    snag_history_scan_close(history);
-    snag_session_close(&view);
+    return valid;
+}
+
+static bool managed_subscription_auth_current(
+    struct app_state *, char[SNAG_AUTH_REVISION_MAX + 1u]);
+
+static int
+managed_resume_restore_protection(struct app_state *app, const struct managed_resume *resume,
+    char *error, size_t error_size)
+{
+    if (managed_typed_resume_lane(app)) {
+        if (member_resume_restore(app, resume)) return 0;
+    } else {
+        struct managed_resume_scan scan = {0};
+        const struct snag_provider_config *gateway = app->managed_subscription_primary
+            ? snag_config_provider(app->config, app->config->provider) : NULL;
+        char current[SNAG_AUTH_REVISION_MAX + 1u];
+        if ((!app->managed_subscription_primary || managed_gateway_key_current(gateway)) &&
+            managed_resume_direct_prefix(app, resume, &scan) &&
+            (!app->managed_subscription_primary ||
+                (managed_subscription_auth_current(app, current) &&
+                    !strcmp(current, resume->auth_revision)))) {
+            app->direct_history.armed = true;
+            app->direct_history.ineligible = false;
+            app->direct_history.covered_turns = scan.turns;
+            memcpy(app->direct_history.covered_pairs, scan.pairs, sizeof(scan.pairs));
+            app->managed_subscription_gateway_covered = scan.gateway_covered;
+            return 0;
+        }
+    }
     return snag_fail(error, error_size, ENOTSUP,
         "managed resume protected history could not be verified");
 }
@@ -9831,6 +9949,7 @@ snag_app_hold_work(struct app_state *app)
             "held. Inspect the error, then use /retry or submit new work; /help and /exit "
             "remain available.");
     app->automatic_work_held = true;
+    app->member_resume_held = false;
 #if SNAJPAGENT_VM
     revoke_direct_tail(app);
     managed_subscription_protection_lost(app);
@@ -9917,9 +10036,6 @@ prepare_shutdown_binary_settled(const struct snag_session *session)
     return !strcmp(digest, session->prev_sha256);
 }
 
-static bool managed_subscription_prepare_revision(
-    struct app_state *, char[SNAG_AUTH_REVISION_MAX + 1u]);
-
 static const char *
 prepare_shutdown_refusal(struct app_state *app)
 {
@@ -9932,7 +10048,7 @@ prepare_shutdown_refusal(struct app_state *app)
         app->managed_initial_sha256 || !app->managed_original_input_sequence ||
         !snag_hex_is_lower(app->managed_original_input_request, SNAG_ID_HEX_LEN))
         return "shutdown preparation unavailable";
-    if (!primary_selection_idle(app) || (app->irc_supervised && app->networked) ||
+    if (!owner_idle(app, app->member_resume_held) || (app->irc_supervised && app->networked) ||
         app->interrupt_requested || app->recovery_wait ||
         session->last_turn_failed || session->policy_stopped || session->response_open ||
         session->pending_queue_count || session->pending_steering_count ||
@@ -9958,6 +10074,37 @@ prepare_shutdown_refusal(struct app_state *app)
     return NULL;
 }
 
+static bool
+prepare_shutdown_resume_covered(struct app_state *app)
+{
+    const struct snag_session *session = &app->session;
+    struct managed_resume resume = {
+        .cut = {.seq = session->next_seq - 1u, .end = (uint64_t)session->log_end},
+        .initial_seq = app->managed_original_input_sequence,
+    };
+    memcpy(resume.cut.sha256, session->prev_sha256, sizeof(resume.cut.sha256));
+    memcpy(resume.initial_request, app->managed_original_input_request,
+        sizeof(resume.initial_request));
+
+    if (app->protected_turn.annotated) return false;
+    if (managed_typed_resume_lane(app)) {
+        if (!app->protected_turn.enabled || !app->protected_turn.covered_turns ||
+            app->protected_turn.covered_turns != session->turn_count ||
+            app->protected_turn.turn.compact[0])
+            return false;
+        struct snag_protected_turn restored = {0};
+        bool covered = member_resume_prefix(app, &resume, &app->protected_turn.secrets, &restored);
+        snag_protected_turn_close(&restored);
+        return covered;
+    }
+    if (!app->direct_history.armed || app->direct_history.ineligible ||
+        app->direct_history.covered_turns != session->turn_count)
+        return false;
+    struct managed_resume_scan scan = {0};
+    return managed_resume_direct_prefix(app, &resume, &scan) &&
+        !memcmp(scan.pairs, app->direct_history.covered_pairs, sizeof(scan.pairs));
+}
+
 static int
 prepare_shutdown_action(struct app_state *app)
 {
@@ -9969,18 +10116,24 @@ prepare_shutdown_action(struct app_state *app)
     json_t *proof = NULL;
     char auth_revision[SNAG_AUTH_REVISION_MAX + 1u] = {0};
     if (!detail && app->managed_subscription_primary &&
-        !managed_subscription_prepare_revision(app, auth_revision))
+        (!app->managed_subscription_gateway_covered ||
+            !managed_subscription_auth_current(app, auth_revision)))
         detail = "subscription credential protection is unavailable";
     if (!detail) {
-        bool direct_covered = app->direct_history.armed && !app->direct_history.ineligible &&
-            app->direct_history.covered_turns == app->session.turn_count;
+        bool direct_covered = prepare_shutdown_resume_covered(app);
+        if (direct_covered && auth_revision[0]) {
+            char current[SNAG_AUTH_REVISION_MAX + 1u];
+            direct_covered = managed_subscription_auth_current(app, current) &&
+                !strcmp(auth_revision, current);
+        }
         proof = json_pack("{s:s,s:s,s:O,s:b,s:I,s:s}", "id", ui->view_request,
             "status", "prepared", "watermark",
             json_object_get(ui->frontend_message, "watermark"), "direct_covered", direct_covered,
             "initial_seq", (json_int_t)app->managed_original_input_sequence,
             "initial_request_id", app->managed_original_input_request);
         if (!proof) detail = "shutdown proof could not be allocated";
-        if (proof && auth_revision[0] && json_object_set_new(proof, "auth_revision",
+        if (proof && direct_covered && auth_revision[0] &&
+            json_object_set_new(proof, "auth_revision",
                 json_string(auth_revision)) < 0) {
             json_decref(proof);
             proof = NULL;
@@ -10109,7 +10262,8 @@ direct_input_refusal(struct app_state *app, bool submit_origin)
     if (!ui->submit_direct || app->managed_initial_sha256 ||
         snag_app_goal_policy_pending(app) || !snag_app_model_enabled(app))
         return "direct submission unavailable";
-    bool resume_guard = app->managed_resume && protected_revision;
+    bool resume_guard = app->managed_resume && (protected_revision ||
+        (app->member_resume_held && app->protected_turn.enabled && submit_origin));
     if (!owner_idle(app, resume_guard) ||
         (app->interrupt_requested &&
             (app->interrupt_requested != SNAG_INTERRUPT_CANCEL_CLOSED ||
@@ -10158,14 +10312,17 @@ admit_direct_input(struct app_state *app)
             error[0] ? error : "direct input could not be staged") < 0 ? 6 : 0;
     }
     if (rc < 0) return 3;
-    if (app->managed_resume && json_object_get(ui->frontend_message,
-            "protected_direct_revision"))
+    bool member_hold = app->member_resume_held && app->automatic_work_held;
+    if (member_hold || (app->managed_resume &&
+            json_object_get(ui->frontend_message, "protected_direct_revision")))
         app->automatic_work_held = false;
     app->compaction_failures = 0u;
     app->compaction_bounded = false;
-    /* The ordinary engine consumes the pending input already accepted here. */
-    return run_tracked_turn(app, snag_json_string(app->session.pending_input, "text"),
+    /* An explicit member input does not authorize idle maintenance. */
+    rc = run_tracked_turn(app, snag_json_string(app->session.pending_input, "text"),
         NULL, false, false, NULL, false);
+    if (member_hold) app->automatic_work_held = true;
+    return rc;
 }
 
 static json_t *
@@ -11205,13 +11362,12 @@ managed_subscription_protection_open(
 }
 
 static bool
-managed_subscription_prepare_revision(
+managed_subscription_auth_current(
     struct app_state *app, char revision[SNAG_AUTH_REVISION_MAX + 1u])
 {
 #ifdef __linux__
     if (!app->managed_subscription_primary || app->managed_subscription_protection_failed ||
-        !app->managed_subscription_gateway_covered || !app->managed_subscription_auth_revision[0] ||
-        app->auth_directory.fd < 0)
+        !app->managed_subscription_auth_revision[0] || app->auth_directory.fd < 0)
         return false;
     const struct snag_provider_config *gateway = &app->config->providers[0];
     const struct snag_provider_config *codex = &app->config->providers[1];
@@ -11227,8 +11383,10 @@ managed_subscription_prepare_revision(
         !strcmp(fresh.refresh_token, attached.refresh_token) &&
         !strcmp(fresh.credential.account_id, attached.credential.account_id) &&
         !strcmp(fresh.credential.account_id, app->managed_subscription_account) &&
-        fresh.expires_at_ms == attached.expires_at_ms && gateway->api_key.retained &&
-        gateway->api_key.snapshot;
+        fresh.expires_at_ms == attached.expires_at_ms &&
+        app->managed_subscription_secrets.checked_config &&
+        !app->managed_subscription_secrets.unresolved_sources &&
+        managed_gateway_key_current(gateway);
     size_t wanted = exact && strcmp(gateway->api_key.snapshot, fresh.credential.value) ? 2u : 1u;
     bool gateway_seen = false, access_seen = false;
     if (exact && app->managed_subscription_secrets.wire.count == wanted) {
@@ -12487,7 +12645,8 @@ snag_app_managed_new_main(int argc, char **argv)
         !strcmp(argv[4], "--config") &&
         !strcmp(argv[6], "--auth-dir") && (creating || resuming || forking) &&
         (!host_definition || !goal_policy) &&
-        (!supervised_irc || (creating && snag_irc_custody_prepare(irc_control) == 0)) &&
+        (!supervised_irc || ((creating || resuming) &&
+            snag_irc_custody_prepare(irc_control) == 0)) &&
         !strcmp(argv[10], "--config-sha256") &&
         managed_report_socket(report_fd) && snag_session_host_supported() &&
         snag_term_host_capable() && snag_isatty(STDIN_FILENO) == 1 &&
@@ -12500,7 +12659,7 @@ snag_app_managed_new_main(int argc, char **argv)
         bool work_root = cwd && home && !strcmp(cwd, home);
         free(cwd);
         if (work_root) {
-            if (host_definition && (!creating || selection ||
+            if (host_definition && ((!creating && !resuming) || selection ||
                     snag_host_tool_open(&host_tool, 4, host_definition) < 0)) {
                 if (host_tool.fd < 0) (void)close(4);
                 goto refused;
