@@ -614,6 +614,7 @@ enum snag_call_action snag_app_recover_call(struct app_state *, struct turn_retr
 enum snag_call_action snag_app_recover_preflight(struct app_state *, struct turn_retry *,
     const char *, int, char *, size_t);
 bool snag_app_provider_retry_allowed(const void *opaque);
+bool snag_app_goal_policy_pending(const struct app_state *);
 bool snag_app_hold_lost_goal_lease(struct app_state *app);
 int snag_app_provider_activity(struct app_state *app, bool active);
 int snag_app_request_ready(void *opaque);

@@ -6,6 +6,17 @@
 #include "render.h"
 #include "session_host.h"
 
+enum snag_goal_policy_phase {
+    SNAG_GOAL_POLICY_ABSENT, SNAG_GOAL_POLICY_HELD, SNAG_GOAL_POLICY_INSTALLED,
+    SNAG_GOAL_POLICY_ACTIVE
+};
+
+struct snag_view_goal_policy {
+    uint64_t generation;
+    enum snag_goal_policy_phase phase;
+    bool selectable, enabled;
+};
+
 struct snag_view_response_route {
     uint64_t seq;
     char turn[SNAG_ID_HEX_LEN + 1u], response[SNAG_ID_HEX_LEN + 1u];
@@ -47,6 +58,7 @@ struct snag_ui {
         char turn[SNAG_ID_HEX_LEN + 1u], response[SNAG_ID_HEX_LEN + 1u];
     } fallback_daybreak;
     struct snag_view_response_route last_completed_response;
+    struct snag_view_goal_policy goal_policy;
     /* Engine-only semantic output acknowledgement. Borrowed text, no terminal frames. */
     void (*observe)(void *, const char *, const char *, const char *);
     void *observe_opaque;
@@ -119,7 +131,7 @@ struct snag_ui_command {
             unsigned int mode; } session_voice;
         struct { const struct snag_session *session; char *instance;
                  bool submit_direct, goal_directory, goal_access, direct_tail_access,
-                      prepare_shutdown, snapshot_ready, irc_read; } listen;
+                      prepare_shutdown, snapshot_ready, irc_read, goal_policy; } listen;
         struct { uint64_t serial; const json_t *result; } irc_read;
         struct {
             uint64_t generation;
@@ -184,6 +196,7 @@ int snag_ui_view_control_result(struct snag_ui *, const json_t *);
 /* Recheck and permanently seal the current presentation attachment. Returns
  * one when sealed, zero on a preserved refusal and -1 on presentation failure. */
 int snag_ui_prepare_shutdown(struct snag_ui *, uint64_t generation, const json_t *result);
+json_t *snag_ui_goal_policy_state(const struct snag_view_goal_policy *);
 int snag_ui_snapshot_ready_result(struct snag_ui *, const json_t *result);
 size_t snag_ui_active_goal_count(const struct snag_session *);
 int snag_ui_goal_pause_result(struct snag_ui *, const json_t *);

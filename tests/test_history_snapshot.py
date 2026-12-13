@@ -51,7 +51,7 @@ class SnapshotTests(unittest.TestCase):
     managed_attach = history.ProtectedHistoryTests.managed_attach
     stop_managed = history.ProtectedHistoryTests.stop_managed
 
-    def exchange(self, prompt=PROMPT, answer=ANSWER, refusal=False, annotation=None):
+    def exchange(self, prompt=PROMPT, answer=ANSWER, refusal=False, annotation=None, policy=False):
         scratch = tempfile.TemporaryDirectory(prefix="snag-snapshot-")
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name).resolve()
@@ -117,6 +117,7 @@ prompt = {label}
             "--internal-managed-new-v1", "--dotdir", str(self.dotdir), "--config",
             str(configuration), "--auth-dir", str(authdir), "--name", "Snapshot fixture",
             "--config-sha256", digest(text), "--initial-sha256", digest(commitment),
+            *(["--goal-policy-v1"] if policy else []),
         ])
         self.session = sid
         directory = self.dotdir / "sessions" / sid
@@ -131,6 +132,8 @@ prompt = {label}
         owner.bind()
         initial_state = owner.states[-1] if owner.states else owner.until("state")["state"]
         self.assertNotIn("last_completed_response", initial_state)
+        if policy:
+            self.install_goal_policy(owner, initial_state, prompt, provider)
 
         options = {"private_input": annotation} if annotation else {}
         if annotation:
@@ -150,7 +153,11 @@ prompt = {label}
             changed = dict(annotation, literals=annotation["literals"][::-1])
             owner.submit(prompt, request=request, private_input=changed)
             self.assertEqual(owner.until("error")["message"], "request ID already used")
-        self.assertEqual(state["managed_new_off_v1"], 1)
+        if policy:
+            self.assertNotIn("managed_new_off_v1", state)
+            self.assertEqual(state["managed_goal_policy_v1"]["phase"], "active")
+        else:
+            self.assertEqual(state["managed_new_off_v1"], 1)
         self.assertEqual(state["active_goal_count"], 0)
         terminal, = [row for row in read_events(self.journal)
                      if row["type"] == "response_completed"]
@@ -175,6 +182,56 @@ prompt = {label}
                       "journal": self.file_identity(self.journal)}
         self.owner, self.provider = owner, provider
         self.before = self.inventory()
+
+    def install_goal_policy(self, owner, initial, prompt, provider):
+        key = "managed_goal_policy_v1"
+        self.assertEqual(initial[key], {"selectable": False, "policy_generation": 0,
+                                         "enabled": False, "phase": "active"})
+        self.assertIn("goal_policy", owner.capabilities["features"])
+        before = read_boundary(self.journal)
+        target = {key: owner.capabilities[key] for key in ("session", "instance")}
+        target.update(type="goal_policy", generation=owner.generation,
+                      goal_set_revision=initial["goal_set_revision"], enabled=True)
+
+        def policy(action, generation):
+            request = dict(target, action=action, policy_generation=generation,
+                           id=uuid.uuid4().hex)
+            owner.send(**request)
+            result = owner.result(request["id"])
+            self.assertEqual(result["expected"],
+                             {k: v for k, v in request.items() if k not in
+                              ("type", "generation", "id")})
+            return request, result
+
+        _, premature = policy("activate", 0)
+        self.assertEqual((premature["status"], premature["event"]), ("rejected", "conflict"))
+        hold_request, held = policy("hold", 0)
+        self.assertEqual((held["status"], held["event"], held["seq"]), ("committed", "", 0))
+        self.assertEqual(held[key]["policy_generation"], 1)
+        denied = owner.result(owner.submit(prompt))
+        self.assertEqual(denied["status"], "rejected")
+        self.assertEqual(provider.requests, [])
+        _, installed = policy("install", 1)
+        self.assertEqual(installed[key]["phase"], "installed")
+        _, active = policy("activate", 1)
+        self.assertEqual(active[key]["phase"], "active")
+        self.assertTrue(active[key]["enabled"])
+        for result in held, installed, active:
+            self.assertEqual(result["watermark"], before)
+            self.assertEqual(result["draft_cleared"], 0)
+        owner.send(**hold_request)
+        self.assertEqual(owner.result(hold_request["id"]), held)
+        state = next((state for state in reversed(owner.states) if state.get(key) == active[key]),
+                     None)
+        if state is None:
+            state = owner.until("state", lambda row: row["state"].get(key) == active[key])["state"]
+        self.assertEqual(state["seq"], before["seq"])
+        self.assertEqual(read_boundary(self.journal), before)
+        self.assertEqual(provider.requests, [])
+
+    def test_goal_policy_changes_before_initial_submit_without_moving_the_journal(self):
+        self.exchange(policy=True)
+        self.stop_managed(self.owner)
 
     def inventory(self):
         entries = {}

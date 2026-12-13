@@ -113,6 +113,8 @@
 
 - Follow goal status and turn counts over SV/1 in managed sessions.
 
+- Hold goal changes while a supervisor updates the session’s policy.
+
 - On ordinary native owners, read a goal’s full wording and dependencies by
   ID over SV/1. Replace an unlocked, unfinished goal using the observed
   goal-set revision.

@@ -717,10 +717,18 @@ present_committed_event(struct app_state *app, const char *type, uint64_t seq, c
     return 0;
 }
 
+bool
+snag_app_goal_policy_pending(const struct app_state *app)
+{
+    enum snag_goal_policy_phase phase = app->ui.goal_policy.phase;
+    return phase == SNAG_GOAL_POLICY_HELD || phase == SNAG_GOAL_POLICY_INSTALLED;
+}
+
 static bool
 managed_goal_lease_current(const struct app_state *app, uint64_t generation)
 {
-    return generation && !app->managed_initial_sha256 && !app->interrupt_requested &&
+    return generation && !snag_app_goal_policy_pending(app) &&
+        !app->managed_initial_sha256 && !app->interrupt_requested &&
         !app->input_closed && !app->automatic_work_held &&
         generation == snag_ui_session_attachment(&app->ui);
 }
@@ -5759,6 +5767,7 @@ poll_input(struct app_state *app, int timeout_ms, enum snag_term_action *action,
         snag_ui_poll(&app->ui, timeout_ms, action, line);
     char error[256] = {0};
     if (rc >= 0 && *action != SNAG_TERM_SUBMIT_DIRECT && *action != SNAG_TERM_GOAL_REPLACE &&
+        *action != SNAG_TERM_GOAL_POLICY &&
         !app->managed_initial_sha256 && !app->shutdown_prepared &&
         snag_app_save_resume_options(app, error, sizeof(error)) < 0) {
         (void)app_error(app, error);
@@ -9448,7 +9457,8 @@ static bool
 timer_due(const struct app_state *app)
 {
     return app && !app->automatic_work_held && !app->interrupt_requested &&
-           snag_app_model_enabled(app) && app->session.timer_id[0] &&
+           !snag_app_goal_policy_pending(app) && snag_app_model_enabled(app) &&
+           app->session.timer_id[0] &&
            app->session.timer_due_ms &&
            snag_time_ms() >= app->session.timer_due_ms;
 }
@@ -9495,6 +9505,7 @@ idle_poll_timeout(const struct app_state *app)
     if (json_array_size(app->session.download_queue) && (timeout < 0 || timeout > 250))
         timeout = 250;
     if (!app->automatic_work_held && !app->interrupt_requested &&
+        !snag_app_goal_policy_pending(app) &&
         snag_app_model_enabled(app) && app->session.timer_id[0] && app->session.timer_due_ms) {
         uint64_t now = snag_time_ms();
         uint64_t remaining = app->session.timer_due_ms > now ? app->session.timer_due_ms - now : 0u;
@@ -9507,7 +9518,8 @@ idle_poll_timeout(const struct app_state *app)
 static int
 run_ready_chains(struct app_state *app)
 {
-    if (app->automatic_work_held || app->managed_initial_sha256) return 0;
+    if (app->automatic_work_held || app->managed_initial_sha256 ||
+        snag_app_goal_policy_pending(app)) return 0;
     for (;;) {
         int turn_rc;
 
@@ -10094,7 +10106,8 @@ direct_input_refusal(struct app_state *app, bool submit_origin)
     const char *hash = snag_json_string(bound, "sha256");
     const char *protected_revision =
         snag_json_string(request, "protected_direct_revision");
-    if (!ui->submit_direct || app->managed_initial_sha256 || !snag_app_model_enabled(app))
+    if (!ui->submit_direct || app->managed_initial_sha256 ||
+        snag_app_goal_policy_pending(app) || !snag_app_model_enabled(app))
         return "direct submission unavailable";
     bool resume_guard = app->managed_resume && protected_revision;
     if (!owner_idle(app, resume_guard) ||
@@ -10476,6 +10489,70 @@ view_goal_replace(struct app_state *app)
 }
 
 static int
+view_goal_policy(struct app_state *app)
+{
+    struct snag_ui *ui = &app->ui;
+    const json_t *request = ui->frontend_message;
+    const struct snag_session *session = &app->session;
+    struct snag_view_goal_policy policy = ui->goal_policy;
+    const char *reason = "conflict";
+    json_t *proof = NULL;
+
+    if (snag_ui_view_admission_acquire(ui, ui->input_attachment) < 0)
+        return snag_ui_view_result(ui, ui->view_request, "rejected", 0u, reason);
+    if (policy.phase == SNAG_GOAL_POLICY_ABSENT) {
+        reason = "unavailable";
+    } else if (strcmp(snag_json_string(request, "session"), session->id) ||
+        strcmp(snag_json_string(request, "instance"), ui->view_instance) ||
+        (uint64_t)json_integer_value(json_object_get(request, "goal_set_revision")) !=
+            ui->goal_set_revision ||
+        (uint64_t)json_integer_value(json_object_get(request, "policy_generation")) !=
+            policy.generation ||
+        (uint64_t)json_integer_value(json_object_get(request, "generation")) !=
+            ui->input_attachment) {
+        reason = "conflict";
+    } else if (!owner_idle(app, true)) {
+        reason = "busy";
+    } else {
+        const char *action = snag_json_string(request, "action");
+        bool enabled = json_is_true(json_object_get(request, "enabled"));
+        if (!strcmp(action, "hold") && policy.generation < INT64_MAX) {
+            ++policy.generation;
+            policy.enabled = enabled;
+            policy.phase = SNAG_GOAL_POLICY_HELD;
+        } else if (enabled == policy.enabled && !strcmp(action, "install") &&
+            policy.phase == SNAG_GOAL_POLICY_HELD && !snag_ui_active_goal_count(session)) {
+            policy.phase = SNAG_GOAL_POLICY_INSTALLED;
+        } else if (enabled == policy.enabled && !strcmp(action, "activate") &&
+            policy.phase == SNAG_GOAL_POLICY_INSTALLED && !snag_ui_active_goal_count(session)) {
+            policy.phase = SNAG_GOAL_POLICY_ACTIVE;
+        }
+        if (policy.phase != ui->goal_policy.phase ||
+            policy.generation != ui->goal_policy.generation) {
+            proof = json_pack("{s:s,s:s,s:I,s:s,s:I,s:{s:I,s:I,s:s},s:o}", "id",
+                ui->view_request, "status", "committed", "seq", (json_int_t)0, "event", "",
+                "goal_set_revision", (json_int_t)ui->goal_set_revision, "watermark",
+                "seq", (json_int_t)(session->next_seq - 1u), "end", (json_int_t)session->log_end,
+                "sha256", session->prev_sha256,
+                "managed_goal_policy_v1", snag_ui_goal_policy_state(&policy));
+            reason = "unavailable";
+            if (proof) {
+                ui->goal_policy = policy;
+                ui->view_state_seq = UINT64_MAX;
+                app->goal_armed = false;
+                app->managed_goal_generation = 0u;
+            }
+        }
+    }
+    snag_ui_view_admission_release(ui);
+    int rc = proof ? snag_ui_view_control_result(ui, proof) :
+        snag_ui_view_result(ui, ui->view_request, "rejected", 0u, reason);
+    bool changed = proof != NULL;
+    json_decref(proof);
+    return rc || !changed ? rc : snag_app_publish_view_state(app);
+}
+
+static int
 interactive_loop(struct app_state *app, const char *initial)
 {
     char *owned = NULL;
@@ -10554,8 +10631,9 @@ interactive_loop(struct app_state *app, const char *initial)
         /* Voice can commit fresh steering while a retained turn is idle.
          * Service that user input like a typed submission; the goal itself
          * stays paused and its automatic continuation remains unarmed. */
-        if (!prompt && !app->automatic_work_held && snag_app_model_enabled(app) &&
-            app->session.active_turn && !app->session.policy_stopped &&
+        if (!prompt && !app->automatic_work_held && !snag_app_goal_policy_pending(app) &&
+            snag_app_model_enabled(app) && app->session.active_turn &&
+            !app->session.policy_stopped &&
             app->session.pending_steering_count &&
             !app->session.steering_deferred && !app->session.active_compact_id[0]) {
             bool fresh = app->steering_requested;
@@ -10570,8 +10648,8 @@ interactive_loop(struct app_state *app, const char *initial)
                 continue;
             }
         }
-        if (!prompt && !app->automatic_work_held && snag_app_model_enabled(app) &&
-            !snag_ui_leaving(&app->ui) &&
+        if (!prompt && !app->automatic_work_held && !snag_app_goal_policy_pending(app) &&
+            snag_app_model_enabled(app) && !snag_ui_leaving(&app->ui) &&
             !app->session.active_turn &&
             app->session.queue_armed &&
             !app->queue_edit_id[0] && app->session.pending_queue_count) {
@@ -10645,6 +10723,20 @@ interactive_loop(struct app_state *app, const char *initial)
                     rc = run_ready_chains(app);
                     if (rc == 3 || rc == 6) goto operation_failed;
                 }
+                continue;
+            }
+            if (action == SNAG_TERM_GOAL_POLICY) {
+                rc = view_goal_policy(app);
+                app->ui.input_received_ms = 0u;
+                if (rc < 0) goto ui_failed;
+                continue;
+            }
+            if (snag_app_goal_policy_pending(app) && owned && !snag_prompt_command(owned) &&
+                (action == SNAG_TERM_SUBMIT || action == SNAG_TERM_QUEUE)) {
+                if (app->ui.view_request[0] &&
+                    snag_ui_view_result(&app->ui, app->ui.view_request, "rejected", 0u,
+                        "goal policy is pending") < 0)
+                    goto ui_failed;
                 continue;
             }
             if (app->managed_initial_sha256) {
@@ -10883,7 +10975,7 @@ struct managed_new {
     const char *config_sha256, *initial_sha256;
     const struct managed_resume *resume;
     const json_t *fork;
-    bool allow_primary_selection;
+    bool allow_primary_selection, goal_policy;
     int *irc_control;
 #if defined(__linux__) && SNAJPAGENT_VM
     struct snag_host_tool *host_tool;
@@ -11377,6 +11469,11 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         config.allow_model_change = false;
         app.ui.managed_new_select = managed->allow_primary_selection;
         app.ui.managed_new_off = !managed->allow_primary_selection;
+        if (managed->goal_policy) {
+            app.ui.goal_policy.selectable = managed->allow_primary_selection;
+            app.ui.goal_policy.phase = managed->resume || managed->fork ?
+                SNAG_GOAL_POLICY_HELD : SNAG_GOAL_POLICY_ACTIVE;
+        }
 #if SNAJPAGENT_VM
         app.managed_subscription_primary = managed_subscription;
 #endif
@@ -12365,6 +12462,8 @@ snag_app_managed_new_main(int argc, char **argv)
     bool supervised_irc = argc >= 15 && !strcmp(argv[argc - 1], "--irc-control-v1");
     int irc_control = supervised_irc ? 5 : -1;
     if (supervised_irc) --argc;
+    bool goal_policy = argc >= 15 && !strcmp(argv[argc - 1], "--goal-policy-v1");
+    if (goal_policy) --argc;
     const char *host_definition = NULL;
     struct snag_host_tool host_tool = {.fd = -1};
     if (argc >= 16 && !strcmp(argv[argc - 2], "--host-tool-v1")) {
@@ -12387,6 +12486,7 @@ snag_app_managed_new_main(int argc, char **argv)
     if ((argc == 14 || selection) && !strcmp(argv[2], "--dotdir") &&
         !strcmp(argv[4], "--config") &&
         !strcmp(argv[6], "--auth-dir") && (creating || resuming || forking) &&
+        (!host_definition || !goal_policy) &&
         (!supervised_irc || (creating && snag_irc_custody_prepare(irc_control) == 0)) &&
         !strcmp(argv[10], "--config-sha256") &&
         managed_report_socket(report_fd) && snag_session_host_supported() &&
@@ -12416,7 +12516,7 @@ snag_app_managed_new_main(int argc, char **argv)
             const struct managed_new managed = {
                 .config_sha256 = argv[11], .initial_sha256 = creating ? argv[13] : NULL,
                 .resume = resuming ? &resume : NULL, .fork = fork,
-                .allow_primary_selection = selection,
+                .allow_primary_selection = selection, .goal_policy = goal_policy,
                 .irc_control = supervised_irc ? &irc_control : NULL,
                 .host_tool = host_definition ? &host_tool : NULL};
             struct snag_session_process process;
