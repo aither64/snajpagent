@@ -237,7 +237,7 @@ tail_fence_bound(void *opaque, uint64_t generation)
 static int
 tail_fence_submit(void *opaque, const char *id, const char *text, const json_t *route,
     uint64_t generation, bool terminal, bool queued, int verbosity, bool echoed, bool local,
-    const json_t *capture)
+    const json_t *capture, const json_t *private_input)
 {
     (void)opaque;
     (void)id;
@@ -250,6 +250,7 @@ tail_fence_submit(void *opaque, const char *id, const char *text, const json_t *
     (void)echoed;
     (void)local;
     (void)capture;
+    (void)private_input;
     return 0;
 }
 
@@ -296,8 +297,9 @@ test_partial_direct_tail_closes_before_ui_cleanup(bool quit)
     int lock = snag_create_private_at(dir, "lock", true);
     assert(lock >= 0 && snag_lock_file(lock, false) == 0);
     struct snag_session_relay relay = {0};
-    struct snag_view_callbacks callbacks = {tail_fence_bound, tail_fence_submit,
-        tail_fence_control, NULL, NULL, NULL, NULL, NULL, NULL, false};
+    struct snag_view_callbacks callbacks = {
+        .bound = tail_fence_bound, .submit = tail_fence_submit, .control = tail_fence_control,
+    };
     struct snag_view_server *server = snag_view_server_open(dir, root, lock,
         "0123456789abcdef0123456789abcdef", &relay, callbacks);
     assert(server);
@@ -1322,7 +1324,7 @@ test_frontend_capture_preserves_the_actual_action(void)
     (void)snag_strcpy(display.term.label, sizeof(display.term.label), "later owner > ");
     json_t *route = json_string("rollout");
     assert(route && view_submit(&display, "11111111111111111111111111111111", "captured text",
-        route, 31u, false, false, -1, true, false, capture) == 0);
+        route, 31u, false, false, -1, true, false, capture, NULL) == 0);
     json_decref(route);
     struct ui_action *admitted = queue_pop(&runtime.actions);
     assert(admitted && !strcmp(admitted->text, "captured text"));
@@ -1576,8 +1578,10 @@ test_checkpoint_during_output_retains_its_snapshot_and_reply(void)
     assert(snag_view_channel_pair(pair) == 0);
     display.view = snag_view_server_direct(&pair[1],
         "11111111111111111111111111111111", (struct snag_view_callbacks){
-            view_bound, view_submit, view_control, &display, view_feedback, view_draft,
-            view_input_control, view_presented, NULL, false});
+            .bound = view_bound, .submit = view_submit, .control = view_control, .opaque = &display,
+            .feedback = view_feedback, .draft = view_draft, .input_control = view_input_control,
+            .presented = view_presented,
+        });
     assert(display.view);
     assert(queue_open(&runtime.actions) == 0);
     assert(snag_wakeup_create(runtime.commands) == 0);
@@ -1881,8 +1885,11 @@ test_capture_waits_for_the_matching_presented_epoch(void)
     struct snag_view_channel pair[2];
     assert(display.view_state && snag_view_channel_pair(pair) == 0);
     display.view = snag_view_server_direct(&pair[1], "11111111111111111111111111111111",
-        (struct snag_view_callbacks){view_bound, view_submit, view_control, &display,
-            view_feedback, view_draft, view_input_control, view_presented, NULL, false});
+        (struct snag_view_callbacks){
+            .bound = view_bound, .submit = view_submit, .control = view_control, .opaque = &display,
+            .feedback = view_feedback, .draft = view_draft, .input_control = view_input_control,
+            .presented = view_presented,
+        });
     assert(display.view);
     json_t *reply = audio_ack_exchange(display.view, &pair[0],
         json_pack("{s:s,s:i}", "type", "hello", "version", 1), "capabilities");

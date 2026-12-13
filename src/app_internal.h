@@ -14,6 +14,7 @@
 #include "model_cache.h"
 #include "metrics.h"
 #include "mcp.h"
+#include "protected_turn.h"
 #include "provider.h"
 #include "render.h"
 #include "responses.h"
@@ -131,6 +132,14 @@ struct app_state {
         bool ineligible, armed, terminal_input;
     } direct_history;
     struct snag_app_direct_tail direct_tail;
+    struct {
+        struct snag_protected_turn turn;
+        struct snag_secret_set secrets;
+        json_t *input;
+        uint64_t covered_turns, checked_dispatches;
+        size_t caption_bytes;
+        bool enabled, rich, clean_projection, annotated;
+    } protected_turn;
     struct {
         struct snag_vm_preview projection;
         const struct snag_responses_stream *stream;
@@ -594,8 +603,18 @@ int snag_app_provider_count(struct app_state *app, const json_t *count_request,
 int snag_app_provider_models(struct app_state *app, const struct snag_provider_config *provider,
     json_t **models, char *error, size_t error_size);
 int snag_app_provider_compact(struct app_state *app, const json_t *compact_request,
-    const struct snag_credential *credential, struct snag_json_document *output, char *error,
-    size_t error_size);
+    const struct snag_credential *credential, struct snag_json_document *output,
+    struct snag_secret_set *protection, char *error, size_t error_size);
+#if SNAJPAGENT_VM
+bool snag_app_protected_compact_prepare(struct app_state *,
+    const struct snag_context_projection *, bool exact_count);
+void snag_app_protected_compact_event(struct app_state *, int committed, uint64_t sequence,
+    const char *type, const json_t *);
+bool snag_app_protected_compact_dispatch(struct app_state *,
+    const struct snag_context_projection *);
+void snag_app_protected_compact_capture(struct app_state *,
+    const struct snag_context_projection *, const struct snag_secret_set *);
+#endif
 struct snag_secret_set;
 int snag_app_provider_run(struct app_state *app, const char *prompt, const json_t *steering,
     unsigned int cycle, const json_t *create_request, const struct snag_credential *credential,

@@ -358,6 +358,33 @@ proved bound. The writer then erases the union and does not grow it again. The
 original account fence and mixed diagnostic suppression remain active for the
 owner.
 
+### Protected coding turns
+
+The pairs request can negotiate integer `turns: 1` from its first call. This
+mode returns `protected_turns_page` and keeps the separate request identity in
+every page and progress echo. It accepts the existing clean-pair and inert
+Fork evidence and complete coding-turn receipts. An untagged request retains
+its original pair contract.
+
+A version 4 proof contains `instance`, `policy`, `turn`, `start`, `kind`,
+`outcome`, `close`, `receipt` and ordered `items`, plus `v: 4`. Its close
+is the actual completed, silently completed or explicitly user-interrupted
+turn. The receipt is immediately after that close and can equal the requested
+cut. Each item matches one flattened row by role and ID. A direct proof adds
+`input` for the consumed Submit, terminal or IRC admission. The first Submit
+must match the original sequence and request identity. A private Submit adds
+`private_input_sha256` and can yield an empty caption. Queued work identifies
+the latest effective edit at consumption. Steering keeps its original event ID
+at the response that admitted it. Tool rows carry fixed lifecycle labels.
+Assistant rows use the actual terminal public ordinals, including proved
+partials on interruption.
+
+Pages contain whole groups, including a proved group with zero rows. The
+existing byte bounds apply with up to 100 groups and 100 rows per page. The
+exclusive `before` selector and `next_before` refer to group starts. The
+helper checks the typed events and anchors before it returns the stored masked
+text. An unproved response, source or cut leaves an empty hold.
+
 At a safe cut, `protected_progress` echoes `session` and `request` and carries
 `staged`, `checked` and empty `rows`. These sequence counters are monotonic,
 with `checked` at or below `staged`. Closure may require one final deferral

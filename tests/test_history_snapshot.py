@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import uuid
 from pathlib import Path
@@ -34,6 +35,10 @@ def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def private_digest(annotation):
+    return digest("\0".join([str(annotation["visible_bytes"]), *annotation["literals"], ""]))
+
+
 @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
 class SnapshotTests(unittest.TestCase):
     managed_new_frontend = history.ProtectedHistoryTests.managed_new_frontend
@@ -43,9 +48,10 @@ class SnapshotTests(unittest.TestCase):
     file_identity = staticmethod(history.ProtectedHistoryTests.file_identity)
     wait_event = history.ProtectedHistoryTests.wait_event
     wait_terminal = history.ProtectedHistoryTests.wait_terminal
+    managed_attach = history.ProtectedHistoryTests.managed_attach
     stop_managed = history.ProtectedHistoryTests.stop_managed
 
-    def exchange(self, prompt=PROMPT, answer=ANSWER, refusal=False):
+    def exchange(self, prompt=PROMPT, answer=ANSWER, refusal=False, annotation=None):
         scratch = tempfile.TemporaryDirectory(prefix="snag-snapshot-")
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name).resolve()
@@ -104,10 +110,13 @@ prompt = {label}
         self.configuration = configuration
         self.configuration_text = text
         request = uuid.uuid4().hex
+        commitment = request + digest(prompt)
+        if annotation:
+            commitment += private_digest(annotation)
         sid, front, master = self.managed_new_frontend(self.root, [
             "--internal-managed-new-v1", "--dotdir", str(self.dotdir), "--config",
             str(configuration), "--auth-dir", str(authdir), "--name", "Snapshot fixture",
-            "--config-sha256", digest(text), "--initial-sha256", digest(request + digest(prompt)),
+            "--config-sha256", digest(text), "--initial-sha256", digest(commitment),
         ])
         self.session = sid
         directory = self.dotdir / "sessions" / sid
@@ -121,15 +130,28 @@ prompt = {label}
         self.assertEqual(owner.capabilities["instance"], observer.capabilities["instance"])
         owner.bind()
 
-        result = owner.result(owner.submit(prompt, request=request))
+        options = {"private_input": annotation} if annotation else {}
+        if annotation:
+            before = read_boundary(self.journal)
+            unannotated = owner.result(owner.submit(prompt))
+            self.assertEqual(unannotated["status"], "rejected")
+            self.assertEqual(read_boundary(self.journal), before)
+            self.assertEqual(provider.requests, [])
+        result = owner.result(owner.submit(prompt, request=request, **options))
         self.assertEqual((result["status"], result["event"]), ("committed", "input_received"))
         self.closed = self.wait_event(self.journal, "turn_completed")
+        expected_seq = self.closed["seq"] + bool(annotation)
         state = owner.until("state", lambda message: not message["state"]["active"] and
-                            message["state"]["seq"] == self.closed["seq"])["state"]
+                            message["state"]["seq"] == expected_seq)["state"]
+        if annotation:
+            self.assertEqual(owner.result(owner.submit(prompt, request=request, **options)), result)
+            changed = dict(annotation, literals=annotation["literals"][::-1])
+            owner.submit(prompt, request=request, private_input=changed)
+            self.assertEqual(owner.until("error")["message"], "request ID already used")
         self.assertEqual(state["managed_new_off_v1"], 1)
         self.assertEqual(state["active_goal_count"], 0)
         bound = read_boundary(self.journal)
-        self.assertEqual(bound["seq"], self.closed["seq"])
+        self.assertEqual(bound["seq"], expected_seq)
         self.assertEqual(bound["end"], self.journal.stat().st_size)
         self.scope = {"watermark": bound, "first": 1, "last": bound["seq"],
                       "instance": owner.capabilities["instance"],
@@ -423,6 +445,406 @@ prompt = {label}
                          ("committed", self.scope["initial"]["seq"]))
         self.stop_managed(child)
         self.stop_managed(self.owner)
+
+    def test_negotiated_turns_cover_tool_cycle_and_read_again(self):
+        self.exchange()
+        original = self.scope["watermark"]
+        pairs = history.ProtectedHistoryTests.pair_request(self.scope, original)
+        prior, = self.replies(pairs)
+        old, negotiated = self.replies(pairs, dict(pairs, turns=1))
+        self.assertEqual(old, prior)
+        self.assertEqual(negotiated, dict(prior, type="protected_turns_page",
+                                         request=dict(pairs, turns=1)))
+        self.assertEqual(self.replies(dict(pairs, turns=True)), [INVALID])
+        prompt = "Use one local tool"
+        answer = "Tool result received. " + SECRET
+        call = "fixture_read_cwd"
+
+        def respond(handler, request, sequence):
+            if sequence == 2:
+                self.assertEqual(self.provider.latest_user(request), prompt)
+                body = self.provider.function_body(sequence, call, "get_cwd", {}).encode()
+            elif sequence == 3:
+                results = [item for item in request["input"]
+                           if item.get("type") == "function_call_output"]
+                self.assertEqual([item["call_id"] for item in results], [call])
+                self.assertIn(str(self.root), results[0]["output"])
+                body = history.ProtectedHistoryTests.snapshot_response(sequence, answer, "plain")
+            else:
+                self.fail("unexpected synthetic dispatch")
+            self.provider.reply(handler, body, close_header=True)
+
+        self.provider.runtime_handler = respond
+        admitted = self.owner.direct_request(prompt, original)
+        self.owner.send(**admitted)
+        receipt = self.owner.result(admitted["id"])
+        self.assertEqual((receipt["status"], receipt["event"]), ("committed", "input_received"))
+        close = self.wait_event(self.journal, "turn_completed", after=self.closed["seq"])
+        final = read_boundary(self.journal)
+        self.assertEqual(final["seq"], close["seq"] + 1)
+        request = dict(pairs, watermark=final, through=final["seq"], turns=1)
+        page, = self.replies(request)
+        self.assertEqual(page["type"], "protected_turns_page", page.get("reason"))
+        self.assertEqual(page["page_watermark"], final)
+        self.assertEqual(page["request"], request)
+        self.assertEqual(page["proofs"][0], prior["proofs"][0])
+        proof = page["proofs"][1]
+        self.assertEqual(set(proof), {"v", "instance", "policy", "turn", "start", "kind",
+                                     "outcome", "close", "receipt", "items", "input"})
+        self.assertEqual((proof["v"], proof["turn"], proof["kind"], proof["outcome"]),
+                         (4, close["data"]["turn_id"], "direct", "turn_completed"))
+        self.assertEqual(proof["instance"], self.scope["instance"])
+        self.assertEqual(proof["input"], dict(seq=receipt["seq"], source="submit",
+                                              request=admitted["id"]))
+        self.assertEqual(proof["close"]["seq"], close["seq"])
+        self.assertEqual(proof["receipt"], final)
+        rows = page["rows"][2:]
+        self.assertEqual([row["role"] for row in rows], ["user", "tool", "tool", "assistant"])
+        self.assertEqual([row["text"] for row in rows], [
+            prompt, "Tool started", "Tool finished", "Tool result received. <redacted:secret>"])
+        self.assertEqual([(i["id"], i["role"]) for i in proof["items"]],
+                         [(row["id"], row["role"]) for row in rows])
+        self.assertNotIn(str(self.root), json.dumps(page))
+        self.assertEqual(self.replies(dict(request, turns=1)), [page])
+        self.assertEqual(self.replies(pairs), [prior])
+        untagged = dict(request)
+        del untagged["turns"]
+        self.assertEqual(self.replies(untagged), [hold("unsupported")])
+        self.assertEqual(len(self.provider.requests), 3)
+        self.assertEqual(self.provider.catalog_requests, [])
+        self.stop_managed(self.owner)
+
+    def test_private_input_keeps_unmodified_provider_text_and_masks_the_retained_union(self):
+        path = "/fixture/private-raw.txt"
+        alternate = "/fixture/private-escaped.txt"
+        caption = "Read the café file"
+        first_text = caption + "\n[private fixture]\n" + path
+        initial = dict(visible_bytes=len(caption.encode()), literals=[path, alternate])
+        self.exchange(first_text, "First echo: " + path + " and " + alternate,
+                      annotation=initial)
+        current = self.scope["watermark"]
+        pair = history.ProtectedHistoryTests.pair_request(self.scope, current)
+        self.assertEqual(self.replies(pair), [hold("unsupported")])
+        authored, = self.replies(dict(pair, turns=1))
+        self.assertEqual(authored["type"], "protected_turns_page", authored.get("reason"))
+        self.assertEqual(authored["proofs"][0]["input"], {
+            "seq": self.scope["initial"]["seq"], "source": "submit",
+            "request": self.scope["initial"]["id"], "private_input_sha256": private_digest(initial),
+        })
+        self.assertEqual([row["text"] for row in authored["rows"]],
+                         [caption, "First echo: <redacted:secret> and <redacted:secret>"])
+
+        later = "/fixture/private-second.txt"
+        direct_text = "Files for the follow-up\n" + later
+        private = dict(visible_bytes=0, literals=[later])
+
+        def respond(handler, request, sequence):
+            self.assertEqual(sequence, 2)
+            self.assertEqual(self.provider.latest_user(request), direct_text)
+            self.assertEqual(sum(row.get("content") == first_text for row in request["input"]), 1)
+            body = history.ProtectedHistoryTests.snapshot_response(
+                sequence, "Echo again: " + path + " and " + later, "plain")
+            self.provider.reply(handler, body, close_header=True)
+
+        self.provider.runtime_handler = respond
+        controls = [
+            (dict(private, visible_bytes=len(direct_text.encode())), "invalid private submission"),
+            (dict(private, literals=[later, later]), "invalid private submission"),
+        ]
+        for annotation, message in controls:
+            request = self.owner.direct_request(direct_text, current, private_input=annotation)
+            self.owner.send(**request)
+            self.assertEqual(self.owner.until("error")["message"], message)
+        wrong = self.owner.direct_request(direct_text, current, private_input=private,
+                                          instance=uuid.uuid4().hex)
+        self.owner.send(**wrong)
+        self.assertEqual(self.owner.until("error")["message"],
+                         "direct submission targets another owner")
+        for text, annotation in (
+            (direct_text, dict(private, visible_bytes=direct_text.index(later) + 1)),
+            ("x" * (16 * 1024) + later, dict(private, visible_bytes=16 * 1024)),
+        ):
+            crossed = self.owner.direct_request(text, current, private_input=annotation)
+            self.owner.send(**crossed)
+            denied = self.owner.result(crossed["id"])
+            self.assertEqual(denied["status"], "rejected")
+        self.assertEqual(read_boundary(self.journal), current)
+        self.assertEqual(len(self.provider.requests), 1)
+        request = self.owner.direct_request(direct_text, current, private_input=private)
+        self.owner.send(**request)
+        receipt = self.owner.result(request["id"])
+        self.assertEqual(receipt["status"], "committed")
+        self.assertEqual(receipt["expected"]["private_input_sha256"], private_digest(private))
+        self.assertEqual(receipt["expected"]["text_sha256"], digest(direct_text))
+        closed = self.wait_event(self.journal, "turn_completed", after=current["seq"])
+        self.owner.until("state", lambda message: not message["state"]["active"] and
+                         message["state"]["seq"] == closed["seq"] + 1)
+        self.owner.send(**request)
+        self.assertEqual(self.owner.result(request["id"]), receipt)
+        del request["private_input"]
+        self.owner.send(**request)
+        self.assertEqual(self.owner.until("error")["message"], "request ID already used")
+
+        current = read_boundary(self.journal)
+        page_request = dict(pair, watermark=current, through=current["seq"], turns=1)
+        page, = self.replies(page_request)
+        self.assertEqual(page["type"], "protected_turns_page", page.get("reason"))
+        self.assertEqual(page["proofs"][1]["input"], dict(
+            seq=receipt["seq"], request=request["id"], source="submit",
+            private_input_sha256=private_digest(private)))
+        self.assertEqual([row["text"] for row in page["rows"][-2:]],
+                         ["", "Echo again: <redacted:secret> and <redacted:secret>"])
+        wire = json.dumps(page)
+        self.assertTrue(all(literal not in wire for literal in (path, alternate, later)))
+        self.assertNotIn("[private fixture]", wire)
+        self.assertNotIn("Files for the follow-up", wire)
+        self.assertEqual(self.replies(page_request), [page])
+        self.assertEqual(len(self.provider.requests), 2)
+        self.assertEqual(self.provider.catalog_requests, [])
+        self.stop_managed(self.owner)
+
+    def test_negotiated_turns_continue_from_captured_compaction(self):
+        self.exchange()
+        original = self.scope["watermark"]
+        pair = history.ProtectedHistoryTests.pair_request(self.scope, original)
+        prior, = self.replies(pair)
+        follow = "Continue from the saved summary"
+        summary = "Private summary marker " + SECRET
+        answer = "Used the existing summary. " + SECRET
+
+        def respond(handler, request, sequence):
+            if sequence == 2:
+                self.assertTrue(any(row.get("content") == PROMPT for row in request["input"]))
+                self.assertNotIn(follow, json.dumps(request))
+                body = history.ProtectedHistoryTests.snapshot_response(sequence, summary, "plain")
+            elif sequence == 3:
+                self.assertEqual(self.provider.latest_user(request), follow)
+                self.assertTrue(any(row.get("content") == summary for row in request["input"]))
+                body = history.ProtectedHistoryTests.snapshot_response(sequence, answer, "plain")
+            else:
+                self.fail("unexpected synthetic dispatch")
+            self.provider.reply(handler, body, close_header=True)
+
+        self.provider.runtime_handler = respond
+        self.owner.send(type="detach", generation=self.owner.generation)
+        self.owner.until("detached")
+        terminal = self.managed_attach(self.configuration, self.journal)
+        terminal.until(b"READY>", 8)
+        os.write(terminal.master, b"/compact\r")
+        compacted = self.wait_event(self.journal, "compaction_completed", after=original["seq"])
+        terminal.until(b"READY>", 8)
+        events = read_events(self.journal)
+        started, = [row for row in events if row["type"] == "compaction_started"]
+        expected_source = started["seq"] - 1
+        self.assertEqual(started["data"]["source_seq"], expected_source)
+        self.assertGreaterEqual(expected_source, self.closed["seq"])
+        self.assertTrue(all(row["type"] in ("control_requested", "control_started",
+                                           "session_checkpoint")
+                            for row in events if self.closed["seq"] < row["seq"] <= expected_source))
+        self.assertEqual(compacted["data"]["source_sha256"], started["data"]["source_sha256"])
+        os.close(terminal.master)
+        terminal.master = None
+        terminal.process.wait(timeout=8)
+
+        owner = history.View(self.journal.parent)
+        self.addCleanup(owner.close)
+        owner.bind()
+        request = owner.direct_request(follow, read_boundary(self.journal))
+        owner.send(**request)
+        admitted = owner.result(request["id"])
+        self.assertEqual(admitted["status"], "committed")
+        closed = self.wait_event(self.journal, "turn_completed", after=compacted["seq"])
+        owner.until("state", lambda message: not message["state"]["active"] and
+                    message["state"]["seq"] >= closed["seq"])
+        final = read_boundary(self.journal)
+        self.assertEqual(final["seq"], closed["seq"] + 1)
+        page, = self.replies(dict(pair, watermark=final, through=final["seq"], turns=1))
+        self.assertEqual(page["type"], "protected_turns_page", page.get("reason"))
+        self.assertEqual(page["proofs"][0], prior["proofs"][0])
+        self.assertEqual(page["proofs"][1]["receipt"], final)
+        self.assertEqual([row["text"] for row in page["rows"][-2:]],
+                         [follow, "Used the existing summary. <redacted:secret>"])
+        self.assertNotIn("Private summary marker", json.dumps(page))
+        self.assertEqual(self.replies(pair), [prior])
+        self.assertEqual(len(self.provider.requests), 3)
+        self.assertEqual(self.provider.catalog_requests, [])
+        self.stop_managed(owner)
+
+    def test_negotiated_turns_interrupt_split_output_and_continue(self):
+        self.exchange()
+        original = self.scope["watermark"]
+        pairs = history.ProtectedHistoryTests.pair_request(self.scope, original)
+        release = threading.Event()
+        second_fragment = threading.Event()
+        self.addCleanup(release.set)
+        self.addCleanup(second_fragment.set)
+        prompt = "Keep the committed partial"
+        follow = "Follow the interrupted context"
+
+        def respond(handler, request, sequence):
+            if sequence == 3:
+                self.assertEqual(self.provider.latest_user(request), follow)
+                texts = [row.get("content") for row in request["input"]]
+                self.assertIn("Partial " + SECRET, texts)
+                self.assertTrue(any("turn: interrupted; origin=user; reason=cancelled." in text
+                                    for text in texts if isinstance(text, str)))
+                self.provider.reply(handler,
+                    history.ProtectedHistoryTests.snapshot_response(sequence, "Continued", "plain"),
+                    close_header=True)
+                return
+            self.assertEqual(sequence, 2)
+            self.assertEqual(self.provider.latest_user(request), prompt)
+            item = {"id": "cancelled-item", "type": "message", "status": "in_progress",
+                    "role": "assistant", "phase": "final_answer", "content": []}
+            position = {"item_id": item["id"], "output_index": 0, "content_index": 0}
+            opening = event("response.created", response={"id": "fixture-cancel",
+                "status": "in_progress", "output": []})
+            opening += event("response.output_item.added", output_index=0, item=item)
+            opening += event("response.content_part.added", **position,
+                             part={"type": "output_text", "text": ""})
+            middle = len(SECRET) // 2
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler.wfile.write(opening +
+                event("response.output_text.delta", **position, delta="Partial " + SECRET[:middle]))
+            handler.wfile.flush()
+            self.assertTrue(second_fragment.wait(8))
+            handler.wfile.write(event("response.output_text.delta", **position, delta=SECRET[middle:]))
+            handler.wfile.flush()
+            self.assertTrue(release.wait(8))
+
+        self.provider.runtime_handler = respond
+        admitted = self.owner.direct_request(prompt, original)
+        self.owner.send(**admitted)
+        receipt = self.owner.result(admitted["id"])
+        self.assertEqual((receipt["status"], receipt["event"]), ("committed", "input_received"))
+        output = self.wait_event(self.journal, "response_output", after=receipt["seq"])
+        second_fragment.set()
+        output = self.wait_event(self.journal, "response_output", after=output["seq"])
+        cancel_id = uuid.uuid4().hex
+        self.owner.send(type="cancel_turn", generation=self.owner.generation, id=cancel_id,
+                        turn_id=output["data"]["turn_id"])
+        cancelled = self.owner.result(cancel_id)
+        self.assertEqual((cancelled["status"], cancelled["event"]),
+                         ("committed", "turn_cancel_requested"))
+        ended = self.wait_event(self.journal, "turn_interrupted", after=cancelled["seq"])
+        release.set()
+        bound = read_boundary(self.journal)
+        self.assertEqual(bound["seq"], ended["seq"] + 1)
+        request = dict(pairs, watermark=bound, through=bound["seq"], turns=1)
+        interrupted, = self.replies(request)
+        self.assertEqual(interrupted["type"], "protected_turns_page", interrupted.get("reason"))
+        self.assertEqual(interrupted["proofs"][-1]["outcome"], "turn_interrupted")
+        self.assertEqual([row["text"] for row in interrupted["rows"][-2:]],
+                         [prompt, "Partial <redacted:secret>"])
+        self.assertEqual(self.owner.receipt(cancel_id), cancelled)
+        self.assertEqual(len(self.provider.requests), 2)
+
+        next_input = self.owner.direct_request(follow, bound)
+        self.owner.send(**next_input)
+        result = self.owner.result(next_input["id"])
+        self.assertEqual((result["status"], result["event"]), ("committed", "input_received"))
+        closed = self.wait_event(self.journal, "turn_completed", after=result["seq"])
+        final = read_boundary(self.journal)
+        self.assertEqual(final["seq"], closed["seq"] + 1)
+        last_request = dict(pairs, watermark=final, through=final["seq"], turns=1)
+        warm = self.replies(request, last_request)
+        self.assertEqual(warm, self.replies(request) + self.replies(last_request))
+        self.assertEqual(warm[0], interrupted)
+        self.assertEqual(warm[1]["proofs"][:-1], interrupted["proofs"])
+        self.assertEqual([row["text"] for row in warm[1]["rows"][-2:]], [follow, "Continued"])
+        self.assertEqual(len(self.provider.requests), 3)
+        self.assertEqual(self.provider.catalog_requests, [])
+        self.stop_managed(self.owner)
+
+    def test_negotiated_turns_publish_edited_queue_and_consumed_steer(self):
+        self.exchange()
+        original = self.scope["watermark"]
+        pairs = history.ProtectedHistoryTests.pair_request(self.scope, original)
+        queued_id = uuid.uuid4().hex
+        self.owner.send(type="queue", generation=self.owner.generation, id=queued_id,
+                        text="Superseded queue entry", route="rollout")
+        queued = self.owner.result(queued_id)
+        self.assertEqual((queued["status"], queued["event"]), ("committed", "future_turn_queued"))
+        self.assertEqual(len(self.provider.requests), 1)
+        self.owner.send(type="detach", generation=self.owner.generation)
+        self.owner.until("detached")
+
+        terminal = self.managed_attach(self.configuration, self.journal)
+        terminal.until(b"READY>", 8)
+        os.write(terminal.master, b"/q 1e\r")
+        terminal.until(b"edit 1", 8)
+        edited_prompt = "Replacement from terminal"
+        os.write(terminal.master, b"\x15" + edited_prompt.encode() + b"\r")
+        edited = self.wait_event(self.journal, "future_turn_edited", after=queued["seq"])
+        self.assertEqual(edited["data"]["text"], edited_prompt)
+        self.assertEqual(len(self.provider.requests), 1)
+
+        ready = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        steer_text = "Explicit steer for queued work"
+
+        def respond(handler, request, sequence):
+            if sequence == 2:
+                self.assertEqual(self.provider.latest_user(request), edited_prompt)
+                handler.send_response(200)
+                handler.send_header("Content-Type", "text/event-stream")
+                handler.send_header("Connection", "close")
+                handler.end_headers()
+                handler.wfile.write(event("response.created", response={
+                    "id": "fixture-steer", "status": "in_progress", "output": [],
+                }))
+                handler.wfile.flush()
+                ready.set()
+                self.assertTrue(release.wait(8))
+            elif sequence == 3:
+                contents = [row.get("content") for row in request["input"]]
+                self.assertEqual(contents.count(edited_prompt), 1)
+                self.assertEqual(contents.count(steer_text), 1)
+                self.assertNotIn("Superseded queue entry", contents)
+                self.provider.reply(handler,
+                    history.ProtectedHistoryTests.snapshot_response(sequence, "Queue answer", "plain"),
+                    close_header=True)
+            else:
+                self.fail("unexpected synthetic dispatch")
+
+        self.provider.runtime_handler = respond
+        os.write(terminal.master, b"/next\r")
+        self.assertTrue(ready.wait(8))
+        active = self.wait_event(self.journal, "turn_started", after=edited["seq"])
+        self.assertEqual(active["data"]["queue_seq"], queued["seq"])
+        self.assertEqual(active["data"]["queue_id"], edited["data"]["queue_id"])
+        os.close(terminal.master)
+        terminal.master = None
+        terminal.process.wait(timeout=8)
+        owner = history.View(self.journal.parent)
+        self.addCleanup(owner.close)
+        owner.bind()
+        steer_id = uuid.uuid4().hex
+        owner.send(type="steer", generation=owner.generation, id=steer_id,
+                   turn_id=active["data"]["turn_id"], text=steer_text)
+        steer = owner.result(steer_id)
+        self.assertEqual((steer["status"], steer["event"]), ("committed", "steering_added"))
+        closed = self.wait_event(self.journal, "turn_completed", after=steer["seq"])
+        release.set()
+        final = read_boundary(self.journal)
+        self.assertEqual(final["seq"], closed["seq"] + 1)
+        page, = self.replies(dict(pairs, watermark=final, through=final["seq"], turns=1))
+        self.assertEqual(page["type"], "protected_turns_page", page.get("reason"))
+        self.assertEqual(page["proofs"][-1]["kind"], "queued")
+        self.assertNotIn("input", page["proofs"][-1])
+        self.assertEqual(page["proofs"][-1]["start"], active["seq"])
+        self.assertEqual([row["text"] for row in page["rows"][-3:]],
+                         [edited_prompt, steer_text, "Queue answer"])
+        self.assertEqual([row["id"] for row in page["rows"][-3:-1]],
+                         [f"event/{edited['seq']}/future_turn_edited",
+                          f"event/{steer['seq']}/steering_added"])
+        self.assertEqual(len(self.provider.requests), 3)
+        self.assertEqual(self.provider.catalog_requests, [])
+        self.stop_managed(owner)
 
 
 if __name__ == "__main__":

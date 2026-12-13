@@ -29,6 +29,8 @@ int snag_secret_set_merge(struct snag_secret_set *set, const struct snag_secret_
     char *error, size_t error_size);
 int snag_secret_set_merge_until(struct snag_secret_set *set,
     const struct snag_secret_set *source, uint64_t deadline, char *error, size_t error_size);
+/* The caller validates the annotation shape and owns the admission lease. */
+int snag_secret_set_retain_literals(struct snag_secret_set *, const json_t *, uint64_t deadline);
 void snag_secret_set_free(struct snag_secret_set *set);
 int snag_secret_result(
     const struct snag_secret_set *set, json_t *result, char *error, size_t error_size);

@@ -1,0 +1,31 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef SNAJPAGENT_PROTECTED_TURN_H
+#define SNAJPAGENT_PROTECTED_TURN_H
+
+#include "base.h"
+#include "vm_public.h"
+
+struct snag_protected_turn {
+    json_t *queue, *steers, *items, *calls, *fragments, *input, *responses;
+    const char *kind, *outcome;
+    uint64_t input_seq, start, turn_started, cycle;
+    char turn[SNAG_ID_HEX_LEN + 1u], response[SNAG_ID_HEX_LEN + 1u];
+    char final[SNAG_ID_HEX_LEN + 1u];
+    char compact[SNAG_ID_HEX_LEN + 1u], summary[SNAG_ID_HEX_LEN + 1u];
+    char compact_source[SNAG_SHA256_HEX_LEN + 1u], compact_scope[SNAG_SHA256_HEX_LEN + 1u];
+    uint64_t last_close;
+    bool input_irc, sampled, response_open, cancelled;
+};
+
+void snag_protected_turn_close(struct snag_protected_turn *);
+/* Reset after the preceding exchange has its exact durable receipt. Inputs
+ * that have not yet been consumed retain their original admission sequence. */
+void snag_protected_turn_advance(struct snag_protected_turn *);
+int snag_protected_turn_event(struct snag_protected_turn *, uint64_t sequence,
+    const char *type, const json_t *data);
+json_t *snag_protected_turn_rows(const struct snag_protected_turn *,
+    const struct snag_wire_secrets *, const size_t *private_caption, uint64_t deadline);
+bool snag_protected_turn_rows_match(const struct snag_protected_turn *, const json_t *rows,
+    bool private_input);
+
+#endif

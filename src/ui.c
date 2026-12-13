@@ -1587,15 +1587,16 @@ input_capture_read(const json_t *capture, struct ui_action *item)
 static int
 view_submit(void *opaque, const char *id, const char *text, const json_t *route,
     uint64_t generation, bool terminal, bool queued, int verbosity, bool echoed, bool local,
-    const json_t *capture)
+    const json_t *capture, const json_t *private_input)
 {
     struct snag_ui_display *display = opaque;
     struct snag_ui_runtime *runtime = display->runtime;
     if (display->suspended || display->input_closed ||
         (generation && atomic_load(&runtime->session_attachment) != generation))
         return snag_errno(ESTALE);
-    if (atomic_load(&runtime->managed_initial_pending) &&
-        (!generation || terminal || queued || capture || echoed || local ||
+    bool initial = atomic_load(&runtime->managed_initial_pending);
+    if (private_input && !initial) return snag_errno(EPERM);
+    if (initial && (!generation || terminal || queued || capture || echoed || local ||
             !json_is_string(route) || strcmp(json_string_value(route), "rollout") ||
             snag_prompt_command(text)))
         return snag_errno(EPERM);
@@ -1684,12 +1685,17 @@ view_submit(void *opaque, const char *id, const char *text, const json_t *route,
     }
     item->steering = !local && !queued && item->snapshot.view == SNAG_RENDER_ROLLOUT &&
                      item->snapshot.active && !snag_prompt_command(text);
+    if (private_input) {
+        item->frontend_message = json_pack("{s:O}", "private_input", private_input);
+        if (!item->frontend_message) goto stale;
+    }
     if (item->steering) atomic_fetch_add(&runtime->steering_pending, 1u);
     if (queue_push(&runtime->actions, item)) {
         display->term.prompt_clock.captured = false;
         return 0;
     }
     if (item->steering) atomic_fetch_sub(&runtime->steering_pending, 1u);
+    json_decref(item->frontend_message);
     free(item->text);
     free(item);
     return snag_errno(EAGAIN);

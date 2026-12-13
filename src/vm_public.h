@@ -30,6 +30,10 @@ json_t *snag_vm_terminal_rows(const json_t *response, const struct snag_wire_sec
 /* Filter a complete source item, then check the resulting plain preview. */
 int snag_vm_terminal_preview(struct snag_buf *, const char *, size_t,
     const struct snag_wire_secrets *, uint64_t deadline);
+/* Filter a private caption using the full original's match context. A clip
+ * or a literal crossing the end of the caption leaves no safe prefix. */
+int snag_vm_private_caption(struct snag_buf *, const char *, size_t, size_t visible,
+    const struct snag_wire_secrets *, uint64_t deadline);
 /* Reject any loaded literal re-created by formatting or clipping. */
 int snag_vm_preview_rescan(const struct snag_buf *, const struct snag_wire_secrets *, uint64_t);
 struct snag_vm_preview {

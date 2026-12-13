@@ -125,6 +125,17 @@ copy_secret(struct snag_secret_set *set, const char *value, uint64_t deadline)
 }
 
 int
+snag_secret_set_retain_literals(struct snag_secret_set *set, const json_t *literals,
+    uint64_t deadline)
+{
+    size_t i;
+    json_t *item;
+    json_array_foreach((json_t *)literals, i, item)
+        if (copy_secret(set, json_string_value(item), deadline) < 0) return -1;
+    return 0;
+}
+
+int
 snag_secret_set_build(struct snag_secret_set *set, const struct snag_config *config,
     const struct snag_credential *credential, char *error, size_t error_size)
 {

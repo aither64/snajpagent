@@ -6480,37 +6480,27 @@ binary_ack_candidate(
     return 0;
 }
 
-int
-snag_session_append_public_projection(struct snag_session *session, uint64_t terminal_seq,
-    const char *instance, const char *response, const json_t *rows,
-    const char *turn, const json_t *input, bool second)
+static int
+append_public_projection(struct snag_session *session, uint64_t close_seq,
+    unsigned int version, const json_t *projection)
 {
     struct snag_binary_session *binary = session->binary;
     if (!binary || session->snapshot_read_only || session->lock_fd < 0 ||
         binary->faulted || binary->candidate || binary->io_pending ||
-        session->committed_end != session->log_end || !terminal_seq ||
-        terminal_seq != session->next_seq - 1u)
+        session->committed_end != session->log_end || !close_seq ||
+        close_seq != session->next_seq - 1u)
         return 1;
 
-    json_t *projection = json_pack("{s:s,s:I,s:s,s:s,s:i,s:{s:I,s:I,s:s},s:O}",
-        "session", session->id, "created_ms", (json_int_t)binary->identity.created_ms,
-        "instance", instance, "response", response, "policy", 1,
-        "terminal", "seq", (json_int_t)terminal_seq, "end", (json_int_t)session->log_end,
-        "sha256", session->prev_sha256, "rows", rows);
     struct snag_buf payload = {.max = SNAG_BINARY_PUBLIC_PROJECTION_BYTES};
     struct snag_buf batch = {.max = SNAG_BINARY_BATCH_MAX};
     struct snag_binary_anchor after;
     struct snag_binary_index_tree tree = binary->tree;
     int rc = 1;
-    if (!projection || (input &&
-            (json_object_set_new(projection, "turn", json_string(turn)) < 0 ||
-                json_object_set(projection, "input", (json_t *)input) < 0)) ||
-        snag_json_canonical(projection, &payload) < 0)
+    if (!projection || snag_json_canonical(projection, &payload) < 0)
         goto done;
 
     struct snag_binary_record record = {.kind = SNAG_BINARY_PUBLIC_PROJECTION,
-        .version = second ? SNAG_BINARY_DIRECT_PROJECTION_VERSION :
-            input ? SNAG_BINARY_INITIAL_PROJECTION_VERSION : SNAG_BINARY_PUBLIC_PROJECTION_VERSION,
+        .version = version,
         .flags = SNAG_BINARY_RECORD_OPTIONAL,
         .timestamp_ms = session->last_time_ms, .payload = payload.data, .size = payload.len};
     if (snag_binary_batch_encode(&batch, &binary->boundary, &record, 1u,
@@ -6548,9 +6538,55 @@ snag_session_append_public_projection(struct snag_session *session, uint64_t ter
     session->log_end = (int64_t)after.end;
     binary_hex(session->prev_sha256, after.digest, sizeof(after.digest));
 done:
-    json_decref(projection);
     snag_buf_free(&payload);
     snag_buf_free(&batch);
+    return rc;
+}
+
+int
+snag_session_append_public_projection(struct snag_session *session, uint64_t terminal_seq,
+    const char *instance, const char *response, const json_t *rows,
+    const char *turn, const json_t *input, bool second)
+{
+    struct snag_binary_session *binary = session->binary;
+    if (!binary) return 1;
+    json_t *projection = json_pack("{s:s,s:I,s:s,s:s,s:i,s:{s:I,s:I,s:s},s:O}",
+        "session", session->id, "created_ms", (json_int_t)binary->identity.created_ms,
+        "instance", instance, "response", response, "policy", 1,
+        "terminal", "seq", (json_int_t)terminal_seq, "end", (json_int_t)session->log_end,
+        "sha256", session->prev_sha256, "rows", rows);
+    if (!projection || (input &&
+            (json_object_set_new(projection, "turn", json_string(turn)) < 0 ||
+                json_object_set(projection, "input", (json_t *)input) < 0))) {
+        json_decref(projection);
+        return 1;
+    }
+    unsigned int version = second ? SNAG_BINARY_DIRECT_PROJECTION_VERSION :
+        input ? SNAG_BINARY_INITIAL_PROJECTION_VERSION : SNAG_BINARY_PUBLIC_PROJECTION_VERSION;
+    int rc = append_public_projection(session, terminal_seq, version, projection);
+    json_decref(projection);
+    return rc;
+}
+
+int
+snag_session_append_public_turn(struct snag_session *session, uint64_t close_seq,
+    const char *instance, json_t *turn)
+{
+    struct snag_binary_session *binary = session->binary;
+    if (!binary) return 1;
+
+    json_t *close = json_pack("{s:I,s:I,s:s}", "seq", (json_int_t)close_seq,
+        "end", (json_int_t)session->log_end, "sha256", session->prev_sha256);
+    int rc = 1;
+    if (close && json_object_set(turn, "close", close) == 0 &&
+        json_object_set_new(turn, "session", json_string(session->id)) == 0 &&
+        json_object_set_new(turn, "created_ms",
+            json_integer((json_int_t)binary->identity.created_ms)) == 0 &&
+        json_object_set_new(turn, "instance", json_string(instance)) == 0 &&
+        json_object_set_new(turn, "policy", json_integer(1)) == 0)
+        rc = append_public_projection(
+            session, close_seq, SNAG_BINARY_TURN_PROJECTION_VERSION, turn);
+    json_decref(close);
     return rc;
 }
 
