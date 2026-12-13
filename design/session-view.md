@@ -744,7 +744,7 @@ On Linux with native terminal and Session View support, a trusted caller can
 launch a fresh named owner with this private, ordered argument vector:
 
 \`\`\`text
---internal-managed-new-v1 --dotdir D --config F --auth-dir A --name NAME --config-sha256 H --initial-sha256 C
+--internal-managed-new-v1 --dotdir D --config F --auth-dir A --name NAME --config-sha256 H --initial-sha256 C [--allow-primary-selection]
 \`\`\`
 
 D, F and A are existing canonical absolute paths. The caller supplies one
@@ -754,6 +754,17 @@ INI bytes used by the parser. The configuration explicitly selects one named
 API-key provider and a concrete model. Exact token counting, fallback,
 Daybreak and IRC must be off, with an empty MCP server list. The launcher
 chooses the profile it authorizes. This entry creates a new named session.
+
+With the optional final argument, the launcher supplies exactly two API-key
+profiles. Exact token counting and fallback stay off. The owner accepts the
+configured primary tuple. Every other choice requires a literal
+`[model-limit PROVIDER/MODEL]` entry listing the requested effort in
+`reasoning_efforts`. The initial and selected model names must be literal. A
+model alias is ineligible even with a matching limit entry. A wildcard or
+cached catalog entry alone cannot authorize a choice. After the initial input,
+an idle owner can accept
+`select_primary` or one unsaved `/model PROVIDER/MODEL/EFFORT` command from the
+attached terminal.
 
 The configuration editor is held in this mode. An attached terminal can ask
 to reload with `/configure`. Reload requires the same INI byte digest and can
@@ -769,10 +780,12 @@ The frontend holds no copy of that descriptor. A caller verifies the exact
 attached child and state before detaching the frontend. A missing READY
 supplies no startup proof.
 
-The first managed state contains integer \`managed_new_off_v1: 1\`. The value
-reports effective automatic goal maintenance off for this owner. State reads
-and controller negotiation can proceed while initial input is held. During
-that hold, dispatch accepts only the current controller's plain rollout Submit.
+Every managed state carries exactly one integer marker. The default launch sets
+\`managed_new_off_v1: 1\`. A launch with \`--allow-primary-selection\` sets
+\`managed_new_select_v1: 1\`. Both keep automatic goal maintenance off. The
+marker stays fixed for the life of the owner. State reads and controller
+negotiation can proceed while initial input is held. During that hold, dispatch
+accepts only the current controller's plain rollout Submit.
 C is the lowercase SHA-256 of the concatenated ASCII request ID (32 lowercase
 hex characters) and SHA-256 of the exact submitted text (64 lowercase hex
 characters). The writer checks it again at admission and holds the originating

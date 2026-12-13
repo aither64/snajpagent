@@ -3067,6 +3067,20 @@ After a lost reply, look up the receipt on the original instance. A replacement
 instance retains the journal selection, and lookup there cannot attribute a
 prior request.
 .PP
+A managed session normally keeps these settings fixed. A launcher can enable
+selection when it starts a fresh session with exactly two API-key profiles.
+It passes the private option
+.B --allow-primary-selection
+at startup. Once the owner has consumed the initial input and is idle, it accepts
+.B select_primary
+or a single
+.B /model PROVIDER/MODEL/EFFORT
+command from the attached terminal. Both paths use the credentials already loaded
+for the chosen profile. Use literal model names for the initial selection and all
+later changes.
+The selection applies to the live session and leaves the configuration file
+unchanged.
+.PP
 Typed command requests use the same serialized owner queue and reconnect receipts.
 Completed dispatch returns an immutable report containing the command and its
 immediate output. Reports stay outside model context, survive owner restarts,
