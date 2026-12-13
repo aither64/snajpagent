@@ -2039,10 +2039,11 @@ apply_event_one(struct snag_session *session, const char *type, const json_t *da
         if (replace_text(session, &session->retry_auto, "retry_auto", value, 3u) < 0) return -1;
     } else if (strcmp(type, "service_tier_changed") == 0) {
         const char *value = snag_json_string(data, "value");
-        if (!snag_json_exact_keys(data, "value") || !snag_string_in(value, "priority default"))
+        if (!snag_json_exact_keys(data, "value") ||
+            !snag_string_in(value, "priority default ultrafast"))
             goto invalid;
         if (replace_text(session, &session->service_tier, "service_tier", value,
-                sizeof("priority") - 1u) < 0)
+                sizeof("ultrafast") - 1u) < 0)
             return -1;
     } else if (strcmp(type, "context_selection_changed") == 0) {
         const char *old_mode = snag_json_string(data, "old_mode");

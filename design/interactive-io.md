@@ -334,8 +334,8 @@ acknowledgements share the same echo marker to keep one submitted line. View
 switches retain that line in the originating view before switching. A displayed
 command confirms terminal receipt; acceptance and completion remain separate.
 
-`/fast` toggles the session's requested Responses service tier between priority
-and standard, with explicit ON/OFF feedback. It preserves model and reasoning
+`/fast` reports the session's requested Responses service tier. `on`, `ultra`
+and `off` request priority, ultrafast and standard, respectively. It preserves model and reasoning
 effort and leaves admitted requests running. The journal owns the selection;
 configuration reload and resume preserve it. An unset selection omits the wire
 field to retain existing provider defaults. Request preparation checks for a

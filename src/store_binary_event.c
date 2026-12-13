@@ -957,7 +957,8 @@ static bool
 service_tier_valid(struct snag_binary_text text)
 {
     return text.data && ((text.size == 8u && !memcmp(text.data, "priority", 8u)) ||
-        (text.size == 7u && !memcmp(text.data, "default", 7u)));
+        (text.size == 7u && !memcmp(text.data, "default", 7u)) ||
+        (text.size == 9u && !memcmp(text.data, "ultrafast", 9u)));
 }
 
 static int
@@ -1010,7 +1011,7 @@ encode_metadata(struct snag_buf *out, const struct snag_binary_event *event)
         return write_text(out, event->data.name, 1u, SNAG_PATH_MAX_BYTES);
     case SNAG_BINARY_SERVICE_TIER_CHANGED:
         if (!service_tier_valid(event->data.service_tier)) return invalid();
-        return write_text(out, event->data.service_tier, 7u, 8u);
+        return write_text(out, event->data.service_tier, 7u, 9u);
     case SNAG_BINARY_FALLBACK_CHANGED:
         return write_text(out, event->data.fallback, 1u, SNAG_CONFIG_SELECTOR_MAX - 1u);
     case SNAG_BINARY_TURN_FALLBACK_STARTED:
@@ -1080,7 +1081,7 @@ decode_metadata(struct fields *fields, struct snag_binary_event *event)
         return read_text(fields, &event->data.name, 1u, SNAG_PATH_MAX_BYTES) &&
             session_name_valid(event->data.name);
     case SNAG_BINARY_SERVICE_TIER_CHANGED:
-        return read_text(fields, &event->data.service_tier, 7u, 8u) &&
+        return read_text(fields, &event->data.service_tier, 7u, 9u) &&
             service_tier_valid(event->data.service_tier);
     case SNAG_BINARY_FALLBACK_CHANGED:
         return read_text(fields, &event->data.fallback, 1u, SNAG_CONFIG_SELECTOR_MAX - 1u);

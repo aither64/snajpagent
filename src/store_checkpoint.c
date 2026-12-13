@@ -601,7 +601,7 @@ decode_state(const json_t *data, struct snag_session *s)
         s->irc_compact_seq >= s->next_seq || s->irc_summary_seq >= s->next_seq) return -1;
     s->service_tier = snag_json_string(s->strings, "service_tier");
     if (json_object_get(s->strings, "service_tier") &&
-        !snag_string_in(s->service_tier, "priority default")) return -1;
+        !snag_string_in(s->service_tier, "priority default ultrafast")) return -1;
     s->retry_auto = snag_json_string(s->strings, "retry_auto");
     if (json_object_get(s->strings, "retry_auto") &&
         !snag_string_in(s->retry_auto, "on off")) return -1;

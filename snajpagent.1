@@ -2935,9 +2935,8 @@ preserving the selected window and newer typing. Reconnect to the same owner
 recovers reports created while the workspace was disconnected. Coalesced
 requests produce one completion report for the operation they share.
 .PP
-/fast confirms ON or OFF in its report; an attached transcript also shows FAST
-when the owner selects priority service. With a supporting owner, commands needing
-terminal interaction automatically open its whole terminal and execute there.
+/fast reports the requested mode as OFF, ON or ULTRA. With a supporting owner,
+commands needing terminal interaction automatically open its whole terminal and execute there.
 The pane and ordinary terminal share the session's draft. Returning to the
 workspace restores the current draft and retains output from both interfaces.
 /config, /send, /receive and /attach return automatically after their editor,
@@ -3465,15 +3464,18 @@ same turn. Each selected provider uses its
 configured credentials and access rules. Sessions using this feature require
 a binary with per-call fallback support for replay and resume.
 .TP
-.BR /fast " [on|off|status]"
-Show the current fast-service state as Fast mode: ON or Fast mode: OFF. The optional
+.BR /fast " [on|ultra|off|status]"
+Show or set the requested service tier.
 .B on
-and
+requests regular Fast (priority),
+.B ultra
+requests Ultrafast, and
 .B off
-set it explicitly;
-.B status
-shows the current selection. The selected model and reasoning effort stay the
-same. ON requests the priority service tier; OFF requests standard processing.
+requests standard processing. Use bare
+.B /fast
+or
+.B /fast status
+to inspect the selection. The model and reasoning effort stay the same.
 The selection applies to subsequent Responses requests, including compaction,
 and survives session resume and configuration reload. A request already in
 flight continues with its admitted tier.
@@ -3484,7 +3486,8 @@ provider can refuse or downgrade the request. The confirmation reports the
 requested mode. Use
 .B /status
 to inspect it. Sessions that have used this command require a reader with
-service-tier support when resumed.
+service-tier support when resumed. Sessions that have requested Ultrafast
+require a reader that supports the Ultrafast tier.
 .TP
 .BR /mcp " list"
 List configured native MCP servers, tool counts and diagnostics.

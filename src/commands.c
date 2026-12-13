@@ -23,7 +23,7 @@ const struct snag_term_command snag_commands[] = {
     {"/model MODEL[/EFFORT][:CONTEXT] [save|s]", "select on the next-turn provider"},
     {"/model PROVIDER/MODEL/EFFORT[:CONTEXT] [save|s]", "select explicit provider/model/effort"},
     {"/fallback [SELECTOR|off] [save|s]", "configure automatic fallback after provider failure"},
-    {"/fast [on|off|status]", "show/set fast service; retain the selected model and effort"},
+    {"/fast [on|ultra|off|status]", "show/set fast service; retain the selected model and effort"},
     {"/effort [LEVEL]", "show/set provider-defined effort (default means medium)"},
     {"/context", "show the context window, its reserve and compaction budget"},
     {"/context default", "use the configured or advertised working window"},

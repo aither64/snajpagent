@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Request the Ultrafast service tier with `/fast ultra` without changing the model
+  or reasoning effort. `/fast on` selects regular Fast.
+
 - Resume sessions from deeply nested directories. Hosted IRC rooms shorten
   long working-directory topics without changing the working directory.
 

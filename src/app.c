@@ -1714,9 +1714,10 @@ render_status(struct app_state *app)
             app->session.active_turn ? "active" : "idle",
             app->session.active_read_only ? "read-only query" : "normal",
             provider->name, model, effort,
-            snag_string_in(app->session.service_tier, "priority") ? "ON (priority requested)"
-            : app->session.service_tier                           ? "OFF (standard requested)"
-                                                                  : "OFF (provider default)",
+            snag_string_in(app->session.service_tier, "ultrafast") ? "ULTRA (ultrafast requested)"
+            : snag_string_in(app->session.service_tier, "priority") ? "ON (priority requested)"
+            : app->session.service_tier                             ? "OFF (standard requested)"
+                                                                    : "OFF (provider default)",
             snag_app_retry_allowed(app) ? "ON" : "OFF",
             app->session.retry_auto ? "session override" : "configuration", fallback_model(app),
             app->session.turn_fallback_active ? " (serving this API call)" : "", app->session.cwd,
@@ -2436,20 +2437,23 @@ static int
 change_fast(struct app_state *app, const char *argument)
 {
     const char *current = app->session.service_tier;
-    bool enabled = snag_string_in(current, "priority");
-    if (argument && strcmp(argument, "on") && strcmp(argument, "off") && strcmp(argument, "status"))
-        return app_error(app, "usage: /fast [on|off|status]");
-    if (argument && strcmp(argument, "status")) {
-        enabled = !strcmp(argument, "on");
-        const char *tier = enabled ? "priority" : "default";
-        if (!current || strcmp(current, tier)) {
-            char error[256] = {0};
-            if (commit_event(app, "service_tier_changed", json_pack("{s:s}", "value", tier), error,
-                    sizeof(error)) < 0)
-                return app_error(app, error), -1;
-        }
+    const char *tier = current;
+    if (argument && strcmp(argument, "status") != 0) {
+        if (!strcmp(argument, "on")) tier = "priority";
+        else if (!strcmp(argument, "ultra")) tier = "ultrafast";
+        else if (!strcmp(argument, "off")) tier = "default";
+        else return app_error(app, "usage: /fast [on|ultra|off|status]");
     }
-    return app_textf(app, SNAG_UI_HOST, "Fast mode: %s", enabled ? "ON" : "OFF");
+    if (tier && (!current || strcmp(current, tier))) {
+        char error[256] = {0};
+        if (commit_event(app, "service_tier_changed", json_pack("{s:s}", "value", tier), error,
+                sizeof(error)) < 0)
+            return app_error(app, error), -1;
+    }
+    const char *mode = snag_string_in(tier, "ultrafast") ? "ULTRA"
+        : snag_string_in(tier, "priority")               ? "ON"
+                                                         : "OFF";
+    return app_textf(app, SNAG_UI_HOST, "Fast mode: %s", mode);
 }
 
 static int
