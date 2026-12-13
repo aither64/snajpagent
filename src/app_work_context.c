@@ -101,6 +101,11 @@ snag_app_recover_cwd(struct app_state *app, char *error, size_t size)
     app->session.skills_catalog = catalog;
     catalog = NULL;
     snag_context_skills_changed(&app->session);
+#if SNAJPAGENT_VM
+    if (app->ui.direct_tail_access)
+        app->direct_tail_view_dirty = true;
+    else
+#endif
     app->ui.view_state_seq = UINT64_MAX;
     rc = snag_ui_text(&app->ui, SNAG_UI_WARNING, (char *)notice.data);
 done:
@@ -214,6 +219,11 @@ snag_app_work_context_tool(struct app_state *app, const struct snag_response_ite
     app->session.skills_catalog = catalog;
     catalog = NULL;
     snag_context_skills_changed(&app->session);
+#if SNAJPAGENT_VM
+    if (app->ui.direct_tail_access)
+        app->direct_tail_view_dirty = true;
+    else
+#endif
     app->ui.view_state_seq = UINT64_MAX;
     rc = 0;
     goto done;

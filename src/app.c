@@ -151,6 +151,29 @@ mark_shutdown_signal(int signal_number)
     errno = saved;
 }
 
+#if SNAJPAGENT_VM
+static void
+clear_direct_tail(struct app_state *app)
+{
+    json_decref(app->direct_tail.user);
+    memset(&app->direct_tail, 0, sizeof(app->direct_tail));
+}
+
+static void
+revoke_direct_tail(struct app_state *app)
+{
+    int saved = errno;
+    if (app->direct_tail_view_dirty) app->ui.view_state_seq = UINT64_MAX;
+    snag_ui_direct_tail_revoke(&app->ui);
+    app->direct_tail_frame_open = false;
+    app->direct_tail_publish_pending = false;
+    app->direct_tail_view_dirty = false;
+    clear_direct_tail(app);
+    snag_app_preview_clear(app);
+    errno = saved;
+}
+#endif
+
 bool
 snag_app_shutdown(struct app_state *app)
 {
@@ -158,6 +181,9 @@ snag_app_shutdown(struct app_state *app)
 
     if (!signal_number) return false;
     if (!app->shutdown_signal) app->shutdown_signal = (int)signal_number;
+#if SNAJPAGENT_VM
+    revoke_direct_tail(app);
+#endif
     app->input_closed = true;
     return true;
 }
@@ -240,6 +266,145 @@ app_reportf(struct app_state *app, const char *format, ...)
     snag_buf_free(&text);
     return rc;
 }
+#if SNAJPAGENT_VM
+static struct snag_journal_cursor
+direct_tail_bound(const struct snag_session *session)
+{
+    struct snag_journal_cursor bound = {
+        .offset = session->log_end, .next_seq = session->next_seq,
+    };
+    memcpy(bound.prev_sha256, session->prev_sha256, sizeof(bound.prev_sha256));
+    return bound;
+}
+
+static bool
+direct_tail_current(const struct snag_app_direct_tail *tail, const struct snag_session *session)
+{
+    return tail->bound.next_seq == session->next_seq && tail->bound.offset == session->log_end &&
+        !strcmp(tail->bound.prev_sha256, session->prev_sha256);
+}
+
+static json_t *
+direct_tail_snapshot(const struct app_state *app, bool *failed)
+{
+    const struct snag_app_direct_tail *tail = &app->direct_tail;
+    const struct snag_session *session = &app->session;
+    *failed = false;
+    if (!tail->input_seq || !direct_tail_current(tail, session) ||
+        (session->response_open && !tail->response[0]))
+        return NULL;
+    const struct snag_journal_cursor *previous = &tail->preceding;
+    json_t *cut = previous->next_seq
+        ? json_pack("{s:I,s:I,s:s}", "seq", (json_int_t)(previous->next_seq - 1u),
+              "end", (json_int_t)previous->offset, "sha256", previous->prev_sha256)
+        : json_null();
+    if (!cut) {
+        *failed = true;
+        return NULL;
+    }
+    const struct snag_vm_preview *projection = &app->assistant_preview.projection;
+    json_t *preview = json_null();
+    if (tail->user && session->response_open && !session->cancel_requested &&
+        app->assistant_preview.input_seq == tail->input_seq && projection->text.len) {
+        preview = json_pack("{s:s,s:s%,s:b}", "id", app->assistant_preview.id, "text",
+            (const char *)projection->text.data, projection->text.len, "clipped",
+            projection->clipped);
+        if (!preview) {
+            json_decref(cut);
+            *failed = true;
+            return NULL;
+        }
+    }
+    json_t *snapshot = json_pack("{s:o,s:I,s:s,s:s?,s:s?,s:i,s:O,s:s,s:o,s:o}",
+        "preceding", cut, "input_seq", (json_int_t)tail->input_seq, "origin",
+        tail->request[0] ? "submit" : "terminal", "turn_id", tail->turn[0] ? tail->turn : NULL,
+        "response_id", tail->response[0] ? tail->response : NULL, "policy", 1,
+        "user", tail->user ? tail->user : json_null(), "phase", tail->phase,
+        "end_seq", tail->end_seq ? json_integer((json_int_t)tail->end_seq) : json_null(),
+        "preview", preview);
+    if (!snapshot) {
+        *failed = true;
+        return NULL;
+    }
+    if (snapshot && tail->request[0] &&
+        json_object_set_new(snapshot, "request", json_string(tail->request)) < 0) {
+        json_decref(snapshot);
+        *failed = true;
+        return NULL;
+    }
+    return snapshot;
+}
+#endif
+
+int
+snag_app_publish_view_state(struct app_state *app)
+{
+#if SNAJPAGENT_VM
+    if (app->ui.direct_tail_access) {
+        bool refresh = app->direct_tail_view_dirty;
+        if (app->input_closed || snag_ui_leaving(&app->ui) ||
+            atomic_load(&pending_shutdown_signal) || app->session.append_rollback_pending ||
+            (app->direct_tail.input_seq &&
+                !direct_tail_current(&app->direct_tail, &app->session))) {
+            if (refresh) app->ui.view_state_seq = UINT64_MAX;
+            revoke_direct_tail(app);
+            int rc = snag_ui_view_state(&app->ui, &app->session);
+            if (!rc) app->direct_tail_view_dirty = false;
+            return rc;
+        } else if (app->ui.view_state_seq != app->session.next_seq || refresh) {
+            if (app->direct_tail_frame_open) {
+                app->direct_tail_publish_pending = true;
+                return 0;
+            }
+            int saved = errno;
+            bool failed;
+            json_t *snapshot = direct_tail_snapshot(app, &failed);
+            errno = saved;
+            if (failed) {
+                if (refresh) app->ui.view_state_seq = UINT64_MAX;
+                revoke_direct_tail(app);
+                int rc = snag_ui_view_state(&app->ui, &app->session);
+                if (!rc) app->direct_tail_view_dirty = false;
+                return rc;
+            }
+            if (refresh) app->ui.view_state_seq = UINT64_MAX;
+            int rc = snag_ui_view_state_tail(&app->ui, &app->session, snapshot);
+            json_decref(snapshot);
+            if (rc < 0) revoke_direct_tail(app);
+            else app->direct_tail_view_dirty = false;
+            return rc;
+        }
+        return 0;
+    }
+#endif
+    return snag_ui_view_state(&app->ui, &app->session);
+}
+
+static int
+settings_adopted(struct app_state *app)
+{
+#if SNAJPAGENT_VM
+    if (app->ui.direct_tail_access) app->direct_tail_view_dirty = true;
+#endif
+    int rc = snag_ui_settings_adopted(&app->ui, &app->session);
+#if SNAJPAGENT_VM
+    if (rc < 0 || !app->ui.direct_tail_access) return rc;
+    return snag_app_publish_view_state(app);
+#else
+    return rc;
+#endif
+}
+
+#if SNAJPAGENT_VM
+void
+snag_app_direct_tail_frame_done(struct app_state *app)
+{
+    if (!app->direct_tail_publish_pending) return;
+    app->direct_tail_publish_pending = false;
+    if (snag_app_publish_view_state(app) < 0) revoke_direct_tail(app);
+}
+#endif
+
 static int
 service_attachment(struct app_state *app, bool external)
 {
@@ -267,7 +432,7 @@ service_attachment(struct app_state *app, bool external)
 #endif
     if (transfer_rc < 0) return -1;
     snag_mcp_poll(app->mcp);
-    if (snag_ui_view_state(&app->ui, &app->session) < 0) return -1;
+    if (snag_app_publish_view_state(app) < 0) return -1;
     if (snag_app_voice_attachment_service(app) < 0) return -1;
     uint64_t generation = snag_ui_session_pending(&app->ui);
     if (generation) {
@@ -590,6 +755,71 @@ managed_initial_matches(const struct app_state *app, const char *text)
     return !strcmp(commitment, app->managed_initial_sha256);
 }
 
+#if SNAJPAGENT_VM
+enum direct_tail_event {
+    DIRECT_TAIL_DISPLACE,
+    DIRECT_TAIL_KEEP,
+    DIRECT_TAIL_START,
+    DIRECT_TAIL_INTERRUPTED,
+    DIRECT_TAIL_FAILED,
+};
+
+static enum direct_tail_event
+direct_tail_transition(const struct app_state *app, const char *type, const json_t *data,
+    bool starts_input)
+{
+    const struct snag_app_direct_tail *tail = &app->direct_tail;
+    if (!tail->input_seq || tail->end_seq) return DIRECT_TAIL_DISPLACE;
+    if (starts_input) return DIRECT_TAIL_START;
+
+    const char *turn = snag_json_string(data, "turn_id");
+    if (!turn || !tail->turn[0] || strcmp(turn, tail->turn))
+        return DIRECT_TAIL_DISPLACE;
+    if (!strcmp(type, "turn_interrupted") && !app->session.response_open)
+        return DIRECT_TAIL_INTERRUPTED;
+    if (!strcmp(type, "turn_failed") && !app->session.response_open)
+        return DIRECT_TAIL_FAILED;
+    if ((!tail->response[0] && snag_string_in(type, "input_admitted response_started")) ||
+        !strcmp(type, "turn_cancel_requested"))
+        return DIRECT_TAIL_KEEP;
+
+    const char *response = snag_json_string(data, "response_id");
+    if (response && tail->response[0] && !strcmp(response, tail->response) &&
+        snag_string_in(type, "response_output response_failed response_interrupted"))
+        return DIRECT_TAIL_KEEP;
+    return DIRECT_TAIL_DISPLACE;
+}
+
+static void
+advance_direct_tail(struct app_state *app, enum direct_tail_event transition, uint64_t seq)
+{
+    struct snag_app_direct_tail *tail = &app->direct_tail;
+    if (transition == DIRECT_TAIL_DISPLACE) {
+        clear_direct_tail(app);
+        return;
+    }
+    if (transition == DIRECT_TAIL_START) {
+        memcpy(tail->turn, app->session.active_turn_id, sizeof(tail->turn));
+    } else if (transition == DIRECT_TAIL_INTERRUPTED || transition == DIRECT_TAIL_FAILED) {
+        tail->phase = transition == DIRECT_TAIL_INTERRUPTED ? "interrupted" : "failed";
+        tail->end_seq = seq;
+    }
+    tail->bound = direct_tail_bound(&app->session);
+}
+
+static void
+begin_direct_tail(struct app_state *app, const struct snag_journal_cursor *preceding,
+    uint64_t seq, const char *request)
+{
+    struct snag_app_direct_tail *tail = &app->direct_tail;
+    tail->phase = "pending";
+    tail->input_seq = seq;
+    if (preceding) tail->preceding = *preceding;
+    if (request) memcpy(tail->request, request, sizeof(tail->request));
+    tail->bound = direct_tail_bound(&app->session);
+}
+#endif
+
 static int
 commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     const char *request, uint64_t generation, struct snag_app_admission *admission,
@@ -651,6 +881,9 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
                                  "irc_admitted voice_event")) &&
         persist_session(app, error, error_size) < 0) {
         ++app->session.write_failures;
+#if SNAJPAGENT_VM
+        revoke_direct_tail(app);
+#endif
         json_decref(data);
         return -1;
     }
@@ -683,6 +916,16 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     bool submit_lease = submit_origin && !generation &&
         snag_ui_view_admission_acquire(&app->ui, controller) == 0;
     bool submit_proof = submit_lease;
+    uint64_t writes_failed = app->session.write_failures;
+    bool tail_gap = app->direct_tail.input_seq &&
+        !direct_tail_current(&app->direct_tail, &app->session);
+    bool tail_lost = tail_gap;
+    enum direct_tail_event tail_event = direct_tail_transition(app, type, data,
+        starts_initial || starts_direct);
+    struct snag_journal_cursor preceding = {0};
+    if (app->ui.direct_tail_access && next_direct)
+        preceding = direct_tail_bound(&app->session);
+    bool upkeep_only = false;
     if (app->managed_config_sha256 &&
         !snag_string_in(type, "input_received turn_started input_admitted response_started "
                              "response_output response_completed turn_completed") &&
@@ -695,10 +938,12 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
         snag_string_in(type, "response_started response_completed") ? json_incref(data) : NULL;
     const char *refusal = NULL;
     int committed;
+    bool generation_lease = false;
     if (generation && snag_ui_view_admission_acquire(&app->ui, generation) < 0) {
         json_decref(data);
         committed = snag_errorf(error, error_size, "originating controller detached");
     } else {
+        generation_lease = generation != 0u;
         /* The engine owns the cursor. Keep the controller lease from the
          * final comparison through the append that supplies v3 provenance. */
         if (direct) refusal = direct_input_refusal(app);
@@ -714,6 +959,10 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
             committed = snag_session_commit_input_at(&app->session, data, &expected, &seq,
                 error, error_size);
             if (committed > 0) {
+#if SNAJPAGENT_VM
+                /* The cursor guard can fail after checkpoint upkeep, before staging. */
+                upkeep_only = true;
+#endif
                 committed = snag_errorf(error, error_size, "stale direct input frontier");
             } else {
                 admission->attempted = true;
@@ -731,12 +980,25 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
         }
         if (!committed && arms_goal) app->managed_goal_generation = generation;
         if (!committed && starts_managed_goal) app->managed_goal_turn_generation = generation;
-        if (generation) snag_ui_view_admission_release(&app->ui);
+#if SNAJPAGENT_VM
+        tail_lost = tail_gap || app->session.write_failures != writes_failed ||
+            app->session.append_rollback_pending;
+        /* Close the passive read while the append admission still excludes a
+         * replacement controller. UI notification follows after both leases. */
+        if (tail_lost && (generation_lease || submit_lease))
+            snag_ui_direct_tail_close(&app->ui);
+#endif
+        if (generation_lease) snag_ui_view_admission_release(&app->ui);
     }
 #if SNAJPAGENT_VM
     if (submit_lease) snag_ui_view_admission_release(&app->ui);
     if (committed < 0 && (!direct || (admission && admission->attempted)))
         app->direct_history.ineligible = true;
+    if (tail_lost) revoke_direct_tail(app);
+    if (app->direct_tail.input_seq) {
+        if (!committed) advance_direct_tail(app, tail_event, seq);
+        else if (upkeep_only) app->direct_tail.bound = direct_tail_bound(&app->session);
+    }
     if (!committed) {
         const struct snag_session *session = &app->session;
         if (!strcmp(type, "input_received")) {
@@ -752,6 +1014,8 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
                 app->direct_history.terminal_input = terminal_proof;
                 if (submit_proof)
                     memcpy(app->direct_history.request, view_request, sizeof(view_request));
+                if (app->ui.direct_tail_access && preceding.next_seq)
+                    begin_direct_tail(app, &preceding, seq, submit_proof ? view_request : NULL);
             }
             app->initial_input.sequence = 0u;
             app->initial_input.turn[0] = '\0';
@@ -762,6 +1026,8 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
                 app->initial_input.sequence = seq;
                 memcpy(app->initial_input.request, view_request, sizeof(view_request));
                 memcpy(app->initial_input.session, session->id, sizeof(session->id));
+                if (app->ui.direct_tail_access && managed_first && !app->direct_history.ineligible)
+                    begin_direct_tail(app, NULL, seq, view_request);
             }
         } else if (starts_direct) {
             memcpy(app->direct_history.turn, session->active_turn_id,
@@ -2284,7 +2550,7 @@ refresh_model_cache(struct app_state *app, const struct snag_provider_config *on
         goto out;
     app->capacity_cache_error[0] = '\0';
     app->settings_catalog_current = true;
-    rc = snag_ui_settings_adopted(&app->ui, &app->session);
+    rc = settings_adopted(app);
 out:
     json_decref(providers);
     app->applying_controls = applying;
@@ -2301,7 +2567,7 @@ load_model_cache(struct app_state *app, bool refresh, char *error, size_t error_
         &app->store, &app->model_cache, &adopted, error, error_size);
     bool changed = adopted || app->settings_catalog_current != (rc == 0);
     app->settings_catalog_current = rc == 0;
-    if (changed && snag_ui_settings_adopted(&app->ui, &app->session) < 0) return -1;
+    if (changed && settings_adopted(app) < 0) return -1;
     if (rc == 0) app->capacity_cache_error[0] = '\0';
     if (rc == 1) {
         if (app->model_cache.providers) return 0;
@@ -2830,7 +3096,7 @@ commit_model_selection(struct app_state *app, const struct snag_provider_config 
         if (save) {
             (void)snag_strcpy(app->config->provider, sizeof(app->config->provider), name);
             (void)snag_strcpy(app->config->model, sizeof(app->config->model), model);
-            if (snag_ui_settings_adopted(&app->ui, &app->session) < 0) return -1;
+            if (settings_adopted(app) < 0) return -1;
         }
         return app_textf(app, SNAG_UI_HOST,
             "model: none; model-bound input is discarded until a real model is selected");
@@ -2877,7 +3143,7 @@ commit_model_selection(struct app_state *app, const struct snag_provider_config 
         (void)snprintf(app->config->model, sizeof(app->config->model), "%s", model);
         (void)snprintf(
             app->config->reasoning_effort, sizeof(app->config->reasoning_effort), "%s", effort);
-        if (snag_ui_settings_adopted(&app->ui, &app->session) < 0) return -1;
+        if (settings_adopted(app) < 0) return -1;
     }
     rc = app_textf(app, SNAG_UI_HOST, "model for %s: %s / %s / %s (until changed)",
         current_turn ? "next response in this turn" : "next turn", provider->name, model, effort);
@@ -3409,6 +3675,7 @@ reload_config(struct app_state *app, char *error, size_t error_size)
     int rc = 1;
 
 #if SNAJPAGENT_VM
+    revoke_direct_tail(app);
     app->direct_history.ineligible = true;
 #endif
     snag_config_init(&candidate);
@@ -3498,7 +3765,7 @@ reload_config(struct app_state *app, char *error, size_t error_size)
         app->turn_model = app->session.default_model;
         app->turn_effort = snag_app_resolve_effort(app->session.default_effort);
     }
-    rc = snag_ui_settings_adopted(&app->ui, &app->session);
+    rc = settings_adopted(app);
     snag_ui_send(&app->ui, (struct snag_ui_command){.kind = SNAG_UI_COLOR,
                                .data.value = snag_cli_color(app->cli, app->config->color)});
     snag_ui_send(&app->ui, (struct snag_ui_command){.kind = SNAG_UI_MARKDOWN,
@@ -4451,6 +4718,9 @@ handle_common_command(
         return change_retry_auto(app, argument);
     }
     if (active && strcmp(line, "/exit") == 0) {
+#if SNAJPAGENT_VM
+        revoke_direct_tail(app);
+#endif
         app->input_closed = true;
         app->interrupt_requested = SNAG_INTERRUPT_REQUESTED;
         return 0;
@@ -4832,6 +5102,11 @@ input_commands(struct app_state *app, const char *source,
         return input_single_command(app, source, active, handled, prompt_ready);
     *handled = true;
     *prompt_ready = false;
+#if SNAJPAGENT_VM
+    if (active && !commands->error && !commands->chained && commands->count == 1u &&
+        !strcmp((const char *)commands->parts.data, "/exit"))
+        revoke_direct_tail(app);
+#endif
     bool echoed = app->ui.input_echoed;
     if (!echoed && snag_ui_submitted(&app->ui, app->ui.label, source, true) < 0) return -1;
     if (commands->error) return app_error(app, commands->error);
@@ -4856,6 +5131,10 @@ input_commands(struct app_state *app, const char *source,
             rc = -1;
             break;
         }
+#if SNAJPAGENT_VM
+        if (active && app->ui.direct_tail_access && !strcmp(line, "/exit"))
+            revoke_direct_tail(app);
+#endif
         rc = starts_turn ? 0 : input_single_command(app, line, active, handled, prompt_ready);
 #if SNAJPAGENT_VM
         if (!rc && commands->chained && app->view_command && app->view_command->snapshot) {
@@ -6404,15 +6683,22 @@ arm_assistant_preview(struct app_state *app, const char *turn, const char *respo
     (void)snprintf(app->assistant_preview.id, sizeof(app->assistant_preview.id), "%s/0", response);
 }
 
+static bool
+checked_direct_literals(const struct snag_secret_set *protection)
+{
+    if (!protection->checked_config || protection->unresolved_sources) return false;
+    for (size_t i = 0u; i < protection->wire.count; ++i) {
+        const char *secret = protection->wire.values[i];
+        if (!snag_utf8_valid((const unsigned char *)secret, strlen(secret), true)) return false;
+    }
+    return true;
+}
+
 static json_t *
 protected_response_rows(const json_t *response, const struct snag_secret_set *protection,
     uint64_t deadline)
 {
-    if (!protection->checked_config || protection->unresolved_sources) return NULL;
-    for (size_t i = 0u; i < protection->wire.count; ++i) {
-        const unsigned char *secret = (const unsigned char *)protection->wire.values[i];
-        if (!snag_utf8_valid(secret, strlen((const char *)secret), true)) return NULL;
-    }
+    if (!checked_direct_literals(protection)) return NULL;
     return snag_vm_terminal_rows(response, &protection->wire, deadline);
 }
 static json_t *
@@ -6445,6 +6731,39 @@ protected_direct_input(const struct app_state *app, const char *turn,
     snag_buf_free(&preview);
     return input;
 }
+static void
+activate_direct_tail(struct app_state *app, const char *turn, const char *response,
+    const struct snag_credential *credential, bool direct, bool later)
+{
+    struct snag_app_direct_tail *tail = &app->direct_tail;
+    if (!tail->input_seq) return;
+
+    uint64_t seq = later ? app->direct_history.sequence : app->initial_input.sequence;
+    if (!direct || seq != tail->input_seq || strcmp(tail->turn, turn) ||
+        !credential->len || strcmp(credential->value, app->turn_provider->api_key.snapshot)) {
+        clear_direct_tail(app);
+        return;
+    }
+    memcpy(tail->response, response, sizeof(tail->response));
+    tail->phase = "active";
+
+    struct snag_secret_set protection = {0};
+    uint64_t now = snag_monotonic_ms();
+    uint64_t deadline = now + 5000u;
+    int saved = errno;
+    if (now && snag_secret_set_build(&protection, app->config, credential, NULL, 0u) == 0 &&
+        checked_direct_literals(&protection) && snag_monotonic_ms() < deadline) {
+        json_t *prompt = protected_direct_input(app, turn, &protection, deadline, later);
+        if (prompt) {
+            tail->user = json_pack("{s:O,s:s,s:O}", "id", json_object_get(prompt, "id"),
+                "role", "user", "text", json_object_get(prompt, "text"));
+            json_decref(prompt);
+        }
+    }
+    snag_secret_set_free(&protection);
+    errno = saved;
+}
+
 #endif /* SNAJPAGENT_VM */
 
 static int
@@ -6993,6 +7312,9 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             report_message = error[0] ? error : "response setup could not be persisted";
             goto fail;
         }
+#if SNAJPAGENT_VM
+        activate_direct_tail(app, turn_id, response_id, &credential, direct, later);
+#endif
         /* A completed fallback is a one-call override. A temporary failure
          * can leave this same call pending without reopening the primary. */
         bool sent_with_fallback_history_only = fallback_history_only;
@@ -7283,6 +7605,9 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         bool arm_direct = direct && input && projection_rc == 0;
 #endif
         if (projection_rc < 0) {
+#if SNAJPAGENT_VM
+            revoke_direct_tail(app);
+#endif
             /* The provider response is already durable. Stop at this journal
              * boundary and leave any disputed projection to native recovery. */
             completed_rc = snag_errorf(error, sizeof(error),
@@ -8459,6 +8784,7 @@ snag_app_hold_work(struct app_state *app)
             "remain available.");
     app->automatic_work_held = true;
 #if SNAJPAGENT_VM
+    revoke_direct_tail(app);
     app->direct_history.ineligible = true;
 #endif
     app->ui.input_received_ms = 0u;
@@ -9471,6 +9797,10 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     if (snag_ui_open(&app.ui, error, sizeof(error)) < 0) goto fail;
     app.ui.submit_direct = managed != NULL;
     app.ui.goal_access = app.ui.native && !managed && !app.managed_config_sha256;
+#if SNAJPAGENT_VM
+    app.ui.direct_tail_access = app.ui.native && managed && app.managed_config_sha256 &&
+        !cli->resume && app.session.binary && app.auth_directory.fd >= 0;
+#endif
 #ifdef SNAJPAGENT_TEST_TRANSPORT_ENDPOINTS
     /* Exercise the same admission on a standalone relay in the transport fixture. */
     if (process && report_fd < 0) app.ui.submit_direct = true;
@@ -9509,6 +9839,9 @@ fail:
 report:
     if (!managed || report_fd < 0) (void)snag_ui_text(&app.ui, SNAG_UI_ERROR, invalid_message);
 out:
+#if SNAJPAGENT_VM
+    revoke_direct_tail(&app);
+#endif
     (void)refresh_metrics(&app, true);
     if (managed && report_fd >= 0) {
         (void)close(report_fd);
@@ -9565,6 +9898,7 @@ out:
     snag_ui_free(&app.ui);
 #if SNAJPAGENT_VM
     view_terminal_free(&app);
+    clear_direct_tail(&app);
     for (size_t i = 0u; i < sizeof(view_control_names) / sizeof(view_control_names[0]); ++i)
         snag_buf_free(&app.view_control_reports[i]);
 #endif

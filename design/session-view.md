@@ -94,6 +94,7 @@ The implemented features are `observe`, `control`, `submit`, `cancel`, `quit`,
 `detach`, `receipts`, `drafts`, `commands`, `queue`, `send`, `terminal_commands`, `reports`,
 `irc_queries`, `irc_channels`, `irc_connections`, `editor_feedback` and
 `fallback_daybreak`, `steer`, `cancel_turn`, `pause_active_goals` and `select_primary`.
+Owners that support protected live text advertise `direct_tail`.
 
 After hello, `state` messages contain a `state` object with committed `seq`,
 byte `end`, `sha256`, journal `schema`, `active`, and the next-turn `provider`,
@@ -132,6 +133,7 @@ response lifecycle and wire digest without storing this observation.
 | `reserve` | `reserved` with a `generation`, or `error`. Uses the same exclusive reservation as the classic terminal. |
 | `commit` with `generation` | `bound` with that generation. The client may then submit input. Classic STATUS now reports attached. |
 | `submit` with `generation`, 32-character lowercase hexadecimal `id`, and `text` | `result` with that ID and `pending`, followed by `committed` or `rejected`. Input without `route` addresses the rollout, including when the previous terminal showed IRC. A query route addresses that exact operator conversation. Active work uses existing steering/queue admission. Slash commands use the separate `command` exchange; `/ro` retains the ordinary read-only prompt syntax. |
+| `direct_tail` with `session`, `instance`, and `watermark` | With the optional `direct_tail` capability, read the current protected direct prompt and eligible committed reply preview. The peer can remain passive. |
 | `submit_direct` with `generation`, `id`, `session`, `instance`, `watermark`, and `text` | With the optional `submit_direct` capability, accept one plain rollout input only if the named owner is idle at the specified journal boundary. |
 | `send` with `id` and `text` | Uses the same rollout input admission and receipts as `submit`, independently of the controlling attachment. Requires hello and the advertised capability; accepts no generation, route, command or draft revision. The existing controller and draft remain unchanged. |
 | `queue` with the same fields as `submit` | Retains the draft as a future rollout turn through ordinary queue admission. Only the rollout route is accepted. The capability is required; older owners retain `/queue TEXT`. Receipt identity includes queued versus immediate intent. |
@@ -268,6 +270,50 @@ owner. `unknown` holds the decision for reconciliation. A restarted or forked
 owner can show the retained goal history, but a journal event alone cannot
 attribute the edit to an SV/1 request ID. Obtain a fresh observation and explicit
 decision before making another edit.
+
+### Protected live direct text
+
+An authenticated peer can send `{"type":"direct_tail","session":…,"instance":…,
+"watermark":{"seq":…,"end":…,"sha256":…}}` after hello. Use the exact session,
+instance and complete watermark from the current state. The same owner can serve
+the snapshot after a passive reconnect. Reads use the owner's in-memory snapshot
+and leave the journal, controller and receipt channel alone.
+
+A successful `direct_tail` reply has `status: "ok"`, echoes the three scope
+fields and supplies a `tail` object:
+
+| Field | Value |
+| --- | --- |
+| `preceding` | Closed watermark before the admitted input, or null for the exact initial Submit. |
+| `input_seq` | Exact committed input sequence. |
+| `origin`, `request` | `submit` with its exact request ID, or `terminal` with the request field absent. |
+| `turn_id`, `response_id` | Exact native IDs, null before the respective admission. |
+| `policy`, `user` | Literal policy version 1 and a nullable protected `{id,role,text}` user row. |
+| `phase`, `end_seq` | `pending`, `active`, `interrupted` or `failed`. Only the acknowledged matching turn interruption or failure supplies the end sequence. |
+| `preview` | Null, or `{id,text,clipped}` for the one eligible active assistant or refusal, using the native response ID plus `/0`. |
+
+`pending` attests admission without prompt text. A protected prompt requires
+the first committed response start and the complete direct request and fixed
+API-key source proof. The owner applies literal masking, control conversion,
+UTF-8-safe clipping and a final literal rescan. Each text field has a 16 KiB
+limit after conversion. The preview adds only settled text from the verified
+first transport attempt after matching committed deltas. The owner publishes a
+changed watermark and its tail together once the current provider frame has
+settled. Until then, eligible readers can still use the previous watermark.
+Later disqualification prevents further disclosure at the next
+committed boundary. A response end clears the preview. Successful turn close
+returns to ordinary paging. A proved interrupted or failed turn can retain the
+prompt until displaced by new work. This snapshot supplies no durable close.
+
+The snapshot is immutable at equal journal watermarks while authority remains
+valid. The owner revokes it on proof loss, including a reload attempt or an
+uncertain write, even at the same watermark. The owner closes access before
+writing another reply fragment. A reply written in full before revocation stands.
+For a queued or partially written reply, the owner closes the connection. Lost
+owners lose all live text. A current scope with no tail yields `empty`. A stale
+watermark or different owner yields `conflict`. Lost support or unavailable state yields
+`unavailable`. Malformed values yield `invalid`. These replies carry no tail.
+Hello, pushed state and notifications carry no prompt or preview fields.
 
 ### Conditional direct submission
 

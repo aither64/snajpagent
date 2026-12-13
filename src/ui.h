@@ -24,7 +24,7 @@ struct snag_ui {
     /* Engine-local capture for the duration of semantic command dispatch. */
     struct snag_buf *command_report;
     bool command_error, command_report_passthrough;
-    bool view_listening, submit_direct, managed_new_off, goal_access;
+    bool view_listening, submit_direct, managed_new_off, goal_access, direct_tail_access;
     /* Fixed for this managed owner; a zero inode leaves the evidence absent. */
     uint64_t managed_auth_dev, managed_auth_ino;
     char view_request[SNAG_ID_HEX_LEN + 1u];
@@ -69,7 +69,7 @@ enum snag_ui_operation {
     SNAG_UI_SESSION_REFUSE, SNAG_UI_SESSION_RELEASED, SNAG_UI_SESSION_BOUND,
     SNAG_UI_SESSION_READY,
     SNAG_UI_INPUT, SNAG_UI_VOICE_EVENT, SNAG_UI_VIEW_STATE, SNAG_UI_VIEW_RESULT,
-    SNAG_UI_VIEW_CONTROL_RESULT,
+    SNAG_UI_VIEW_CONTROL_RESULT, SNAG_UI_DIRECT_TAIL_REVOKE,
     SNAG_UI_COMMAND_RESULT, SNAG_UI_COMMAND_REPORT, SNAG_UI_STOP, SNAG_UI_NOTICE,
     SNAG_UI_PRESENTATION_REPLAY, SNAG_UI_EDITORS, SNAG_UI_FRONTEND, SNAG_UI_FRONTEND_VISIBLE
 };
@@ -86,8 +86,8 @@ struct snag_ui_command {
     const json_t *route;
     /* Exact locally painted event identity, retained for replay acknowledgement. */
     const json_t *origin;
-    /* Engine-private goal directory accompanying SNAG_UI_VIEW_STATE. */
-    const json_t *goals;
+    /* Engine-private projections accompanying SNAG_UI_VIEW_STATE. */
+    const json_t *goals, *direct_tail;
     union {
         unsigned int value;
         struct { enum snag_render_view view; uint32_t destination;
@@ -97,7 +97,7 @@ struct snag_ui_command {
         struct { uint64_t generation; unsigned char *bytes; bool *present;
             unsigned int mode; } session_voice;
         struct { const struct snag_session *session; char *instance;
-                 bool submit_direct, goal_access; } listen;
+                 bool submit_direct, goal_access, direct_tail_access; } listen;
         struct snag_term_prompt prompt;
         struct { uint32_t typing_pause_ms, tool_spinner_off_delay_ms; } timing;
         struct { int fd; enum snag_presentation kind; } public;
@@ -139,6 +139,10 @@ int snag_ui_session_direct(struct snag_ui *, struct snag_view_channel *);
 #endif
 int snag_ui_session_listen(struct snag_ui *, const struct snag_session *);
 int snag_ui_view_state(struct snag_ui *, const struct snag_session *);
+int snag_ui_view_state_tail(struct snag_ui *, const struct snag_session *, const json_t *);
+/* Close the one-way passive-read fence without waiting on presentation. */
+void snag_ui_direct_tail_close(struct snag_ui *);
+void snag_ui_direct_tail_revoke(struct snag_ui *);
 void snag_ui_settings_revision(const struct snag_ui *, const struct snag_session *,
     char out[SNAG_SHA256_HEX_LEN + 1u]);
 int snag_ui_settings_adopted(struct snag_ui *, const struct snag_session *);
