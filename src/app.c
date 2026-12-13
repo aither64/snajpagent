@@ -6966,32 +6966,46 @@ direct_protection_pair(unsigned char pairs[32], const char *prompt, const char *
     snag_sha256_final(&hash, pairs);
 }
 
-static const json_t *
-direct_structured_completion(const struct app_state *app, uint64_t turn_number,
-    const char *scope)
+struct direct_proof_walk {
+    const json_t *recent;
+    const char *scope;
+    size_t cursor;
+    uint64_t deadline;
+};
+
+static bool
+direct_proof_expired(const struct direct_proof_walk *walk)
 {
-    const json_t *recent, *history, *started = NULL, *completed = NULL;
-    const json_t *config = NULL;
-    const char *turn = NULL, *response = NULL, *item = NULL;
+    return walk->deadline != UINT64_MAX && snag_monotonic_ms() >= walk->deadline;
+}
+
+static const json_t *
+direct_structured_completion(struct direct_proof_walk *walk, uint64_t turn_number)
+{
+    const json_t *config = NULL, *completed = NULL;
+    const json_t *turn = NULL, *response = NULL, *item = NULL;
     bool closed = false;
-    if (!scope || snag_context_capture_seam(&app->session, &recent, &history) < 0)
-        return NULL;
-    (void)history;
-    for (size_t i = 0u; i < json_array_size(recent); ++i) {
-        const json_t *entry = json_array_get(recent, i);
+    /* Reducer turn ordinals increase at each start. The next group can
+     * continue here, including when plain pairs leave gaps in the walk. */
+    for (; walk->cursor < json_array_size(walk->recent); ++walk->cursor) {
+        if (direct_proof_expired(walk)) return NULL;
+        const json_t *entry = json_array_get(walk->recent, walk->cursor);
         const char *type = snag_json_string(entry, "type");
         const json_t *data = json_object_get(entry, "data");
-        uint64_t observed;
         if (!type || !json_is_object(data)) return NULL;
-        if (!strcmp(type, "turn_started") &&
-            snag_json_integer_u64(data, "turn_number", &observed) == 0 &&
-            observed == turn_number) {
+        if (!strcmp(type, "turn_started")) {
+            uint64_t observed;
+            if (snag_json_integer_u64(data, "turn_number", &observed) < 0) return NULL;
+            if (observed > turn_number) break;
             if (turn) return NULL;
-            turn = snag_json_string(data, "turn_id");
-            config = json_object_get(data, "config");
+            if (observed == turn_number) {
+                turn = json_object_get(data, "turn_id");
+                if (!json_is_string(turn)) return NULL;
+                config = json_object_get(data, "config");
+            }
         } else if (turn && !strcmp(type, "response_started") &&
-            !strcmp(snag_json_string(data, "turn_id"), turn)) {
-            if (started || json_integer_value(json_object_get(data, "cycle")) != 1)
+            json_equal(json_object_get(data, "turn_id"), turn)) {
+            if (response || json_integer_value(json_object_get(data, "cycle")) != 1)
                 return NULL;
             if (!json_is_object(config) ||
                 !json_equal(json_object_get(data, "provider"),
@@ -6999,12 +7013,13 @@ direct_structured_completion(const struct app_state *app, uint64_t turn_number,
                 !json_equal(json_object_get(data, "model"), json_object_get(config, "model")) ||
                 !json_equal(json_object_get(data, "effort"), json_object_get(config, "effort")))
                 return NULL;
-            started = data;
-            response = snag_json_string(data, "response_id");
+            response = json_object_get(data, "response_id");
+            if (!json_is_string(response)) return NULL;
         } else if (response && !strcmp(type, "response_completed") &&
-            !strcmp(snag_json_string(data, "response_id"), response)) {
-            if (completed || strcmp(snag_json_string(data, "turn_id"), turn) ||
-                strcmp(snag_json_string(data, "continuation_scope"), scope))
+            json_equal(json_object_get(data, "response_id"), response)) {
+            const char *scope = snag_json_string(data, "continuation_scope");
+            if (completed || !json_equal(json_object_get(data, "turn_id"), turn) ||
+                !scope || strcmp(scope, walk->scope))
                 return NULL;
             completed = data;
             struct snag_response_graph graph = {
@@ -7013,30 +7028,30 @@ direct_structured_completion(const struct app_state *app, uint64_t turn_number,
             };
             if (graph.count != 1u) return NULL;
             struct snag_response_item final = snag_response_graph_item(&graph, 0u);
-            if (final.kind != SNAG_ITEM_ASSISTANT ||
-                final.phase != SNAG_PHASE_FINAL_ANSWER || !final.provider_item_id)
+            if (final.kind != SNAG_ITEM_ASSISTANT || final.phase != SNAG_PHASE_FINAL_ANSWER ||
+                !final.provider_item_id || !final.local_item_id[0])
                 return NULL;
-            item = final.local_item_id;
+            item = json_object_get(json_array_get(graph.items, 0u), "local_item_id");
         } else if (completed && !strcmp(type, "turn_completed") &&
-            !strcmp(snag_json_string(data, "turn_id"), turn)) {
-            if (closed || strcmp(snag_json_string(data, "final_response_id"), response) ||
-                strcmp(snag_json_string(data, "final_item_id"), item))
+            json_equal(json_object_get(data, "turn_id"), turn)) {
+            if (closed || !json_equal(json_object_get(data, "final_response_id"), response) ||
+                !json_equal(json_object_get(data, "final_item_id"), item))
                 return NULL;
             closed = true;
         }
     }
-    return started && completed && closed ? completed : NULL;
+    return closed && !direct_proof_expired(walk) ? completed : NULL;
 }
 
 static bool
-direct_structured_assistant(const struct app_state *app, const json_t *input, size_t *cursor,
-    uint64_t turn_number, const char *scope, const char **text)
+direct_structured_assistant(struct direct_proof_walk *walk, const json_t *input, size_t *cursor,
+    uint64_t turn_number, const char **text)
 {
-    const json_t *completed = direct_structured_completion(app, turn_number, scope);
+    const json_t *completed = direct_structured_completion(walk, turn_number);
     if (!completed) return false;
     const json_t *continuation = json_object_get(completed, "continuation");
     const json_t *items = json_object_get(completed, "items");
-    if (!snag_response_continuation_valid(continuation, 1u) ||
+    if (!snag_response_continuation_valid(continuation, 1u) || direct_proof_expired(walk) ||
         !json_array_size(continuation) || json_array_size(items) != 1u)
         return false;
     struct snag_response_graph graph = {.items = (json_t *)items, .count = 1u};
@@ -7047,6 +7062,7 @@ direct_structured_assistant(const struct app_state *app, const json_t *input, si
     size_t continuation_cursor = 0u;
     for (size_t before = 0u; before <= 1u; ++before) {
         while (continuation_cursor < json_array_size(continuation)) {
+            if (direct_proof_expired(walk)) return false;
             const json_t *record = json_array_get(continuation, continuation_cursor);
             if ((size_t)json_integer_value(json_object_get(record, "before")) != before) break;
             if (*cursor >= json_array_size(input) ||
@@ -7065,7 +7081,8 @@ direct_structured_assistant(const struct app_state *app, const json_t *input, si
         json_decref(expected);
         if (!matches) return false;
     }
-    if (continuation_cursor != json_array_size(continuation)) return false;
+    if (continuation_cursor != json_array_size(continuation) || direct_proof_expired(walk))
+        return false;
     *text = final.text;
     return true;
 }
@@ -7082,21 +7099,24 @@ direct_protection_request(const struct app_state *app, const json_t *request, co
     uint64_t users = 0u, assistants = 0u;
     unsigned char pairs[32] = {0};
     bool pending = false;
-    if (!prompt || json_object_get(request, "conversation") ||
-        (deadline != UINT64_MAX && snag_monotonic_ms() >= deadline))
+    struct direct_proof_walk walk = {.scope = scope, .deadline = deadline};
+    if (!prompt || json_object_get(request, "conversation") || direct_proof_expired(&walk))
         return false;
     /* Check the actual wire projection, including the reducer's prior pair and
      * known host framing. Input provenance comes from action admission. */
     for (size_t i = 0u; i < json_array_size(input);) {
-        if (deadline != UINT64_MAX && snag_monotonic_ms() >= deadline) return false;
+        if (direct_proof_expired(&walk)) return false;
         json_t *item = json_array_get(input, i++);
         const char *role = snag_json_string(item, "role");
         const char *text = snag_json_string(item, "content");
         if (!text) {
             const char *final = NULL;
+            const json_t *history;
             --i;
-            if (pending || !users || users != assistants + 1u || users >= turns ||
-                !direct_structured_assistant(app, input, &i, users, scope, &final))
+            if (!scope || pending || !users || users != assistants + 1u || users >= turns ||
+                (!walk.recent &&
+                    snag_context_capture_seam(&app->session, &walk.recent, &history) < 0) ||
+                !direct_structured_assistant(&walk, input, &i, users, &final))
                 return false;
             direct_protection_pair(pairs, user, final);
             ++assistants;
@@ -7134,7 +7154,7 @@ direct_protection_request(const struct app_state *app, const json_t *request, co
             }
         }
     }
-    return (deadline == UINT64_MAX || snag_monotonic_ms() < deadline) && !pending &&
+    return !direct_proof_expired(&walk) && !pending &&
         users == turns && assistants + 1u == turns &&
         (!assistants || !memcmp(pairs, app->direct_history.covered_pairs, sizeof(pairs)));
 }
