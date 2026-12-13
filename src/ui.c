@@ -633,7 +633,14 @@ input_start(struct snag_ui_display *display, const unsigned char *first, size_t 
     /* Seed the empty ring before the worker can read newer terminal bytes. */
     if (first_len) input_enqueue(runtime, first, first_len);
     snag_term_input_redirect(input->host, input_status, input_read, input);
-    rc = pthread_create(&input->thread, NULL, input_main, runtime);
+    /* The input worker and its watchdog inherit the presenter's blocked mask. */
+    struct snag_signal_mask saved_mask;
+    if (snag_term_signals_block(&saved_mask) < 0) {
+        rc = errno;
+    } else {
+        rc = pthread_create(&input->thread, NULL, input_main, runtime);
+        (void)snag_term_signals_restore(&saved_mask);
+    }
     if (rc != 0) {
         snag_term_input_redirect(input->host, NULL, NULL, NULL);
         input->host = NULL;
@@ -2598,12 +2605,14 @@ apply_message(struct snag_ui_display *display, struct snag_ui_command *command, 
         term->animation.tool_delay_ms = command->data.timing.tool_spinner_off_delay_ms;
         if (!term->animation.tool_delay_ms) term->animation.tool_until = 0u;
         return 0;
-    case SNAG_UI_OPEN:
+    case SNAG_UI_OPEN: {
         if (display->direct) {
             display->direct_opened = true;
             return 0;
         }
-        if (snag_term_open(term, error, error_size) < 0) return -1;
+        snag_wake_fd wake = display->native || display->frontend ?
+            SNAG_WAKE_INVALID : display->runtime->commands[1];
+        if (snag_term_open(term, wake, error, error_size) < 0) return -1;
         if (input_start(display, NULL, 0u) < 0) {
             (void)snprintf(
                 error, error_size, "cannot start terminal input worker: %s", strerror(errno));
@@ -2612,6 +2621,7 @@ apply_message(struct snag_ui_display *display, struct snag_ui_command *command, 
         }
         snag_render_attach_term(render, term);
         return 0;
+    }
     case SNAG_UI_EXTERNAL: {
         if (display->direct) return snag_errno(ENOTSUP);
         int rc;
@@ -2769,12 +2779,15 @@ apply_message(struct snag_ui_display *display, struct snag_ui_command *command, 
     case SNAG_UI_HISTORY_SNAPSHOT:
         return snag_term_history_set(
             term, &command->data.history.entries, command->data.history.refresh);
-    case SNAG_UI_UPDATE:
-        if (display->direct) return 0;
-        if (!display->update)
-            display->update =
-                snag_update_start(command->label, command->text, display->runtime->commands[1]);
+    case SNAG_UI_UPDATE: {
+        if (display->direct || display->update) return 0;
+        struct snag_signal_mask saved_mask;
+        if (snag_term_signals_block(&saved_mask) < 0) return 0;
+        display->update =
+            snag_update_start(command->label, command->text, display->runtime->commands[1]);
+        (void)snag_term_signals_restore(&saved_mask);
         return 0;
+    }
 #ifdef SNAJPAGENT_TEST_TRANSPORT_ENDPOINTS
     case SNAG_UI_INPUT:
         return admit_input(display, command->text, command->data.seq);
@@ -2994,6 +3007,30 @@ admit_input(struct snag_ui_display *display, const char *text, uint64_t attachme
 
 static int local_feedback(struct snag_ui_display *display);
 
+static bool
+command_input_held(const struct snag_term *term)
+{
+    return (!term->prompt_wanted || term->submit_awaiting_activity) &&
+           !term->dictating && !term->input_only;
+}
+
+#ifndef _WIN32
+static bool
+cooked_command_hold(const struct snag_ui_display *display)
+{
+    const struct snag_term *term = &display->term;
+    return term->opened && term->sigint_wake_bound && !term->raw && !term->external &&
+           !display->suspended && !display->input_closed && command_input_held(term);
+}
+#endif
+
+static void
+publish_held_interrupt(struct snag_ui_display *display)
+{
+    atomic_store(&display->runtime->interrupt,
+        display->turn_generation ? display->turn_generation : UINT64_MAX);
+}
+
 static int
 read_input(struct snag_ui_display *display, int timeout_ms)
 {
@@ -3017,17 +3054,19 @@ read_input(struct snag_ui_display *display, int timeout_ms)
     if (!term->input_only && local_feedback(display) < 0) return -1;
     /* A presentation refresh can repaint the label before the engine finishes
      * an action. Only its readiness prompt releases subsequent input. */
-    bool held = display->painting_feedback ||
-                ((!term->prompt_wanted || term->submit_awaiting_activity) &&
-                    !term->dictating && !term->input_only);
+    bool held = display->painting_feedback || command_input_held(term);
     if (term->opened && !display->suspended && !display->input_closed && held) {
         enum held_control control = input_take_held_control(
             &runtime->input, (term->animation.states & (1u << SNAG_TERM_SPINNER_TOOL)) != 0u);
 
+#ifndef _WIN32
+        /* Cooked Ctrl-C arrives as SIGINT and has no typeahead position. */
+        if (control == HELD_NONE && cooked_command_hold(display) && snag_term_take_sigint()) {
+            control = HELD_INTERRUPT;
+        }
+#endif
         if (control == HELD_EXIT) atomic_store(&runtime->exit_requested, true);
-        if (control == HELD_INTERRUPT)
-            atomic_store(&runtime->interrupt,
-                display->turn_generation ? display->turn_generation : UINT64_MAX);
+        if (control == HELD_INTERRUPT) publish_held_interrupt(display);
         if (control == HELD_YIELD) {
             struct ui_action *item = calloc(1u, sizeof(*item));
             if (!item) return -1;
@@ -3219,6 +3258,13 @@ display_prompt(struct snag_ui_display *display, struct ui_message *message)
         if (snag_presentation_apply(&display->render, &boundary) < 0) return -1;
         term->defer_redraw = false;
     }
+#ifndef _WIN32
+    /* Readiness is the cut between the old hold and the editor being reopened. */
+    if (cooked_command_hold(display) && snag_term_take_sigints()) {
+        publish_held_interrupt(display);
+        snag_wakeup_send(display->runtime->actions.wake[1]);
+    }
+#endif
     if (command->data.prompt.active && !term->active) ++display->turn_generation;
     if (message->prompt_frame && json_object_get(message->prompt_frame, "generation"))
         display->turn_generation = (uint64_t)json_integer_value(
@@ -3417,6 +3463,7 @@ presentation_main(void *opaque)
     (void)snag_term_signals_unblock();
     for (;;) {
         struct ui_message *message;
+        /* Consume the wake before reading pending input or terminal signals. */
         snag_wakeup_drain(runtime->commands[0]);
         if (snag_render_backfill_collect(&display->render) < 0)
             atomic_store(&runtime->fatal, errno ? errno : EIO);

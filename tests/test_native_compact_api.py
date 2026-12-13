@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 from pathlib import Path
@@ -34,6 +35,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         assert self.path == "/v1/models", self.path
         if self.server.catalog_delay:
+            self.server.catalog_gets += 1
             self.server.catalog_entered.set()
             assert self.server.catalog_release.wait(10)
         if self.server.catalog_status != 200:
@@ -121,6 +123,47 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.reply(200, json.dumps({"object": "response.compaction", "output": output}).encode())
 
 
+def check_catalogue_cancel(root, journal, server, prefix, env):
+    warning = b"compaction interrupted; previous context retained"
+    compact_events = ("compaction_started", "compaction_completed", "compaction_interrupted")
+    previous = [e for e in read_events(journal) if e["type"] in compact_events]
+    for terminal in ("dumb", "xterm-256color"):
+        server.requests.clear()
+        server.count_requests.clear()
+        server.catalog_gets = 0
+        server.catalog_entered = threading.Event()
+        server.catalog_release = threading.Event()
+        server.catalog_delay = True
+        trace = root / f"catalogue-{terminal}.trace"
+        child = RemoteProcess(
+            root, [*prefix, "--resume", journal.parent.name], wrapped=None,
+            extra_env={**env, "TERM": terminal, "SNAJPAGENT_TERM_TRACE": str(trace)},
+            winsize=(24, 100),
+        )
+        try:
+            child.until("›".encode(), timeout=10)
+            os.write(child.master, b"/compact\r")
+            assert server.catalog_entered.wait(5), "optional discovery never started"
+            mode = termios.tcgetattr(child.slave)[3]
+            flags = termios.ICANON | termios.ISIG
+            assert mode & flags == (flags if terminal == "dumb" else 0), (terminal, mode)
+            os.write(child.master, b"\x03")
+            child.until(warning, timeout=10)
+            assert not server.requests and not server.count_requests
+            server.catalog_release.set()
+            os.write(child.master, b"/exit\r")
+            child.wait(0)
+        finally:
+            server.catalog_release.set()
+            child.close()
+            server.catalog_delay = False
+        assert server.catalog_gets == 1, (terminal, server.catalog_gets)
+        assert b"provider attempt " not in child.output
+        assert not server.requests and not server.count_requests
+        assert "src=cancel_line" not in trace.read_text()
+        assert [e for e in read_events(journal) if e["type"] in compact_events] == previous
+
+
 def check(binary):
     for v2, catalog_status in ((False, 200), (False, 404), (False, 405), (True, 200)):
         with tempfile.TemporaryDirectory(prefix="snag-native-api-") as directory:
@@ -200,25 +243,7 @@ def check(binary):
                 if catalog_status == 200:
                     config.write_text(text)
                     run("--resume", sid, "-e", prompt="Keep this turn for catalogue cancellation.")
-                    server.requests.clear()
-                    server.catalog_delay = True
-                    child = RemoteProcess(root, [*prefix, "--resume", sid], wrapped=None,
-                                          extra_env=env, winsize=(24, 100))
-                    try:
-                        child.until("›".encode(), timeout=10)
-                        os.write(child.master, b"/compact\r")
-                        assert server.catalog_entered.wait(5), "optional discovery never started"
-                        os.write(child.master, b"\x03")
-                        child.until(b"compaction interrupted; previous context retained", timeout=10)
-                        assert not server.requests
-                        server.catalog_release.set()
-                        os.write(child.master, b"/exit\r")
-                        child.wait(0)
-                    finally:
-                        server.catalog_release.set()
-                        child.close()
-                        server.catalog_delay = False
-                    assert len([e for e in read_events(journal) if e["type"] == "compaction_completed"]) == 1
+                    check_catalogue_cancel(root, journal, server, prefix, env)
 
                 for status in (500, 404, 429):
                     config.write_text(text)

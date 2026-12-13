@@ -4862,9 +4862,11 @@ summary request. The next response's measured capacity checks apply to the
 adopted summary together with its uncovered history and request overhead.
 .PP
 Automatic and manual compaction announce that context is being compacted.
-During compaction, Ctrl-C with an empty draft interrupts preparation or the provider request; a
-nonempty draft is cleared first.  Cancelling a turn does not cancel a later
-manual compaction.  Text entered during idle compaction is saved as a future
+With an empty draft, Ctrl-C interrupts preparation or the provider request.
+This includes the model limit check on plain POSIX terminals.
+With a nonempty draft, Ctrl-C clears the draft first.
+Cancelling a turn does not cancel a later manual compaction.
+Text entered during idle compaction is saved as a future
 turn and runs afterwards; during active-turn compaction it remains steering.
 Pending steering, IRC reply reminders and output corrections stay outside the
 active summary, including after admission to a request that has yet to start.
