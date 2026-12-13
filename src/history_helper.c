@@ -756,7 +756,7 @@ struct protected_initial {
 };
 
 struct protected_read {
-    struct snag_session *view;
+    struct snag_session *view, *snapshot_goals;
     const char *instance;
     struct snag_binary_identity identity;
     struct snag_binary_anchor tail;
@@ -766,7 +766,8 @@ struct protected_read {
     uint64_t last, deadline;
     json_t *proof, *proofs, *rows;
     struct protected_initial *initial;
-    bool direct, repeated, snapshot, has_sealed, sealed_verified, restoring;
+    unsigned int snapshot;
+    bool direct, repeated, has_sealed, sealed_verified, restoring;
 };
 
 static bool
@@ -1182,15 +1183,21 @@ protected_initial_event(void *opaque, const struct snag_session *state, uint64_t
     const char *type, const json_t *data, char *error, size_t error_size)
 {
     (void)state;
-    (void)error;
-    (void)error_size;
     struct protected_read *read = opaque;
     struct protected_initial *initial = read->initial;
     if (protection_timed_out(read)) return snag_errno(ETIMEDOUT);
     if (seq != initial->next || seq > read->last) return snag_errno(ENOTSUP);
     ++initial->next;
-    if (seq == 1u) return !strcmp(type, "session_created") ? 0 : snag_errno(ENOTSUP);
+    if (seq == 1u) {
+        if (strcmp(type, "session_created")) return snag_errno(ENOTSUP);
+        if (!read->snapshot_goals) return 0;
+        return snag_store_reduce_event(read->snapshot_goals, type, data, seq, error, error_size);
+    }
     if (!strcmp(type, "session_checkpoint")) return 0;
+    if (read->snapshot_goals && initial->closed &&
+        snag_string_in(type, "goal_started goal_replaced goal_reworded goal_lock_changed "
+                             "goal_paused goal_blocked goal_completed goal_resumed goal_cancelled"))
+        return snag_store_reduce_event(read->snapshot_goals, type, data, seq, error, error_size);
     if (read->repeated && initial->closed && !strcmp(type, "model_selection_changed"))
         return initial_selection_changed(initial, data);
     if (read->repeated && initial->closed && strcmp(type, "input_received"))
@@ -1331,7 +1338,7 @@ protected_initial_event(void *opaque, const struct snag_session *state, uint64_t
         }
         memcpy(initial->item, id, sizeof(initial->item));
     } else if (!strcmp(type, "turn_completed") && read->proof && !initial->closed &&
-        (!read->snapshot || seq == read->last) &&
+        (read->snapshot != 1u || seq == read->last) &&
         string_is(data, "turn_id", initial->turn) &&
         string_is(data, "final_response_id", initial->response) &&
         string_is(data, "final_item_id", initial->item)) {
@@ -1407,6 +1414,10 @@ verify_protected_range(struct snag_store *store, const char *id, struct protecte
         snag_session_binary_checkpoint_capture(view, &read->tail, NULL, NULL,
             error, sizeof(error)) < 0)
         return snag_errno(EBADMSG);
+    if (read->snapshot == 2u &&
+        (!(read->identity.required_read & SNAG_BINARY_FEATURE_GOAL_WORK) ||
+            !(read->identity.required_write & SNAG_BINARY_FEATURE_GOAL_WORK)))
+        return snag_errno(ENOTSUP);
 
     struct snag_journal_cursor cursor = {0};
     if ((!read->initial &&
@@ -1416,7 +1427,8 @@ verify_protected_range(struct snag_store *store, const char *id, struct protecte
             error, sizeof(error)) < 0)
         return -1;
     if (cursor.next_seq <= read->last) return snag_errno(E2BIG);
-    if (!read->proof || (read->initial &&
+    if (!read->proof || (read->snapshot_goals && !json_object_size(read->snapshot_goals->goals)) ||
+        (read->initial &&
             (!read->initial->closed || read->initial->next != watermark->next_seq)) ||
         (read->direct && (json_array_size(read->proofs) != read->initial->turn_number ||
             json_array_size(read->rows) != 2u * read->initial->turn_number)))
@@ -2448,9 +2460,12 @@ read_protected(struct snag_store *store, const char *id, const json_t *request)
     bool direct = snag_json_exact_keys(request,
         "watermark instance first last initial directory journal direct") &&
         number_is(request, "direct", 2u);
-    bool snapshot = snag_json_exact_keys(request,
-        "watermark instance first last initial directory journal snapshot") &&
-        number_is(request, "snapshot", 1u);
+    unsigned int snapshot = 0u;
+    if (snag_json_exact_keys(request, "watermark instance first last initial directory journal "
+        "snapshot")) {
+        if (number_is(request, "snapshot", 1u)) snapshot = 1u;
+        if (number_is(request, "snapshot", 2u)) snapshot = 2u;
+    }
     bool composite = direct || snapshot || snag_json_exact_keys(request,
         "watermark instance first last initial directory journal");
     struct snag_journal_cursor watermark;
@@ -2481,12 +2496,22 @@ read_protected(struct snag_store *store, const char *id, const json_t *request)
         .initial = composite ? &initial : NULL, .direct = direct, .snapshot = snapshot,
         .proofs = direct ? json_array() : NULL};
     const char *hold = NULL;
+    if (snapshot == 2u) {
+        read.snapshot_goals = malloc(sizeof(*read.snapshot_goals));
+        if (read.snapshot_goals) {
+            snag_session_init(read.snapshot_goals);
+            memcpy(read.snapshot_goals->id, id, sizeof(read.snapshot_goals->id));
+            read.snapshot_goals->goal_work_enabled = true;
+            read.snapshot_goals->strings = json_object();
+        }
+    }
     if (watermark.offset < (int64_t)SNAG_BINARY_HEADER_SIZE || last >= watermark.next_seq) {
         hold = "contradiction";
     } else if (watermark.offset > SNAG_BINARY_SUFFIX_TARGET ||
         (composite && watermark.offset > SNAG_JOURNAL_PAGE_BYTES)) {
         hold = "limit";
-    } else if (direct && !read.proofs) {
+    } else if ((direct && !read.proofs) ||
+        (snapshot == 2u && (!read.snapshot_goals || !read.snapshot_goals->strings))) {
         hold = "limit";
     } else if (verify_protected_range(store, id, &read, &watermark, first) < 0) {
         hold = errno == ENOTSUP ? "unsupported" :
@@ -2501,6 +2526,7 @@ read_protected(struct snag_store *store, const char *id, const json_t *request)
         direct ? "proofs" : "proof", direct ? read.proofs : read.proof, "rows", read.rows);
     if (!hold && (!result ||
             (direct && json_object_set_new(result, "direct", json_integer(2)) < 0) ||
+            (snapshot == 2u && json_object_set_new(result, "snapshot", json_integer(2)) < 0) ||
             (composite &&
             (json_object_set(result, "initial", (json_t *)input) < 0 ||
                 json_object_set(result, "directory", (json_t *)directory) < 0 ||
@@ -2512,6 +2538,10 @@ read_protected(struct snag_store *store, const char *id, const json_t *request)
             snapshot ? &read.snapshot_journal : NULL))
         hold = "contradiction";
     snag_session_close(&view);
+    if (read.snapshot_goals) {
+        snag_session_close(read.snapshot_goals);
+        free(read.snapshot_goals);
+    }
     json_decref(result);
     json_decref(read.rows);
     json_decref(read.proof);

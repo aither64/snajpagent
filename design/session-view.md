@@ -569,6 +569,11 @@ only `type` and a status of
 `invalid`, `conflict`, `busy` or `unavailable`. The supervisor repeats this
 check after any wait before issuing the child.
 
+A qualified Fork source can include `goal_set_revision` in `snapshot_ready`.
+The passive check compares that revision and the full watermark at the same
+idle cut. Success echoes the revision. The original form holds a nonempty
+goal directory.
+
 On Linux, the private managed child uses this ordered startup form:
 
 ```text

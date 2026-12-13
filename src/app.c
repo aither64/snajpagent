@@ -10265,15 +10265,18 @@ snapshot_ready_refusal(struct app_state *app)
     const struct snag_session *session = &app->session;
     const json_t *request = ui->frontend_message;
     const json_t *bound = json_object_get(request, "watermark");
+    const json_t *goals = json_object_get(request, "goal_set_revision");
     const char *hash = snag_json_string(bound, "sha256");
     if (!app->managed_owner || !ui->snapshot_ready_access || app->managed_initial_sha256 ||
-        !ui->submit_direct || !snag_app_model_enabled(app) || app->shutdown_prepared)
+        !ui->submit_direct || !snag_app_model_enabled(app) || app->shutdown_prepared ||
+        (goals && (!session->goal_work_enabled ||
+            ui->goal_policy.phase == SNAG_GOAL_POLICY_ABSENT)))
         return "unavailable";
     if (!owner_idle(app, false) || app->interrupt_requested || app->recovery_wait ||
         session->last_turn_failed || session->policy_stopped || session->response_open ||
         session->pending_queue_count || session->pending_steering_count ||
         session->pending_call_count || session->process_count || session->timer_id[0] ||
-        json_object_size(session->timers) || json_object_size(session->goals) ||
+        json_object_size(session->timers) || (!goals && json_object_size(session->goals)) ||
         app->queue_edit_id[0] || app->draft_content || app->attaching || app->transfer ||
         app->tool_active || app->provider_request_ready)
         return "busy";
@@ -10281,7 +10284,9 @@ snapshot_ready_refusal(struct app_state *app)
         strcmp(snag_json_string(request, "instance"), ui->view_instance) ||
         (uint64_t)json_integer_value(json_object_get(bound, "seq")) != session->next_seq - 1u ||
         json_integer_value(json_object_get(bound, "end")) != session->log_end ||
-        !hash || strcmp(hash, session->prev_sha256))
+        !hash || strcmp(hash, session->prev_sha256) ||
+        (goals && (!json_object_size(session->goals) ||
+            (uint64_t)json_integer_value(goals) != ui->goal_set_revision)))
         return "conflict";
     return NULL;
 }
@@ -10296,7 +10301,11 @@ snapshot_ready_action(struct app_state *app)
         : json_pack("{s:s,s:s,s:s,s:s,s:O}", "type", "snapshot_ready", "status", "ok",
               "session", app->session.id, "instance", app->ui.view_instance,
               "watermark", json_object_get(request, "watermark"));
-    if (!result) return -1;
+    json_t *goals = json_object_get(request, "goal_set_revision");
+    if (!result || (!status && goals && json_object_set(result, "goal_set_revision", goals) < 0)) {
+        json_decref(result);
+        return -1;
+    }
     int rc = snag_ui_snapshot_ready_result(&app->ui, result);
     json_decref(result);
     return rc;
