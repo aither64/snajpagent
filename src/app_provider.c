@@ -404,18 +404,25 @@ snag_app_provider_run(struct app_state *app, const char *prompt, const json_t *s
     (void)steering;
     (void)cycle;
     if (retry_count) *retry_count = 0u;
-    return snag_provider_responses_create(&(struct snag_provider_connection){.config = app->config,
-                                              .provider = app->turn_provider,
-                                              .credential = credential,
-                                              .render = &app->ui,
-                                              .pump = snag_app_provider_input_pump,
-                                              .pump_opaque = app,
-                                              .session_id = app->session.id,
-                                              .retry_allowed = snag_app_provider_retry_allowed,
-                                              .progress = snag_app_context_progress,
-                                              .transport = &app->provider_transport},
-        create_request, snag_app_stream_public, app, hosted_search_activity, app,
-        graph, failure, protection, error, error_size, retry_count);
+    snag_provider_preview_fn preview = NULL;
+#if SNAJPAGENT_VM
+    if (app->assistant_preview.input_seq) preview = snag_app_preview_observe;
+#endif
+    const struct snag_provider_connection connection = {
+        .config = app->config,
+        .provider = app->turn_provider,
+        .credential = credential,
+        .render = &app->ui,
+        .pump = snag_app_provider_input_pump,
+        .pump_opaque = app,
+        .session_id = app->session.id,
+        .retry_allowed = snag_app_provider_retry_allowed,
+        .progress = snag_app_context_progress,
+        .transport = &app->provider_transport,
+    };
+    return snag_provider_responses_create_observed(&connection, create_request,
+        snag_app_stream_public, app, hosted_search_activity, app, snag_app_request_ready, app,
+        graph, failure, protection, preview, error, error_size, retry_count);
 #endif
 }
 

@@ -44,6 +44,7 @@ stream_fail(struct snag_responses_stream *stream, int code, const char *fmt, ...
     va_list ap;
 
     stream->failed = true;
+    if (stream->preview_stage != SNAG_PREVIEW_OFF) stream->preview_stage = SNAG_PREVIEW_STOPPED;
     va_start(ap, fmt);
     int wrote = vsnprintf(stream->error, sizeof(stream->error), fmt, ap);
     va_end(ap);
@@ -1183,6 +1184,100 @@ dispatch_event(struct snag_responses_stream *stream, const char *type, const jso
     return stream_fail(stream, ENOTSUP, "unknown Responses stream event: %s", type);
 }
 
+static bool
+preview_position(const struct snag_wire_item *item, const json_t *root)
+{
+    const char *id =
+        snag_json_bounded_string(json_object_get(root, "item_id"), SNAG_MAX_PROVIDER_ID);
+    const json_t *output = json_object_get(root, "output_index");
+    const json_t *content = json_object_get(root, "content_index");
+    return id && item->id && !strcmp(id, item->id) &&
+        json_is_integer(output) && json_integer_value(output) == 0 &&
+        json_is_integer(content) && json_integer_value(content) == 0;
+}
+
+/* Ordinary reconciliation can emit text from snapshots. Only a successful
+ * whole delta frame can extend the preview's eligible source prefix. */
+static void
+observe_preview_frame(struct snag_responses_stream *stream, const char *type, const json_t *root)
+{
+    const char *optional = "sequence_number";
+    if (stream->observed_auxiliary_output || stream->terminal || stream->output_correction)
+        goto stop;
+    if (!strcmp(type, "keepalive") && snag_json_exact_keys(root, "type")) return;
+    const json_t *sequence = json_object_get(root, "sequence_number");
+    json_int_t number = sequence ? json_integer_value(sequence) : -1;
+    if (sequence && (!json_is_integer(sequence) || number < 0)) goto stop;
+    if (stream->preview_stage == SNAG_PREVIEW_AWAIT_CREATED &&
+        !strcmp(type, "response.created") && stream->created &&
+        snag_json_arg_keys(root, "type response", optional, NULL, 0u)) {
+        const json_t *response = json_object_get(root, "response");
+        const json_t *previous = json_object_get(response, "previous_response_id");
+        const json_t *conversation = json_object_get(response, "conversation");
+        /* The direct request excludes both forms of retained provider context. */
+        if (!snag_json_bounded_string(json_object_get(response, "id"), SNAG_MAX_PROVIDER_ID) ||
+            (previous && !json_is_null(previous)) || (conversation && !json_is_null(conversation)))
+            goto stop;
+        stream->preview_stage = SNAG_PREVIEW_AWAIT_MESSAGE;
+        stream->preview_sequence = number;
+        return;
+    }
+
+    if ((sequence && (stream->preview_sequence < 0 || !number ||
+                         stream->preview_sequence != number - 1)) ||
+        (!sequence && stream->preview_sequence >= 0))
+        goto stop;
+    stream->preview_sequence = number;
+    if (stream->item_count != 1u) goto stop;
+    const struct snag_wire_item *item = &stream->items[0];
+    if (item->kind != SNAG_WIRE_ITEM_MESSAGE || item->complete || !item->id) goto stop;
+    if (stream->preview_stage == SNAG_PREVIEW_AWAIT_MESSAGE &&
+        !strcmp(type, "response.output_item.added") && item->output_index_known &&
+        item->output_index == 0u && !item->part_count &&
+        snag_json_arg_keys(root, "type output_index item", optional, NULL, 0u)) {
+        const json_t *message = json_object_get(root, "item");
+        if (snag_json_arg_keys(message, "type id role status content", "phase", NULL, 0u) &&
+            snag_json_bounded_string(json_object_get(message, "id"), SNAG_MAX_PROVIDER_ID) &&
+            (!json_object_get(message, "phase") || item->phase)) {
+            stream->preview_stage = SNAG_PREVIEW_AWAIT_PART;
+            return;
+        }
+    }
+
+    const struct snag_wire_part *part = item->parts;
+    if (item->part_count != 1u || !part || part->complete ||
+        (part->kind != SNAG_WIRE_PART_TEXT && part->kind != SNAG_WIRE_PART_REFUSAL) ||
+        !preview_position(item, root))
+        goto stop;
+    if (stream->preview_stage == SNAG_PREVIEW_AWAIT_PART &&
+        !strcmp(type, "response.content_part.added") && !part->text.len &&
+        snag_json_arg_keys(root, "type item_id output_index content_index part", optional,
+            NULL, 0u)) {
+        const json_t *value = json_object_get(json_object_get(root, "part"),
+            part->kind == SNAG_WIRE_PART_TEXT ? "text" : "refusal");
+        if (json_is_string(value) && !json_string_length(value)) {
+            stream->preview_stage = SNAG_PREVIEW_DELTAS;
+            return;
+        }
+    }
+    const char *delta_type = part->kind == SNAG_WIRE_PART_TEXT ? "response.output_text.delta"
+                                                             : "response.refusal.delta";
+    if (stream->preview_stage == SNAG_PREVIEW_DELTAS && !strcmp(type, delta_type) &&
+        snag_json_arg_keys(root, "type item_id output_index content_index delta",
+            "sequence_number logprobs", NULL, 0u)) {
+        const json_t *delta = json_object_get(root, "delta");
+        const json_t *logprobs = json_object_get(root, "logprobs");
+        if (json_is_string(delta) && part->text.len >= stream->preview_end &&
+            json_string_length(delta) == part->text.len - stream->preview_end &&
+            (!logprobs || (json_is_array(logprobs) && !json_array_size(logprobs)))) {
+            stream->preview_end = part->text.len;
+            return;
+        }
+    }
+stop:
+    stream->preview_stage = SNAG_PREVIEW_STOPPED;
+}
+
 int
 snag_responses_sse_record(void *opaque, const struct snag_sse_record *record)
 {
@@ -1258,6 +1353,13 @@ snag_responses_sse_record(void *opaque, const struct snag_sse_record *record)
         rc = stream_fail(stream, EPROTO, "Responses event follows terminal completion");
     } else {
         rc = dispatch_event(stream, type, root);
+    }
+    if (stream->preview_stage > SNAG_PREVIEW_OFF && stream->preview_stage < SNAG_PREVIEW_STOPPED) {
+        /* Relay event-name fallback still serves ordinary decoding. */
+        if (rc == 0 && type != fallback)
+            observe_preview_frame(stream, type, root);
+        else
+            stream->preview_stage = SNAG_PREVIEW_STOPPED;
     }
     json_decref(root);
     return rc;

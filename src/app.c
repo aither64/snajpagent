@@ -774,6 +774,7 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
             app->initial_input.sequence = 0u;
         }
     }
+    snag_app_preview_boundary(app);
 #endif
     if (admission) {
         admission->committed = committed == 0;
@@ -1400,6 +1401,16 @@ prompt_spinner_states(const struct app_state *app)
                1u << SNAG_TERM_SPINNER_GOAL : 0u) |
            (app->provider_active && !tool ? 1u << SNAG_TERM_SPINNER_PROVIDER : 0u) |
            (tool ? 1u << SNAG_TERM_SPINNER_TOOL : 0u);
+}
+
+int
+snag_app_request_ready(void *opaque)
+{
+    struct app_state *app = opaque;
+
+    if (!app->session.active_turn || !app->session.response_open) return 0;
+    app->provider_request_ready = true;
+    return 0;
 }
 
 int
@@ -5442,8 +5453,10 @@ again:;
                     /* A steer during pre-response compaction belongs in the
                      * next projection, not in an interruption of compaction.
                      * Explicitly deferred steers likewise wait for turn end. */
-                    if (!app->session.steering_deferred && !app->session.active_compact_id[0])
+                    if (!app->session.steering_deferred && !app->session.active_compact_id[0]) {
                         app->steering_requested = true;
+                        app->provider_request_ready = false;
+                    }
                     rc = set_input_prompt(app, true);
                 }
             }
@@ -6355,6 +6368,20 @@ direct_protection_request(const struct app_state *app, const json_t *request)
         (!assistants || !memcmp(pairs, app->direct_history.covered_pairs, sizeof(pairs)));
 }
 
+static void
+arm_assistant_preview(struct app_state *app, const char *turn, const char *response, bool later)
+{
+    uint64_t seq = later ? app->direct_history.sequence : app->initial_input.sequence;
+    const char *input_turn = later ? app->direct_history.turn : app->initial_input.turn;
+    if (!seq || strcmp(input_turn, turn) || app->direct_history.ineligible ||
+        (!later && strcmp(app->initial_input.session, app->session.id)))
+        return;
+    app->assistant_preview.input_seq = seq;
+    app->assistant_preview.cycle = app->session.active_cycle;
+    memcpy(app->assistant_preview.turn, turn, SNAG_ID_HEX_LEN + 1u);
+    (void)snprintf(app->assistant_preview.id, sizeof(app->assistant_preview.id), "%s/0", response);
+}
+
 static json_t *
 protected_response_rows(const json_t *response, const struct snag_secret_set *protection,
     uint64_t deadline)
@@ -6604,6 +6631,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             goto out;
         }
         if (app->interrupt_requested) goto user_interrupted;
+        app->provider_request_ready = false;
         bool selected_new_model =
             app->session.active_turn &&
             (!app->session.turn_fallback_active || app->model_switch_requested ||
@@ -6989,6 +7017,9 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         } else {
             snag_app_irc_summary_start(app, &projection, &credential);
         }
+#if SNAJPAGENT_VM
+        if (direct) arm_assistant_preview(app, turn_id, response_id, later);
+#endif
         provider_rc = snag_app_provider_run(app, prompt, steering, cycle,
             projection.create_request.value, &credential, &graph, &provider_failure,
             capture_protection ? &protection : NULL, error, sizeof(error), &provider_retry_count);
