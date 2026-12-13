@@ -45,9 +45,10 @@ import sys
 import termios
 import time
 
-control_fd, status_fd, report_fd, write_fault, status_fault = map(int, sys.argv[1:6])
-binary = sys.argv[6]
-arguments = sys.argv[6:]
+control_fd, status_fd, report_fd, auxiliary_fd, write_fault, status_fault = \
+    map(int, sys.argv[1:7])
+binary = sys.argv[7]
+arguments = sys.argv[7:]
 if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
     os._exit(71)
 control = socket.socket(fileno=control_fd)
@@ -61,15 +62,27 @@ if front == 0:
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
         if write_fault:
             signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        report_copy = (fcntl.fcntl(report_fd, fcntl.F_DUPFD_CLOEXEC, 5)
+                       if report_fd >= 0 else -1)
+        auxiliary_copy = (fcntl.fcntl(auxiliary_fd, fcntl.F_DUPFD_CLOEXEC, 5)
+                          if auxiliary_fd >= 0 else -1)
         if report_fd >= 0:
-            os.dup2(report_fd, 3)
-            if report_fd != 3:
-                os.close(report_fd)
+            os.dup2(report_copy, 3)
+        if auxiliary_fd >= 0:
+            os.dup2(auxiliary_copy, 4)
+        targets = {3} if report_fd >= 0 else set()
+        if auxiliary_fd >= 0:
+            targets.add(4)
+        for descriptor in {report_fd, auxiliary_fd, report_copy, auxiliary_copy}:
+            if descriptor >= 0 and descriptor not in targets:
+                os.close(descriptor)
         os.execv(binary, arguments)
     except BaseException:
         os._exit(127)
 if report_fd >= 0:
     os.close(report_fd)
+if auxiliary_fd >= 0:
+    os.close(auxiliary_fd)
 null = os.open(os.devnull, os.O_RDWR)
 for descriptor in (0, 1, 2):
     os.dup2(null, descriptor)
@@ -2040,13 +2053,29 @@ base_url = https://chatgpt.com/backend-api/codex
             {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1",
              "https_proxy": "http://127.0.0.1:1", "ALL_PROXY": "http://127.0.0.1:1"},
             name="Legacy")
-        self.addCleanup(self.stop_managed, legacy)
+        legacy_frontend = legacy.fixture_frontend
+        legacy_pid, _, _ = struct.unpack(
+            "3i", legacy.peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        legacy_pidfd = os.pidfd_open(legacy_pid)
+        self.addCleanup(os.close, legacy_pidfd)
         legacy_state = legacy.states[-1] if legacy.states else legacy.until("state")["state"]
         self.assertNotIn(field, legacy_state)
         self.assertNotIn("managed_new_off_v1", legacy_state)
         self.assertEqual(provider.requests, [])
         self.assertEqual(provider.catalog_requests, [])
         self.assertEqual(journal.read_bytes(), before)
+
+        original = RuntimeError("synthetic reader failure")
+        caught = None
+        try:
+            raise original
+        except RuntimeError as error:
+            caught = error
+            legacy.close()
+            legacy_frontend.close()
+        self.assertIs(caught, original)
+        self.assertEqual(legacy_frontend.process.returncode, 0)
+        self.assertTrue(select.select([legacy_pidfd], [], [], 0)[0])
 
     @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
     def test_managed_goal_holds_retry_after_detach(self):
@@ -4164,7 +4193,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             status, child_status = socket.socketpair(type=socket.SOCK_DGRAM)
             report_fd = sender.fileno() if report else -1
             command = [sys.executable, "-c", MANAGED_FRONTEND_CUSTODIAN,
-                       str(child_control.fileno()), str(child_status.fileno()), str(report_fd),
+                       str(child_control.fileno()), str(child_status.fileno()), str(report_fd), "-1",
                        str(int(write_fault)), str({None: 0, "P": 1, "S": 2}[lose_status]),
                        str(binary), *args]
             inherited = [child_control.fileno(), child_status.fileno()]
@@ -4616,32 +4645,48 @@ prompt = {provider}/{model}/{effort}{chat: CHAT>}{rollout-idle: READY>}{rollout-
     def start_managed(self, binary, root, dotdir, authdir, offline, name=""):
         receiver, sender = socket.socketpair()
         master, slave = pty.openpty()
+        frontend = None
         try:
             receiver.settimeout(8)
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
-            shim = ("import fcntl, os, sys\n"
-                    "fds = [fcntl.fcntl(int(arg), fcntl.F_DUPFD_CLOEXEC, 5) "
-                    "for arg in sys.argv[1:3]]\n"
-                    "os.dup2(fds[0], 3); os.dup2(fds[1], 4)\n"
-                    "os.execv(sys.argv[3], sys.argv[3:])")
-            args = [sys.executable, "-c", shim, str(sender.fileno()), str(master), str(binary),
-                    "--internal-session-owner", str(dotdir), "--new", name,
+            control, child_control = socket.socketpair()
+            status, child_status = socket.socketpair(type=socket.SOCK_DGRAM)
+            args = [str(binary), "--internal-session-owner", str(dotdir), "--new", name,
                     "--auth-dir", str(authdir)]
-            launcher = subprocess.Popen(args, stdin=slave, stdout=slave, stderr=slave,
-                pass_fds=(sender.fileno(), master), cwd=root,
+            command = [sys.executable, "-c", MANAGED_FRONTEND_CUSTODIAN,
+                       str(child_control.fileno()), str(child_status.fileno()),
+                       str(sender.fileno()), str(master), "0", "0", *args]
+            launcher = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave,
+                pass_fds=(child_control.fileno(), child_status.fileno(), sender.fileno(), master),
+                cwd=root,
                 env={**os.environ, **offline, "HOME": str(root), "TERM": "xterm-256color"})
+            child_control.close()
+            child_status.close()
             sender.close()
+            try:
+                frontend = ManagedFrontend(launcher, control, status)
+            except BaseException:
+                status.close()
+                try:
+                    control.send(b"x")
+                except OSError:
+                    pass
+                control.close()
+                launcher.wait(timeout=12)
+                raise
+            self.addCleanup(self.close_new_frontend, frontend)
             header = exact(receiver, 8)
             self.assertEqual(header[:4], b"SA\x05\x02")
             self.assertEqual(struct.unpack("<I", header[4:])[0], 32)
             sid = exact(receiver, 32).decode()
-            self.assertEqual(launcher.wait(timeout=5), 0)
+            self.assertEqual(frontend.wait(timeout=5), 0)
         finally:
             receiver.close()
             sender.close()
             os.close(slave)
             os.close(master)
         owner = View(dotdir / "sessions" / sid)
+        owner.fixture_frontend = frontend
         self.addCleanup(owner.close)
         owner.bind()
         return owner
