@@ -1204,10 +1204,118 @@ exact_token_count = false
         self.assertNotEqual(appended["while_turn_id"], "")
         self.assertNotEqual(appended["queue_id"], earlier["queue_id"])
         self.assertFalse(appended["armed"])
+        identity = {key: self.owner.capabilities[key] for key in ("session", "instance")}
+        self.owner.send(type="queue_read", after=0, **identity)
+        page = self.owner.until("queue_page")
+        self.assertEqual(page["status"], "ok", page)
+        self.assertFalse(page["armed"])
+        self.assertEqual([row["queue_id"] for row in page["entries"]],
+                         [earlier["queue_id"], appended["queue_id"]])
+        target = page["entries"][-1]
+        change = dict(type="queue_mutate", action="edit", id=uuid.uuid4().hex,
+                      generation=self.owner.generation, **identity)
+        change.update({key: target[key] for key in ("queue_id", "queue_seq", "text_seq")})
+        self.owner.send(**change, text="Edited while active")
+        result = self.owner.result(change["id"])
+        self.assertEqual((result["status"], result["event"], result["draft_cleared"]),
+                         ("committed", "future_turn_edited", 0))
+        self.owner.send(type="queue_read", after=0, **identity)
+        edited = self.owner.until("queue_page")
+        self.assertFalse(edited["armed"])
+        self.assertEqual(edited["entries"][-1],
+                         dict(target, text="Edited while active", text_seq=result["seq"]))
         release.set()
         self.wait_event(self.journal, "turn_completed", after=sent["seq"])
         self.stop_managed(self.owner)
         self.assertEqual(len(self.provider.requests), 2)
+
+    def test_scoped_queue_pages_edits_and_withdrawals(self):
+        self.exchange()
+        owner = self.owner
+        observer = history.View(self.journal.parent)
+        self.addCleanup(observer.close)
+        identity = {key: owner.capabilities[key] for key in ("session", "instance")}
+        self.assertTrue({"queue_read", "queue_mutate"} <= set(owner.capabilities["features"]))
+        start = owner.draft()
+        draft = owner.replace_draft(start["revision"], "Retained draft")["draft"]
+        queued = []
+        for i in range(65):
+            text = f"Delayed entry {i}" if i != 63 else "Masked " + SECRET
+            request = uuid.uuid4().hex
+            owner.send(type="queue", generation=owner.generation, id=request, text=text,
+                       route="rollout")
+            receipt = owner.result(request)
+            self.assertEqual(receipt["status"], "committed", receipt)
+            queued.append(receipt["seq"])
+
+        def page(after=0):
+            observer.send(type="queue_read", after=after, **identity)
+            reply = observer.until("queue_page")
+            self.assertEqual(reply["status"], "ok", reply)
+            self.assertFalse(reply["armed"])
+            return reply
+
+        first = page()
+        self.assertTrue(first["more"])
+        self.assertEqual([row["queue_seq"] for row in first["entries"]], queued[:64])
+        self.assertEqual(first["watermark"], read_boundary(self.journal))
+        edge = first["entries"][-1]
+        self.assertEqual((edge["text"], edge["editable"]), ("Masked <redacted:secret>", False))
+        self.assertNotIn(SECRET, json.dumps(first))
+        last = page(edge["queue_seq"])
+        self.assertFalse(last["more"])
+        self.assertEqual(last["watermark"], first["watermark"])
+        only, = last["entries"]
+        self.assertEqual(only["queue_seq"], queued[-1])
+
+        def mutation(row, action, **fields):
+            return dict(type="queue_mutate", action=action, id=uuid.uuid4().hex,
+                        generation=owner.generation, **identity, **fields,
+                        **{key: row[key] for key in ("queue_id", "queue_seq", "text_seq")})
+
+        denied = mutation(edge, "edit", text="Masked entry cannot be edited")
+        observer.send(**denied)
+        refusal = observer.until("error")
+        self.assertEqual(refusal, {"type": "error", "id": denied["id"],
+                                   "message": "stale controller generation"})
+        owner.send(**denied)
+        denied_reply = owner.result(denied["id"])
+        self.assertEqual((denied_reply["status"], denied_reply["event"]),
+                         ("rejected", "unavailable"))
+        edit = mutation(only, "edit", text="New queued wording")
+        owner.send(**edit)
+        changed = owner.result(edit["id"])
+        self.assertEqual((changed["status"], changed["event"], changed["draft_cleared"]),
+                         ("committed", "future_turn_edited", 0))
+        self.assertEqual(changed["expected"], {
+            key: value for key, value in edit.items() if key not in ("type", "id", "text")
+        } | {"text_sha256": digest(edit["text"])})
+        owner.send(**edit)
+        self.assertEqual(owner.result(edit["id"]), changed)
+        owner.send(**dict(edit, text="Different duplicated text"))
+        duplicate = owner.until("error")
+        self.assertEqual(duplicate, {"type": "error", "id": edit["id"],
+                                     "message": "request ID already used"})
+        stale = mutation(only, "withdraw")
+        owner.send(**stale)
+        rejected = owner.result(stale["id"])
+        self.assertEqual((rejected["status"], rejected["event"]), ("rejected", "conflict"))
+        current, = page(edge["queue_seq"])["entries"]
+        self.assertEqual(current, dict(only, text=edit["text"], text_seq=changed["seq"]))
+        withdraw = mutation(current, "withdraw")
+        owner.send(**withdraw)
+        removed = owner.result(withdraw["id"])
+        self.assertEqual((removed["status"], removed["event"], removed["draft_cleared"]),
+                         ("committed", "future_turn_cancelled", 0))
+        self.assertEqual(observer.receipt(withdraw["id"]), removed)
+        unknown = uuid.uuid4().hex
+        self.assertEqual(observer.receipt(unknown),
+                         {"type": "result", "id": unknown, "status": "unknown"})
+        self.assertEqual(page(edge["queue_seq"])["entries"], [])
+        self.assertEqual(owner.draft()["revision"], draft["revision"])
+        self.assertEqual(owner.draft()["text"], "Retained draft")
+        self.assertEqual(len(self.provider.requests), 1)
+        self.stop_managed(owner)
 
     def test_negotiated_turns_publish_edited_queue_and_consumed_steer(self):
         self.exchange()

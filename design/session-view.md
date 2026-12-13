@@ -419,6 +419,28 @@ A semantic `queue` on a managed owner checks the controller generation at
 append. It preserves any paused backlog, including while a separate turn is
 active. The append keeps the terminal composer and existing work holds intact.
 
+A managed native owner can advertise `queue_read` and `queue_mutate`. Read
+with `{type:"queue_read",session,instance,after}`, using zero for the first
+page and the last enqueue sequence for the next. A successful `queue_page`
+carries `status:"ok"`, the owner, `watermark`, `armed`, `entries` and `more`.
+Each FIFO page samples one acknowledged cut. It carries at most 64 entries
+and 256 KiB of UTF-8 text within the existing SV/1 frame limit. Restart
+pagination if the watermark or armed state changes. Each entry has
+`queue_id`, `queue_seq`, `text_seq`, `text` and `editable`. Text uses the
+owner's protection or returns null when protection is unavailable. Edit
+requires complete unchanged plain text.
+
+A bound controller sends `{type:"queue_mutate",generation,id,session,instance,
+action,queue_id,queue_seq,text_seq,text?}`. The action is `edit` with
+nonempty UTF-8 text of at most 256 KiB, or `withdraw`. The owner checks the
+pending tuple and active terminal editor under the controller lease through
+append. The scoped receipt and passive lookup use operation `queue_mutate`
+and expectation `{session,instance,generation,action,queue_id,queue_seq,text_seq,
+text_sha256?}`. Only edit has a text digest. The committed receipt names one
+`future_turn_edited` or `future_turn_cancelled` and its acknowledged sequence.
+The operation keeps FIFO order, drafts and existing work holds and does
+not dispatch a turn.
+
 ### Managed goal policy
 
 A qualified owner starts a new session with generation zero, disabled, and

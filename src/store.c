@@ -5421,6 +5421,24 @@ struct snag_binary_session {
     int index_error, index_fd;
 };
 
+int
+snag_session_queue_source(const struct snag_session *session, size_t index,
+    struct snag_binary_checkpoint_queue_source *out)
+{
+    const struct snag_binary_session *binary = session->binary;
+    if (!binary || session->snapshot_read_only || session->append_rollback_pending ||
+        binary->faulted || binary->candidate || binary->io_pending ||
+        binary->sources.queue_count != session->pending_queue_count ||
+        index >= session->pending_queue_count)
+        return snag_errno(ESTALE);
+    const struct snag_binary_checkpoint_queue_source *source = &binary->sources.queue[index];
+    if (!source->creation || source->creation != session->pending_queue[index].seq ||
+        source->text < source->creation || source->text >= session->next_seq)
+        return snag_errno(ESTALE);
+    *out = *source;
+    return 0;
+}
+
 static void
 binary_hex(char *out, const unsigned char *bytes, size_t size)
 {
