@@ -156,6 +156,10 @@ int snag_provider_responses_compact(const struct snag_provider_connection *conne
     const json_t *request, struct snag_json_document *output, char *error, size_t error_size,
     unsigned int *retry_count);
 
+int snag_provider_responses_compact_observed(const struct snag_provider_connection *connection,
+    const json_t *request, struct snag_json_document *output, struct snag_secret_set *protection,
+    char *error, size_t error_size, unsigned int *retry_count);
+
 /* Probe native compaction after login: 1 supported, 0 absent on the API route,
  * -1 inconclusive. Codex requires a completed encrypted compaction result. */
 int snag_provider_native_compaction_probe(const struct snag_provider_connection *connection,

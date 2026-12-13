@@ -116,9 +116,9 @@ bound(void *opaque, uint64_t generation)
 static int
 engine_submit(void *opaque, const char *id, const char *text, const json_t *route,
     uint64_t generation, bool terminal, bool queued, int verbosity, bool echoed, bool local,
-    const json_t *capture)
+    const json_t *capture, const json_t *private_input)
 {
-    assert(!queued && verbosity == -1 && !echoed && !local && !capture);
+    assert(!queued && verbosity == -1 && !echoed && !local && !capture && !private_input);
     assert(!terminal && route);
     struct engine *engine = opaque;
     assert(strlen(id) == SNAG_ID_HEX_LEN && *text &&
@@ -184,8 +184,9 @@ test_direct_tail_revocation_fences_writes(void)
     static const char hash[] =
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     struct engine engine = {0};
-    struct snag_view_callbacks callbacks = {bound, engine_submit, control, &engine, NULL, NULL,
-        NULL, NULL, NULL, false};
+    struct snag_view_callbacks callbacks = {
+        .bound = bound, .submit = engine_submit, .control = control, .opaque = &engine,
+    };
     struct snag_view_server *server = server_new(
         "0123456789abcdef0123456789abcdef", callbacks);
     assert(server);
@@ -310,8 +311,9 @@ static void
 test_ungranted_hello_ignores_held_tail_mutex(void)
 {
     struct engine engine = {0};
-    struct snag_view_callbacks callbacks = {bound, engine_submit, control, &engine, NULL, NULL,
-        NULL, NULL, NULL, false};
+    struct snag_view_callbacks callbacks = {
+        .bound = bound, .submit = engine_submit, .control = control, .opaque = &engine,
+    };
     struct snag_view_server *server = server_new(
         "0123456789abcdef0123456789abcdef", callbacks);
     assert(server);
@@ -535,8 +537,9 @@ test_admission_edit_order(void)
     struct snag_session_relay relay;
     assert(snag_session_relay_init(&relay, pipe_fd[0], -1) == 0);
     struct engine engine = {0};
-    struct snag_view_callbacks callbacks = {bound, engine_submit, control, &engine, NULL, NULL,
-        NULL, NULL, NULL, false};
+    struct snag_view_callbacks callbacks = {
+        .bound = bound, .submit = engine_submit, .control = control, .opaque = &engine,
+    };
     struct snag_view_server *server = snag_view_server_open(dir, root, lock,
         "0123456789abcdef0123456789abcdef", &relay, callbacks);
     assert(server);

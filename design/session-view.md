@@ -389,6 +389,29 @@ attempt for reconciliation. Clients without the capability leave conditional
 submission unavailable. Ordinary input and existing journal formats are
 unchanged.
 
+### Private Submit annotation
+
+A private client can send `private_input: {visible_bytes, literals}` with the
+managed initial Submit or managed `submit_direct`. The byte offset is a UTF-8
+boundary strictly before the end of the exact request text. Zero selects an
+empty visible caption. The list preserves order and contains 1 to 100 unique
+nonempty UTF-8 literals without NUL. Each literal is at most 16 KiB, and the
+sum is at most 1 MiB. The ordinary SV/1 message bound applies.
+
+The private-input commitment is the lowercase SHA-256 of the decimal byte
+offset and the original literals, each followed by one NUL byte. With an
+annotation, the initial startup commitment appends this hex digest to the
+existing request ID and text digest. Submit duplicate equality binds it, and
+the Direct receipt adds `private_input_sha256` to `expected`. The unannotated
+commitment and receipt retain their existing form.
+
+The owner checks the controller lease before retaining literals or committing
+the input. The original text reaches the native reducer and model unchanged.
+Protected history uses v4 from this input forward. It suppresses live direct
+previews and holds a caption if a match crosses its boundary or projection
+would clip it. No literal list is published. Admission requires the existing
+managed scope. This annotation confers no file access.
+
 ### Managed shutdown and resume
 
 A managed owner can advertise `prepare_shutdown` after it has consumed its

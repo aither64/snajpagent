@@ -4,10 +4,12 @@
 #include "store.h"
 #include "turn.h"
 #include "vm_text.h"
+#include "wire.h"
 
 #include <ctype.h>
 #include <errno.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -739,7 +741,8 @@ snag_view_server_terminal(struct snag_view_server *server, const unsigned char *
         "status", "pending");
     if (!pending) return -1;
     int rc = server->callbacks.submit(server->callbacks.opaque, id, receipt->command_text,
-        receipt->draft->route, server->relay->generation, true, false, -1, false, false, NULL);
+        receipt->draft->route, server->relay->generation, true, false, -1, false, false,
+        NULL, NULL);
     if (rc < 0) { json_decref(pending); return -1; }
     receipt->terminal_dispatched = receipt->pending = true;
     receipt->terminal_generation = server->relay->generation;
@@ -840,6 +843,40 @@ capture_digest(const char *bytes, size_t length, void *opaque)
     return 0;
 }
 
+int
+snag_view_private_input_digest(const json_t *private_input, const char *text, char *digest)
+{
+    const json_t *literals = json_object_get(private_input, "literals");
+    size_t count = json_array_size(literals);
+    uint64_t visible;
+    if (!text || !count || count > 100u ||
+        !snag_json_exact_keys(private_input, "visible_bytes literals") ||
+        snag_json_integer_u64(private_input, "visible_bytes", &visible) < 0 ||
+        visible >= strlen(text) ||
+        !snag_utf8_valid((const unsigned char *)text, (size_t)visible, true))
+        return snag_errno(EINVAL);
+    char bytes[32u];
+    int length = snprintf(bytes, sizeof(bytes), "%zu", (size_t)visible);
+    struct snag_sha256 hash;
+    snag_sha256_init(&hash);
+    snag_sha256_update(&hash, bytes, (size_t)length + 1u);
+    size_t total = 0u;
+    for (size_t i = 0u; i < count; ++i) {
+        const json_t *item = json_array_get(literals, i);
+        const char *literal = snag_json_bounded_string(item, SNAG_WIRE_SECRET_MAX);
+        size_t size = json_string_length(item);
+        if (!literal || !size || size > SNAG_MAX_DIRECT_PROMPT - total ||
+            !snag_utf8_valid((const unsigned char *)literal, size, true))
+            return snag_errno(EINVAL);
+        for (size_t j = 0u; j < i; ++j)
+            if (json_equal(item, json_array_get(literals, j))) return snag_errno(EINVAL);
+        total += size;
+        snag_sha256_update(&hash, literal, size + 1u);
+    }
+    snag_sha256_final_hex(&hash, digest);
+    return 0;
+}
+
 static int
 submit(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
 {
@@ -872,6 +909,12 @@ submit(struct snag_view_server *server, struct view_peer *peer, const json_t *me
         (!has_level && !capture) || !snag_frontend_local_input(text, strlen(text)) ||
         !json_is_true(json_object_get(message, "local"))))
         return refuse_request(peer, message, "invalid local input");
+    const json_t *private_input = json_object_get(message, "private_input");
+    char private_digest[SNAG_SHA256_HEX_LEN + 1u];
+    if (private_input && (!server->relay || command || queued || independent || echoed ||
+            capture || local || json_object_get(message, "draft_revision") ||
+            snag_view_private_input_digest(private_input, text, private_digest) < 0))
+        return refuse_request(peer, message, "invalid private submission");
     int verbosity = has_level ? (int)level : -1;
     json_t *default_route = route ? NULL : json_string("rollout");
     struct view_draft *draft = route_draft(server, route ? route : default_route);
@@ -887,6 +930,10 @@ submit(struct snag_view_server *server, struct view_peer *peer, const json_t *me
         snag_sha256_update(&hash, "", 1u);
         if (json_dump_callback(capture, capture_digest, &hash,
                 JSON_COMPACT | JSON_SORT_KEYS) < 0) return -1;
+    }
+    if (private_input) {
+        snag_sha256_update(&hash, "", 1u);
+        snag_sha256_update(&hash, private_digest, SNAG_SHA256_HEX_LEN);
     }
     snag_sha256_final_hex(&hash, digest);
     struct view_receipt *receipt = find_receipt(server, id);
@@ -936,7 +983,7 @@ submit(struct snag_view_server *server, struct view_peer *peer, const json_t *me
     peer->waiting = receipt;
     if (server->callbacks.submit(server->callbacks.opaque, id, text, draft->route,
         independent ? 0u : peer->generation, false, queued, verbosity, echoed, local,
-        json_object_get(message, "capture")) < 0)
+        capture, private_input) < 0)
         return snag_view_server_result(server, id, "rejected", 0u, "admission unavailable");
     /* Pending is deliberately not an acceptance acknowledgement. The final
      * result is published by the engine only after its durable admission. */
@@ -1185,13 +1232,20 @@ submit_direct(struct snag_view_server *server, struct view_peer *peer, const jso
     while (isspace((unsigned char)*first)) ++first;
     if (first[0] == '/' && first[1] != '/')
         return refuse_request(peer, message, "invalid direct submission");
+    const json_t *private_input = json_object_get(message, "private_input");
+    char private_digest[SNAG_SHA256_HEX_LEN + 1u];
+    if (private_input && (!server->relay ||
+            snag_view_private_input_digest(private_input, text, private_digest) < 0))
+        return refuse_request(peer, message, "invalid private submission");
     char digest[SNAG_SHA256_HEX_LEN + 1u];
     snag_sha256_hex(text, strlen(text), digest);
     json_t *expected = json_pack("{s:s,s:s,s:I,s:O,s:s}", "session", session,
         "instance", instance, "generation", (json_int_t)generation,
         "watermark", watermark, "text_sha256", digest);
     if (!expected || (protected_direct && json_object_set_new(expected,
-            "protected_direct_revision", json_string(protected_revision)) < 0)) {
+            "protected_direct_revision", json_string(protected_revision)) < 0) ||
+        (private_input && json_object_set_new(expected,
+            "private_input_sha256", json_string(private_digest)) < 0)) {
         if (expected) json_decref(expected);
         return -1;
     }
@@ -1432,7 +1486,11 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             "type generation";
     bool valid = !strcmp(type, "command") ?
         snag_json_arg_keys(message, fields, "verbosity echoed local capture", NULL, 0u) :
-        (!strcmp(type, "submit") || !strcmp(type, "queue")) ?
+        !strcmp(type, "submit") ?
+        snag_json_arg_keys(message, fields, "echoed capture private_input", NULL, 0u) :
+        !strcmp(type, "submit_direct") ?
+        snag_json_arg_keys(message, fields, "private_input", NULL, 0u) :
+        !strcmp(type, "queue") ?
         snag_json_arg_keys(message, fields, "echoed capture", NULL, 0u) :
         snag_json_exact_keys(message, fields);
     if (!valid) {

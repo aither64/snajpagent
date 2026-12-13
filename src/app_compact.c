@@ -63,7 +63,18 @@ commit_rendered(
 #if SNAJPAGENT_VM
     if (!strcmp(type, "compaction_started")) compaction_started_protection_lost(app);
 #endif
-    if (snag_session_commit(&app->session, type, data, &seq, error, error_size) < 0) return -1;
+#if SNAJPAGENT_VM
+    json_t *protection = app->protected_turn.enabled ? json_incref(data) : NULL;
+#endif
+    int committed = snag_session_commit(&app->session, type, data, &seq, error, error_size);
+#if SNAJPAGENT_VM
+    if (protection) {
+        snag_app_protected_compact_event(app, committed, committed < 0 ? 0u : seq, type,
+            protection);
+        json_decref(protection);
+    }
+#endif
+    if (committed < 0) return -1;
     if (snag_ui_send(&app->ui,
             (struct snag_ui_command){.kind = SNAG_UI_EVENT, .text = type, .data.seq = seq}) < 0) {
         return snag_errorf(error, error_size, "durable compaction event output failed");
@@ -139,14 +150,15 @@ out:
 
 static int
 run_responses_compaction(struct app_state *app, const json_t *create_request,
-    const struct snag_credential *credential, struct snag_json_document *output, char *error,
-    size_t error_size)
+    const struct snag_credential *credential, struct snag_json_document *output,
+    struct snag_secret_set *protection, char *error, size_t error_size)
 {
     snag_json_document_free(output);
 #ifdef SNAJPAGENT_TEST_FIXTURE
     (void)app;
     (void)create_request;
     (void)credential;
+    (void)protection;
     return snag_context_compact_output_set(output,
         json_pack("[{s:s,s:s,s:s}]", "content", "fixture responses compact summary", "role", "user",
             "type", "message"),
@@ -162,7 +174,7 @@ run_responses_compaction(struct app_state *app, const json_t *create_request,
             snag_app_provider_input_pump, app, app->session.id,
             app->turn_provider->request_timeout_ms, snag_app_provider_retry_allowed, NULL, NULL,
             &app->provider_transport},
-        create_request, NULL, NULL, NULL, NULL, &graph, &failure, NULL, error,
+        create_request, NULL, NULL, NULL, NULL, &graph, &failure, protection, error,
         error_size, NULL);
     rc = snag_provider_prepare_failure(&failure, failure.http_status, rc, false);
     /* A lost body can benefit from shrinking the source. A rejection cannot. */
@@ -474,6 +486,10 @@ run_compaction_attempt(struct app_state *app, const char *reason, bool active_pr
                 snprintf(error, error_size, "cryptographic compact id generation failed");
                 goto out;
             }
+            bool observe_protection = false;
+#if SNAJPAGENT_VM
+            observe_protection = snag_app_protected_compact_prepare(app, &projection, use_exact);
+#endif
             if (commit_rendered(app, "compaction_started",
                     json_pack("{s:s,s:s,s:s,s:s,s:I,s:s,s:s,s:s?,s:s,s:s,s:s,s:I,s:s,s:s}",
                         "capability_version", SNAJPAGENT_CAPABILITY_VERSION, "compact_id",
@@ -511,10 +527,21 @@ run_compaction_attempt(struct app_state *app, const char *reason, bool active_pr
             }
 #endif
             if (snag_app_provider_activity(app, true) < 0) goto out;
+#if SNAJPAGENT_VM
+            if (observe_protection)
+                observe_protection = snag_app_protected_compact_dispatch(app, &projection);
+#endif
+            struct snag_secret_set protection = {0};
+            struct snag_secret_set *observe = observe_protection ? &protection : NULL;
             stage_rc = native ? snag_app_provider_compact(app, projection.create_request.value,
-                                    credential, &output, error, error_size)
+                                    credential, &output, observe, error, error_size)
                               : run_responses_compaction(app, projection.create_request.value,
-                                    credential, &output, error, error_size);
+                                    credential, &output, observe, error, error_size);
+#if SNAJPAGENT_VM
+            if (observe)
+                snag_app_protected_compact_capture(app, &projection, observe);
+#endif
+            snag_secret_set_free(&protection);
             if (snag_app_provider_activity(app, false) < 0) goto out;
             if (stage_rc == 0) break;
             if (stage_rc == SNAG_PROVIDER_COMPACT_TIMEOUT) {
