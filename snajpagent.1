@@ -4470,6 +4470,13 @@ can replace the wording of an unlocked, unfinished goal if the goal-set revision
 still matches. If the reply is lost, look up the original request ID on the same
 live owner.
 .PP
+In a fresh managed session that advertises
+.BR goal_read ,
+an SV/1 observer can follow goal status and turn counts while the terminal
+is attached. The directory includes blocked and completed goals even when
+no goals are active. If the list changes between pages, start again at the
+first page. The observer cannot read goal text or change goals over SV/1.
+.PP
 An explicitly requested new goal can start while an existing goal is blocked.
 The blocked goal retains its state and dependency, including after session resume.
 .PP
