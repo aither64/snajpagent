@@ -458,9 +458,10 @@ exact_token_count = false
             dict(snapshot, watermark=receipt, last=receipt["seq"]),
         ]
         denied = self.replies(*attempts, dict(snapshot, snapshot=True),
-                              dict(snapshot, snapshot=1.0), dict(snapshot, snapshot=2),
+                              dict(snapshot, snapshot=1.0),
                               dict(snapshot, direct=2), dict(pairs, snapshot=1), snapshot)
-        self.assertEqual(denied, [hold("contradiction")] * 6 + [INVALID] * 5 + [exported])
+        self.assertEqual(denied, [hold("contradiction")] * 6 + [INVALID] * 4 + [exported])
+        self.assertEqual(self.replies(dict(snapshot, snapshot=2)), [hold("unsupported")])
         predecessor = os.getenv("SNAG_TEST_HISTORY_SNAPSHOT_PREDECESSOR")
         if predecessor:
             self.assertEqual(self.replies(self.scope, snapshot, binary=Path(predecessor)),
@@ -508,6 +509,51 @@ exact_token_count = false
                     self.assertIsNone(page["final"])
                 self.assert_no_effect()
                 self.stop_managed(self.owner)
+
+    def test_goal_snapshot_samples_post_close_metadata(self):
+        self.exchange(policy=True)
+        pair, = self.replies(dict(self.scope, snapshot=1))
+        self.owner.close()
+        terminal = self.managed_attach(self.configuration, self.journal)
+        terminal.until(b"READY>", 8)
+        objective = "Synthetic private Fork objective"
+        os.write(terminal.master, f"/goal add {objective}; /goal pause\r".encode())
+        paused = self.wait_event(self.journal, "goal_paused")
+        terminal.until(b"READY>", 8)
+        os.close(terminal.master)
+        terminal.master = None
+        terminal.process.wait(timeout=8)
+
+        observer = history.View(self.journal.parent)
+        self.addCleanup(observer.close)
+        state = observer.until("state", lambda row: row["state"]["seq"] >= paused["seq"])["state"]
+        self.assertFalse(state["active"])
+        self.assertEqual(state["active_goal_count"], 0)
+        bound = read_boundary(self.journal)
+        before = self.journal.read_bytes()
+        scope = dict(self.scope, watermark=bound, last=bound["seq"])
+        legacy, exported = self.replies(dict(scope, snapshot=1), dict(scope, snapshot=2))
+        self.assertEqual(legacy, hold("unsupported"))
+        self.assertEqual(exported, dict(pair, snapshot=2, watermark=bound, last=bound["seq"]))
+        self.assertNotIn(objective, json.dumps(exported))
+
+        expected = {"session": self.session, "instance": observer.capabilities["instance"],
+                    "watermark": bound, "goal_set_revision": state["goal_set_revision"]}
+        observer.send(type="snapshot_ready", **dict(expected, goal_set_revision=0))
+        self.assertEqual(observer.until("snapshot_ready"),
+                         {"type": "snapshot_ready", "status": "conflict"})
+        observer.send(type="snapshot_ready", **expected)
+        self.assertEqual(observer.until("snapshot_ready"),
+                         {"type": "snapshot_ready", "status": "ok", **expected})
+        observer.send(type="snapshot_ready",
+                      **{key: value for key, value in expected.items() if key != "goal_set_revision"})
+        self.assertEqual(observer.until("snapshot_ready"),
+                         {"type": "snapshot_ready", "status": "busy"})
+        self.assertEqual(observer.receipt(self.scope["initial"]["id"])["status"], "committed")
+        self.assertEqual(self.journal.read_bytes(), before)
+        self.assertEqual((len(self.provider.requests), self.provider.catalog_requests), (1, []))
+        observer.bind()
+        self.stop_managed(observer)
 
     def test_selectable_owner_samples_exact_idle_cut(self):
         self.exchange(selectable=True)
