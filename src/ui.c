@@ -2010,8 +2010,10 @@ apply_session(struct snag_ui_display *display, const struct snag_ui_command *com
             &display->runtime->direct_tail_closed);
         snag_view_server_direct_tail_access(display->view,
             command->data.listen.direct_tail_access);
-        if (command->data.listen.goal_access)
-            snag_view_server_goals(display->view, session->goals, session->next_seq - 1u);
+        if (command->data.listen.goal_directory) {
+            snag_view_server_goal_directory(display->view, command->data.listen.goal_access,
+                session->goals, session->next_seq - 1u);
+        }
         memcpy(command->data.listen.instance, snag_view_server_instance(display->view),
             SNAG_ID_HEX_LEN + 1u);
 #endif /* SNAJPAGENT_VM */
@@ -3761,11 +3763,13 @@ snag_ui_session_direct(struct snag_ui *ui, struct snag_view_channel *channel)
 int
 snag_ui_session_listen(struct snag_ui *ui, const struct snag_session *session)
 {
+    bool goal_directory = ui->native && !ui->direct && (ui->goal_access || ui->managed_new_off);
     int rc = snag_ui_send(ui, (struct snag_ui_command){.kind = SNAG_UI_SESSION_LISTEN,
-        .data.listen = {session, ui->view_instance, ui->submit_direct, ui->goal_access,
-            ui->direct_tail_access}});
+        .data.listen = {session, ui->view_instance, ui->submit_direct, goal_directory,
+            ui->goal_access, ui->direct_tail_access}});
     if (!rc) {
         ui->view_listening = SNAJPAGENT_VM && session != NULL;
+        ui->view_goal_directory = ui->view_listening && goal_directory;
         if (!ui->direct_tail_access) ui->view_state_seq = UINT64_MAX;
         if (session) {
             ui->goal_set_revision = session->next_seq - 1u;
@@ -4020,7 +4024,7 @@ snag_ui_view_state_tail(struct snag_ui *ui, const struct snag_session *session,
 #endif
     const json_t *goals = session->goals ? session->goals : json_null();
     int rc = snag_ui_send(ui, (struct snag_ui_command){.kind = SNAG_UI_VIEW_STATE,
-        .goals = ui->goal_access ? goals : NULL,
+        .goals = ui->view_goal_directory ? goals : NULL,
         .direct_tail = ui->direct_tail_access ? tail : NULL, .data.voice = state});
     json_decref(state);
     if (!rc) ui->view_state_seq = session->next_seq;

@@ -279,7 +279,7 @@ struct snag_view_server {
     json_t *empty_draft;
     struct view_draft *drafts;
     uint64_t revision, goal_revision, direct_tail_revision;
-    bool stopping, exiting, direct_quit, goal_access, direct_tail_access;
+    bool stopping, exiting, direct_quit, goal_directory, goal_access, direct_tail_access;
     pthread_mutex_t *direct_tail_mutex;
     const bool *direct_tail_closed;
     unsigned int exit_status;
@@ -555,12 +555,21 @@ snag_view_server_direct_tail_access(struct snag_view_server *server, bool enable
 void
 snag_view_server_goals(struct snag_view_server *server, const json_t *goals, uint64_t revision)
 {
-    if (!server || !server->relay) return;
+    if (!server || !server->goal_directory) return;
     json_t *snapshot = json_incref((json_t *)goals);
     json_decref(server->goals);
     server->goals = snapshot;
     server->goal_revision = revision;
-    server->goal_access = true;
+}
+
+void
+snag_view_server_goal_directory(struct snag_view_server *server, bool goal_access,
+    const json_t *goals, uint64_t revision)
+{
+    if (!server || !server->relay || server->goal_directory) return;
+    server->goal_directory = true;
+    server->goal_access = goal_access;
+    snag_view_server_goals(server, goals, revision);
 }
 
 static struct view_receipt *
@@ -1212,7 +1221,9 @@ read_goals(struct snag_view_server *server, struct view_peer *peer, const json_t
     bool field)
 {
     const char *type = field ? "goal_field" : "goal_page";
-    if (!server->goal_access) return goal_reply(server, peer, type, "unavailable");
+    if (field ? !server->goal_access : !server->goal_directory) {
+        return goal_reply(server, peer, type, "unavailable");
+    }
     const char *session = snag_json_bounded_string(json_object_get(message, "session"),
         SNAG_ID_HEX_LEN);
     const char *instance = snag_json_bounded_string(json_object_get(message, "instance"),
@@ -1367,7 +1378,8 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             json_decref(capabilities);
             return -1;
         }
-        if (server->goal_access && json_array_append_new(features, json_string("goal_read")) < 0) {
+        if (server->goal_directory &&
+            json_array_append_new(features, json_string("goal_read")) < 0) {
             json_decref(capabilities);
             return -1;
         }
