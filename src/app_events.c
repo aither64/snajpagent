@@ -6,6 +6,7 @@
 #include "json.h"
 #include "media.h"
 #include "secret.h"
+#include "session_view.h"
 #include "snajpagent.h"
 #include "tools.h"
 #include "wire.h"
@@ -371,6 +372,70 @@ snag_app_irc_admitting(const struct app_state *app)
 #endif
     return true;
 }
+
+#if defined(__linux__) && SNAJPAGENT_VM
+static bool
+irc_history_route(const struct app_state *app, struct snag_irc_conversation_target *target)
+{
+    struct snag_irc_destinations routes;
+    snag_irc_destinations(app->irc, &routes);
+    for (size_t i = 0u; i < routes.count; ++i) {
+        const struct snag_irc_destination *route = &routes.items[i];
+        if (!route->joined || route->generation != target->generation ||
+            strcmp(route->connection, target->connection) ||
+            !snag_irc_stream_endpoint_valid(route->endpoint)) {
+            continue;
+        }
+        if (target->kind == SNAG_IRC_QUERY) return true;
+        if (target->kind == SNAG_IRC_CHANNEL && !strcmp(route->endpoint, target->endpoint) &&
+            target->casemapping == route->casemapping[target->identity] &&
+            snag_irc_name_equal(target->casemapping, route->room, target->room)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+json_t *
+snag_app_irc_history_read(void *opaque, const json_t *request)
+{
+    struct app_state *app = opaque;
+    struct snag_irc_conversation_target target;
+    const char *session = snag_json_bounded_string(json_object_get(request, "session"),
+        SNAG_ID_HEX_LEN);
+    const char *instance = snag_json_bounded_string(json_object_get(request, "instance"),
+        SNAG_ID_HEX_LEN);
+    if (!app->irc_supervised || app->irc_history_sources_changed ||
+        app->managed_subscription_primary || !snag_app_irc_admitting(app) || !session ||
+        strcmp(session, app->session.id) || !instance || strcmp(instance, app->ui.view_instance) ||
+        snag_view_conversation_read(json_object_get(request, "route"), &target) < 0 ||
+        !irc_history_route(app, &target)) {
+        return NULL;
+    }
+    /* A key-only launch never refreshes its retained sources before a reload.
+     * Subscription and refreshable credentials need continuous producer coverage. */
+    for (size_t i = 0u; i < app->config->provider_count; ++i) {
+        const struct snag_provider_config *provider = &app->config->providers[i];
+        if (provider->auth != SNAG_AUTH_API_KEY || !provider->api_key.retained ||
+            !provider->api_key.snapshot || provider->fallback_daybreak) {
+            return NULL;
+        }
+    }
+    uint64_t deadline = snag_monotonic_ms() + 5000u;
+    struct snag_secret_set secrets = {0};
+    json_t *result = NULL;
+    if (snag_secret_set_build_retained_until(&secrets, app->config, NULL, deadline, NULL, 0u) ==
+            0 && secrets.checked_config && !secrets.unresolved_sources && secrets.wire.count) {
+        result = snag_ui_irc_history_read(&app->session, &target, request, &secrets.wire, deadline);
+    }
+    snag_secret_set_free(&secrets);
+    if (result && (!snag_app_irc_admitting(app) || !irc_history_route(app, &target))) {
+        json_decref(result);
+        result = NULL;
+    }
+    return result;
+}
+#endif
 
 void
 snag_app_irc_fence(struct app_state *app)

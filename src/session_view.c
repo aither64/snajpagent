@@ -269,6 +269,7 @@ struct view_peer {
     struct view_draft *draft;
     size_t report_cursor;
     struct view_receipt *waiting;
+    uint64_t irc_read, irc_reply_revision;
     struct view_peer *next;
 };
 
@@ -288,6 +289,8 @@ struct snag_view_server {
     unsigned int exit_status;
     struct view_peer *peers, *snapshot_peer;
     struct view_receipt *receipts, *pending;
+    int (*irc_reader)(void *, uint64_t, const json_t *);
+    uint64_t irc_read_serial;
 };
 
 static void
@@ -759,6 +762,83 @@ reply(struct view_peer *peer, json_t *value)
     int rc = snag_view_channel_send(&peer->channel, value);
     json_decref(value);
     return rc;
+}
+
+static int
+irc_unavailable(struct view_peer *peer)
+{
+    return reply(peer, json_pack("{s:s,s:s}", "type", "irc_read", "status", "unavailable"));
+}
+
+void
+snag_view_server_irc_reader(struct snag_view_server *server,
+    int (*reader)(void *, uint64_t, const json_t *))
+{
+    server->irc_reader = reader;
+}
+
+static bool
+irc_read_scope(const struct snag_view_server *server, const json_t *message)
+{
+    const json_t *bound = json_object_get(message, "watermark");
+    const json_t *route = json_object_get(message, "route");
+    const char *session = snag_json_bounded_string(json_object_get(message, "session"),
+        SNAG_ID_HEX_LEN);
+    const char *instance = snag_json_bounded_string(json_object_get(message, "instance"),
+        SNAG_ID_HEX_LEN);
+    if (!session || strcmp(session, server->session) || !instance ||
+        strcmp(instance, server->instance) ||
+        !snag_json_exact_keys(bound, "seq end sha256") || !same_watermark(bound, server->state))
+        return false;
+    struct snag_irc_conversation_target target;
+    if (snag_view_conversation_read(route, &target) < 0 ||
+        target.kind == SNAG_IRC_CONNECTION_EVENTS)
+        return false;
+    const json_t *catalog = json_object_get(server->state,
+        target.kind == SNAG_IRC_CHANNEL ? "channels" : "queries");
+    size_t i;
+    json_t *row;
+    json_array_foreach((json_t *)catalog, i, row) {
+        const char *role = target.identity == SNAG_IRC_OPERATOR ? "operator" : "agent";
+        if (json_equal(route, json_object_get(row, "route")) &&
+            json_is_true(json_object_get(json_object_get(row, "connected"), role)) &&
+            (target.kind == SNAG_IRC_QUERY || json_is_true(json_object_get(row, "joined"))))
+            return true;
+    }
+    return false;
+}
+
+static int
+read_irc(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
+{
+    uint64_t before;
+    if (!server->irc_reader || server->stopping || server->irc_read_serial == UINT64_MAX ||
+        !snag_json_exact_keys(message, "type session instance watermark route before") ||
+        snag_json_integer_u64(message, "before", &before) < 0 || !irc_read_scope(server, message)) {
+        return irc_unavailable(peer);
+    }
+    for (struct view_peer *p = server->peers; p; p = p->next)
+        if (p->irc_read) return irc_unavailable(peer);
+    uint64_t serial = ++server->irc_read_serial;
+    if (server->irc_reader(server->callbacks.opaque, serial, message) < 0)
+        return irc_unavailable(peer);
+    peer->irc_read = serial;
+    return 0;
+}
+
+int
+snag_view_server_irc_reply(struct snag_view_server *server, uint64_t serial, const json_t *result)
+{
+    if (!server) return 0;
+    for (struct view_peer *peer = server->peers; peer; peer = peer->next) {
+        if (peer->irc_read != serial) continue;
+        peer->irc_read = 0u;
+        if (server->stopping || server->exiting || peer->closing) return 0;
+        if (!result || !irc_read_scope(server, result)) return irc_unavailable(peer);
+        peer->irc_reply_revision = server->revision;
+        return reply(peer, json_incref((json_t *)result));
+    }
+    return 0;
 }
 
 static int
@@ -1447,6 +1527,7 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
 {
     const char *type = snag_json_string(message, "type");
     if (!type) return snag_errno(EPROTO);
+    if (peer->hello && !strcmp(type, "irc_read")) return read_irc(server, peer, message);
     const char *fields = !strcmp(type, "hello") ? "type version" :
         (!strcmp(type, "reserve") || !strcmp(type, "reports")) ? "type" :
         !strcmp(type, "receipt") ? "type id" :
@@ -1509,6 +1590,11 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             "observe", "control", "submit", "cancel", "quit", "receipts", "drafts",
             "commands", "reports", "irc_queries", "irc_channels", "irc_connections");
         json_t *features = json_object_get(capabilities, "features");
+        if (features && server->irc_reader &&
+            json_array_append_new(features, json_string("irc_read")) < 0) {
+            json_decref(capabilities);
+            return -1;
+        }
         if (features && server->callbacks.presented &&
             json_array_append_new(features, json_string("frontend_audio")) < 0) {
             json_decref(capabilities);
@@ -1718,6 +1804,8 @@ step_peer(struct snag_view_server *server, struct view_peer *peer)
         (peer->channel.read_deadline && now >= peer->channel.read_deadline) ||
         (peer->channel.write_deadline && now >= peer->channel.write_deadline)) return -1;
     if (peer->channel.output) {
+        if (peer->irc_reply_revision && peer->irc_reply_revision != server->revision)
+            return -1;
         /* A partially written old tail cannot be completed at a different cut. */
         if (peer->tail_reply) direct_tail_lock(server);
         if (peer->tail_reply && (!direct_tail_available_locked(server) ||
@@ -1727,7 +1815,7 @@ step_peer(struct snag_view_server *server, struct view_peer *peer)
         }
         int rc = snag_view_channel_write(&peer->channel);
         if (peer->tail_reply) direct_tail_unlock(server);
-        if (rc > 0) peer->tail_reply = 0u;
+        if (rc > 0) peer->tail_reply = peer->irc_reply_revision = 0u;
         return rc < 0 ? -1 : 0;
     }
     if (peer->closing) {
@@ -1740,7 +1828,7 @@ step_peer(struct snag_view_server *server, struct view_peer *peer)
         (void)pthread_mutex_unlock(&local->lock);
         return unread ? 0 : -1;
     }
-    if (peer->waiting && !peer->waiting->pending) {
+    if (!peer->irc_read && peer->waiting && !peer->waiting->pending) {
         struct view_receipt *receipt = peer->waiting;
         peer->waiting = NULL;
         return reply(peer, json_incref(receipt->result));
@@ -1757,7 +1845,7 @@ step_peer(struct snag_view_server *server, struct view_peer *peer)
         return reply(peer, json_pack("{s:s,s:i}", "type", "exit",
             "status", (int)server->exit_status));
     }
-    if (server->stopping) return 0;
+    if (server->stopping || peer->irc_read) return 0;
     json_t *message = NULL;
     int rc = snag_view_channel_read(&peer->channel, &message);
     if (rc < 0) return -1;

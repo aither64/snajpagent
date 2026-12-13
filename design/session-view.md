@@ -134,6 +134,7 @@ response lifecycle and wire digest without storing this observation.
 | `commit` with `generation` | `bound` with that generation. The client may then submit input. Classic STATUS now reports attached. |
 | `submit` with `generation`, 32-character lowercase hexadecimal `id`, and `text` | `result` with that ID and `pending`, followed by `committed` or `rejected`. Input without `route` addresses the rollout, including when the previous terminal showed IRC. A query route addresses that exact operator conversation. Active work uses existing steering/queue admission. Slash commands use the separate `command` exchange; `/ro` retains the ordinary read-only prompt syntax. |
 | `direct_tail` with `session`, `instance`, and `watermark` | With the optional `direct_tail` capability, read the current protected direct prompt and eligible committed reply preview. The peer can remain passive. |
+| `irc_read` with `session`, `instance`, `watermark`, `route`, and `before` | With the optional `irc_read` capability, read one protected page for the current channel or query. The peer can remain passive. |
 | `submit_direct` with `generation`, `id`, `session`, `instance`, `watermark`, `text`, and optional `protected_direct_revision` | With the optional `submit_direct` capability, accept one plain rollout input only if the named owner is idle at the specified journal boundary. A guarded request also requires the exact protected-history and settings observation. |
 | `prepare_shutdown` with `generation`, `id`, `session`, `instance`, and `watermark` | With the optional `prepare_shutdown` capability, seal a fully idle managed owner at the exact durable journal boundary. The owner retains passive state and receipt lookup until its supervisor stops it. |
 | `snapshot_ready` with `session`, `instance` and `watermark` | With the optional `snapshot_ready` capability, passively confirm that the original managed owner is still fully idle at the exact source boundary before a supervisor starts a forked child. |
@@ -684,6 +685,40 @@ adding model steering. Private `committed` confirms durable local send admission
 IRC delivery state remains in the typed journal events. A partially admitted
 send cannot be replayed merely because its remaining chunks failed. Input
 consisting only of empty or stripped lines is rejected without clearing its draft.
+
+## Protected IRC history
+
+A supervisor can read one page of protected IRC history for the current route at
+a specific journal position. The read leaves input control and drafts unchanged.
+
+On an owner advertising `irc_read`, send exactly `type: "irc_read"`, `session`,
+`instance`, `watermark`, `route` and `before`. Copy the session and instance
+from capabilities and the `seq`, `end` and `sha256` watermark and exact channel
+or query route from the same state. Use integer zero for `before` to start at
+the watermark, or an exclusive journal sequence to continue. A channel covers
+both local roles in that room at the admitted endpoint. A query covers only its
+connection, conversation and local identity.
+
+A successful `irc_read` reply carries `status: "ok"`, echoes the session,
+instance, watermark and route, and includes `rows`, `next_before` and `more`.
+Rows are chronological and contain `seq`, `kind`, `stream`, `sequence`, `nick`,
+`text`, `direction`, `send_id`, `state` and `gap`. Strings default to empty
+and sequences to zero when absent. Only chat rows carry protected nick and
+message or notice text. Public chat uses the native stream and sequence for
+deduplication, and delivery transitions remain separate. A native catch-up gap
+sets `gap` to true. Use `next_before` when `more` is true even if the page
+has no rows. The reverse scan advances by examined records, up to 100 records
+or the 4 MiB journal scan budget. The reply limit is 512 KiB and the scan and
+masking share a five-second deadline.
+
+The original live managed writer uses the complete retained credential
+snapshots from a key-only launch. Eligibility ends at the first configuration
+reload attempt. Mixed authentication, malformed or stale evidence, an inactive
+stream pair, unresolved credentials, an unsettled or replaced journal, or a
+failed or oversized scan return `{"type":"irc_read","status":"unavailable"}`.
+The owner closes an in-progress reply if its state changes during transmission.
+Accept only a complete reply with all four matching scope fields. The protocol
+defines no persisted IRC proof or raw history fallback.
 
 
 ## Retained session presentation

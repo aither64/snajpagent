@@ -203,6 +203,7 @@ struct app_state {
     struct snag_host_tool *host_tool;
 #endif
     bool irc_supervised;
+    bool irc_history_sources_changed;
     struct snag_irc_destinations irc_destinations;
     struct snag_irc_destinations irc_request_destinations;
     struct snag_irc_route irc_request_route;
@@ -624,6 +625,9 @@ int snag_app_provider_activity(struct app_state *app, bool active);
 int snag_app_irc_event(void *opaque, const struct snag_irc_event *event);
 bool snag_app_irc_admitting(const struct app_state *);
 void snag_app_irc_fence(struct app_state *);
+#if defined(__linux__) && SNAJPAGENT_VM
+json_t *snag_app_irc_history_read(void *, const json_t *);
+#endif
 int snag_app_irc_trace(void *opaque, unsigned int level, char direction, const char *endpoint,
     const char *text, size_t len);
 int snag_app_irc_command(struct app_state *, const char *, bool *);
