@@ -5428,9 +5428,18 @@ static void
 finish_work_turn(struct snag_session *session, const char *turn, const char *response,
     json_t *tokens)
 {
-    commit_event(session, "response_completed",
-        response_completed_with_usage(turn, response, "done", tokens));
-    commit_event(session, "turn_completed", turn_completed(turn, response));
+    json_t *done = response_completed_with_usage(turn, response, "done", tokens);
+    json_t *closed = turn_completed(turn, response);
+    if (session->goal_work_enabled) {
+        char error[256] = {0};
+        assert(!snag_session_commit_timed(session, "response_completed", done, 9u,
+            NULL, error, sizeof(error)));
+        assert(!snag_session_commit_timed(session, "turn_completed", closed, 1u,
+            NULL, error, sizeof(error)));
+    } else {
+        commit_event(session, "response_completed", done);
+        commit_event(session, "turn_completed", closed);
+    }
 }
 
 static struct snag_journal_cursor
@@ -5480,7 +5489,7 @@ assert_reported_measure(const struct snag_work_totals *work, enum snag_work_fiel
 }
 
 static void
-test_shared_reported_goal_work(struct snag_store *store, const char *cwd)
+test_shared_reported_goal_work(struct snag_store *store, const char *cwd, bool metered)
 {
     static const char a[] = "a0000000000000000000000000000001";
     static const char b[] = "a0000000000000000000000000000002";
@@ -5493,7 +5502,14 @@ test_shared_reported_goal_work(struct snag_store *store, const char *cwd)
         "a0000000000000000000000000000024"};
     struct snag_session session;
     char id[SNAG_ID_HEX_LEN + 1u], error[256];
-    create_session(store, &session, cwd, "medium");
+    if (metered) {
+        snag_session_init(&session);
+        session.goal_work_enabled = true;
+        assert(!snag_session_create(store, &session, cwd, "default", SNAJPAGENT_MODEL, "medium",
+            error, sizeof(error)));
+    } else {
+        create_session(store, &session, cwd, "medium");
+    }
     strcpy(id, session.id);
     commit_event(&session, "goal_started", goal_started_data(a, "first objective"));
     commit_event(&session, "goal_started", goal_started_data(b, "second objective"));
@@ -5519,6 +5535,14 @@ test_shared_reported_goal_work(struct snag_store *store, const char *cwd)
     snag_session_close(&session);
     assert(!snag_session_open(store, &session, id, error, sizeof(error)));
     refuse_reported_work(&session, id, &before_checkpoint, ESTALE);
+    assert(session.goal_work_enabled == metered);
+    if (metered) {
+        assert(snag_goal_work_valid(&session, session.goal_work));
+        const json_t *members = json_object_get(session.goal_work, "members");
+        assert(json_is_true(json_object_get(members, replacement)));
+        assert(json_is_true(json_object_get(members, b)));
+        assert(!json_object_get(members, a));
+    }
     struct snag_goal_work open = read_reported_work(&session);
     assert(open.goal_count == 2u && open.session.open_turn && open.session.turns == 1u);
     assert(open.session.response_starts == 1u && open.session.response_completions == 0u);
@@ -5563,6 +5587,27 @@ test_shared_reported_goal_work(struct snag_store *store, const char *cwd)
         snag_goal_work_free(&result);
     }
 
+    if (metered) {
+        assert(!snag_session_checkpoint(&session, error, sizeof(error)));
+        snag_session_close(&session);
+        assert(!snag_session_open(store, &session, id, error, sizeof(error)));
+        assert(snag_goal_work_valid(&session, session.goal_work));
+        const json_t *accounts = json_object_get(session.goal_work, "goals");
+        const json_t *total = json_object_get(session.goal_work, "session");
+        assert(json_integer_value(json_object_get(total, "tokens")) == 52);
+        assert(json_integer_value(json_object_get(total, "turns")) == 4);
+        assert(json_integer_value(json_object_get(total, "active_ms")) == 40);
+        assert(json_integer_value(json_object_get(total, "time_gaps")) == 0);
+        assert(json_integer_value(json_object_get(json_object_get(accounts, replacement),
+            "active_ms")) == 20);
+        assert(json_integer_value(json_object_get(json_object_get(accounts, b),
+            "active_ms")) == 30);
+        assert(json_integer_value(json_object_get(json_object_get(accounts, replacement),
+            "tokens")) == 42);
+        assert(json_integer_value(json_object_get(json_object_get(accounts, b), "tokens")) == 49);
+        assert(json_integer_value(json_object_get(json_object_get(accounts, a), "tokens")) == 0);
+    }
+
     struct snag_journal_cursor cut = work_cut(&session);
     refuse_reported_work(&session, a, &cut, ESTALE);
     struct snag_journal_cursor stale = cut;
@@ -5588,6 +5633,32 @@ test_shared_reported_goal_work(struct snag_store *store, const char *cwd)
     struct snag_goal_work restored = read_reported_work(&session);
     assert_reported_measure(&restored.session, SNAG_WORK_UNCACHED_PLUS_OUTPUT, 52u, 4u);
     snag_goal_work_free(&restored);
+    if (metered) {
+        const char *turn = "a0000000000000000000000000000015";
+        const char *response = "a0000000000000000000000000000025";
+        commit_event(&session, "goal_reworded", checked_json(json_pack("{s:s,s:s,s:s,s:i}",
+            "goal_id", replacement, "actor", "user", "prompt", "revised first objective",
+            "token_budget", 43)));
+        commit_event(&session, "goal_reworded", checked_json(json_pack("{s:s,s:s,s:s,s:i}",
+            "goal_id", b, "actor", "user", "prompt", "revised second objective",
+            "token_budget", 55)));
+        start_work_turn(&session, cwd, turn, 5u, true);
+        commit_event(&session, "response_started", response_started(turn, response, NULL));
+        finish_work_turn(&session, turn, response, reported_tokens(2, 0, 1));
+        assert(!snag_session_checkpoint(&session, error, sizeof(error)));
+        snag_session_close(&session);
+        assert(!snag_session_open(store, &session, id, error, sizeof(error)));
+        const json_t *first = snag_goal_account(&session, replacement);
+        const json_t *second = snag_goal_account(&session, b);
+        assert(!strcmp(snag_goal_limit(first), "budget_limited"));
+        assert(!snag_goal_limit(second));
+        assert(json_integer_value(json_object_get(first, "tokens")) == 45);
+        assert(json_integer_value(json_object_get(second, "tokens")) == 52);
+        assert(json_integer_value(json_object_get(snag_goal_find(&session, replacement),
+            "status")) == SNAG_GOAL_PAUSED);
+        assert(json_integer_value(json_object_get(snag_goal_find(&session, b),
+            "status")) == SNAG_GOAL_ACTIVE);
+    }
     snag_session_close(&session);
 }
 
@@ -6969,7 +7040,8 @@ main(int argc, char **argv)
     test_public_phase_compaction(&store, cwd);
     test_context_meter_usage(&store, cwd);
     test_cache_accounting(&store, cwd);
-    test_shared_reported_goal_work(&store, cwd);
+    test_shared_reported_goal_work(&store, cwd, false);
+    test_shared_reported_goal_work(&store, cwd, true);
     test_reported_work_gaps(&store, cwd);
     test_reported_work_refusals(&store, cwd);
     test_prompt_cache_key(&store, cwd);

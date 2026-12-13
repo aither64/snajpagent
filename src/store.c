@@ -310,6 +310,7 @@ free_session_state(struct snag_session *session)
     json_decref(session->work_context);
     json_decref(session->cwd_recovery);
     json_decref(session->goals);
+    json_decref(session->goal_work);
     json_decref(session->timers);
     json_decref(session->active_skills);
     json_decref(session->download_queue);
@@ -1721,7 +1722,9 @@ apply_event_one(struct snag_session *session, const char *type, const json_t *da
     } else if (strcmp(type, "goal_started") == 0) {
         const char *goal_id = snag_json_string(data, "goal_id");
         const char *prompt = snag_json_string(data, "prompt");
-        if (!snag_json_exact_keys(data, "goal_id prompt") ||
+        const json_t *budget = json_object_get(data, "token_budget");
+        const char *keys = budget ? "goal_id prompt token_budget" : "goal_id prompt";
+        if (!snag_json_exact_keys(data, keys) ||
             snag_goal_unfinished(session->goal_status) || !goal_id ||
             !snag_hex_is_lower(goal_id, SNAG_ID_HEX_LEN) || strcmp(goal_id, session->id) == 0 ||
             (session->goal_id[0] && strcmp(goal_id, session->goal_id) == 0) ||
@@ -1784,18 +1787,24 @@ apply_event_one(struct snag_session *session, const char *type, const json_t *da
                               SNAG_MAX_GOAL_PROMPT) < 0)
                 return -1;
         } else if (strcmp(action, "reworded") == 0) {
-            if (!snag_json_exact_keys(data, "actor goal_id prompt") ||
+            const json_t *budget = json_object_get(data, "token_budget");
+            if (!snag_json_exact_keys(data, budget ? "actor goal_id prompt token_budget" :
+                                                   "actor goal_id prompt") ||
                 (!model && (!actor || strcmp(actor, "user"))) ||
-                (model && (status != SNAG_GOAL_ACTIVE || session->goal_locked)) ||
-                !snag_text_valid(prompt, 1u, SNAG_MAX_GOAL_PROMPT) || snag_text_blank(prompt) ||
-                strcmp(prompt, session->goal_prompt) == 0 ||
-                replace_text(session, &session->goal_prompt, "goal_prompt", prompt,
-                    SNAG_MAX_GOAL_PROMPT) < 0)
+                (model && (budget || status != SNAG_GOAL_ACTIVE || session->goal_locked)) ||
+                !snag_text_valid(prompt, 1u, SNAG_MAX_GOAL_PROMPT) || snag_text_blank(prompt))
                 goto invalid;
-            ++session->goal_revision;
-            if (!model && replace_text(session, &session->last_user, "last_user", prompt,
-                              SNAG_MAX_GOAL_PROMPT) < 0)
-                return -1;
+            if (!strcmp(prompt, session->goal_prompt)) {
+                const json_t *account = snag_goal_account(session, goal_id);
+                if (!budget || json_equal(budget, json_object_get(account, "token_budget")))
+                    goto invalid;
+            } else {
+                if (replace_text(session, &session->goal_prompt, "goal_prompt", prompt,
+                        SNAG_MAX_GOAL_PROMPT) < 0) return -1;
+                ++session->goal_revision;
+                if (!model && replace_text(session, &session->last_user, "last_user", prompt,
+                                  SNAG_MAX_GOAL_PROMPT) < 0) return -1;
+            }
         } else if (strcmp(action, "lock_changed") == 0) {
             json_t *locked = json_object_get(data, "locked");
             if (!snag_json_exact_keys(data, "goal_id locked") || !json_is_boolean(locked) ||
@@ -1836,7 +1845,8 @@ apply_event_one(struct snag_session *session, const char *type, const json_t *da
             status = SNAG_GOAL_COMPLETED;
         } else if (snag_string_in(action, "resumed cancelled")) {
             bool resume = strcmp(action, "resumed") == 0;
-            if (!snag_json_exact_keys(data, "goal_id") || (resume && status == SNAG_GOAL_ACTIVE))
+            if (!snag_json_exact_keys(data, "goal_id") || (resume && (status == SNAG_GOAL_ACTIVE ||
+                    snag_goal_limit(snag_goal_account(session, goal_id)))))
                 goto invalid;
             status = resume ? SNAG_GOAL_ACTIVE : SNAG_GOAL_CANCELLED;
         } else {
@@ -3535,9 +3545,245 @@ invalid: {
 }
 }
 
+static int report_response_work(struct snag_work_totals *, const json_t *);
+
+static json_t *
+empty_goal_account(void)
+{
+    return json_pack("{s:i,s:i,s:i,s:i,s:i,s:i,s:i,s:n}", "turns", 0, "starts", 0,
+        "completions", 0, "known", 0, "tokens", 0, "active_ms", 0, "time_gaps", 0,
+        "token_budget");
+}
+
+static bool
+goal_account_valid(const json_t *account)
+{
+    static const char *const fields[] = {"turns", "starts", "completions", "known", "tokens",
+        "active_ms", "time_gaps"};
+    uint64_t counts[sizeof(fields) / sizeof(fields[0])];
+    const json_t *budget = json_object_get(account, "token_budget");
+    if (!snag_json_exact_keys(account,
+            "turns starts completions known tokens active_ms time_gaps token_budget") ||
+        (!json_is_null(budget) && (!json_is_integer(budget) || json_integer_value(budget) <= 0)))
+        return false;
+    for (size_t i = 0u; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+        if (snag_json_integer_u64(account, fields[i], &counts[i]) < 0) return false;
+    }
+    return counts[1] >= counts[2] && counts[2] >= counts[3] && (counts[3] || !counts[4]);
+}
+
+bool
+snag_goal_work_valid(const struct snag_session *s, const json_t *work)
+{
+    const json_t *goals = json_object_get(work, "goals");
+    const json_t *members = json_object_get(work, "members");
+    const char *id;
+    const json_t *row;
+    if (!snag_json_exact_keys(work, "session goals members") || !json_is_object(goals) ||
+        !json_is_object(members) || !goal_account_valid(json_object_get(work, "session")) ||
+        json_object_size(goals) != json_object_size(s->goals) ||
+        (json_object_size(members) != 0u) != (s->active_turn && s->active_goal)) return false;
+    json_object_foreach((json_t *)goals, id, row) {
+        if (!snag_goal_find(s, id) || !goal_account_valid(row)) return false;
+    }
+    json_object_foreach((json_t *)members, id, row) {
+        if (!json_is_true(row) || !json_object_get(goals, id) ||
+            json_object_get(snag_goal_find(s, id), "replaced_by")) return false;
+    }
+    return true;
+}
+
+const json_t *
+snag_goal_account(const struct snag_session *s, const char *id)
+{
+    return json_object_get(json_object_get(s->goal_work, "goals"), id);
+}
+
+const char *
+snag_goal_limit(const json_t *account)
+{
+    const json_t *budget = json_object_get(account, "token_budget");
+    if (!json_is_integer(budget)) return NULL;
+    if (json_integer_value(json_object_get(account, "tokens")) >= json_integer_value(budget))
+        return "budget_limited";
+    if (!json_equal(json_object_get(account, "starts"), json_object_get(account, "known")))
+        return "usage_limited";
+    return NULL;
+}
+
+bool
+snag_goal_turn_budgeted(const struct snag_session *s)
+{
+    const json_t *members = json_object_get(s->goal_work, "members");
+    const char *id;
+    const json_t *member;
+    json_object_foreach((json_t *)members, id, member) {
+        (void)member;
+        if (json_is_integer(json_object_get(snag_goal_account(s, id), "token_budget"))) return true;
+    }
+    return false;
+}
+
+const char *
+snag_goal_turn_limit(const struct snag_session *s)
+{
+    if (s->response_open) return NULL;
+    const json_t *members = json_object_get(s->goal_work, "members");
+    const char *id;
+    const json_t *member;
+    const char *limit = NULL;
+    json_object_foreach((json_t *)members, id, member) {
+        (void)member;
+        const char *reason = snag_goal_limit(snag_goal_account(s, id));
+        if (reason && !strcmp(reason, "usage_limited")) return reason;
+        if (reason) limit = reason;
+    }
+    return limit;
+}
+
 static int
-apply_event(struct snag_session *s, const char *type, const json_t *data, uint64_t seq,
-    bool live, bool importing, char *error, size_t error_size)
+add_account_value(json_t *account, const char *field, uint64_t value)
+{
+    uint64_t current;
+    if (snag_json_integer_u64(account, field, &current) < 0 ||
+        value > (uint64_t)INT64_MAX - current) return snag_errno(EOVERFLOW);
+    return json_object_set_new(account, field, json_integer((json_int_t)(current + value)));
+}
+
+static int
+account_goal_event(json_t *table, const char *id, const struct snag_work_totals *delta,
+    const uint64_t *active_ms, bool time_boundary)
+{
+    json_t *account = json_copy(json_object_get(table, id));
+    const struct snag_work_measure *tokens = &delta->tokens[SNAG_WORK_UNCACHED_PLUS_OUTPUT];
+    int rc = -1;
+    if (account && add_account_value(account, "turns", delta->turns) == 0 &&
+        add_account_value(account, "starts", delta->response_starts) == 0 &&
+        add_account_value(account, "completions", delta->response_completions) == 0 &&
+        add_account_value(account, "known", tokens->known) == 0 &&
+        add_account_value(account, "tokens", tokens->sum) == 0 &&
+        (!time_boundary || (active_ms ? add_account_value(account, "active_ms", *active_ms) :
+                                       add_account_value(account, "time_gaps", 1u)) == 0)) {
+        rc = json_object_set(table, id, account);
+    }
+    json_decref(account);
+    return rc;
+}
+
+static int
+limit_goal_members(struct snag_session *s, const json_t *accounts, json_t *members)
+{
+    json_t *goals = NULL;
+    const char *id;
+    const json_t *member;
+    json_object_foreach(members, id, member) {
+        (void)member;
+        const json_t *goal = snag_goal_find(s, id);
+        if (!snag_goal_limit(json_object_get(accounts, id)) ||
+            json_integer_value(json_object_get(goal, "status")) != SNAG_GOAL_ACTIVE) continue;
+        if (!goals) goals = json_copy(s->goals);
+        json_t *paused = json_copy((json_t *)goal);
+        if (!goals || !paused || json_object_set_new(paused, "status",
+                json_integer(SNAG_GOAL_PAUSED)) < 0 || json_object_set(goals, id, paused) < 0) {
+            json_decref(paused);
+            json_decref(goals);
+            return -1;
+        }
+        json_decref(paused);
+        if (!strcmp(id, s->goal_id)) s->goal_status = SNAG_GOAL_PAUSED;
+    }
+    if (goals) {
+        json_decref(s->goals);
+        s->goals = goals;
+    }
+    return 0;
+}
+
+static int
+reduce_goal_work(struct snag_session *s, const char *type, const json_t *data,
+    const uint64_t *active_ms)
+{
+    const json_t *budget = json_object_get(data, "token_budget");
+    if (!s->goal_work_enabled) return (active_ms || budget) ? snag_errno(EINVAL) : 0;
+    if (budget && !json_is_null(budget) &&
+        (!json_is_integer(budget) || json_integer_value(budget) <= 0)) return snag_errno(EINVAL);
+    if (!strcmp(type, "session_created")) {
+        if (s->goal_work) return snag_errno(EINVAL);
+        s->goal_work = json_pack("{s:o,s:{},s:{}}", "session", empty_goal_account(),
+            "goals", "members");
+        return s->goal_work ? 0 : -1;
+    }
+
+    bool turn = !strcmp(type, "turn_started");
+    bool started = !strcmp(type, "response_started");
+    bool completed = !strcmp(type, "response_completed");
+    bool closed = snag_string_in(type,
+        "turn_completed turn_completed_silent turn_interrupted turn_failed");
+    bool goal = !strcmp(type, "goal_started");
+    bool replaced = !strcmp(type, "goal_replaced");
+    bool interrupted = snag_string_in(type, "response_interrupted response_failed");
+    bool time_boundary = completed || closed;
+    if ((budget && !goal && strcmp(type, "goal_reworded")) || (active_ms && !time_boundary))
+        return snag_errno(EINVAL);
+    if (!(turn || started || completed || closed || goal || replaced || budget || interrupted))
+        return 0;
+
+    json_t *work = json_copy(s->goal_work);
+    json_t *accounts = json_copy(json_object_get(work, "goals"));
+    json_t *members = turn ? json_object() : json_copy(json_object_get(work, "members"));
+    int rc = -1;
+    if (!work || !accounts || !members) goto done;
+    if (goal || replaced || budget) {
+        const char *id = snag_json_string(data, "goal_id");
+        const char *new_id = replaced ? snag_json_string(data, "new_goal_id") : id;
+        json_t *account = goal ? empty_goal_account() : json_copy(json_object_get(accounts, id));
+        bool saved = account && (!budget || json_object_set(account, "token_budget",
+            (json_t *)budget) == 0) && json_object_set(accounts, new_id, account) == 0;
+        json_decref(account);
+        if (!saved) goto done;
+        if (replaced && json_object_get(members, id) &&
+            (json_object_del(members, id) < 0 ||
+                json_object_set_new(members, new_id, json_true()) < 0)) goto done;
+    }
+    if (turn && s->active_goal) {
+        const char *id;
+        const json_t *row;
+        json_object_foreach(s->goals, id, row) {
+            if (json_integer_value(json_object_get(row, "status")) == SNAG_GOAL_ACTIVE &&
+                json_object_set_new(members, id, json_true()) < 0) goto done;
+        }
+        if (!json_object_size(members)) goto done;
+    }
+    if (turn || started || time_boundary) {
+        struct snag_work_totals delta = {.turns = turn, .response_starts = started};
+        if ((completed && report_response_work(&delta, data) < 0) ||
+            account_goal_event(work, "session", &delta, active_ms, time_boundary) < 0) goto done;
+        const char *id;
+        const json_t *active;
+        json_object_foreach(members, id, active) {
+            (void)active;
+            if (account_goal_event(accounts, id, &delta, active_ms, time_boundary) < 0) goto done;
+        }
+    }
+    if ((completed || interrupted || closed) && limit_goal_members(s, accounts, members) < 0)
+        goto done;
+    if (closed) json_object_clear(members);
+    if (json_object_set(work, "goals", accounts) < 0 ||
+        json_object_set(work, "members", members) < 0) goto done;
+    json_decref(s->goal_work);
+    s->goal_work = work;
+    work = NULL;
+    rc = 0;
+done:
+    json_decref(members);
+    json_decref(accounts);
+    json_decref(work);
+    return rc;
+}
+
+static int
+apply_timed_event(struct snag_session *s, const char *type, const json_t *data, uint64_t seq,
+    bool live, bool importing, const uint64_t *active_ms, char *error, size_t error_size)
 {
     if (!strncmp(type, "timer_", 6u)) {
         if (!snag_string_in(type, "timer_scheduled timer_fired timer_cancelled") ||
@@ -3574,12 +3820,15 @@ apply_event(struct snag_session *s, const char *type, const json_t *data, uint64
             s->goal_turn_count = (uint64_t)json_integer_value(
                 json_object_get(snag_goal_find(s, s->goal_id), "turns"));
         }
-        return rc;
+        return rc ? rc : reduce_goal_work(s, type, data, active_ms);
     }
     if (snag_goals_restore(s, 0u, 0u, 0u) < 0) return -1;
     const char *id = snag_json_string(data, "goal_id");
     const json_t *previous = snag_goal_find(s, id);
     bool starting = !strcmp(type, "goal_started");
+    const json_t *budget = json_object_get(data, "token_budget");
+    if (budget && !s->goal_work_enabled)
+        return snag_fail(error, error_size, ENOTSUP, "goal budget requires managed accounting");
     const char *replacement = snag_json_string(data, "new_goal_id");
     if ((starting && previous) || (!starting && !previous) ||
         (replacement && snag_goal_find(s, replacement)))
@@ -3594,11 +3843,13 @@ apply_event(struct snag_session *s, const char *type, const json_t *data, uint64
     uint64_t prompt_offset = (uint64_t)json_integer_value(
         json_object_get(previous, "prompt_offset"));
     uint64_t blocker_seq = (uint64_t)json_integer_value(json_object_get(previous, "blocker_seq"));
+    uint64_t revision = s->goal_revision;
     if (apply_event_one(s, type, data, seq, live, importing, error, error_size) < 0) {
         json_decref(goals);
         return -1;
     }
-    if (starting || replacement || !strcmp(type, "goal_reworded")) {
+    if (starting || replacement ||
+        (!strcmp(type, "goal_reworded") && s->goal_revision != revision)) {
         prompt_seq = seq;
         prompt_offset = starting ? 20u : replacement ? 37u : 21u;
     }
@@ -3623,16 +3874,34 @@ apply_event(struct snag_session *s, const char *type, const json_t *data, uint64
     }
     json_decref(s->goals);
     s->goals = goals;
-    return 0;
+    return reduce_goal_work(s, type, data, active_ms);
+}
+
+static int
+apply_event(struct snag_session *s, const char *type, const json_t *data, uint64_t seq,
+    bool live, bool importing, char *error, size_t error_size)
+{
+    return apply_timed_event(s, type, data, seq, live, importing, NULL, error, error_size);
+}
+
+int
+snag_store_reduce_timed_event(struct snag_session *s, const char *type, const json_t *data,
+    uint64_t sequence, const uint64_t *active_ms, char *error, size_t error_size)
+{
+    if (!s || !type || !json_is_object(data) || !sequence)
+        return snag_fail(error, error_size, EINVAL, "invalid verified state transition");
+    if (active_ms && (!s->goal_work_enabled || !snag_string_in(type,
+            "response_completed turn_completed turn_completed_silent "
+            "turn_interrupted turn_failed")))
+        return snag_fail(error, error_size, EINVAL, "invalid native activity record");
+    return apply_timed_event(s, type, data, sequence, false, true, active_ms, error, error_size);
 }
 
 int
 snag_store_reduce_event(struct snag_session *state, const char *type, const json_t *data,
     uint64_t sequence, char *error, size_t error_size)
 {
-    if (!state || !type || !json_is_object(data) || !sequence)
-        return snag_fail(error, error_size, EINVAL, "invalid verified state transition");
-    return apply_event(state, type, data, sequence, false, true, error, error_size);
+    return snag_store_reduce_timed_event(state, type, data, sequence, NULL, error, error_size);
 }
 
 static ssize_t
@@ -4896,6 +5165,7 @@ clone_session_state(const struct snag_session *source, struct snag_session *stag
     staged->work_context = json_incref(source->work_context);
     staged->cwd_recovery = json_incref(source->cwd_recovery);
     staged->goals = json_incref(source->goals);
+    staged->goal_work = json_incref(source->goal_work);
     staged->timers = json_incref(source->timers);
     staged->active_skills = json_deep_copy(source->active_skills);
     staged->download_queue = json_deep_copy(source->download_queue);
@@ -5646,7 +5916,8 @@ native_history_visit(void *opaque, const struct snag_binary_record *record, uint
     json_t *data = NULL;
     int rc = native_history_project(history, record, sequence, &type, &data);
     if (rc < 0) return -1;
-    size_t visited = record->size + SNAG_BINARY_RECORD_HEADER_SIZE;
+    size_t visited = record->size + SNAG_BINARY_RECORD_HEADER_SIZE +
+        (record->active_time ? 8u : 0u);
     if (!rc && history->remaining != SIZE_MAX) {
         /* Single-copy references can expand far beyond their wire descriptor.
          * Charge the existing page budget for the projected view too, keeping
@@ -5754,7 +6025,8 @@ native_history_cut_visit(void *opaque, const struct snag_binary_record *record, 
 {
     struct native_history_cut *cut = opaque;
     struct native_history *history = &cut->history;
-    size_t bytes = record->size + SNAG_BINARY_RECORD_HEADER_SIZE;
+    size_t bytes = record->size + SNAG_BINARY_RECORD_HEADER_SIZE +
+        (record->active_time ? 8u : 0u);
     if (bytes > cut->budget) return snag_errno(E2BIG);
     if (bytes > history->remaining) return 1;
     const char *type = NULL;
@@ -6249,7 +6521,8 @@ snag_session_binary_snapshot_capture(const struct snag_session *session,
         .core = {.max = SIZE_MAX},
         .provider = {.max = SIZE_MAX},
         .access = {.max = SIZE_MAX},
-        .core_version = session->fork ? SNAG_BINARY_CORE_VERSION : SNAG_BINARY_CORE_BASE_VERSION,
+        .core_version = session->goal_work_enabled ? SNAG_BINARY_CORE_GOAL_WORK_VERSION :
+            session->fork ? SNAG_BINARY_CORE_VERSION : SNAG_BINARY_CORE_BASE_VERSION,
         .provider_version = 1u};
     struct snag_binary_checkpoint_sources origins = {0};
     int rc = -1;
@@ -6351,7 +6624,8 @@ binary_voice_reference(struct snag_binary_session *binary, struct snag_binary_re
 
 static int
 binary_prepare_candidate(
-    struct snag_session *session, const char *type, json_t *data, char *error, size_t error_size)
+    struct snag_session *session, const char *type, json_t *data, const uint64_t *active_ms,
+    char *error, size_t error_size)
 {
     struct snag_binary_session *binary = session->binary;
     struct snag_buf decoded = {.max = SNAG_BINARY_BATCH_MAX};
@@ -6370,14 +6644,15 @@ binary_prepare_candidate(
     candidate->last_time_ms =
         session->next_seq == 1u ? binary->identity.created_ms : snag_time_ms();
     stage = "reducer";
-    if (apply_event(candidate, type, data, session->next_seq, true, false, error, error_size) < 0)
-        goto fail;
+    if (apply_timed_event(candidate, type, data, session->next_seq, true, false, active_ms,
+            error, error_size) < 0) goto fail;
     enum snag_binary_kind kind;
     stage = "literal fields";
     if (snag_binary_legacy_encode(&binary->proposed.field, type, data, &kind) < 0) goto fail;
     struct snag_binary_record record = {.kind = (uint16_t)kind,
         .version = snag_binary_event_version(kind),
         .timestamp_ms = candidate->last_time_ms,
+        .active_time = active_ms != NULL, .active_ms = active_ms ? *active_ms : 0u,
         .payload = binary->proposed.field.data,
         .size = binary->proposed.field.len};
     stage = "voice import boundary";
@@ -6592,7 +6867,7 @@ snag_session_append_public_turn(struct snag_session *session, uint64_t close_seq
 
 static int
 commit_binary_session(struct snag_session *session, const char *type, json_t *data,
-    uint64_t *written_seq, char *error, size_t error_size)
+    const uint64_t *active_ms, uint64_t *written_seq, char *error, size_t error_size)
 {
     struct snag_binary_session *binary = session->binary;
     if (binary->receipt_candidate)
@@ -6616,7 +6891,7 @@ commit_binary_session(struct snag_session *session, const char *type, json_t *da
             binary->io_pending = true;
             binary->retried = true;
         }
-    } else if (binary_prepare_candidate(session, type, data, error, error_size) < 0) {
+    } else if (binary_prepare_candidate(session, type, data, active_ms, error, error_size) < 0) {
         return -1;
     }
     return binary_ack_candidate(session, written_seq, error, error_size);
@@ -6782,8 +7057,8 @@ commit_cursor_changed(const struct snag_session *session,
 
 static int
 session_commit(struct snag_session *session, const char *type, json_t *data,
-    const struct snag_journal_cursor *expected, uint64_t *written_seq, char *error,
-    size_t error_size)
+    const struct snag_journal_cursor *expected, const uint64_t *active_ms,
+    uint64_t *written_seq, char *error, size_t error_size)
 {
     if (session->snapshot_read_only) {
         json_decref(data);
@@ -6807,7 +7082,8 @@ session_commit(struct snag_session *session, const char *type, json_t *data,
             json_decref(data);
             return 1;
         }
-        int rc = commit_binary_session(session, type, data, written_seq, error, error_size);
+        int rc = commit_binary_session(session, type, data, active_ms, written_seq, error,
+            error_size);
         if (!rc && maintenance && session->next_seq - 1u - session->checkpoint_seq >= 128u) {
             int64_t start = session->committed_start;
             int64_t end = session->committed_end;
@@ -6896,7 +7172,21 @@ int
 snag_session_commit(struct snag_session *session, const char *type, json_t *data,
     uint64_t *written_seq, char *error, size_t error_size)
 {
-    return session_commit(session, type, data, NULL, written_seq, error, error_size);
+    return session_commit(session, type, data, NULL, NULL, written_seq, error, error_size);
+}
+
+int
+snag_session_commit_timed(struct snag_session *session, const char *type, json_t *data,
+    uint64_t active_ms, uint64_t *written_seq, char *error, size_t error_size)
+{
+    if (!session->binary || !session->goal_work_enabled || active_ms > INT64_MAX ||
+        !snag_string_in(type,
+            "response_completed turn_completed turn_completed_silent "
+            "turn_interrupted turn_failed")) {
+        json_decref(data);
+        return snag_fail(error, error_size, EINVAL, "invalid native activity event");
+    }
+    return session_commit(session, type, data, NULL, &active_ms, written_seq, error, error_size);
 }
 
 int
@@ -6904,7 +7194,7 @@ snag_session_commit_input_at(struct snag_session *session, json_t *data,
     const struct snag_journal_cursor *expected, uint64_t *written_seq, char *error,
     size_t error_size)
 {
-    return session_commit(session, "input_received", data, expected, written_seq, error,
+    return session_commit(session, "input_received", data, expected, NULL, written_seq, error,
         error_size);
 }
 

@@ -392,6 +392,7 @@ int snag_binary_checkpoint_voice_read(int fd, const struct snag_binary_anchor *,
  * callbacks, derived caches and unreachable private string owners are omitted. */
 #define SNAG_BINARY_CORE_BASE_VERSION 6u
 #define SNAG_BINARY_CORE_VERSION 7u
+#define SNAG_BINARY_CORE_GOAL_WORK_VERSION 8u
 int snag_binary_checkpoint_core_encode(struct snag_buf *,
     const struct snag_binary_checkpoint_sources *, const struct snag_session *);
 /* Reproduce an older core layout for independent prefix comparison. Version3

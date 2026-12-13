@@ -1137,10 +1137,12 @@ snag_app_request_build(struct app_state *app, const json_t *steering, unsigned i
         .opaque = app,
         .history_orientation = fallback_history_only ? SNAG_HISTORY_ORIENTATION_RECOVERY
                                                      : app->history_orientation,
-        .goal_recovery_rebase = fallback_history_only || app->history_recovery_rebase};
+        .goal_recovery_rebase = fallback_history_only || app->history_recovery_rebase,
+        .goal_budget_wrapup = app->goal_budget_wrapup};
 
-    if (snag_app_skills_refresh(app, error, error_size) < 0) return -1;
-    if (snag_mcp_prepare(app->mcp, &app->session,
+    if (!control.goal_budget_wrapup && snag_app_skills_refresh(app, error, error_size) < 0)
+        return -1;
+    if (!control.goal_budget_wrapup && snag_mcp_prepare(app->mcp, &app->session,
             snag_app_active_input_pump, app) < 0)
         return snag_errorf(error, error_size, "cannot freeze MCP catalog");
     control.mcp_tools = snag_mcp_tools(app->mcp);
@@ -1159,15 +1161,19 @@ snag_app_request_build(struct app_state *app, const json_t *steering, unsigned i
     if (snag_context_continuation_scope(
             app->turn_provider, app->turn_model, credential, continuation_scope) < 0)
         return snag_errorf(error, error_size, "cannot bind provider continuation");
-    if (snag_app_irc_summary_take(app, error, error_size) < 0) return -1;
+    if (!control.goal_budget_wrapup && snag_app_irc_summary_take(app, error, error_size) < 0)
+        return -1;
     struct snag_buf replies = {.max = SNAG_MAX_IRC_SNAPSHOT};
     if (reply_context(app, &replies) < 0 || snag_app_provider_activity(app, true) < 0) {
         snag_buf_free(&replies);
         return -1;
     }
     control.irc_replies = (const char *)replies.data;
+    /* One final summary has a separate bound even with a large model output limit. */
+    uint64_t max_output = app->turn_capacity.max_output_tokens;
+    if (control.goal_budget_wrapup && (!max_output || max_output > 512u)) max_output = 512u;
     rc = snag_context_build(&app->session, app->turn_model, app->turn_effort, cycle, steering,
-        app->turn_capacity.max_output_tokens, app->turn_capacity.max_output_tokens, app->config,
+        max_output, max_output != 0u, app->config,
         continuation_scope, &app->turn_instructions, visibility, projection, error, error_size,
         &control);
     int context_errno = errno;

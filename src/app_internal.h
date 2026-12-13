@@ -278,6 +278,8 @@ struct app_state {
     bool turn_prompt_seen; /* This turn has displayed an active composer. */
     enum snag_policy_stop turn_policy_stopped;
     uint64_t input_received_ms;
+    uint64_t goal_work_clock;
+    bool goal_budget_wrapup;
     unsigned int recovery_delay_ms;
     /* Consecutive failed compaction attempts; bounded so a provider that keeps
      * aborting the summary request cannot hold the session. Reset by a

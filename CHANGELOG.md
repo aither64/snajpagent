@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Set token budgets for managed goals and read their recorded usage.
+
 - Support supervisor-controlled IRC for fresh managed sessions on Linux.
 
 - Allow a Linux supervisor to provide one tool to a new managed session.

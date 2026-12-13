@@ -48,6 +48,7 @@ struct snag_context_control {
      * process/capacity recovery boundary. An idle resume followed by a new
      * goal may still need orientation, but must retain ordinary history. */
     bool goal_recovery_rebase;
+    bool goal_budget_wrapup;
     const char *irc_replies;
     const json_t *mcp_tools; /* Borrowed, immutable active-turn catalog. */
     const char *host_instructions;

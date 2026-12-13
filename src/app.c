@@ -819,6 +819,7 @@ bool
 snag_app_provider_retry_allowed(const void *opaque)
 {
     const struct app_state *app = opaque;
+    if (snag_goal_turn_budgeted(&app->session)) return false;
 #if SNAJPAGENT_VM
     if (app->managed_subscription_primary && app->config->fallback_model[0] &&
         app->session.active_turn &&
@@ -1151,6 +1152,14 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     json_t *voice_event = app->voice ? json_incref(data) : NULL;
     json_t *accounting =
         snag_string_in(type, "response_started response_completed") ? json_incref(data) : NULL;
+    bool goal_work_attributed = app->session.goal_work_enabled && app->session.active_goal;
+    bool start_clock = app->session.goal_work_enabled && !strcmp(type, "turn_started");
+    bool finish_clock = app->session.goal_work_enabled && snag_string_in(type,
+        "turn_completed turn_completed_silent turn_interrupted turn_failed");
+    bool record_clock = finish_clock ||
+        (app->session.goal_work_enabled && !strcmp(type, "response_completed"));
+    uint64_t clock = start_clock || record_clock ? snag_monotonic_ms() : 0u;
+    bool measured = record_clock && app->goal_work_clock && clock >= app->goal_work_clock;
     const char *refusal = NULL;
     int committed;
     bool generation_lease = false;
@@ -1196,7 +1205,9 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
             }
         } else {
             if (admission) admission->attempted = true;
-            committed = snag_session_commit(&app->session, type, data, &seq, error, error_size);
+            committed = measured ? snag_session_commit_timed(&app->session, type, data,
+                clock - app->goal_work_clock, &seq, error, error_size) :
+                snag_session_commit(&app->session, type, data, &seq, error, error_size);
         }
         if (!committed && managed_first) {
             app->managed_initial_sha256 = NULL;
@@ -1214,6 +1225,8 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
 #endif
         if (generation_lease) snag_ui_view_admission_release(&app->ui);
     }
+    if (finish_clock || committed < 0) app->goal_work_clock = 0u;
+    else if (start_clock || measured) app->goal_work_clock = clock;
 #if SNAJPAGENT_VM
     if (submit_lease) snag_ui_view_admission_release(&app->ui);
     if (committed < 0 && (!direct || (admission && admission->attempted)))
@@ -1327,7 +1340,11 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
         if (!committed) admission->sequence = seq;
     }
     /* Goal revisions follow durable engine commits, including a failed repaint. */
-    if (!committed && (!strncmp(type, "goal_", 5u) ||
+    bool updates_goal_work = goal_work_attributed &&
+        snag_string_in(type, "response_started response_completed response_failed "
+                            "response_interrupted turn_completed turn_completed_silent "
+                            "turn_interrupted turn_failed");
+    if (!committed && (!strncmp(type, "goal_", 5u) || updates_goal_work ||
             (!strcmp(type, "turn_started") && app->session.active_goal)))
         app->ui.goal_set_revision = seq;
     if (!committed && observes_route) {
@@ -6220,7 +6237,8 @@ start_turn_fallback(struct app_state *app, struct turn_retry *retry, const char 
 {
     const struct snag_provider_failure_classification classification =
         snag_provider_failure_classify(failure);
-    if (app->session.turn_fallback_active || failure->new_input || app->interrupt_requested ||
+    if (snag_goal_turn_budgeted(&app->session) || app->session.turn_fallback_active ||
+        failure->new_input || app->interrupt_requested ||
         app->input_closed || app->model_switch_requested || app->control_requested ||
         !classification.fallback ||
         !strcmp(fallback_model(app), "off")) return 0;
@@ -6852,7 +6870,7 @@ finish_user_interrupt(struct app_state *app, const char *turn_id, char *error, s
 
 /* The caller owns the ordinary-turn budget; active goals have no ceiling. */
 static int
-turn_recovery_wait(struct app_state *app, struct turn_retry *retry)
+wait_for_turn_recovery(struct app_state *app, struct turn_retry *retry)
 {
     enum snag_goal_status initial_goal_status = snag_goals_status(&app->session);
     bool goal = initial_goal_status == SNAG_GOAL_ACTIVE;
@@ -6930,6 +6948,19 @@ turn_recovery_wait(struct app_state *app, struct turn_retry *retry)
     if (snag_goals_status(&app->session) != initial_goal_status) return 1;
     app->steering_requested = false;
     return 0;
+}
+
+static int
+turn_recovery_wait(struct app_state *app, struct turn_retry *retry)
+{
+    uint64_t before = app->goal_work_clock ? snag_monotonic_ms() : 0u;
+    int rc = wait_for_turn_recovery(app, retry);
+    if (app->goal_work_clock) {
+        uint64_t after = snag_monotonic_ms();
+        if (!before || after < before) app->goal_work_clock = 0u;
+        else if (app->goal_work_clock <= before) app->goal_work_clock += after - before;
+    }
+    return rc;
 }
 
 static int
@@ -7901,6 +7932,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
     char rejected_request_hash[SNAG_SHA256_HEX_LEN + 1u] = {0};
     bool compacted_before_response = false;
     bool skip_proactive_compaction = false;
+    bool wrapup_requested = false;
     unsigned int cyber_clarifications = 0u;
     bool continuing = app->session.active_turn;
     bool retry_skills = app->retry_skill_binding ||
@@ -8084,6 +8116,13 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         memset(&provider_failure, 0, sizeof(provider_failure));
         error[0] = '\0';
         if (snag_app_hold_lost_goal_lease(app)) goto user_interrupted;
+        if (snag_goal_turn_limit(&app->session) &&
+            (!app->goal_budget_wrapup || wrapup_requested)) {
+            retry->stop_retries = true;
+            result = finish_turn_failure(app, retry, turn_id, "provider_failure", "provider",
+                "The goal limit prevents another request.", error, sizeof(error));
+            goto out;
+        }
         bool reconfigured =
             (app->session.pending_controls & (SNAG_CONTROL_CONFIG | SNAG_CONTROL_RELOAD)) != 0u;
         if (apply_controls(app) < 0) goto fail;
@@ -8286,8 +8325,9 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             goto out;
         }
         if (snag_app_provider_activity(app, true) < 0) goto fail;
-        provider_rc = snag_app_provider_count(app, projection.count_request.value, &credential,
-            &projection.input_tokens_bound, &count_method, error, sizeof(error));
+        provider_rc = app->goal_budget_wrapup ? SNAG_APP_COUNT_SKIPPED :
+            snag_app_provider_count(app, projection.count_request.value, &credential,
+                &projection.input_tokens_bound, &count_method, error, sizeof(error));
         if (snag_app_provider_activity(app, false) < 0) goto fail;
         if (provider_rc == 1 &&
             (app->steering_requested || app->control_requested || app->model_switch_requested))
@@ -8547,6 +8587,20 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
 #if SNAJPAGENT_VM
         struct snag_journal_cursor protected_dispatch = {0};
 #endif
+        if (app->goal_budget_wrapup) {
+            const json_t *request = projection.create_request.value;
+            const json_t *tools = json_object_get(request, "tools");
+            uint64_t max_output;
+            if (!json_is_array(tools) || json_array_size(tools) ||
+                !snag_string_in(snag_json_string(request, "tool_choice"), "none") ||
+                snag_json_integer_u64(request, "max_output_tokens", &max_output) < 0 ||
+                !max_output || max_output > 512u) {
+                result = finish_turn_failure(app, retry, turn_id, "provider_failure", "provider",
+                    "The goal limit prevents another request.", error, sizeof(error));
+                goto out;
+            }
+            wrapup_requested = true;
+        }
         app->response_started_ms = snag_monotonic_ms();
         if (commit_event(app, "response_started",
                 snag_app_response_started_data(app, turn_id, response_id, cycle, &projection,
@@ -8604,7 +8658,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             if (snag_ui_fallback_daybreak(
                     &app->ui, &app->session, turn_id, response_id, "requested", program) < 0)
                 goto fail;
-        } else {
+        } else if (!app->goal_budget_wrapup) {
             snag_app_irc_summary_start(app, &projection, &credential);
         }
 #if SNAJPAGENT_VM
@@ -9024,6 +9078,25 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         json_decref(input);
         snag_secret_set_free(&protection);
         if (completed_rc < 0) goto fail;
+        const char *limit = snag_goal_turn_limit(&app->session);
+        bool limited = limit != NULL;
+        if (limited) retry->stop_retries = true;
+        if (limited && decision.outcome == SNAG_GRAPH_CALLS) {
+            if (terminalize_pending(app, turn_id, "goal_budget", error, sizeof(error)) < 0 ||
+                (app->session.process_count && snag_app_close_active_processes(app, turn_id,
+                    "provider_failure", false, error, sizeof(error)) < 0)) goto fail;
+            if (app->goal_budget_wrapup || !strcmp(limit, "usage_limited") ||
+                snag_auth_uses_codex(app->turn_provider->auth)) {
+                const char *message = app->goal_budget_wrapup ?
+                    "The summary requested a tool. Tools are unavailable during goal wrap-up." :
+                    "The goal limit prevents another request.";
+                result = finish_turn_failure(app, retry, turn_id, "provider_failure", "provider",
+                    message, error, sizeof(error));
+                goto out;
+            }
+            app->goal_budget_wrapup = true;
+            continue;
+        }
         if (daybreak_call && snag_ui_fallback_daybreak(
                 &app->ui, &app->session, turn_id, response_id,
                 decision.outcome == SNAG_GRAPH_CALLS || decision.outcome == SNAG_GRAPH_FINAL
@@ -9117,7 +9190,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
          * requested deferral is different: it intentionally crosses the turn
          * boundary and waits for the next turn. Calls are admitted below before
          * either path can advance. */
-        if (app->session.pending_steering_count && !app->session.steering_deferred &&
+        if (!limited && app->session.pending_steering_count && !app->session.steering_deferred &&
             decision.outcome != SNAG_GRAPH_CALLS) {
             app->steering_requested = false;
             continue;
@@ -9152,8 +9225,9 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             retry->last_failure_key_present = false;
             app->recovery_delay_ms = 0u;
         }
-        if (app->networked && !app->session.active_read_only && !app->session.steering_deferred &&
-            snag_app_irc_replies_pending(app) && !app->session.irc_reply_reminded &&
+        if (!limited && app->networked && !app->session.active_read_only &&
+            !app->session.steering_deferred && snag_app_irc_replies_pending(app) &&
+            !app->session.irc_reply_reminded &&
             (decision.outcome == SNAG_GRAPH_NONPRODUCTIVE || decision.outcome == SNAG_GRAPH_FINAL ||
                 decision.outcome == SNAG_GRAPH_REFUSAL)) {
             char steering_id[SNAG_ID_HEX_LEN + 1u];
@@ -9237,7 +9311,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 report_message = "final answer could not be written to stdout";
                 goto output_fail;
             }
-            if (!fallback_call && !skip_proactive_compaction &&
+            if (!limited && !fallback_call && !skip_proactive_compaction &&
                 snag_app_compact_after_turn(app, error, sizeof(error)) < 0)
                 (void)app_warning(app, error);
             result = 0;
@@ -9309,6 +9383,7 @@ out:
     snag_secret_set_free(&protection);
     snag_credential_clear(&credential);
     snag_instructions_free(&app->turn_instructions);
+    app->goal_budget_wrapup = false;
     return result;
 }
 
@@ -9635,6 +9710,7 @@ run_tracked_turn(struct app_state *app, const char *prompt, const struct snag_qu
             (void)app_error(app, error);
     }
     app->recovery_delay_ms = 0u;
+    app->goal_work_clock = 0u;
     app->input_received_ms = 0u;
     app->ui.input_received_ms = 0u;
     json_decref(retained_content);
@@ -10981,12 +11057,14 @@ view_goal_mutate(struct app_state *app)
     const json_t *request = ui->frontend_message;
     const char *action = snag_json_string(request, "action");
     const char *wording = snag_json_string(request, "objective");
+    const json_t *budget = json_object_get(request, "token_budget");
     const char *requested_id = snag_json_string(request, "goal_id");
     char id[SNAG_ID_HEX_LEN + 1u];
     const char *event = "";
     const char *status = "rejected";
     const char *reason = "conflict";
     bool create = !strcmp(action, "create");
+    bool edit = !strcmp(action, "edit");
     bool pause = !strcmp(action, "pause");
     bool resume = !strcmp(action, "resume");
     uint64_t seq = 0u;
@@ -10996,6 +11074,7 @@ view_goal_mutate(struct app_state *app)
     if (snag_ui_view_admission_acquire(ui, ui->input_attachment) < 0)
         return snag_ui_view_result(ui, ui->view_request, status, 0u, reason);
     const json_t *goal = create ? NULL : snag_goal_find(session, requested_id);
+    const json_t *account = create ? NULL : snag_goal_account(session, requested_id);
     enum snag_goal_status state = (enum snag_goal_status)json_integer_value(
         json_object_get(goal, "status"));
     if (!goal_request_scope(app, request)) {
@@ -11012,11 +11091,13 @@ view_goal_mutate(struct app_state *app)
         (wording && (!goal_wording_valid(app, wording) ||
             json_is_true(json_object_get(goal, "locked"))))) {
         reason = "unavailable";
-    } else if (json_object_get(request, "token_budget")) {
+    } else if ((budget && !session->goal_work_enabled) || (resume && snag_goal_limit(account))) {
         reason = "unavailable";
     } else {
         reason = "unavailable";
-        bool same = (!create && wording && !strcmp(wording, snag_json_string(goal, "prompt"))) ||
+        const char *old_wording = snag_json_string(goal, "prompt");
+        bool same_budget = !budget || json_equal(budget, json_object_get(account, "token_budget"));
+        bool same = (edit && (!wording || !strcmp(wording, old_wording)) && same_budget) ||
             (pause && state == SNAG_GOAL_PAUSED) || (resume && state == SNAG_GOAL_ACTIVE);
         if (create && snag_random_id(id) == 0) {
             event = "goal_started";
@@ -11024,10 +11105,10 @@ view_goal_mutate(struct app_state *app)
         } else if (!create && snag_strcpy(id, sizeof(id), requested_id)) {
             if (same) {
                 status = "noop";
-            } else if (wording) {
+            } else if (edit) {
                 event = "goal_reworded";
                 data = json_pack("{s:s,s:s,s:s}",
-                    "goal_id", id, "actor", "user", "prompt", wording);
+                    "goal_id", id, "actor", "user", "prompt", wording ? wording : old_wording);
             } else if (pause) {
                 event = "goal_paused";
                 data = json_pack("{s:s,s:s}", "goal_id", id, "reason", "user");
@@ -11035,6 +11116,10 @@ view_goal_mutate(struct app_state *app)
                 event = resume ? "goal_resumed" : "goal_cancelled";
                 data = json_pack("{s:s}", "goal_id", id);
             }
+        }
+        if (data && budget && json_object_set(data, "token_budget", (json_t *)budget) < 0) {
+            json_decref(data);
+            data = NULL;
         }
         if (data) {
             char error[128];
@@ -12245,6 +12330,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
             invalid_message = "configured prompt cannot be rendered with the current selection";
             goto invalid;
         }
+        app.session.goal_work_enabled = managed && managed->goal_policy;
         int prepared = managed && managed->fork
             ? snag_session_prepare_fork(&app.session,
                   snag_json_string(managed->fork, "child"), cwd,

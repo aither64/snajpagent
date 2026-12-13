@@ -14,6 +14,7 @@
 #define SNAG_BINARY_BATCH_MAX (SNAG_MAX_EVENT_LINE + SNAG_BINARY_RECORD_HEADER_SIZE + \
     SNAG_BINARY_BATCH_HEADER_SIZE + SNAG_BINARY_BATCH_FOOTER_SIZE)
 #define SNAG_BINARY_RECORD_OPTIONAL 1u
+#define SNAG_BINARY_RECORD_ACTIVE_TIME 2u
 #define SNAG_BINARY_REF_SIZE 16u
 #define SNAG_BINARY_LEGACY_CHECKPOINT 0x8000u
 #define SNAG_BINARY_LEGACY_CHECKPOINT_SIZE 48u
@@ -45,6 +46,8 @@ struct snag_binary_identity {
 };
 
 #define SNAG_BINARY_FEATURE_FORK UINT64_C(1)
+#define SNAG_BINARY_FEATURE_GOAL_WORK UINT64_C(2)
+#define SNAG_BINARY_FEATURES (SNAG_BINARY_FEATURE_FORK | SNAG_BINARY_FEATURE_GOAL_WORK)
 
 /* A verified boundary. The first predecessor digest binds the immutable header;
  * later digests bind the entire previous batch. These are file byte offsets. */
@@ -124,6 +127,8 @@ struct snag_binary_record {
     uint64_t timestamp_ms;
     const unsigned char *payload;
     size_t size;
+    uint64_t active_ms;
+    bool active_time;
 };
 
 struct snag_binary_batch {

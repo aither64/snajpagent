@@ -2089,7 +2089,7 @@ apply_session(struct snag_ui_display *display, const struct snag_ui_command *com
             command->data.listen.direct_tail_access);
         if (command->data.listen.goal_directory) {
             snag_view_server_goal_directory(display->view, command->data.listen.goal_access,
-                session->goals, session->next_seq - 1u);
+                session->goals, session->goal_work, session->next_seq - 1u);
         }
         memcpy(command->data.listen.instance, snag_view_server_instance(display->view),
             SNAG_ID_HEX_LEN + 1u);
@@ -2524,7 +2524,7 @@ apply_message(struct snag_ui_display *display, struct snag_ui_command *command, 
         uint64_t revision;
         if (!display->frontend && command->goals &&
             snag_json_integer_u64(command->data.voice, "goal_set_revision", &revision) == 0)
-            snag_view_server_goals(display->view, command->goals, revision);
+            snag_view_server_goals(display->view, command->goals, command->goal_work, revision);
 #endif
         if (display->frontend) {
             const json_t *audio = json_object_get(command->data.voice, "audio");
@@ -4148,7 +4148,7 @@ snag_ui_view_state_tail(struct snag_ui *ui, const struct snag_session *session,
 #endif
     const json_t *goals = session->goals ? session->goals : json_null();
     int rc = snag_ui_send(ui, (struct snag_ui_command){.kind = SNAG_UI_VIEW_STATE,
-        .goals = ui->view_goal_directory ? goals : NULL,
+        .goals = ui->view_goal_directory ? goals : NULL, .goal_work = session->goal_work,
         .direct_tail = ui->direct_tail_access ? tail : NULL, .data.voice = state});
     json_decref(state);
     if (!rc) ui->view_state_seq = session->next_seq;

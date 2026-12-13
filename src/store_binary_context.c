@@ -607,10 +607,13 @@ snag_store_materialize_binary_context_checkpoint(struct snag_session *source,
         restored->pending_log) {
         return snag_fail(error, error_size, EINVAL, "invalid native checkpoint target");
     }
-    if ((frame->core.version != 2u && frame->core.version != 3u && frame->core.version != 4u &&
+    bool goal_work = (frame->identity.required_read & SNAG_BINARY_FEATURE_GOAL_WORK) != 0u;
+    if (goal_work != (frame->core.version == SNAG_BINARY_CORE_GOAL_WORK_VERSION) ||
+        (frame->core.version != 2u && frame->core.version != 3u && frame->core.version != 4u &&
         frame->core.version != 5u && frame->core.version != 6u &&
-        frame->core.version != SNAG_BINARY_CORE_VERSION) || frame->provider.version != 1u ||
-        frame->access.version != 1u || !frame->access.size) {
+        frame->core.version != SNAG_BINARY_CORE_VERSION &&
+        frame->core.version != SNAG_BINARY_CORE_GOAL_WORK_VERSION) ||
+        frame->provider.version != 1u || frame->access.version != 1u || !frame->access.size) {
         return snag_fail(error, error_size, ENOTSUP, "native checkpoint sections unavailable");
     }
     struct snag_binary_checkpoint_encoder dimensions;
@@ -1335,7 +1338,9 @@ verify_checkpoint(int fd, const struct snag_binary_anchor *boundary,
     if (snag_binary_checkpoint_frame_decode(bytes, size, &identity, boundary, &frame) != 0 ||
         (frame.core.version != 2u && frame.core.version != 3u && frame.core.version != 4u &&
             frame.core.version != 5u && frame.core.version != 6u &&
-            frame.core.version != SNAG_BINARY_CORE_VERSION) || frame.provider.version != 1u) {
+            frame.core.version != SNAG_BINARY_CORE_VERSION &&
+            frame.core.version != SNAG_BINARY_CORE_GOAL_WORK_VERSION) ||
+        frame.provider.version != 1u) {
         return snag_fail(error, error_size, EINVAL, "invalid native checkpoint frame");
     }
     struct snag_binary_checkpoint_provider view;

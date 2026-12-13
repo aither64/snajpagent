@@ -4503,8 +4503,8 @@ UTC provenance and the displayed clock describe different events.
 .SS Goals
 Current source retains several independent persistent goals. The model receives
 every goal and state and chooses useful work among active goals. Automatic turns
-continue while any goal is active, with no per-goal turn or step budget. Blocking
-or completing one goal leaves others unchanged. With no active goals, explicit
+continue while an eligible goal is active. Blocking or completing one goal
+leaves others unchanged. With no active goals, explicit
 pauses and recorded blockers remain in force. Terminal and replaced goals remain
 visible in the list and history.
 .PP
@@ -4526,6 +4526,12 @@ A supervisor can put goal changes on hold while it updates the session's
 policy. You can still view and pause goals. When the hold ends, use
 .B /goal resume ID
 to continue a paused goal.
+.PP
+A supervisor can set a token budget for a goal. If the goal reaches its budget
+or the session cannot verify its usage, work on that goal stops. If the provider
+supports an output limit, the current turn can finish with one brief summary
+without tools. The summary counts toward usage. Check the remaining budget
+before resuming the goal.
 .PP
 An explicitly requested new goal can start while an existing goal is blocked.
 The blocked goal retains its state and dependency, including after session resume.

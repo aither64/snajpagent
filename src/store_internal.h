@@ -97,6 +97,8 @@ int snag_store_reconcile_legacy(struct snag_session *source, struct snag_session
 /* Shared strict state transition for verified history. The caller supplies a
  * provisional state/clock and validated record identity and discards it on error.
  * No live filesystem checks or legacy invalid-transition downgrade. */
+int snag_store_reduce_timed_event(struct snag_session *, const char *, const json_t *,
+    uint64_t sequence, const uint64_t *active_ms, char *, size_t);
 int snag_store_reduce_event(struct snag_session *state, const char *type, const json_t *data,
     uint64_t sequence, char *error, size_t error_size);
 

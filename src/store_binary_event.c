@@ -2123,7 +2123,8 @@ timer_kind(enum snag_binary_kind kind)
 static bool
 goal_kind(enum snag_binary_kind kind)
 {
-    return kind >= SNAG_BINARY_GOAL_STARTED && kind <= SNAG_BINARY_GOAL_BLOCKED_WAIT_FOR;
+    return (kind >= SNAG_BINARY_GOAL_STARTED && kind <= SNAG_BINARY_GOAL_BLOCKED_WAIT_FOR) ||
+        kind == SNAG_BINARY_GOAL_STARTED_BUDGET || kind == SNAG_BINARY_GOAL_REWORDED_BUDGET;
 }
 
 /* Count each field's historical owners against the canonical journal depth. */
@@ -2666,7 +2667,8 @@ tool_result_valid(const struct snag_binary_tool_result *result)
         return (reason >= SNAG_BINARY_TOOL_PROTOCOL_CONFLICT &&
             reason <= SNAG_BINARY_TOOL_RULE_REJECTED) ||
             (reason >= SNAG_BINARY_TOOL_MCP_UNAVAILABLE &&
-                reason <= SNAG_BINARY_TOOL_MCP_TRANSPORT);
+                reason <= SNAG_BINARY_TOOL_MCP_TRANSPORT) ||
+            reason == SNAG_BINARY_TOOL_GOAL_BUDGET;
     case SNAG_BINARY_TOOL_OUTCOME_UNKNOWN:
         return reason == SNAG_BINARY_TOOL_OWNER_LOST ||
             reason == SNAG_BINARY_TOOL_UNREAPED_AFTER_SIGKILL ||
@@ -4689,13 +4691,19 @@ encode_fields(struct snag_buf *out, const struct snag_binary_event *event)
         if (snag_buf_append(out, event->data.goal.replacement, 16u) < 0) return -1;
         /* fall through */
     case SNAG_BINARY_GOAL_REWORDED:
+    case SNAG_BINARY_GOAL_REWORDED_BUDGET:
     case SNAG_BINARY_GOAL_COMPLETED:
         if (!actor_valid(event->data.goal.actor)) return invalid();
         if (write_uint(out, event->data.goal.actor, 1u) < 0) return -1;
         if (event->kind == SNAG_BINARY_GOAL_COMPLETED) return 0;
         /* fall through */
     case SNAG_BINARY_GOAL_STARTED:
-        return write_text(out, event->data.goal.text, 1u, SNAG_MAX_GOAL_PROMPT);
+    case SNAG_BINARY_GOAL_STARTED_BUDGET:
+        if (write_text(out, event->data.goal.text, 1u, SNAG_MAX_GOAL_PROMPT) < 0) return -1;
+        if (event->kind != SNAG_BINARY_GOAL_STARTED_BUDGET &&
+            event->kind != SNAG_BINARY_GOAL_REWORDED_BUDGET) return 0;
+        if (event->data.goal.token_budget > INT64_MAX) return invalid();
+        return write_uint(out, event->data.goal.token_budget, 8u);
     case SNAG_BINARY_GOAL_BLOCKED:
     case SNAG_BINARY_GOAL_BLOCKED_WAIT_FOR:
         if (event->data.goal.actor != SNAG_BINARY_MODEL) return invalid();
@@ -4754,6 +4762,8 @@ static const struct {
     {SNAG_BINARY_GOAL_STARTED, "goal_started"},
     {SNAG_BINARY_GOAL_REPLACED, "goal_replaced"},
     {SNAG_BINARY_GOAL_REWORDED, "goal_reworded"},
+    {SNAG_BINARY_GOAL_STARTED_BUDGET, "goal_started"},
+    {SNAG_BINARY_GOAL_REWORDED_BUDGET, "goal_reworded"},
     {SNAG_BINARY_GOAL_LOCK_CHANGED, "goal_lock_changed"},
     {SNAG_BINARY_GOAL_PAUSED, "goal_paused"},
     {SNAG_BINARY_GOAL_BLOCKED, "goal_blocked"},
@@ -5039,13 +5049,19 @@ decode_fields(struct fields *fields, struct snag_binary_event *event)
         if (!read_id(fields, event->data.goal.replacement)) return false;
         /* fall through */
     case SNAG_BINARY_GOAL_REWORDED:
+    case SNAG_BINARY_GOAL_REWORDED_BUDGET:
     case SNAG_BINARY_GOAL_COMPLETED:
         if (!read_uint(fields, 1u, &value) || !actor_valid(value)) return false;
         event->data.goal.actor = (enum snag_binary_actor)value;
         if (event->kind == SNAG_BINARY_GOAL_COMPLETED) return true;
         /* fall through */
     case SNAG_BINARY_GOAL_STARTED:
-        return read_text(fields, &event->data.goal.text, 1u, SNAG_MAX_GOAL_PROMPT);
+    case SNAG_BINARY_GOAL_STARTED_BUDGET:
+        if (!read_text(fields, &event->data.goal.text, 1u, SNAG_MAX_GOAL_PROMPT)) return false;
+        return (event->kind != SNAG_BINARY_GOAL_STARTED_BUDGET &&
+                event->kind != SNAG_BINARY_GOAL_REWORDED_BUDGET) ||
+            (read_uint(fields, 8u, &event->data.goal.token_budget) &&
+                event->data.goal.token_budget <= INT64_MAX);
     case SNAG_BINARY_GOAL_BLOCKED:
     case SNAG_BINARY_GOAL_BLOCKED_WAIT_FOR:
         if (!read_uint(fields, 1u, &value) || value != SNAG_BINARY_MODEL) return false;
@@ -5290,8 +5306,10 @@ find_control_text(const struct snag_binary_batch *batch, uint64_t sequence,
         source.text = source.event.data.timer.text;
         break;
     case SNAG_BINARY_GOAL_STARTED:
+    case SNAG_BINARY_GOAL_STARTED_BUDGET:
     case SNAG_BINARY_GOAL_REPLACED:
     case SNAG_BINARY_GOAL_REWORDED:
+    case SNAG_BINARY_GOAL_REWORDED_BUDGET:
     case SNAG_BINARY_GOAL_BLOCKED:
     case SNAG_BINARY_GOAL_BLOCKED_WAIT_FOR:
         source.text = source.event.data.goal.text;

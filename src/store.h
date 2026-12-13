@@ -241,6 +241,8 @@ struct snag_session {
     json_t *cwd_recovery; /* Automatic switch receipt, retained until explicit navigation. */
     /* Scalar goal fields retain the legacy last-event view. */
     json_t *goals; /* Immutable ID-keyed goal states. */
+    json_t *goal_work; /* Immutable response coverage and frozen turn membership. */
+    bool goal_work_enabled;
     json_t *timers; /* Immutable ID-keyed armed timers. */
     json_t *active_skills; /* Exact journal-owned snapshots, including task/goal bindings. */
     json_t *download_queue;    /* Pending workstation downloads, durable in the journal. */
@@ -345,6 +347,11 @@ struct snag_session {
 
 const char *snag_goal_status_name(enum snag_goal_status status);
 bool snag_goal_unfinished(enum snag_goal_status status);
+bool snag_goal_work_valid(const struct snag_session *, const json_t *);
+const json_t *snag_goal_account(const struct snag_session *, const char *);
+const char *snag_goal_limit(const json_t *account);
+bool snag_goal_turn_budgeted(const struct snag_session *);
+const char *snag_goal_turn_limit(const struct snag_session *);
 enum snag_goal_status snag_goals_status(const struct snag_session *);
 const json_t *snag_goal_find(const struct snag_session *, const char *);
 const json_t *snag_goal_select(const struct snag_session *, const char *);
@@ -499,6 +506,8 @@ int snag_session_commit(struct snag_session *session, const char *type, json_t *
 /* Commit input_received only at the given journal end after normal upkeep.
  * The caller owns admission exclusion. Returns 1 for a stale cursor before
  * input staging, 0 for a committed input, or -1 on failure. Consumes data. */
+int snag_session_commit_timed(struct snag_session *, const char *, json_t *,
+    uint64_t active_ms, uint64_t *written_seq, char *, size_t);
 int snag_session_commit_input_at(struct snag_session *session, json_t *data,
     const struct snag_journal_cursor *expected, uint64_t *written_seq, char *error,
     size_t error_size);

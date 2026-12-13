@@ -47,6 +47,8 @@ enum snag_binary_kind {
     SNAG_BINARY_GOAL_CANCELLED = 72,
     SNAG_BINARY_GOAL_BLOCKED_WAIT_FOR = 73,
     SNAG_BINARY_RETRY_AUTO_CHANGED = 74,
+    SNAG_BINARY_GOAL_STARTED_BUDGET = 75,
+    SNAG_BINARY_GOAL_REWORDED_BUDGET = 76,
     SNAG_BINARY_INPUT_RECEIVED = 96,
     SNAG_BINARY_INPUT_CANCELLED = 97,
     SNAG_BINARY_STEERING_ADDED = 98,
@@ -760,7 +762,7 @@ enum snag_binary_tool_reason {
     SNAG_BINARY_TOOL_STEERING_HANDOFF = 22, SNAG_BINARY_TOOL_OUTPUT_DRAIN_TIMEOUT = 23,
     SNAG_BINARY_TOOL_MCP_UNAVAILABLE = 24, SNAG_BINARY_TOOL_MCP_APPROVAL = 25,
     SNAG_BINARY_TOOL_MCP_ARGUMENTS = 26, SNAG_BINARY_TOOL_MCP_TRANSPORT = 27,
-    SNAG_BINARY_TOOL_MCP_UNKNOWN = 28
+    SNAG_BINARY_TOOL_MCP_UNKNOWN = 28, SNAG_BINARY_TOOL_GOAL_BUDGET = 29
 };
 
 enum snag_binary_excerpt_encoding { SNAG_BINARY_EXCERPT_UTF8 = 1, SNAG_BINARY_EXCERPT_BASE64 = 2 };
@@ -1056,6 +1058,7 @@ struct snag_binary_event {
             enum snag_binary_actor actor;
             enum snag_binary_pause pause;
             bool locked;
+            uint64_t token_budget;
             struct snag_binary_text text; /* Prompt or blocker, selected by kind. */
             struct snag_binary_text wait_for; /* Required only by the wait-bearing variant. */
         } goal;
