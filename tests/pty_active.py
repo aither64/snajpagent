@@ -637,11 +637,17 @@ def test_native_irc_attachment():
 def test_native_external_suspend():
     if not sys.platform.startswith("linux"):
         return
-    pager = Path(os.environ["SNAJPAGENT_TEST_ROOT"]) / "native-pager.sh"
+    pager = Path(os.environ["SNAJPAGENT_TEST_ROOT"]) / "native-pager"
     pager.write_text(
-        '#!/bin/sh\ntrap \'printf "pager-resized\\n"\' WINCH\n'
-        'printf "native-pager-ready\\n"\n'
-        'while ! read -r answer < /dev/tty; do :; done\n'
+        f"#!{sys.executable}\n"
+        "import os\n"
+        "import signal\n"
+        "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+        "signal.signal(signal.SIGWINCH, lambda *_: os.write(1, b'pager-resized\\n'))\n"
+        "with open('/dev/tty', 'rb', buffering=0) as tty:\n"
+        "    print('native-pager-ready', flush=True)\n"
+        "    tty.readline()\n",
+        encoding="utf-8",
     )
     pager.chmod(0o700)
     env = dict(os.environ, PAGER=str(pager), EDITOR=str(pager))
