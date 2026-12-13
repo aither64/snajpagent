@@ -528,6 +528,11 @@ session and instance, and an exact idle `watermark` with `seq`, `end`, and
 `sha256`. The owner refuses preparation while any turn, input, queue, timer,
 goal, draft, compaction, transfer, recovery, effect, or option change remains
 unsettled. It also checks the binary checkpoint at the same durable boundary.
+An untouched restored owner can prepare at its incoming watermark while
+automatic work remains held. An error hold still prevents preparation. A
+scoped user cancellation counts as settled only after the turn closes durably
+and no shutdown signal is pending. Restart eligibility still depends on
+the protected history check.
 
 Admission first returns a scoped `pending` result. A successful terminal result
 has `status: "prepared"`, `operation: "prepare_shutdown"`, the original
@@ -575,11 +580,13 @@ or a replacement login leaves ordinary authentication usable but prevents this
 mixed restart.
 
 Repeated protected pages can add one `sealed` watermark. The helper verifies
-that it is an exact closed predecessor. Receipts through that cut must carry the
-original instance; every later pair must carry the fresh writer instance, and
-no pair can straddle the cut. The helper echoes the sealed request and returns
-the actual receipt instance in every proof. Existing requests without `sealed`
-retain their original single-instance behavior.
+that it names an exact closed prefix. Each group in that prefix retains its
+actual producer, which must differ from the current writer. A later group must
+belong to the current writer. A group runs from its input or start through
+both its close and its receipt, entirely on one side of the cut. The helper
+echoes the sealed request and returns the checked producer in each proof,
+including on indexed rereads. Requests without `sealed` retain their original
+single-instance behavior.
 
 ### Managed fork snapshot
 

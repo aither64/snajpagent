@@ -2470,6 +2470,9 @@ base_url = https://chatgpt.com/backend-api/codex
         provider = FakeResponses(credential=secret)
         self.addCleanup(provider.close)
         entered, release, replied = threading.Event(), threading.Event(), threading.Event()
+        cancelled_release = threading.Event()
+        if second == "lifecycle":
+            self.addCleanup(cancelled_release.set)
         resumed = threading.Event()
         live_tail = second == "live-tail"
         tail_gates = [[threading.Event() for _ in range(3)] for _ in range(2)] if live_tail else []
@@ -2568,6 +2571,17 @@ base_url = https://chatgpt.com/backend-api/codex
                          if item.get("role") == "user" and isinstance(item.get("content"), str)]
                 assert users.count(prompt) == 1, "original prompt differs"
                 assert request["input"][-1]["role"] == "developer"
+                if second == "lifecycle" and sequence > 2:
+                    prior = f"answer {secret} then {other}"
+                    assert users.count(followup) == 1
+                    assert users.count("guarded after reseal") == 1
+                    assert sum(item.get("role") == "assistant" and item.get("content") == prior
+                               for item in request["input"]) == sequence - 1
+                    if sequence == 4:
+                        assert provider.latest_user(request) == "cancel before reseal"
+                        assert cancelled_release.wait(10), "fixture did not release cancellation"
+                        return
+                    assert sequence == 3 and provider.latest_user(request) == "guarded after reseal"
                 if sequence == 2 and second != "selection-fault":
                     assert users.count(followup) == 1, "second prompt differs"
                     assert any(item.get("role") == "assistant" and
@@ -2894,9 +2908,9 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         self.assertTrue(journal.read_bytes() == raw)
         if selection:
             if second == "lifecycle":
-                self.managed_shutdown_resume(root, dotdir, sid, configuration, digest, args,
+                self.managed_shutdown_resume(root, dotdir, sid, configuration, digest,
                     journal, owner, observer, provider, front, request_id, result, followup,
-                    [secret, other], release)
+                    [secret, other], release, cancelled_release)
                 self.assertEqual(count_attempts, [])
                 return
             if second == "selection-fault":
@@ -2938,9 +2952,18 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
                 provider, key, followup, [secret, other], peer, request, page, entered, release)
             self.assertEqual(count_attempts, [])
 
-    def managed_shutdown_resume(self, root, dotdir, sid, configuration, digest, args, journal,
+    def managed_shutdown_resume(self, root, dotdir, sid, configuration, digest, journal,
                                 owner, observer, provider, front, initial_request, initial_result,
-                                followup, values, release):
+                                followup, values, release, cancelled_release):
+        def prepared_receipt(peer, operation):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                result = peer.receipt(operation)
+                if result["status"] != "pending":
+                    return result
+                time.sleep(.02)
+            self.fail("shutdown preparation did not settle")
+
         bound = read_boundary(journal)
         original = journal.read_bytes()
         request_id = uuid.uuid4().hex
@@ -2950,6 +2973,35 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             "instance": owner.capabilities["instance"], "watermark": bound,
         }
         self.assertIn("prepare_shutdown", owner.capabilities["features"])
+        # A retained draft keeps the presenter unsealable regardless of
+        # which thread gets to the pending request first. Detaching must
+        # still release that generation and allow a fresh controller.
+        draft = owner.draft()
+        owner.replace_draft(draft["revision"], "retained shutdown fixture draft")
+        cancelled_prepare = dict(request, id=uuid.uuid4().hex)
+        owner.send(**cancelled_prepare)
+        owner.until("result", lambda row: row["id"] == cancelled_prepare["id"] and
+                    row["status"] == "pending")
+        owner.send(type="detach", generation=owner.generation)
+        owner.until("detached")
+        owner.close()
+        refused = prepared_receipt(observer, cancelled_prepare["id"])
+        self.assertEqual(refused["status"], "rejected")
+        self.assertEqual(journal.read_bytes(), original)
+        owner = View(journal.parent)
+        self.addCleanup(owner.close)
+        owner.bind()
+        self.assertNotEqual(owner.generation, request["generation"])
+        obsolete = dict(request, id=uuid.uuid4().hex)
+        owner.send(**obsolete)
+        self.assertEqual(owner.until("error", lambda row: row.get("id") == obsolete["id"])["message"],
+                         "stale controller generation")
+        self.assertEqual(observer.receipt(cancelled_prepare["id"]), refused)
+        retained = owner.draft()
+        self.assertEqual(retained["text"], "retained shutdown fixture draft")
+        owner.replace_draft(retained["revision"], "")
+        request["generation"] = owner.generation
+
         owner.send(**request)
         pending = owner.until("result", lambda row: row.get("id") == request_id)
         self.assertEqual(pending, {
@@ -2958,12 +3010,14 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             "expected": {key: request[key]
                          for key in ("session", "instance", "generation", "watermark")},
         })
-        # Drop the terminal reply. The prepared result belongs to this request
-        # and remains available to a fresh passive observer on the sealed owner.
+        # Observe completion without reading it on the initiating controller.
+        # Disconnect that controller and recover the same proof on a fresh peer.
+        witnessed = prepared_receipt(observer, request_id)
         owner.close()
         recovered = View(journal.parent)
         self.addCleanup(recovered.close)
         prepared = recovered.receipt(request_id)
+        self.assertEqual(prepared, witnessed)
         self.assertEqual(prepared, {
             "type": "result", "id": request_id, "status": "prepared",
             "operation": "prepare_shutdown", "expected": pending["expected"],
@@ -3073,8 +3127,117 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             ("user", "follow up <redacted:secret> then <redacted:secret>"),
             ("assistant", "answer <redacted:secret> then <redacted:secret>"),
         ])
-        self.stop_managed(resumed)
-        resumed_front.close()
+        def prepare(controller, watermark, covered):
+            operation = uuid.uuid4().hex
+            controller.send(type="prepare_shutdown", id=operation,
+                            generation=controller.generation, session=sid,
+                            instance=controller.capabilities["instance"], watermark=watermark)
+            controller.until("result", lambda row: row["id"] == operation and
+                             row["status"] == "pending")
+            result = prepared_receipt(controller, operation)
+            self.assertEqual((result["status"], result.get("direct_covered")),
+                             ("prepared", covered), result)
+            self.assertEqual(result["watermark"], watermark)
+            self.assertEqual(result["initial_seq"], initial_result["seq"])
+            self.assertEqual(result["initial_request_id"], initial_request)
+
+        def replace(previous, controller, transport, watermark):
+            controller.close()
+            transport.close()
+            self.assertTrue(select.select([previous.fixture_pidfd], [], [], 5)[0])
+            before = journal.read_bytes()
+            expected_calls = len(provider.requests)
+            next_cut = ":".join(cut.split(":")[:6] + [
+                str(watermark["seq"]), str(watermark["end"]), watermark["sha256"],
+                str(initial_result["seq"]), initial_request,
+            ])
+            sid_again, transport, terminal = self.managed_new_frontend(
+                root, [*resume_args[:-2], next_cut, resume_args[-1]])
+            self.assertEqual(sid_again, sid)
+            next_observer = self.managed_new_observer(journal.parent, transport)
+            self.wait_tail_state(next_observer, watermark)
+            self.assertNotEqual(next_observer.capabilities["instance"],
+                                previous.capabilities["instance"])
+            self.wait_terminal(terminal.fileno(), b"READY>")
+            self.assertEqual((len(provider.requests), journal.read_bytes()),
+                             (expected_calls, before))
+            terminal.close()
+            transport.wait(timeout=8)
+            next_controller = View(journal.parent)
+            self.addCleanup(next_controller.close)
+            next_controller.bind()
+            return next_observer, next_controller, transport
+
+        prepare(resumed, final_bound, True)
+        third_observer, third, third_front = replace(resumed_observer, resumed, resumed_front,
+                                                    final_bound)
+        request = dict(page_request, instance=third.capabilities["instance"], sealed=final_bound)
+        for typed in ({}, {"turns": 1, "final": 1}):
+            with self.subTest(typed=typed):
+                requested = request | typed
+                current = self.open_protected(root, dotdir, sid, values)
+                result = self.protected_reply(current, values, requested)
+                self.assertEqual(result["type"],
+                                 "protected_turns_page" if typed else "protected_pairs_page")
+                self.assertEqual(result["request"], requested)
+                self.assertEqual(result["page_watermark"], final_bound)
+                self.assertEqual(result["proofs"], page["proofs"])
+                self.assertEqual(result["rows"], page["rows"])
+                self.assertEqual(self.protected_reply(current, values, requested), result)
+                cold = self.open_protected(root, dotdir, sid, values)
+                for wrong in (
+                    dict(requested, instance=observer.capabilities["instance"]),
+                    dict(requested, sealed=bound),
+                    dict(requested, sealed=page["proofs"][1]["terminal"]),
+                    dict(requested, sealed=dict(bound, sha256="0" * 64)),
+                    {key: value for key, value in requested.items() if key != "sealed"},
+                ):
+                    held = self.protected_reply(cold, values, wrong)
+                    self.assertEqual((held["type"], held["rows"]), ("coverage_hold", []))
+        prepare(third, final_bound, True)
+        fourth_observer, fourth, fourth_front = replace(third_observer, third, third_front,
+                                                        final_bound)
+        state = fourth.states[-1] if fourth.states else fourth.until("state")["state"]
+        newest = fourth.direct_request("guarded after reseal", final_bound,
+            protected_direct_revision=state["protected_direct_revision"])
+        fourth.send(**newest)
+        new_receipt = fourth.result(newest["id"])
+        self.assertEqual(new_receipt["status"], "committed")
+        self.wait_event(journal, "turn_completed", new_receipt["seq"])
+        after = read_boundary(journal)
+        self.wait_tail_state(fourth, after)
+        pair_with_suffix = dict(request, instance=fourth_observer.capabilities["instance"],
+                                watermark=after, through=after["seq"])
+        current = self.open_protected(root, dotdir, sid, values)
+        result = self.protected_reply(current, values, pair_with_suffix)
+        self.assertEqual(result["request"], pair_with_suffix)
+        self.assertEqual([proof["instance"] for proof in result["proofs"]],
+                         [proof["instance"] for proof in page["proofs"]] +
+                         [fourth_observer.capabilities["instance"]])
+        self.assertEqual(result["rows"][:-2], page["rows"])
+        self.assertEqual(result["rows"][-2]["text"], "guarded after reseal")
+
+        state = fourth.states[-1]
+        active = fourth.direct_request("cancel before reseal", after,
+            protected_direct_revision=state["protected_direct_revision"])
+        fourth.send(**active)
+        self.assertEqual(fourth.result(active["id"])["status"], "committed")
+        response = self.wait_event(journal, "response_started", after["seq"])
+        operation = uuid.uuid4().hex
+        fourth.send(type="cancel_turn", generation=fourth.generation, id=operation,
+                    turn_id=response["data"]["turn_id"])
+        self.assertEqual(fourth.result(operation)["event"], "turn_cancel_requested")
+        try:
+            closed = self.wait_event(journal, "turn_interrupted", response["seq"])
+            settled = fourth.until("state", lambda row:
+                not row["state"]["active"] and row["state"]["seq"] >= closed["seq"])["state"]
+            prepare(fourth, {key: settled[key] for key in ("seq", "end", "sha256")}, False)
+        finally:
+            cancelled_release.set()
+        fourth.close()
+        fourth_front.close()
+        self.assertTrue(select.select([fourth_observer.fixture_pidfd], [], [], 5)[0])
+        self.assertIsNone(provider.failure)
 
     def managed_primary_selection_fault(self, sid, journal, owner, observer, provider):
         bound = read_boundary(journal)

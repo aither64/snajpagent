@@ -10293,6 +10293,7 @@ snag_app_hold_work(struct app_state *app)
     app->automatic_work_held = true;
     app->member_resume_held = false;
 #if SNAJPAGENT_VM
+    app->managed_resume_hold_seq = 0u;
     revoke_direct_tail(app);
     managed_subscription_protection_lost(app);
     protected_turn_hold(app);
@@ -10390,8 +10391,13 @@ prepare_shutdown_refusal(struct app_state *app)
         app->managed_initial_sha256 || !app->managed_original_input_sequence ||
         !snag_hex_is_lower(app->managed_original_input_request, SNAG_ID_HEX_LEN))
         return "shutdown preparation unavailable";
-    if (!owner_idle(app, app->member_resume_held) || (app->irc_supervised && app->networked) ||
-        app->interrupt_requested || app->recovery_wait ||
+    /* A verified restore keeps work held at its incoming boundary. An error
+     * hold clears that evidence even when the journal has not moved. */
+    bool restore_hold = app->managed_resume && app->managed_resume_hold_seq == session->next_seq;
+    if (!owner_idle(app, app->member_resume_held || restore_hold) ||
+        (app->irc_supervised && app->networked) || atomic_load(&pending_shutdown_signal) ||
+        (app->interrupt_requested && app->interrupt_requested != SNAG_INTERRUPT_CANCEL_CLOSED) ||
+        session->cancel_requested || app->recovery_wait ||
         session->last_turn_failed || session->policy_stopped || session->response_open ||
         session->pending_queue_count || session->pending_steering_count ||
         session->pending_call_count || session->process_count || session->timer_id[0] ||
@@ -10483,6 +10489,10 @@ prepare_shutdown_action(struct app_state *app)
         }
     }
     int prepared = 0;
+    /* The presenter must be free to process a detach before checking the
+     * exact generation and receipt and sealing its relay. */
+    snag_ui_view_admission_release(ui);
+    if (!detail && atomic_load(&pending_shutdown_signal)) detail = "owner is not fully idle";
     if (!detail) {
         prepared = snag_ui_prepare_shutdown(ui, ui->input_attachment, proof);
         if (prepared == 0) detail = "presentation has pending input or drafts";
@@ -10490,7 +10500,6 @@ prepare_shutdown_action(struct app_state *app)
     if (prepared == 1) {
         app->shutdown_prepared = true;
     }
-    snag_ui_view_admission_release(ui);
     int rc = prepared == 1 ? 0 : snag_ui_view_result(ui, ui->view_request, "rejected", 0u,
         detail ? detail : "shutdown preparation unavailable");
     json_decref(proof);
@@ -12553,6 +12562,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
                 invalid_message = error;
                 goto invalid;
             }
+            app.managed_resume_hold_seq = app.session.next_seq;
 #endif
         } else {
             if (recover_session(&app, error, sizeof(error)) < 0) goto fail;
