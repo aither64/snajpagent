@@ -741,16 +741,25 @@ managed_goal_admission_generation(const struct app_state *app)
         ? app->managed_goal_turn_generation : app->managed_goal_generation;
 }
 
+bool
+snag_app_scoped_goal_armed(const struct app_state *app)
+{
+    return app->managed_scoped_goal_arm &&
+        app->ui.goal_policy.phase == SNAG_GOAL_POLICY_ACTIVE && !app->interrupt_requested &&
+        !app->input_closed && !app->automatic_work_held && !app->shutdown_prepared;
+}
+
 static bool
 managed_goal_authorized(const struct app_state *app)
 {
-    return !app->managed_config_sha256 ||
+    return !app->managed_config_sha256 || snag_app_scoped_goal_armed(app) ||
         managed_goal_lease_current(app, managed_goal_admission_generation(app));
 }
 
 static bool
 managed_goal_turn_authorized(const struct app_state *app)
 {
+    if (app->managed_scoped_goal_work) return snag_app_scoped_goal_armed(app);
     return !app->managed_goal_work_generation ||
         managed_goal_lease_current(app, app->managed_goal_work_generation);
 }
@@ -991,7 +1000,8 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
         generation = app->managed_goal_command;
     if (starts_managed_goal) {
         generation = app->managed_goal_work_generation;
-        if (!managed_goal_lease_current(app, generation) ||
+        if (((!app->managed_scoped_goal_work || !snag_app_scoped_goal_armed(app)) &&
+                !managed_goal_lease_current(app, generation)) ||
             snag_goals_status(&app->session) != SNAG_GOAL_ACTIVE) {
             json_decref(data);
             return snag_fail(error, error_size, EPERM, "goal continuation is held");
@@ -2207,7 +2217,8 @@ terminal_composer_input(const struct snag_ui *ui)
 }
 
 static int
-queue_future_turn(struct app_state *app, const char *text, bool arm, char *error, size_t error_size)
+queue_future_turn(struct app_state *app, const char *text, bool arm, uint64_t generation,
+    char *error, size_t error_size)
 {
     if (!snag_app_model_enabled(app)) return discard_model_input(app);
     char queue_id[SNAG_ID_HEX_LEN + 1u];
@@ -2230,12 +2241,18 @@ queue_future_turn(struct app_state *app, const char *text, bool arm, char *error
     }
     if (snag_random_id(queue_id) < 0)
         return snag_errorf(error, error_size, "cryptographic queue id generation failed");
-    if (commit_input(app, "future_turn_queued",
-            json_pack("{s:b,s:b,s:s,s:s,s:s}", "armed", arm || app->session.queue_armed,
-                "read_only", read_only, "queue_id", queue_id, "text", queued_text, "while_turn_id",
-                app->session.active_turn_id),
-            app->draft_content, error, error_size) < 0)
-        return -1;
+    /* A semantic Queue may follow a paused entry even while another turn runs. */
+    if (generation && (app->session.pending_queue_count || app->automatic_work_held ||
+            app->interrupt_requested || app->queue_edit_id[0])) {
+        arm = false;
+    }
+    json_t *data = json_pack("{s:b,s:b,s:s,s:s,s:s}", "armed", arm || app->session.queue_armed,
+        "read_only", read_only, "queue_id", queue_id, "text", queued_text, "while_turn_id",
+        app->session.active_turn_id);
+    int rc = generation ? commit_event_with_request(app, "future_turn_queued", data,
+        app->ui.view_request, generation, NULL, error, error_size) :
+        commit_input(app, "future_turn_queued", data, app->draft_content, error, error_size);
+    if (rc < 0) return -1;
     if (snag_ui_submitted(&app->ui, "queued (/next or /q c) › ", text, false) < 0)
         return snag_errorf(error, error_size, "queued turn acknowledgement could not be rendered");
     return 0;
@@ -2245,7 +2262,9 @@ static int
 queue_input(struct app_state *app, const char *line, bool active)
 {
     char error[256] = {0};
-    int rc = queue_future_turn(app, line, active, error, sizeof(error));
+    uint64_t generation = app->managed_owner && !terminal_composer_input(&app->ui) ?
+        app->ui.input_attachment : 0u;
+    int rc = queue_future_turn(app, line, active, generation, error, sizeof(error));
     if (rc) {
         const char *message = error[0] ? error : "queue input was not admitted";
         (void)app_error(app, message);
@@ -2271,7 +2290,7 @@ snag_app_goal_resume_input(struct app_state *app, bool active, char *error, size
             snag_app_steering_added_data(app->session.active_turn_id, id, text), NULL, error, size);
     }
     if (app->session.pending_input)
-        return queue_future_turn(app, text, true, error, size);
+        return queue_future_turn(app, text, true, 0u, error, size);
     return commit_input(app, "input_received", snag_app_input_received_data(app, text, false,
         false), NULL, error, size);
 }
@@ -2337,7 +2356,7 @@ handle_queue_command(struct app_state *app, const char *line, bool active, bool 
     case QUEUE_COMMAND_LIST:
         return render_queue(app);
     case QUEUE_COMMAND_ADD:
-        return queue_future_turn(app, argument, active, error, error_size);
+        return queue_future_turn(app, argument, active, 0u, error, error_size);
     case QUEUE_COMMAND_DELETE:
         if (number == 0u || number > app->session.pending_queue_count) {
             snag_errorf(error, error_size, "queue item %zu does not exist", number);
@@ -5309,7 +5328,7 @@ input_single_command(
     if (active && read_only) {
         *handled = true;
         *prompt_ready = false;
-        int rc = queue_future_turn(app, line, true, error, sizeof(error));
+        int rc = queue_future_turn(app, line, true, 0u, error, sizeof(error));
         if (rc && error[0]) (void)app_error(app, error);
         return rc;
     }
@@ -5771,7 +5790,7 @@ poll_input(struct app_state *app, int timeout_ms, enum snag_term_action *action,
         snag_ui_poll(&app->ui, timeout_ms, action, line);
     char error[256] = {0};
     if (rc >= 0 && *action != SNAG_TERM_SUBMIT_DIRECT && *action != SNAG_TERM_GOAL_REPLACE &&
-        *action != SNAG_TERM_GOAL_POLICY &&
+        *action != SNAG_TERM_GOAL_POLICY && *action != SNAG_TERM_GOAL_MUTATE &&
         !app->managed_initial_sha256 && !app->shutdown_prepared &&
         snag_app_save_resume_options(app, error, sizeof(error)) < 0) {
         (void)app_error(app, error);
@@ -5975,7 +5994,7 @@ again:;
                 } else
                     rc = set_input_prompt(app, true);
             } else if (!app->session.active_turn) {
-                rc = queue_future_turn(app, text, true, error, sizeof(error));
+                rc = queue_future_turn(app, text, true, 0u, error, sizeof(error));
                 if (rc == 0 && app->recovery_wait) app->steering_requested = true;
             } else if (snag_random_id(steering_id) < 0) {
                 rc = -1;
@@ -9126,7 +9145,8 @@ run_tracked_turn(struct app_state *app, const char *prompt, const struct snag_qu
         content = NULL;
     }
     uint64_t goal_generation = 0u;
-    if (goal_turn && app->managed_config_sha256) {
+    bool scoped_goal = goal_turn && snag_app_scoped_goal_armed(app);
+    if (goal_turn && app->managed_config_sha256 && !scoped_goal) {
         goal_generation = managed_goal_admission_generation(app);
         if (!managed_goal_lease_current(app, goal_generation)) return 0;
     }
@@ -9156,7 +9176,8 @@ run_tracked_turn(struct app_state *app, const char *prompt, const struct snag_qu
                 prompt);
             if (!rc) rc = snag_buf_terminate(&queued_text);
             if (!rc)
-                rc = queue_future_turn(app, (char *)queued_text.data, true, error, sizeof(error));
+                rc = queue_future_turn(app, (char *)queued_text.data, true, 0u, error,
+                    sizeof(error));
             snag_buf_free(&queued_text);
             if (rc) {
                 (void)app_error(app, error);
@@ -9212,7 +9233,9 @@ run_tracked_turn(struct app_state *app, const char *prompt, const struct snag_qu
     app->ui.input_received_ms = 0u;
     /* A later command can grant a new turn, but cannot change this turn's lease. */
     uint64_t previous_goal_generation = app->managed_goal_work_generation;
+    bool previous_scoped = app->managed_scoped_goal_work;
     app->managed_goal_work_generation = goal_generation;
+    app->managed_scoped_goal_work = scoped_goal;
     for (;;) {
         if (snag_app_hold_lost_goal_lease(app)) {
             rc = 1;
@@ -9359,6 +9382,7 @@ run_tracked_turn(struct app_state *app, const char *prompt, const struct snag_qu
         }
     }
     app->managed_goal_work_generation = previous_goal_generation;
+    app->managed_scoped_goal_work = previous_scoped;
     if (app->interrupt_requested && !app->input_closed &&
         snag_goals_status(&app->session) == SNAG_GOAL_ACTIVE) {
         char error[256] = {0};
@@ -10700,6 +10724,7 @@ view_goal_policy(struct app_state *app)
                 ui->goal_policy = policy;
                 ui->view_state_seq = UINT64_MAX;
                 app->goal_armed = false;
+                app->managed_scoped_goal_arm = false;
                 app->managed_goal_generation = 0u;
             }
         }
@@ -10710,6 +10735,148 @@ view_goal_policy(struct app_state *app)
     bool changed = proof != NULL;
     json_decref(proof);
     return rc || !changed ? rc : snag_app_publish_view_state(app);
+}
+
+static bool
+goal_request_scope(struct app_state *app, const json_t *request)
+{
+    const struct snag_ui *ui = &app->ui;
+    const struct snag_session *session = &app->session;
+    return !strcmp(snag_json_string(request, "session"), session->id) &&
+        !strcmp(snag_json_string(request, "instance"), ui->view_instance) &&
+        (uint64_t)json_integer_value(json_object_get(request, "generation")) ==
+            ui->input_attachment &&
+        (uint64_t)json_integer_value(json_object_get(request, "goal_set_revision")) ==
+            ui->goal_set_revision &&
+        (uint64_t)json_integer_value(json_object_get(request, "policy_generation")) ==
+            ui->goal_policy.generation;
+}
+
+static bool
+goal_wording_valid(const struct app_state *app, const char *text)
+{
+    if (!snag_text_valid(text, 1u, app->config->max_goal_prompt_bytes) || snag_text_blank(text))
+        return false;
+    size_t scalars = 0u;
+    for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
+        if ((*p & 0xc0u) != 0x80u && ++scalars > 4000u) return false;
+    }
+    return true;
+}
+
+static int
+view_goal_mutate(struct app_state *app)
+{
+    struct snag_ui *ui = &app->ui;
+    struct snag_session *session = &app->session;
+    const json_t *request = ui->frontend_message;
+    const char *action = snag_json_string(request, "action");
+    const char *wording = snag_json_string(request, "objective");
+    const char *requested_id = snag_json_string(request, "goal_id");
+    char id[SNAG_ID_HEX_LEN + 1u];
+    const char *event = "";
+    const char *status = "rejected";
+    const char *reason = "conflict";
+    bool create = !strcmp(action, "create");
+    bool pause = !strcmp(action, "pause");
+    bool resume = !strcmp(action, "resume");
+    uint64_t seq = 0u;
+    json_t *data = NULL;
+    json_t *proof = NULL;
+
+    if (snag_ui_view_admission_acquire(ui, ui->input_attachment) < 0)
+        return snag_ui_view_result(ui, ui->view_request, status, 0u, reason);
+    const json_t *goal = create ? NULL : snag_goal_find(session, requested_id);
+    enum snag_goal_status state = (enum snag_goal_status)json_integer_value(
+        json_object_get(goal, "status"));
+    if (!goal_request_scope(app, request)) {
+        reason = "conflict";
+    } else if (ui->goal_policy.phase == SNAG_GOAL_POLICY_ABSENT ||
+        app->managed_initial_sha256 || (!pause && snag_app_goal_policy_pending(app))) {
+        reason = "unavailable";
+    } else if (!owner_idle(app, pause) || (!pause && (app->interrupt_requested ||
+            session->policy_stopped || session->last_turn_failed))) {
+        reason = "busy";
+    } else if (!create && !goal) {
+        reason = "missing";
+    } else if ((!create && !snag_goal_unfinished(state)) ||
+        (wording && (!goal_wording_valid(app, wording) ||
+            json_is_true(json_object_get(goal, "locked"))))) {
+        reason = "unavailable";
+    } else if (json_object_get(request, "token_budget")) {
+        reason = "unavailable";
+    } else {
+        reason = "unavailable";
+        bool same = (!create && wording && !strcmp(wording, snag_json_string(goal, "prompt"))) ||
+            (pause && state == SNAG_GOAL_PAUSED) || (resume && state == SNAG_GOAL_ACTIVE);
+        if (create && snag_random_id(id) == 0) {
+            event = "goal_started";
+            data = json_pack("{s:s,s:s}", "goal_id", id, "prompt", wording);
+        } else if (!create && snag_strcpy(id, sizeof(id), requested_id)) {
+            if (same) {
+                status = "noop";
+            } else if (wording) {
+                event = "goal_reworded";
+                data = json_pack("{s:s,s:s,s:s}",
+                    "goal_id", id, "actor", "user", "prompt", wording);
+            } else if (pause) {
+                event = "goal_paused";
+                data = json_pack("{s:s,s:s}", "goal_id", id, "reason", "user");
+            } else {
+                event = resume ? "goal_resumed" : "goal_cancelled";
+                data = json_pack("{s:s}", "goal_id", id);
+            }
+        }
+        if (data) {
+            char error[128];
+            uint64_t failures = session->write_failures;
+#if SNAJPAGENT_VM
+            json_t *retained = json_incref(data);
+#endif
+            if (snag_session_commit(session, event, data, &seq, error, sizeof(error)) == 0) {
+                status = "committed";
+                ui->goal_set_revision = seq;
+#if SNAJPAGENT_VM
+                if (app->protected_turn.enabled &&
+                    snag_protected_turn_event(&app->protected_turn.turn, seq, event, retained) < 0)
+                    protected_turn_hold(app);
+#endif
+                if (create || resume) {
+                    app->managed_scoped_goal_arm = true;
+                    app->goal_armed = true;
+                } else if (!snag_ui_active_goal_count(session)) {
+                    app->managed_scoped_goal_arm = false;
+                    app->goal_armed = false;
+                }
+            } else if (session->write_failures != failures || errno == ESTALE) {
+                status = reason = "unknown";
+                seq = 0u;
+            }
+#if SNAJPAGENT_VM
+            json_decref(retained);
+#endif
+        }
+        if (seq || !strcmp(status, "noop"))
+            proof = json_pack("{s:s,s:s,s:I,s:s,s:s,s:I,s:{s:I,s:I,s:s}}", "id",
+                ui->view_request, "status", status, "seq", (json_int_t)seq,
+                "event", seq ? event : "", "goal_id", id,
+                "goal_set_revision", (json_int_t)ui->goal_set_revision, "watermark",
+                "seq", (json_int_t)(session->next_seq - 1u), "end", (json_int_t)session->log_end,
+                "sha256", session->prev_sha256);
+    }
+    snag_ui_view_admission_release(ui);
+    int rc = proof ? snag_ui_view_control_result(ui, proof) :
+        snag_ui_view_result(ui, ui->view_request, seq ? "unknown" : status, 0u,
+            seq ? "unknown" : reason);
+    json_decref(proof);
+    if (!strcmp(status, "unknown")) snag_app_hold_work(app);
+    if (rc < 0 || !seq) return rc;
+    char error[128];
+    if (snag_app_publish_view_state(app) < 0 ||
+        present_committed_event(app, event, seq, error, sizeof(error)) < 0 ||
+        set_input_prompt(app, false) < 0)
+        return -1;
+    return (create || resume) ? run_ready_chains(app) : 0;
 }
 
 static int
@@ -10887,6 +11054,13 @@ interactive_loop(struct app_state *app, const char *initial)
                     rc = run_ready_chains(app);
                     if (rc == 3 || rc == 6) goto operation_failed;
                 }
+                continue;
+            }
+            if (action == SNAG_TERM_GOAL_MUTATE) {
+                rc = view_goal_mutate(app);
+                app->ui.input_received_ms = 0u;
+                if (rc == 3 || rc == 6) goto operation_failed;
+                if (rc < 0) goto ui_failed;
                 continue;
             }
             if (action == SNAG_TERM_GOAL_POLICY) {

@@ -413,6 +413,12 @@ Both paths check their exact prefix through the sealed watermark and
 withhold Resume if fields were privately annotated or a source cannot be
 verified.
 
+### Managed queue admission
+
+A semantic `queue` on a managed owner checks the controller generation at
+append. It preserves any paused backlog, including while a separate turn is
+active. The append keeps the terminal composer and existing work holds intact.
+
 ### Managed goal policy
 
 A qualified owner starts a new session with generation zero, disabled, and
@@ -429,6 +435,18 @@ acknowledgement includes the current watermark and goal revision. It uses
 zero event sequence because the policy is local to the live owner. The
 private receipt binds the request before checks against mutable state.
 Reconnecting cannot activate a held policy without an explicit request.
+
+The `goal_mutate` capability uses the same scoped receipt path. The request
+carries `id`, `generation`, `session`, `instance`, `goal_set_revision`,
+`policy_generation` and `action`. `create` takes `objective`. `edit` takes
+`goal_id` and `objective`, and keeps the existing ID. `pause`, `resume`
+and `clear` take `goal_id`. The receipt's `expected` echoes the owner and
+policy scope, action and target, with `objective_sha256` for supplied wording.
+Committed replies include `goal_id`, `goal_set_revision` and `watermark`.
+A no-op keeps its revision and uses sequence zero and an empty event. An
+explicit scoped create or resume can arm work after the controller detaches.
+Policy hold revokes that arm. Passive directory reads and safety pause remain
+available during the hold.
 
 ### Completed response route
 

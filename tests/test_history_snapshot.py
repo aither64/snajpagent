@@ -233,6 +233,73 @@ prompt = {label}
         self.exchange(policy=True)
         self.stop_managed(self.owner)
 
+    def test_scoped_goal_edit_preserves_identity_and_held_work(self):
+        self.exchange(policy=True)
+
+        def respond(handler, request, sequence):
+            if sequence == 2:
+                self.assertIn("Fixture goal wording", json.dumps(request["input"]))
+                body = self.provider.function_body(sequence, "block-managed-goal", "update_goal",
+                    {"action": "block", "text": "Waiting for a fixture", "wait_for": "operator"})
+                self.provider.reply(handler, body.encode(), close_header=True)
+            elif sequence == 3:
+                body = history.ProtectedHistoryTests.snapshot_response(
+                    sequence, "Goal is blocked", "plain")
+                self.provider.reply(handler, body, close_header=True)
+            else:
+                self.fail("unexpected goal dispatch")
+
+        self.provider.runtime_handler = respond
+
+        def mutate(state, action, **fields):
+            request = dict(type="goal_mutate", id=uuid.uuid4().hex,
+                           generation=self.owner.generation,
+                           session=self.owner.capabilities["session"],
+                           instance=self.owner.capabilities["instance"],
+                           policy_generation=state["managed_goal_policy_v1"]["policy_generation"],
+                           goal_set_revision=state["goal_set_revision"], action=action, **fields)
+            self.owner.send(**request)
+            return request, self.owner.result(request["id"])
+
+        snapshot = self.owner.states[-1]
+        create, created = mutate(snapshot, "create", objective="Fixture goal wording")
+        self.assertEqual((created["status"], created["event"]), ("committed", "goal_started"))
+        self.assertEqual(created["expected"]["objective_sha256"], digest("Fixture goal wording"))
+        goal_id = created["goal_id"]
+        blocked = self.wait_event(self.journal, "goal_blocked", after=created["seq"])
+        completed = self.wait_event(self.journal, "turn_completed", after=blocked["seq"])
+
+        def state_after(seq):
+            return self.owner.until("state", lambda row: not row["state"]["active"] and
+                                    row["state"]["seq"] >= seq)["state"]
+
+        self.owner.send(**create)
+        self.assertEqual(self.owner.result(create["id"]), created)
+        latest = next((state for state in reversed(self.owner.states)
+                       if not state["active"] and state["seq"] >= completed["seq"]), None)
+        latest = latest or state_after(completed["seq"])
+        _, stale = mutate(snapshot, "edit", goal_id=goal_id, objective="Stale wording")
+        self.assertEqual((stale["status"], stale["event"]), ("rejected", "conflict"))
+        _, edit = mutate(latest, "edit", goal_id=goal_id, objective="Revised fixture wording")
+        self.assertEqual((edit["status"], edit["event"], edit["goal_id"]),
+                         ("committed", "goal_reworded", goal_id))
+        latest = dict(latest, goal_set_revision=edit["goal_set_revision"])
+        _, noop = mutate(latest, "edit", goal_id=goal_id, objective="Revised fixture wording")
+        self.assertEqual((noop["status"], noop["seq"], noop["goal_id"]), ("noop", 0, goal_id))
+        _, paused = mutate(latest, "pause", goal_id=goal_id)
+        self.assertEqual((paused["status"], paused["goal_id"]), ("committed", goal_id))
+        latest = dict(latest, goal_set_revision=paused["goal_set_revision"])
+        _, cleared = mutate(latest, "clear", goal_id=goal_id)
+        self.assertEqual((cleared["status"], cleared["event"]), ("committed", "goal_cancelled"))
+        scope = self.owner.goal_scope(state_after(cleared["seq"]))
+        self.assertEqual(scope["goal_set_revision"], cleared["seq"])
+        page = self.owner.goal_page(scope)
+        self.assertEqual(page["status"], "ok", page)
+        self.assertEqual([(row["id"], row["status"], row["turns"], row["revision"])
+                          for row in page["goals"]], [(goal_id, "cancelled", 1, 2)])
+        self.assertEqual(len(self.provider.requests), 3)
+        self.stop_managed(self.owner)
+
     def inventory(self):
         entries = {}
         for path in self.dotdir.rglob("*"):
@@ -830,6 +897,47 @@ prompt = {label}
         self.assertEqual(len(self.provider.requests), 3)
         self.assertEqual(self.provider.catalog_requests, [])
         self.stop_managed(self.owner)
+
+    def test_managed_queue_does_not_arm_paused_backlog_during_active_turn(self):
+        self.exchange()
+
+        def queue(text):
+            request = uuid.uuid4().hex
+            self.owner.send(type="queue", generation=self.owner.generation, id=request,
+                            text=text, route="rollout")
+            result = self.owner.result(request)
+            self.assertEqual((result["status"], result["event"]),
+                             ("committed", "future_turn_queued"))
+            saved = self.wait_event(self.journal, "future_turn_queued", after=result["seq"] - 1)
+            self.assertEqual(saved["seq"], result["seq"])
+            return saved["data"]
+
+        earlier = queue("Paused first entry")
+        self.assertFalse(earlier["armed"])
+        ready = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def respond(handler, request, sequence):
+            self.assertEqual(sequence, 2)
+            self.assertEqual(self.provider.latest_user(request), "Explicit active turn")
+            ready.set()
+            self.assertTrue(release.wait(8))
+            body = history.ProtectedHistoryTests.snapshot_response(sequence, "Turn done", "plain")
+            self.provider.reply(handler, body, close_header=True)
+
+        self.provider.runtime_handler = respond
+        sent = self.owner.result(self.owner.submit("Explicit active turn"))
+        self.assertEqual(sent["status"], "committed")
+        self.assertTrue(ready.wait(8))
+        appended = queue("Second entry while active")
+        self.assertNotEqual(appended["while_turn_id"], "")
+        self.assertNotEqual(appended["queue_id"], earlier["queue_id"])
+        self.assertFalse(appended["armed"])
+        release.set()
+        self.wait_event(self.journal, "turn_completed", after=sent["seq"])
+        self.stop_managed(self.owner)
+        self.assertEqual(len(self.provider.requests), 2)
 
     def test_negotiated_turns_publish_edited_queue_and_consumed_steer(self):
         self.exchange()
