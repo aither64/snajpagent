@@ -45,6 +45,7 @@ struct snag_ui {
     /* Engine-owned managed control. Presentation never reads the descriptor. */
     int irc_control_fd;
     int (*irc_control_service)(void *, bool idle);
+    json_t *(*irc_history_read)(void *, const json_t *);
     void *irc_control_opaque;
 #endif
     uint64_t turn_generation;
@@ -80,6 +81,7 @@ enum snag_ui_operation {
     SNAG_UI_VIEW_CONTROL_RESULT, SNAG_UI_DIRECT_TAIL_REVOKE,
     SNAG_UI_COMMAND_RESULT, SNAG_UI_COMMAND_REPORT, SNAG_UI_PREPARE_SHUTDOWN,
     SNAG_UI_SNAPSHOT_READY,
+    SNAG_UI_IRC_READ_RESULT,
     SNAG_UI_STOP, SNAG_UI_NOTICE,
     SNAG_UI_PRESENTATION_REPLAY, SNAG_UI_EDITORS, SNAG_UI_FRONTEND, SNAG_UI_FRONTEND_VISIBLE
 };
@@ -108,7 +110,8 @@ struct snag_ui_command {
             unsigned int mode; } session_voice;
         struct { const struct snag_session *session; char *instance;
                  bool submit_direct, goal_directory, goal_access, direct_tail_access,
-                      prepare_shutdown, snapshot_ready; } listen;
+                      prepare_shutdown, snapshot_ready, irc_read; } listen;
+        struct { uint64_t serial; const json_t *result; } irc_read;
         struct {
             uint64_t generation;
             bool *accepted;
@@ -154,6 +157,12 @@ int snag_ui_session_start(struct snag_ui *, struct snag_session_process *);
 int snag_ui_session_direct(struct snag_ui *, struct snag_view_channel *);
 #endif
 int snag_ui_session_listen(struct snag_ui *, const struct snag_session *);
+#if defined(__linux__) && SNAJPAGENT_VM
+struct snag_wire_secrets;
+json_t *snag_ui_irc_history_read(struct snag_session *,
+    const struct snag_irc_conversation_target *, const json_t *,
+    const struct snag_wire_secrets *, uint64_t deadline);
+#endif
 int snag_ui_view_state(struct snag_ui *, const struct snag_session *);
 int snag_ui_view_state_tail(struct snag_ui *, const struct snag_session *, const json_t *);
 /* Close the one-way passive-read fence without waiting on presentation. */

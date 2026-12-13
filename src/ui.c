@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "ui.h"
 #include "unicode.h"
+#include "fs.h"
 #include "irc.h"
 #include "irc_address.h"
 #include "net.h"
@@ -9,6 +10,7 @@
 #include "session_view.h"
 #include "turn.h"
 #include "update.h"
+#include "vm_public.h"
 #include "wake.h"
 
 #include <assert.h>
@@ -79,6 +81,7 @@ struct ui_hard_exit_watchdog {
 
 struct ui_action {
     uint64_t received_ms;
+    uint64_t irc_read;
     uint64_t attachment, terminal_attachment;
     bool interface_input, terminal_command, captured;
     int verbosity;
@@ -1744,6 +1747,20 @@ view_turn_input(void *opaque, enum snag_term_action action, uint64_t generation,
     return snag_errno(EAGAIN);
 }
 
+static int
+view_irc_read(void *opaque, uint64_t serial, const json_t *request)
+{
+    struct snag_ui_display *display = opaque;
+    struct ui_action *item = calloc(1u, sizeof(*item));
+    if (!item) return -1;
+    item->irc_read = serial;
+    item->frontend_message = json_incref((json_t *)request);
+    if (queue_push(&display->runtime->actions, item)) return 0;
+    json_decref(item->frontend_message);
+    free(item);
+    return snag_errno(EAGAIN);
+}
+
 static bool
 prepare_shutdown_drafts_empty(struct snag_ui_display *display)
 {
@@ -2062,6 +2079,8 @@ apply_session(struct snag_ui_display *display, const struct snag_ui_command *com
             if (display->native) snag_session_listener_close(&display->listener);
             return -1;
         }
+        if (command->data.listen.irc_read)
+            snag_view_server_irc_reader(display->view, view_irc_read);
         snag_view_server_direct_tail_guard(display->view, &display->runtime->direct_tail_guard,
             &display->runtime->direct_tail_closed);
         snag_view_server_direct_tail_access(display->view,
@@ -2584,6 +2603,13 @@ apply_message(struct snag_ui_display *display, struct snag_ui_command *command, 
         return snag_view_server_control_result(display->view, command->data.voice);
     case SNAG_UI_SNAPSHOT_READY:
         return snag_view_server_snapshot_result(display->view, command->data.voice);
+    case SNAG_UI_IRC_READ_RESULT:
+#if SNAJPAGENT_VM
+        return snag_view_server_irc_reply(display->view, command->data.irc_read.serial,
+            command->data.irc_read.result);
+#else
+        return 0;
+#endif
     case SNAG_UI_VIEW_RESULT: {
         const json_t *r = command->data.voice;
         uint64_t seq;
@@ -3832,9 +3858,13 @@ snag_ui_session_listen(struct snag_ui *ui, const struct snag_session *session)
     bool prepare_shutdown = ui->native && !ui->direct &&
         (ui->managed_new_off || ui->managed_new_select);
     bool snapshot_ready = ui->native && !ui->direct && ui->snapshot_ready_access;
+    bool irc_read = false;
+#if defined(__linux__) && SNAJPAGENT_VM
+    irc_read = ui->irc_history_read != NULL;
+#endif
     int rc = snag_ui_send(ui, (struct snag_ui_command){.kind = SNAG_UI_SESSION_LISTEN,
         .data.listen = {session, ui->view_instance, ui->submit_direct, goal_directory,
-            ui->goal_access, ui->direct_tail_access, prepare_shutdown, snapshot_ready}});
+            ui->goal_access, ui->direct_tail_access, prepare_shutdown, snapshot_ready, irc_read}});
     if (!rc) {
         ui->view_listening = SNAJPAGENT_VM && session != NULL;
         ui->view_goal_directory = ui->view_listening && goal_directory;
@@ -4767,6 +4797,18 @@ poll_action(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, c
             return -1;
         }
     }
+#if defined(__linux__) && SNAJPAGENT_VM
+    if (item->irc_read) {
+        json_t *result = ui->irc_history_read ?
+            ui->irc_history_read(ui->irc_control_opaque, item->frontend_message) : NULL;
+        int rc = snag_ui_send(ui, (struct snag_ui_command){.kind = SNAG_UI_IRC_READ_RESULT,
+            .data.irc_read = {item->irc_read, result}});
+        json_decref(result);
+        json_decref(item->frontend_message);
+        free(item);
+        return rc;
+    }
+#endif
     /* Nested pumps have no idle admission boundary. */
     bool idle_only = item->action == SNAG_TERM_SELECT_PRIMARY ||
         item->action == SNAG_TERM_SUBMIT_DIRECT || item->action == SNAG_TERM_GOAL_REPLACE ||
@@ -5175,23 +5217,167 @@ struct history_window {
 };
 
 static bool
+history_event_matches(const struct snag_irc_conversation_target *target,
+    const struct snag_irc_event *event)
+{
+    if (target->kind == SNAG_IRC_CHANNEL) {
+        /* Public history spans both local identities and membership lifetimes.
+         * Released unrouted records are public only; queries require exact IDs. */
+        return (!event->routed || event->route.kind == SNAG_IRC_CHANNEL) &&
+            snag_irc_endpoint_equal(target->endpoint, event->endpoint) &&
+            snag_irc_name_equal(target->casemapping, target->room, event->room);
+    }
+    return event->routed && event->route.kind == target->kind &&
+        event->route.identity == target->identity &&
+        !strcmp(event->route.connection, target->connection) &&
+        !strcmp(event->route.conversation, target->conversation);
+}
+
+static bool
 history_conversation_matches(
     const struct snag_irc_conversation_target *target, const char *type, const json_t *data)
 {
     struct snag_irc_event event;
-    if (snag_irc_event_record_read(type, data, &event) < 0) return false;
-    if (target->kind == SNAG_IRC_CHANNEL) {
-        /* Public history spans both local identities and membership lifetimes.
-         * Released unrouted records are public only; queries require exact IDs. */
-        return (!event.routed || event.route.kind == SNAG_IRC_CHANNEL) &&
-            snag_irc_endpoint_equal(target->endpoint, event.endpoint) &&
-            snag_irc_name_equal(target->casemapping, target->room, event.room);
-    }
-    return event.routed && event.route.kind == target->kind &&
-        event.route.identity == target->identity &&
-        !strcmp(event.route.connection, target->connection) &&
-        !strcmp(event.route.conversation, target->conversation);
+    return snag_irc_event_record_read(type, data, &event) == 0 &&
+        history_event_matches(target, &event);
 }
+
+#if defined(__linux__) && SNAJPAGENT_VM
+struct irc_history_page {
+    const struct snag_irc_conversation_target *target;
+    const struct snag_wire_secrets *secrets;
+    json_t *rows;
+    uint64_t deadline;
+    size_t visited;
+};
+
+static bool
+irc_history_expired(void *opaque)
+{
+    const struct irc_history_page *page = opaque;
+    return snag_monotonic_ms() >= page->deadline;
+}
+
+static json_t *
+irc_history_text(const char *text, const struct irc_history_page *page)
+{
+    struct snag_buf preview = {.max = SNAG_VM_PREVIEW_BYTES};
+    json_t *result = NULL;
+    if (snag_vm_terminal_preview(
+            &preview, text, strlen(text), page->secrets, page->deadline) == 0) {
+        result = json_stringn(preview.data ? (const char *)preview.data : "", preview.len);
+    }
+    snag_buf_free(&preview);
+    return result;
+}
+
+static const char *
+irc_history_field(const json_t *data, const char *name)
+{
+    const char *value = snag_json_string(data, name);
+    return value ? value : "";
+}
+
+static int
+irc_history_collect(void *opaque, const struct snag_session *state, uint64_t seq, const char *type,
+    const json_t *data, char *error, size_t error_size)
+{
+    (void)state;
+    (void)error;
+    (void)error_size;
+    struct irc_history_page *page = opaque;
+    int step = ++page->visited == 100u ? SNAG_JOURNAL_STOP_AFTER : 0;
+    if (irc_history_expired(page)) return snag_errno(ETIMEDOUT);
+    if (!snag_string_in(type, "irc_event irc_event_v2")) return step;
+    struct snag_irc_event event;
+    if (snag_irc_event_record_read(type, data, &event) < 0) return -1;
+    if (!history_event_matches(page->target, &event)) return step;
+    bool chat = event.kind == SNAG_IRC_MESSAGE || event.kind == SNAG_IRC_NOTICE;
+    if (chat && page->target->kind == SNAG_IRC_CHANNEL && event.stream[0] && event.sequence) {
+        size_t i;
+        json_t *row;
+        json_array_foreach(page->rows, i, row) {
+            if (!strcmp(irc_history_field(row, "stream"), event.stream) &&
+                json_integer_value(json_object_get(row, "sequence")) ==
+                    (json_int_t)event.sequence)
+                return step;
+        }
+    }
+    json_t *nick = irc_history_text(chat ? event.nick : "", page);
+    json_t *text = irc_history_text(chat ? event.text : "", page);
+    const json_t *route = json_object_get(data, "routing");
+    bool gap = event.kind == SNAG_IRC_HISTORY_READY && !strncmp(event.text, "history gap", 11u);
+    json_t *row = nick && text ? json_pack("{s:I,s:s,s:s,s:I,s:O,s:O,s:s,s:s,s:s,s:b}",
+        "seq", (json_int_t)seq, "kind", snag_irc_kind_name(event.kind), "stream", event.stream,
+        "sequence", (json_int_t)event.sequence, "nick", nick, "text", text,
+        "direction", irc_history_field(route, "direction"), "send_id",
+        irc_history_field(route, "send_id"), "state", irc_history_field(route, "state"), "gap",
+        gap) : NULL;
+    json_decref(nick);
+    json_decref(text);
+    return row && json_array_insert_new(page->rows, 0u, row) == 0 ? step : -1;
+}
+
+static bool
+irc_history_file(const struct snag_session *session, snag_file_info *opened)
+{
+    snag_file_info directory, named;
+    return snag_fstat(session->dir_fd, &directory) == 0 &&
+        snag_lstat(session->dir_path, &named) == 0 && S_ISDIR(named.st_mode) &&
+        directory.st_dev == named.st_dev && directory.st_ino == named.st_ino &&
+        snag_fstat(session->log_fd, opened) == 0 && opened->st_size == session->log_end &&
+        snag_lstat_at(session->dir_fd, "journal.bin", &named) == 0 &&
+        snag_file_unchanged(opened, &named);
+}
+
+json_t *
+snag_ui_irc_history_read(struct snag_session *session,
+    const struct snag_irc_conversation_target *target, const json_t *request,
+    const struct snag_wire_secrets *secrets, uint64_t deadline)
+{
+    const json_t *bound = json_object_get(request, "watermark");
+    uint64_t before, seq, end;
+    const char *sha = snag_json_string(bound, "sha256");
+    snag_file_info opened;
+    if (!session->binary || session->pending_log || session->write_failures ||
+        session->append_rollback_pending || !snag_hex_is_lower(sha, SNAG_SHA256_HEX_LEN) ||
+        snag_json_integer_u64(bound, "seq", &seq) < 0 || seq != session->next_seq - 1u ||
+        snag_json_integer_u64(bound, "end", &end) < 0 || end != (uint64_t)session->log_end ||
+        strcmp(sha, session->prev_sha256) ||
+        snag_json_integer_u64(request, "before", &before) < 0 || before > seq ||
+        !irc_history_file(session, &opened)) {
+        return NULL;
+    }
+    struct irc_history_page page = {.target = target, .secrets = secrets,
+        .rows = json_array(), .deadline = deadline};
+    if (!page.rows) return NULL;
+    struct snag_journal_cursor cursor = session->history_cursor;
+    bool (*cancel)(void *) = session->history_cancel;
+    void *cancel_opaque = session->history_cancel_opaque;
+    session->history_cancel = irc_history_expired;
+    session->history_cancel_opaque = &page;
+    uint64_t next;
+    int rc = snag_session_each_event_reverse(session, before, SNAG_JOURNAL_PAGE_BYTES,
+        irc_history_collect, &page, &next, NULL, 0u);
+    session->history_cancel = cancel;
+    session->history_cancel_opaque = cancel_opaque;
+    session->history_cursor = cursor;
+    json_t *result = rc < 0 ? NULL : json_pack("{s:s,s:s,s:s,s:O,s:O,s:O,s:O,s:I,s:b}",
+        "type", "irc_read", "status", "ok", "session", session->id, "instance",
+        json_object_get(request, "instance"), "watermark", bound, "route",
+        json_object_get(request, "route"), "rows", page.rows, "next_before", (json_int_t)next,
+        "more", next != 0u);
+    json_decref(page.rows);
+    snag_file_info after;
+    if (result && (snag_json_digest_bounded(result, 512u * 1024u, NULL, NULL) < 0 ||
+            irc_history_expired(&page) || !irc_history_file(session, &after) ||
+            !snag_file_unchanged(&opened, &after))) {
+        json_decref(result);
+        result = NULL;
+    }
+    return result;
+}
+#endif
 
 static int
 history_collect(void *opaque, const struct snag_session *state, uint64_t seq, const char *type,

@@ -74,6 +74,8 @@
 
 - Allow a Linux supervisor to provide one tool to a new managed session.
 
+- Let supervisors read protected IRC history on supported managed sessions.
+
 - Fix Ctrl-C on plain POSIX terminals so it interrupts `/compact` while the
   command checks model limits.
 

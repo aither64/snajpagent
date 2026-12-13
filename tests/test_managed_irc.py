@@ -20,7 +20,7 @@ import unittest
 import uuid
 from pathlib import Path
 
-from store_history import read_events
+from store_history import read_boundary, read_events
 import test_history_helper as history
 from test_session_view import BINARY, View, exact
 from tmux_terminal import FakeResponses
@@ -51,7 +51,7 @@ class ManagedIRCTests(unittest.TestCase):
         return pair
 
     def launch(self, name, opt_in=True, invalid_fd=False, host_packet=None, host_digest=None,
-               respond_with=None):
+               respond_with=None, mixed=False):
         temporary = tempfile.TemporaryDirectory(prefix="sjirc-")
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name).resolve()
@@ -94,6 +94,19 @@ operator_nick = {name}_operator
 color = never
 prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}}{{rollout-active: BUSY>}}
 """
+        if mixed:
+            config += """[provider codex]
+auth = chatgpt
+base_url = https://chatgpt.com/backend-api/codex
+exact_token_count = false
+"""
+            credential = auth / "codex.chatgpt.json"
+            credential.write_text(json.dumps({
+                "kind": "chatgpt", "base_url": "https://chatgpt.com/backend-api/codex",
+                "access_token": "fixture-subscription-access",
+                "refresh_token": "fixture-subscription-refresh", "account_id": "fixture-account",
+                "expires_at_ms": int(time.time() * 1000) + 3600000}))
+            credential.chmod(0o600)
         frozen = root / "frozen.ini"
         frozen.write_text(config)
         frozen.chmod(0o600)
@@ -120,6 +133,8 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
                        "--dotdir", str(state), "--config", str(frozen), "--auth-dir", str(auth),
                        "--name", name, "--config-sha256", sha256(config),
                        "--initial-sha256", sha256(request + sha256(prompt))]
+            if mixed:
+                command.append("--allow-primary-selection")
             if opt_in:
                 command.append("--irc-control-v1")
             if host_packet is not None:
@@ -197,9 +212,45 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         return view.until("state", lambda msg: not msg["state"]["active"] and
                           msg["state"]["seq"] > after)["state"]["seq"]
 
+    def room_state(self, view, after=0):
+        state = view.until("state", lambda msg: msg["state"]["seq"] > after and
+                          any(row["joined"] and row["route"]["identity"] == "operator"
+                              for row in msg["state"]["channels"]))["state"]
+        row = max((row for row in state["channels"] if row["joined"] and
+                   row["route"]["identity"] == "operator"), key=lambda row: row["seq"])
+        return state, row["route"]
+
+    @staticmethod
+    def chat_scope(view, state, route, before=0):
+        return {"session": view.capabilities["session"], "instance": view.capabilities["instance"],
+                "watermark": {key: state[key] for key in ("seq", "end", "sha256")},
+                "route": route, "before": before}
+
+    def read_chat(self, view, state, route, before=0):
+        self.assertIn("irc_read", view.capabilities["features"])
+        scope = self.chat_scope(view, state, route, before)
+        view.send(type="irc_read", **scope)
+        reply = view.until("irc_read")
+        self.assertEqual(reply["status"], "ok")
+        self.assertEqual({key: reply[key] for key in scope if key != "before"},
+                         {key: value for key, value in scope.items() if key != "before"})
+        self.assertEqual([row["seq"] for row in reply["rows"]],
+                         sorted({row["seq"] for row in reply["rows"]}))
+        for row in reply["rows"]:
+            self.assertEqual(set(row), {"seq", "kind", "stream", "sequence", "nick", "text",
+                                        "direction", "send_id", "state", "gap"})
+            self.assertIs(type(row["seq"]), int)
+            self.assertIs(type(row["sequence"]), int)
+            self.assertIs(type(row["gap"]), bool)
+        self.assertIs(type(reply["more"]), bool)
+        self.assertIs(type(reply["next_before"]), int)
+        self.assertEqual(reply["more"], reply["next_before"] > 0)
+        return scope, reply
+
     def test_default_and_invalid_descriptor(self):
         self.launch("invalid", invalid_fd=True)
         view, journal, irc, _, ids, request, prompt, _, _ = self.launch("default", opt_in=False)
+        self.assertNotIn("irc_read", view.capabilities["features"])
         agent, operator = self.pair(), self.pair()
         before = journal.read_bytes()
         self.send(irc, ids, OFFER, 1, 1, (agent[0], operator[0]))
@@ -254,12 +305,63 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
                     break
                 self.assertLess(time.monotonic(), deadline, "both inherited roles must join")
                 time.sleep(.02)
-            lead_owner, _, lead_ctl, lead_creds, lead_ids, _, _, busy, release = lead
+            lead_owner, journal, lead_ctl, lead_creds, lead_ids, _, _, busy, release = lead
             if transfer == 1:
+                # Controller chat uses the existing exact operator route and receipt.
+                initial, route = self.room_state(lead_owner)
+                marker = "synthetic room text irc-ui-secret"
+                sent = lead_owner.result(lead_owner.submit(marker, route=route))
+                self.assertEqual(sent["status"], "committed")
+                self.completed(lead_owner, sent["seq"])
+                private = lead_owner.result(lead_owner.command(
+                    "/query member_operator synthetic direct irc-ui-secret"))
+                self.assertEqual(private["status"], "completed")
+                query = private["selection"]
+                # Ordinary rollout traffic makes a page with no IRC rows.
+                for index in range(16):
+                    padded = lead_owner.result(lead_owner.submit(f"synthetic rollout {index}"))
+                    self.assertEqual(padded["status"], "committed")
+                    self.completed(lead_owner, padded["seq"])
+                self.assertGreater(padded["seq"], private["seq"] + 100)
                 result = lead_owner.result(lead_owner.submit("synthetic busy release"))
                 self.assertEqual(result["status"], "committed")
                 self.assertTrue(busy.wait(8))
+                draft = lead_owner.draft()
+                draft = lead_owner.replace_draft(draft["revision"], "synthetic held draft")["draft"]
+                observer = View(journal.parent)
+                self.addCleanup(observer.close)
+                state, route = self.room_state(observer, result["seq"])
+                before = journal.read_bytes()
+                scope, sparse = self.read_chat(observer, state, route)
+                self.assertEqual(scope["watermark"], read_boundary(journal))
+                self.assertEqual(sparse["rows"], [])
+                self.assertTrue(sparse["more"])
+                self.assertLess(sparse["next_before"], state["seq"])
+                _, page = self.read_chat(observer, state, route, sparse["next_before"])
+                rows = page["rows"]
+                self.assertTrue(any("synthetic room text" in row["text"] for row in rows))
+                self.assertFalse(any("synthetic direct" in row["text"] for row in rows))
+                _, query_page = self.read_chat(observer, state, query, sparse["next_before"])
+                query_rows = query_page["rows"]
+                self.assertTrue(any("synthetic direct" in row["text"] for row in query_rows))
+                self.assertFalse(any("synthetic room text" in row["text"] for row in query_rows))
+                self.assertNotIn("irc-ui-secret", json.dumps(rows + query_rows))
+                self.assertEqual(lead_owner.draft(), draft)
+                self.assertEqual(journal.read_bytes(), before)
+                unavailable = {"type": "irc_read", "status": "unavailable"}
+                for bad in (dict(scope, route=dict(route, room="#other")),
+                            dict(scope, route=dict(query, identity="agent")),
+                            dict(scope, watermark={key: initial[key]
+                                for key in ("seq", "end", "sha256")}),
+                            dict(scope, watermark=dict(scope["watermark"], end=1)),
+                            dict(scope, instance="0" * 32), dict(scope, before=False)):
+                    observer.send(type="irc_read", **bad)
+                    self.assertEqual(observer.until("irc_read"), unavailable)
                 self.command(lead_ctl, lead_ids, lead_creds, RELEASE, 0, transfer, RELEASED)
+                observer.send(type="irc_read", **scope)
+                self.assertEqual(observer.until("irc_read"), unavailable)
+                self.assertEqual(lead_owner.replace_draft(draft["revision"], "", edit=2)["status"],
+                                 "accepted")
                 release.set()
                 self.completed(lead_owner, result["seq"])
             else:
@@ -268,11 +370,53 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
                 while stream.recv(4096):
                     pass
             self.command(member[2], member[4], member[3], RELEASE, 1, transfer, RELEASED)
+        self.check_new_stream_history(member)
         for view, *_ in (lead, member):
             recovered = View(lead[1].parent if view is lead[0] else member[1].parent)
             self.addCleanup(recovered.close)
             self.assertEqual(recovered.capabilities["instance"], view.capabilities["instance"])
             self.stop_managed(view)
+
+    def check_new_stream_history(self, member):
+        # A fresh host knows nothing about the old member's retained stream.
+        host = self.launch("fresh", mixed=True)
+        view, _, _, _, _, request, prompt, _, _ = host
+        initial = view.result(view.submit(prompt, request=request))
+        self.assertEqual(initial["status"], "committed")
+        self.completed(view, initial["seq"])
+        agent, operator = self.pair(), self.pair()
+        after = read_boundary(member[1])["seq"]
+        peers = ((host, 0, 1), (member, 1, 3))
+        for (_, _, ctl, creds, ids, *_), side, transfer in peers:
+            self.offer(ctl, ids, creds, side, transfer, (agent[side], operator[side]))
+        for (_, _, ctl, creds, ids, *_), side, transfer in peers:
+            self.command(ctl, ids, creds, ACTIVATE, side, transfer, ACTIVATED)
+        for owner, journal, _, _, _, _, _, busy, release in (member, host):
+            self.room_state(owner)
+            held = owner.result(owner.submit("synthetic busy release"))
+            self.assertEqual(held["status"], "committed")
+            self.assertTrue(busy.wait(8))
+            observer = View(journal.parent)
+            self.addCleanup(observer.close)
+            state, route = self.room_state(observer, held["seq"])
+            scope = self.chat_scope(observer, state, route)
+            self.assertEqual(scope["watermark"], read_boundary(journal))
+            if journal == member[1]:
+                _, page = self.read_chat(observer, state, route)
+                gaps = [row for row in page["rows"] if row["gap"] and row["seq"] > after]
+                self.assertTrue(gaps)
+                self.assertTrue(all(row["kind"] == "history_ready" and not row["text"]
+                                    for row in gaps))
+            else:
+                self.assertIn("irc_read", observer.capabilities["features"])
+                observer.send(type="irc_read", **scope)
+                self.assertEqual(observer.until("irc_read"),
+                                 {"type": "irc_read", "status": "unavailable"})
+            release.set()
+            self.completed(owner, held["seq"])
+        for (_, _, ctl, creds, ids, *_), side, transfer in peers:
+            self.command(ctl, ids, creds, RELEASE, side, transfer, RELEASED)
+        self.stop_managed(view)
 
     def host_definition(self, name="record_result"):
         return json.dumps({"v": 1, "type": "host_tool", "instructions":
