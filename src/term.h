@@ -190,6 +190,9 @@ struct snag_term {
     bool active;
     bool capable, screen;
     bool controls_installed;
+#ifndef _WIN32
+    bool sigint_wake_bound;
+#endif
     bool line_submission_echoed;
     bool typing_active;
     bool output_seen;
@@ -232,7 +235,12 @@ void snag_term_destination_route(
 void snag_term_capture_prompt_clock(struct snag_term *term, time_t seconds);
 void snag_term_set_commands(
     struct snag_term *term, const struct snag_term_command *commands, size_t count);
-int snag_term_open(struct snag_term *term, char *error, size_t error_size);
+int snag_term_open(struct snag_term *term, snag_wake_fd wake, char *error, size_t error_size);
+bool snag_term_take_sigint(void);
+#ifndef _WIN32
+/* Finish a held-command boundary without leaving signals for the next editor. */
+bool snag_term_take_sigints(void);
+#endif
 void snag_term_close(struct snag_term *term);
 /* Emergency close: restore input immediately and skip terminal output that may
  * be blocked behind a full writer. */

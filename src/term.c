@@ -20,6 +20,10 @@
 #include <unistd.h>
 
 static atomic_uint sigint_pending;
+#ifndef _WIN32
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "terminal signal state must be lock-free");
+static atomic_int sigint_wake = SNAG_WAKE_INVALID;
+#endif
 static volatile sig_atomic_t sigwinch_pending;
 static int redraw(struct snag_term *term);
 static size_t previous_cp(const unsigned char *s, size_t pos);
@@ -36,7 +40,28 @@ mark_sigint(int signal_number)
 {
     (void)signal_number;
     (void)atomic_fetch_add_explicit(&sigint_pending, 1u, memory_order_relaxed);
+#ifndef _WIN32
+    snag_wake_fd wake = atomic_load(&sigint_wake);
+    if (wake != SNAG_WAKE_INVALID) snag_wakeup_send(wake);
+#endif
 }
+
+bool
+snag_term_take_sigint(void)
+{
+    /* Only the presentation owner consumes the pending signals. */
+    if (!atomic_load(&sigint_pending)) return false;
+    (void)atomic_fetch_sub_explicit(&sigint_pending, 1u, memory_order_relaxed);
+    return true;
+}
+
+#ifndef _WIN32
+bool
+snag_term_take_sigints(void)
+{
+    return atomic_exchange(&sigint_pending, 0u) != 0u;
+}
+#endif
 
 static void
 mark_sigwinch(int signal_number)
@@ -589,8 +614,11 @@ snag_term_output_prepare(struct snag_term *term)
 }
 
 int
-snag_term_open(struct snag_term *term, char *error, size_t error_size)
+snag_term_open(struct snag_term *term, snag_wake_fd wake, char *error, size_t error_size)
 {
+#ifdef _WIN32
+    (void)wake;
+#endif
     if (term->opened) {
         errno = EALREADY;
         return snag_errorf(error, error_size, "terminal already open: %s", strerror(errno));
@@ -614,6 +642,12 @@ snag_term_open(struct snag_term *term, char *error, size_t error_size)
     term->controls_installed = true;
     sigint_pending = 0;
     sigwinch_pending = 0;
+#ifndef _WIN32
+    if (!term->raw && wake != SNAG_WAKE_INVALID) {
+        atomic_store(&sigint_wake, wake);
+        term->sigint_wake_bound = true;
+    }
+#endif
     term->opened = true;
     if (snag_term_output_prepare(term) < 0) {
         int saved_errno = errno;
@@ -3245,8 +3279,7 @@ snag_term_poll(struct snag_term *term, int timeout_ms, snag_wake_fd wake_fd,
     if (term->prompt_visible && term->capable && !term->searching && !term->output_depth &&
         snag_term_animation_due(&term->animation, snag_monotonic_ms()) && update_spinners(term) < 0)
         return -1;
-    if (sigint_pending) {
-        (void)atomic_fetch_sub_explicit(&sigint_pending, 1u, memory_order_relaxed);
+    if (snag_term_take_sigint()) {
         return snag_term_feed_byte(term, 0x03u, action, text);
     }
     if (term->input_pos == term->input_len) {
@@ -3257,8 +3290,7 @@ snag_term_poll(struct snag_term *term, int timeout_ms, snag_wake_fd wake_fd,
             timeout_ms = 30;
         timeout_ms = term->history_pending ? 0 : spinner_timeout(term, timeout_ms);
         rc = snag_term_input_wait(&term->host, wake_fd, timeout_ms);
-        if (sigint_pending) {
-            (void)atomic_fetch_sub_explicit(&sigint_pending, 1u, memory_order_relaxed);
+        if (snag_term_take_sigint()) {
             return snag_term_feed_byte(term, 0x03u, action, text);
         }
         if (sigwinch_pending) {
@@ -3290,8 +3322,7 @@ snag_term_poll(struct snag_term *term, int timeout_ms, snag_wake_fd wake_fd,
         }
         count = snag_term_input_read(&term->host, term->input, sizeof(term->input));
         if (snag_term_input_resized(&term->host)) sigwinch_pending = 1;
-        if (sigint_pending) {
-            (void)atomic_fetch_sub_explicit(&sigint_pending, 1u, memory_order_relaxed);
+        if (snag_term_take_sigint()) {
             return snag_term_feed_byte(term, 0x03u, action, text);
         }
         /* Resize painting can admit input through an output checkpoint. */
@@ -3350,7 +3381,13 @@ snag_term_close(struct snag_term *term)
         if (term->bracketed_paste) (void)input_modes(term, false);
         if (term->raw) (void)snag_term_input_restore(&term->host, true);
     }
-    if (term->controls_installed) snag_term_controls_restore(&term->host);
+    if (term->controls_installed) {
+#ifndef _WIN32
+        /* The presenter handles SIGINT and retires its own wake binding. */
+        if (term->sigint_wake_bound) atomic_store(&sigint_wake, SNAG_WAKE_INVALID);
+#endif
+        snag_term_controls_restore(&term->host);
+    }
     snag_term_host_close(&term->host);
     history_reset_navigation(term);
     snag_history_snapshot_free(&term->history);
