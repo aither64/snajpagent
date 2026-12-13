@@ -4081,6 +4081,16 @@ snag_ui_view_state_tail(struct snag_ui *ui, const struct snag_session *session,
             }
         }
     }
+    const struct snag_view_response_route *served = &ui->last_completed_response;
+    if (ui->view_listening && served->seq && served->seq < session->next_seq &&
+        snag_json_set_new(state, "last_completed_response",
+            json_pack("{s:s,s:s,s:I,s:s,s:s,s:s,s:b}", "turn_id", served->turn,
+                "response_id", served->response, "seq", (json_int_t)served->seq, "provider",
+                served->provider, "model", served->model, "effort", served->effort,
+                "fallback", served->fallback)) < 0) {
+        json_decref(state);
+        return -1;
+    }
     if (ui->fallback_daybreak.status &&
         snag_json_set_new(state, "fallback_daybreak", json_pack("{s:s,s:s?,s:s,s:s?}", "turn_id",
             ui->fallback_daybreak.turn, "response_id",

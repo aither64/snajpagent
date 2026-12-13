@@ -1112,6 +1112,21 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
         managed_subscription_protection_lost(app);
     }
 #endif
+    struct snag_view_response_route completed_route = {0};
+    const struct snag_input_observation *dispatch = &app->session.active_accounting;
+    bool observes_route = app->managed_owner && !strcmp(type, "response_completed") &&
+        app->session.response_open && dispatch->valid;
+    /* The reducer checks the matching turn, response and cycle before clearing
+     * request state. Keep its exact dispatch tuple until the append settles. */
+    if (observes_route) {
+        memcpy(completed_route.turn, app->session.active_turn_id, sizeof(completed_route.turn));
+        memcpy(completed_route.response, app->session.active_response_id,
+            sizeof(completed_route.response));
+        memcpy(completed_route.provider, dispatch->provider, sizeof(completed_route.provider));
+        memcpy(completed_route.model, dispatch->model, sizeof(completed_route.model));
+        memcpy(completed_route.effort, dispatch->effort, sizeof(completed_route.effort));
+        completed_route.fallback = app->session.turn_fallback_active;
+    }
     json_t *voice_event = app->voice ? json_incref(data) : NULL;
     json_t *accounting =
         snag_string_in(type, "response_started response_completed") ? json_incref(data) : NULL;
@@ -1294,6 +1309,10 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     if (!committed && (!strncmp(type, "goal_", 5u) ||
             (!strcmp(type, "turn_started") && app->session.active_goal)))
         app->ui.goal_set_revision = seq;
+    if (!committed && observes_route) {
+        completed_route.seq = seq;
+        app->ui.last_completed_response = completed_route;
+    }
     if (!committed && voice_event) snag_app_voice_event(app, type, voice_event);
     json_decref(voice_event);
     if (!committed && accounting) context_observe(app, type, accounting);

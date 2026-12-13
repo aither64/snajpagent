@@ -1441,6 +1441,13 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         fallback_state = owner.until(
             "state", lambda row: not row["state"]["active"] and
             row["state"]["seq"] >= fallback_end["seq"])["state"]
+        self.assertEqual(fallback_state["last_completed_response"], {
+            "turn_id": fallback_terminal["data"]["turn_id"],
+            "response_id": fallback_terminal["data"]["response_id"],
+            "seq": fallback_terminal["seq"], "provider": "codex", "model": "host-model",
+            "effort": "medium", "fallback": True,
+        })
+        self.assertEqual(fallback_state["provider"], "gateway")
         fallback_page = warm_cold(fallback_bound)
         fallback_events = [
             (row["seq"], row["type"], row["data"])
