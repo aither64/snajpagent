@@ -4605,6 +4605,9 @@ snag_context_build(struct snag_session *session, const char *model, const char *
         snag_errorf(error, error_size, "cannot append active controller state");
         goto out;
     }
+    if (control && control->host_instructions &&
+        append_host_input(builder.request_input, control->host_instructions) < 0)
+        goto out;
     if (freeze_host_context(&builder, controller_start, projection) < 0) goto out;
     const char *provider_name =
         session->active_turn ? session->active_turn_provider : session->default_provider;
@@ -4612,6 +4615,9 @@ snag_context_build(struct snag_session *session, const char *model, const char *
         provider_name, session->active_read_only);
     if (control && control->mcp_tools && builder.tools &&
         json_array_extend(builder.tools, (json_t *)control->mcp_tools) < 0) goto out;
+    if (control && control->host_tool && !session->active_read_only && builder.tools &&
+        json_array_append(builder.tools, (json_t *)control->host_tool) < 0)
+        goto out;
     if (builder.deferred_irc_seq && projection->irc_seq >= builder.deferred_irc_seq)
         projection->irc_seq = builder.deferred_irc_seq - 1u;
     /* State and system policy do not themselves start a continuation request.
