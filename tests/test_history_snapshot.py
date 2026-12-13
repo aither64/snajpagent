@@ -51,7 +51,8 @@ class SnapshotTests(unittest.TestCase):
     managed_attach = history.ProtectedHistoryTests.managed_attach
     stop_managed = history.ProtectedHistoryTests.stop_managed
 
-    def exchange(self, prompt=PROMPT, answer=ANSWER, refusal=False, annotation=None, policy=False):
+    def exchange(self, prompt=PROMPT, answer=ANSWER, refusal=False, annotation=None, policy=False,
+                 selectable=False):
         scratch = tempfile.TemporaryDirectory(prefix="snag-snapshot-")
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name).resolve()
@@ -104,6 +105,13 @@ auto_compact_input_tokens = 0
 color = never
 prompt = {label}
 """
+        if selectable:
+            text += f"""[provider spare]
+auth = api_key
+base_url = http://127.0.0.1:{provider.port}/v1
+api_key = {key}
+exact_token_count = false
+"""
         configuration = self.root / "frozen.ini"
         configuration.write_text(text)
         configuration.chmod(0o600)
@@ -117,6 +125,7 @@ prompt = {label}
             "--internal-managed-new-v1", "--dotdir", str(self.dotdir), "--config",
             str(configuration), "--auth-dir", str(authdir), "--name", "Snapshot fixture",
             "--config-sha256", digest(text), "--initial-sha256", digest(commitment),
+            *(["--allow-primary-selection"] if selectable else []),
             *(["--goal-policy-v1"] if policy else []),
         ])
         self.session = sid
@@ -157,7 +166,8 @@ prompt = {label}
             self.assertNotIn("managed_new_off_v1", state)
             self.assertEqual(state["managed_goal_policy_v1"]["phase"], "active")
         else:
-            self.assertEqual(state["managed_new_off_v1"], 1)
+            marker = "managed_new_select_v1" if selectable else "managed_new_off_v1"
+            self.assertEqual(state[marker], 1)
         self.assertEqual(state["active_goal_count"], 0)
         terminal, = [row for row in read_events(self.journal)
                      if row["type"] == "response_completed"]
@@ -418,8 +428,37 @@ prompt = {label}
                 display, snapshot = self.replies(self.scope, dict(self.scope, snapshot=1))
                 self.assertEqual(display["type"], "protected_initial_page")
                 self.assertEqual(snapshot, hold("unsupported"))
+                pairs = history.ProtectedHistoryTests.pair_request(self.scope, self.scope["watermark"])
+                page, = self.replies(dict(pairs, turns=1, final=1))
+                self.assertEqual(page["type"], "protected_turns_page", page.get("reason"))
+                if label == "masked user":
+                    end = self.closed["data"]
+                    self.assertEqual(page["final"], {
+                        "turn": end["turn_id"], "response": end["final_response_id"],
+                        "item": end["final_item_id"], "id": page["rows"][-1]["id"],
+                    })
+                    self.assertEqual(page["rows"][-1]["text"], answer)
+                else:
+                    self.assertIsNone(page["final"])
                 self.assert_no_effect()
                 self.stop_managed(self.owner)
+
+    def test_selectable_owner_samples_exact_idle_cut(self):
+        self.exchange(selectable=True)
+        observer = history.View(self.journal.parent)
+        self.addCleanup(observer.close)
+        self.assertIn("snapshot_ready", observer.capabilities["features"])
+        bound = self.scope["watermark"]
+        scope = {"session": self.session, "instance": observer.capabilities["instance"],
+                 "watermark": bound}
+        observer.send(type="snapshot_ready", **scope)
+        self.assertEqual(observer.until("snapshot_ready"),
+                         {"type": "snapshot_ready", "status": "ok", **scope})
+        observer.send(type="snapshot_ready", **dict(scope, watermark=dict(bound, sha256="0" * 64)))
+        self.assertEqual(observer.until("snapshot_ready"),
+                         {"type": "snapshot_ready", "status": "conflict"})
+        self.assert_no_effect()
+        self.stop_managed(self.owner)
 
     def test_fork_seed_and_first_child_turn(self):
         self.exchange()
@@ -876,6 +915,9 @@ prompt = {label}
         interrupted, = self.replies(request)
         self.assertEqual(interrupted["type"], "protected_turns_page", interrupted.get("reason"))
         self.assertEqual(interrupted["proofs"][-1]["outcome"], "turn_interrupted")
+        final_request = dict(request, final=1)
+        held_final, = self.replies(final_request)
+        self.assertEqual(held_final, dict(interrupted, request=final_request, final=None))
         self.assertEqual([row["text"] for row in interrupted["rows"][-2:]],
                          [prompt, "Partial <redacted:secret>"])
         self.assertEqual(self.owner.receipt(cancel_id), cancelled)
@@ -894,6 +936,16 @@ prompt = {label}
         self.assertEqual(warm[0], interrupted)
         self.assertEqual(warm[1]["proofs"][:-1], interrupted["proofs"])
         self.assertEqual([row["text"] for row in warm[1]["rows"][-2:]], [follow, "Continued"])
+        latest_with_final = dict(last_request, final=1)
+        old, selected, invalid = self.replies(last_request, latest_with_final,
+                                              dict(latest_with_final, before=closed["seq"]))
+        self.assertEqual(old, warm[1])
+        end = closed["data"]
+        self.assertEqual(selected, dict(old, request=latest_with_final, final={
+            "turn": end["turn_id"], "response": end["final_response_id"],
+            "item": end["final_item_id"], "id": old["rows"][-1]["id"],
+        }))
+        self.assertEqual(invalid, INVALID)
         self.assertEqual(len(self.provider.requests), 3)
         self.assertEqual(self.provider.catalog_requests, [])
         self.stop_managed(self.owner)

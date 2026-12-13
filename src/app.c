@@ -12328,7 +12328,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     app.ui.goal_access = app.ui.native && !managed && !app.managed_config_sha256;
 #if SNAJPAGENT_VM
     app.ui.snapshot_ready_access = app.ui.native && managed && managed->initial_sha256 &&
-        !managed->allow_primary_selection && !cli->resume && !managed->fork;
+        !cli->resume && !managed->fork;
     app.ui.direct_tail_access = app.ui.native && managed && app.managed_config_sha256 &&
         !app.managed_subscription_primary && !cli->resume && app.session.binary &&
         app.auth_directory.fd >= 0;

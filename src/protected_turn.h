@@ -16,6 +16,7 @@ struct snag_protected_turn {
     char compact[SNAG_ID_HEX_LEN + 1u], summary[SNAG_ID_HEX_LEN + 1u];
     char compact_source[SNAG_SHA256_HEX_LEN + 1u], compact_scope[SNAG_SHA256_HEX_LEN + 1u];
     uint64_t last_close;
+    size_t final_row; /* One-based position of a completed assistant final answer. */
     bool input_irc, sampled, response_open, cancelled;
 };
 
