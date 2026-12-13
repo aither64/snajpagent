@@ -45,6 +45,10 @@ void snag_session_unbind_binary(struct snag_session *);
  * completeness. Point readers still verify membership and canonical bytes. */
 int snag_session_binary_index_status(const struct snag_session *, char *, size_t);
 
+/* Read one acknowledged pending queue entry's creation and text provenance. */
+int snag_session_queue_source(const struct snag_session *, size_t index,
+    struct snag_binary_checkpoint_queue_source *);
+
 /* Hydrate one source against ACK-visible native custody and its bounded suffix.
  * Pread only; outputs change on success. Missing old access remains unavailable;
  * no prefix replay, reducer adoption or pending-candidate visibility. */

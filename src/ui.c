@@ -1714,7 +1714,8 @@ view_turn_input(void *opaque, enum snag_term_action action, uint64_t generation,
 {
     struct snag_ui_display *display = opaque;
     struct snag_ui_runtime *runtime = display->runtime;
-    bool passive = action == SNAG_TERM_SNAPSHOT_READY || action == SNAG_TERM_GOAL_FIELD;
+    bool passive = action == SNAG_TERM_SNAPSHOT_READY || action == SNAG_TERM_GOAL_FIELD ||
+        action == SNAG_TERM_QUEUE_READ;
     if ((!passive && (!generation || atomic_load(&runtime->session_attachment) != generation)) ||
         display->suspended || display->input_closed)
         return snag_errno(ESTALE);
@@ -1733,7 +1734,8 @@ view_turn_input(void *opaque, enum snag_term_action action, uint64_t generation,
     if (action == SNAG_TERM_PAUSE_ACTIVE_GOALS || action == SNAG_TERM_SELECT_PRIMARY ||
         action == SNAG_TERM_SUBMIT_DIRECT || action == SNAG_TERM_GOAL_REPLACE ||
         action == SNAG_TERM_PREPARE_SHUTDOWN || passive ||
-        action == SNAG_TERM_GOAL_POLICY || action == SNAG_TERM_GOAL_MUTATE)
+        action == SNAG_TERM_GOAL_POLICY || action == SNAG_TERM_GOAL_MUTATE ||
+        action == SNAG_TERM_QUEUE_MUTATE)
         item->frontend_message = json_incref((json_t *)request);
     item->received_ms = snag_time_ms();
     item->attachment = generation;
@@ -2070,7 +2072,8 @@ apply_session(struct snag_ui_display *display, const struct snag_ui_command *com
             view_bound, view_submit, view_control, display, view_feedback, view_draft,
             view_input_control, view_presented, view_turn_input,
             command->data.listen.submit_direct, command->data.listen.prepare_shutdown,
-            command->data.listen.snapshot_ready, command->data.listen.goal_policy};
+            command->data.listen.snapshot_ready, command->data.listen.goal_policy,
+            command->data.listen.queue_access};
         display->view =
             display->direct
                 ? snag_view_server_direct(display->direct_channel, session->id, callbacks)
@@ -3873,7 +3876,7 @@ snag_ui_session_listen(struct snag_ui *ui, const struct snag_session *session)
     int rc = snag_ui_send(ui, (struct snag_ui_command){.kind = SNAG_UI_SESSION_LISTEN,
         .data.listen = {session, ui->view_instance, ui->submit_direct, goal_directory,
             ui->goal_access, ui->direct_tail_access, prepare_shutdown, snapshot_ready, irc_read,
-            goal_policy}});
+            goal_policy, ui->queue_access}});
     if (!rc) {
         ui->view_listening = SNAJPAGENT_VM && session != NULL;
         ui->view_goal_directory = ui->view_listening && goal_directory;
@@ -4843,6 +4846,7 @@ poll_action(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, c
     /* Nested pumps have no idle admission boundary. */
     bool scoped_goal = item->action == SNAG_TERM_GOAL_POLICY ||
         item->action == SNAG_TERM_GOAL_MUTATE;
+    bool queue_mutation = item->action == SNAG_TERM_QUEUE_MUTATE;
     bool idle_only = item->action == SNAG_TERM_SELECT_PRIMARY ||
         item->action == SNAG_TERM_SUBMIT_DIRECT || item->action == SNAG_TERM_GOAL_REPLACE ||
         item->action == SNAG_TERM_PREPARE_SHUTDOWN ||
@@ -4861,18 +4865,19 @@ poll_action(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, c
     }
     /* Independent semantic send has a receipt ID and no controller generation. */
     if (item->interface_input && item->action != SNAG_TERM_SNAPSHOT_READY &&
-        item->action != SNAG_TERM_GOAL_FIELD &&
+        item->action != SNAG_TERM_GOAL_FIELD && item->action != SNAG_TERM_QUEUE_READ &&
         (item->attachment || !item->view_request[0]) &&
         (item->attachment != atomic_load(&runtime->session_attachment) ||
             (ui->native && !item->attachment))) {
         if (item->steering) atomic_fetch_sub(&runtime->steering_pending, 1u);
         int rc = snag_ui_view_result(
             ui, item->view_request, "rejected", 0u,
-            scoped_goal ? "conflict" : "originating controller detached");
+            (scoped_goal || queue_mutation) ?
+                "conflict" : "originating controller detached");
         json_decref(item->frontend_message);
         free(item->text);
         free(item);
-        if (idle_only) return rc;
+        if (idle_only || queue_mutation) return rc;
         return snag_ui_text(
             ui, SNAG_UI_WARNING, "UI input discarded: its originating attachment ended.");
     }

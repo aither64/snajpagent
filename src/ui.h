@@ -45,7 +45,7 @@ struct snag_ui {
     bool command_error, command_report_passthrough;
     bool view_listening, view_goal_directory, submit_direct, managed_new_off;
     bool managed_new_select, goal_access, direct_tail_access, snapshot_ready_access,
-        protected_direct;
+        protected_direct, queue_access;
     /* Fixed for this managed owner; a zero inode leaves the evidence absent. */
     uint64_t managed_auth_dev, managed_auth_ino;
     char view_request[SNAG_ID_HEX_LEN + 1u];
@@ -129,9 +129,12 @@ struct snag_ui_command {
         struct snag_view_channel *view_channel;
         struct { uint64_t generation; unsigned char *bytes; bool *present;
             unsigned int mode; } session_voice;
-        struct { const struct snag_session *session; char *instance;
-                 bool submit_direct, goal_directory, goal_access, direct_tail_access,
-                      prepare_shutdown, snapshot_ready, irc_read, goal_policy; } listen;
+        struct {
+            const struct snag_session *session;
+            char *instance;
+            bool submit_direct, goal_directory, goal_access, direct_tail_access,
+                prepare_shutdown, snapshot_ready, irc_read, goal_policy, queue_access;
+        } listen;
         struct { uint64_t serial; const json_t *result; } irc_read;
         struct {
             uint64_t generation;

@@ -865,7 +865,8 @@ refuse_request(struct view_peer *peer, const json_t *message, const char *error)
     const char *type = snag_json_string(message, "type");
     const char *id = snag_json_string(message, "id");
     if (type && snag_string_in(type, "submit command queue send steer cancel_turn "
-            "pause_active_goals select_primary submit_direct goal_replace prepare_shutdown") &&
+            "pause_active_goals select_primary submit_direct goal_replace prepare_shutdown "
+            "queue_mutate") &&
         request_id(id))
         return reply(peer, json_pack("{s:s,s:s,s:s}", "type", "error", "id", id, "message", error));
     uint64_t edit;
@@ -1150,14 +1151,16 @@ admit_scoped_action(struct snag_view_server *server, struct view_peer *peer,
     bool goal = action == SNAG_TERM_GOAL_REPLACE;
     bool shutdown = action == SNAG_TERM_PREPARE_SHUTDOWN;
     bool policy = action == SNAG_TERM_GOAL_POLICY || action == SNAG_TERM_GOAL_MUTATE;
+    bool queue = action == SNAG_TERM_QUEUE_MUTATE;
     if (!server->callbacks.turn_input || (direct && !direct_supported(server)) ||
         (goal && !server->goal_access) ||
         (policy && (!server->relay || !server->callbacks.goal_policy)) ||
+        (queue && (!server->relay || !server->callbacks.queue_access)) ||
         (shutdown && (!server->relay || !server->callbacks.prepare_shutdown))) {
         return refuse_request(peer, message, direct ? "direct submission unavailable" :
             pause ? "goal pause unavailable" : goal ? "goal replacement unavailable" : shutdown ?
             "shutdown preparation unavailable" : policy ? "managed goal control unavailable" :
-            "primary selection unavailable");
+            queue ? "queue mutation unavailable" : "primary selection unavailable");
     }
     if (strcmp(snag_json_string(expected, "session"), server->session) ||
         strcmp(snag_json_string(expected, "instance"), server->instance)) {
@@ -1166,6 +1169,7 @@ admit_scoped_action(struct snag_view_server *server, struct view_peer *peer,
             goal ? "goal replacement targets another owner" : shutdown ?
             "shutdown preparation targets another owner" :
             policy ? "managed goal control targets another owner" :
+            queue ? "queue mutation targets another owner" :
             "primary selection targets another owner");
     }
     if (!peer->bound || generation != peer->generation)
@@ -1188,7 +1192,7 @@ admit_scoped_action(struct snag_view_server *server, struct view_peer *peer,
     peer->waiting = receipt;
     if (server->callbacks.turn_input(server->callbacks.opaque, action, generation, message) < 0)
         return snag_view_server_result(server, id, "rejected", 0u,
-            policy ? "unavailable" : "admission unavailable");
+            policy || queue ? "unavailable" : "admission unavailable");
     return reply(peer, json_incref(receipt->result));
 }
 
@@ -1572,6 +1576,63 @@ read_goals(struct snag_view_server *server, struct view_peer *peer, const json_t
 }
 
 static int
+read_queue(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
+{
+    const char *session = snag_json_bounded_string(json_object_get(message, "session"),
+        SNAG_ID_HEX_LEN);
+    const char *instance = snag_json_bounded_string(json_object_get(message, "instance"),
+        SNAG_ID_HEX_LEN);
+    uint64_t after;
+    if (!server->relay || !server->callbacks.queue_access || !request_id(session) ||
+        !request_id(instance) || strcmp(session, server->session) ||
+        strcmp(instance, server->instance) ||
+        snag_json_integer_u64(message, "after", &after) < 0 ||
+        !request_view_read(server, peer, SNAG_TERM_QUEUE_READ, message))
+        return reply(peer, json_pack("{s:s,s:s}", "type", "queue_page", "status", "unavailable"));
+    return 0;
+}
+
+static int
+queue_mutate(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
+{
+    const char *session = snag_json_bounded_string(json_object_get(message, "session"),
+        SNAG_ID_HEX_LEN);
+    const char *instance = snag_json_bounded_string(json_object_get(message, "instance"),
+        SNAG_ID_HEX_LEN);
+    const char *id = snag_json_bounded_string(json_object_get(message, "id"), SNAG_ID_HEX_LEN);
+    const char *queue = snag_json_bounded_string(json_object_get(message, "queue_id"),
+        SNAG_ID_HEX_LEN);
+    const char *action = snag_json_bounded_string(json_object_get(message, "action"), 8u);
+    const json_t *body = json_object_get(message, "text");
+    const char *text = snag_json_bounded_string(body, SNAG_MAX_QUEUED_TEXT);
+    bool edit = snag_string_in(action, "edit");
+    uint64_t generation, creation, revision;
+    if (!request_id(id) || !request_id(session) || !request_id(instance) || !request_id(queue) ||
+        !snag_string_in(action, "edit withdraw") || edit != (body != NULL) ||
+        (edit && (!snag_text_valid(text, 1u, SNAG_MAX_QUEUED_TEXT) || snag_prompt_command(text))) ||
+        snag_json_integer_u64(message, "generation", &generation) < 0 || !generation ||
+        snag_json_integer_u64(message, "queue_seq", &creation) < 0 || !creation ||
+        snag_json_integer_u64(message, "text_seq", &revision) < 0 || revision < creation)
+        return refuse_request(peer, message, "invalid queue mutation");
+    json_t *expected = json_pack("{s:s,s:s,s:I,s:s,s:s,s:I,s:I}", "session", session,
+        "instance", instance, "generation", (json_int_t)generation, "action", action,
+        "queue_id", queue, "queue_seq", (json_int_t)creation, "text_seq", (json_int_t)revision);
+    if (!expected) return -1;
+    if (edit) {
+        char digest[SNAG_SHA256_HEX_LEN + 1u];
+        snag_sha256_hex(text, strlen(text), digest);
+        if (snag_json_set_new(expected, "text_sha256", json_string(digest)) < 0) {
+            json_decref(expected);
+            return -1;
+        }
+    }
+    int rc = admit_scoped_action(
+        server, peer, message, generation, expected, SNAG_TERM_QUEUE_MUTATE);
+    json_decref(expected);
+    return rc;
+}
+
+static int
 read_direct_tail(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
 {
     const char *status = "invalid";
@@ -1664,6 +1725,9 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             "type generation id session instance expected_settings_revision provider model effort" :
         !strcmp(type, "direct_tail") ? "type session instance watermark" :
         !strcmp(type, "snapshot_ready") ? "type session instance watermark" :
+        !strcmp(type, "queue_read") ? "type session instance after" :
+        !strcmp(type, "queue_mutate") ?
+            "type generation id session instance action queue_id queue_seq text_seq" :
         !strcmp(type, "goal_read") ? "type session instance goal_set_revision after" :
         !strcmp(type, "goal_field") ? "type session instance goal_set_revision goal_id field" :
         !strcmp(type, "goal_replace") ?
@@ -1700,6 +1764,8 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         !strcmp(type, "goal_read") ? snag_json_arg_keys(message, fields, "accounting", NULL, 0u) :
         !strcmp(type, "snapshot_ready") ?
         snag_json_arg_keys(message, fields, "goal_set_revision", NULL, 0u) :
+        !strcmp(type, "queue_mutate") ?
+        snag_json_arg_keys(message, fields, "text", NULL, 0u) :
         !strcmp(type, "queue") ?
         snag_json_arg_keys(message, fields, "echoed capture", NULL, 0u) :
         snag_json_exact_keys(message, fields);
@@ -1792,6 +1858,12 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             json_decref(capabilities);
             return -1;
         }
+        if (server->relay && server->callbacks.queue_access &&
+            (json_array_append_new(features, json_string("queue_read")) < 0 ||
+                json_array_append_new(features, json_string("queue_mutate")) < 0)) {
+            json_decref(capabilities);
+            return -1;
+        }
         if (server->callbacks.snapshot_ready &&
             json_array_append_new(features, json_string("snapshot_ready")) < 0) {
             json_decref(capabilities);
@@ -1825,6 +1897,8 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         return scoped_control(server, peer, message, SNAG_TERM_SELECT_PRIMARY);
     if (!strcmp(type, "direct_tail")) return read_direct_tail(server, peer, message);
     if (!strcmp(type, "snapshot_ready")) return snapshot_ready(server, peer, message);
+    if (!strcmp(type, "queue_read")) return read_queue(server, peer, message);
+    if (!strcmp(type, "queue_mutate")) return queue_mutate(server, peer, message);
     if (snag_string_in(type, "goal_read goal_field"))
         return read_goals(server, peer, message, !strcmp(type, "goal_field"));
     if (!strcmp(type, "goal_replace"))
@@ -2014,16 +2088,24 @@ snag_view_server_read_result(struct snag_view_server *server, const json_t *resu
     const char *type = snag_json_string(result, "type");
     const char *status = snag_json_string(result, "status");
     bool goal = server->read_pending == SNAG_TERM_GOAL_FIELD;
-    if (!type || strcmp(type, goal ? "goal_field" : "snapshot_ready") || !status)
+    bool queue = server->read_pending == SNAG_TERM_QUEUE_READ;
+    if (!type || strcmp(type, goal ? "goal_field" : queue ? "queue_page" : "snapshot_ready") ||
+        !status)
         return snag_errno(EINVAL);
     bool ok = !strcmp(status, "ok");
-    bool valid = goal
-        ? snag_json_exact_keys(result, ok
+    bool valid;
+    if (goal)
+        valid = snag_json_exact_keys(result, ok
             ? "type status session instance goal_set_revision goal_id field value"
-            : "type status session instance goal_set_revision")
-        : (ok ? snag_json_arg_keys(result, "type status session instance watermark",
-                    "goal_set_revision", NULL, 0u)
-              : snag_json_exact_keys(result, "type status"));
+            : "type status session instance goal_set_revision");
+    else if (!ok)
+        valid = snag_json_exact_keys(result, "type status");
+    else if (queue)
+        valid = snag_json_exact_keys(
+            result, "type status session instance watermark armed entries more");
+    else
+        valid = snag_json_arg_keys(result, "type status session instance watermark",
+            "goal_set_revision", NULL, 0u);
     if (!valid) return snag_errno(EINVAL);
     struct view_peer *peer = server->read_peer;
     server->read_pending = SNAG_TERM_NONE;

@@ -122,6 +122,8 @@ static const char *direct_input_refusal(struct app_state *, bool);
 #if SNAJPAGENT_VM
 static void refresh_protected_direct(struct app_state *);
 static int view_goal_field(struct app_state *);
+static int view_queue_read(struct app_state *);
+static int view_queue_mutate(struct app_state *);
 #endif
 static int refresh_metrics(struct app_state *, bool);
 
@@ -5807,6 +5809,7 @@ poll_input(struct app_state *app, int timeout_ms, enum snag_term_action *action,
     if (rc >= 0 && *action != SNAG_TERM_SUBMIT_DIRECT && *action != SNAG_TERM_GOAL_REPLACE &&
         *action != SNAG_TERM_GOAL_POLICY && *action != SNAG_TERM_GOAL_MUTATE &&
         *action != SNAG_TERM_GOAL_FIELD && *action != SNAG_TERM_SNAPSHOT_READY &&
+        *action != SNAG_TERM_QUEUE_READ && *action != SNAG_TERM_QUEUE_MUTATE &&
         !app->managed_initial_sha256 && !app->shutdown_prepared &&
         snag_app_save_resume_options(app, error, sizeof(error)) < 0) {
         (void)app_error(app, error);
@@ -5908,9 +5911,11 @@ again:;
         return 0;
     }
 #if SNAJPAGENT_VM
-    if (action == SNAG_TERM_GOAL_FIELD) {
+    if (action == SNAG_TERM_GOAL_FIELD || action == SNAG_TERM_QUEUE_READ ||
+        action == SNAG_TERM_QUEUE_MUTATE) {
         free(line);
-        return view_goal_field(app);
+        return action == SNAG_TERM_GOAL_FIELD ? view_goal_field(app) :
+            action == SNAG_TERM_QUEUE_READ ? view_queue_read(app) : view_queue_mutate(app);
     }
 #endif
     if (action == SNAG_TERM_PAUSE_ACTIVE_GOALS) {
@@ -10313,6 +10318,164 @@ snapshot_ready_refusal(struct app_state *app)
     return NULL;
 }
 
+static size_t
+queue_after(const struct snag_session *session, uint64_t after)
+{
+    size_t first = 0u, end = session->pending_queue_count;
+    while (first < end) {
+        size_t mid = first + (end - first) / 2u;
+        if (session->pending_queue[mid].seq <= after)
+            first = mid + 1u;
+        else
+            end = mid;
+    }
+    return first;
+}
+
+static bool
+queue_view_scope(const struct app_state *app, const json_t *request)
+{
+    return app->ui.queue_access && !app->session.append_rollback_pending &&
+        !strcmp(snag_json_string(request, "session"), app->session.id) &&
+        !strcmp(snag_json_string(request, "instance"), app->ui.view_instance);
+}
+
+static bool
+queue_view_protected(const struct app_state *app, uint64_t deadline)
+{
+    return app->protected_turn.enabled &&
+        (!app->managed_subscription_primary ||
+            (!app->provider_active && !app->session.response_open)) &&
+        checked_direct_literals(&app->protected_turn.secrets, deadline);
+}
+
+static bool
+queue_view_editable(const struct app_state *app, const struct snag_queued_turn *queued)
+{
+    return !queued->content && !queued->read_only && !snag_prompt_command(queued->text) &&
+        strcmp(app->queue_edit_id, queued->queue_id);
+}
+
+static int
+view_queue_read(struct app_state *app)
+{
+    const struct snag_session *session = &app->session;
+    const json_t *request = app->ui.frontend_message;
+    uint64_t after = (uint64_t)json_integer_value(json_object_get(request, "after"));
+    uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
+    json_t *entries = NULL, *result = NULL;
+    struct snag_binary_anchor boundary;
+    if (!queue_view_scope(app, request) || after >= session->next_seq ||
+        snag_session_binary_checkpoint_capture(session, &boundary, NULL, NULL, NULL, 0u) < 0 ||
+        boundary.next_seq != session->next_seq || boundary.end != (uint64_t)session->log_end)
+        goto done;
+    entries = json_array();
+    if (!entries) goto done;
+    size_t i = queue_after(session, after), bytes = 0u;
+    bool protection = queue_view_protected(app, deadline);
+    for (; i < session->pending_queue_count && json_array_size(entries) < 64u; ++i) {
+        const struct snag_queued_turn *queued = &session->pending_queue[i];
+        struct snag_binary_checkpoint_queue_source source;
+        if (snag_session_queue_source(session, i, &source) < 0) goto done;
+        struct snag_buf preview = {.max = SNAG_VM_PREVIEW_BYTES};
+        size_t length = strlen(queued->text);
+        bool protected = protection && !queued->content &&
+            snag_vm_terminal_preview(&preview, queued->text, length,
+                &app->protected_turn.secrets.wire, deadline) == 0;
+        bool editable = protected && queue_view_editable(app, queued) &&
+            preview.len == length && !memcmp(preview.data, queued->text, length);
+        if (protected && preview.len > SNAG_MAX_QUEUED_TEXT - bytes) {
+            snag_buf_free(&preview);
+            break;
+        }
+        json_t *text = protected ?
+            json_stringn(preview.data ? (const char *)preview.data : "", preview.len) : json_null();
+        if (protected) bytes += preview.len;
+        snag_buf_free(&preview);
+        if (!text) goto done;
+        json_t *row = json_pack("{s:s,s:I,s:I,s:o,s:b}", "queue_id", queued->queue_id,
+            "queue_seq", (json_int_t)source.creation, "text_seq", (json_int_t)source.text,
+            "text", text, "editable", editable);
+        if (!row || json_array_append_new(entries, row) < 0) goto done;
+    }
+    result = json_pack("{s:s,s:s,s:s,s:s,s:{s:I,s:I,s:s},s:b,s:O,s:b}",
+        "type", "queue_page", "status", "ok", "session", session->id,
+        "instance", app->ui.view_instance, "watermark", "seq", (json_int_t)(session->next_seq - 1u),
+        "end", (json_int_t)session->log_end, "sha256", session->prev_sha256,
+        "armed", session->queue_armed, "entries", entries,
+        "more", i < session->pending_queue_count);
+done:
+    json_decref(entries);
+    if (!result) result = json_pack("{s:s,s:s}", "type", "queue_page", "status", "unavailable");
+    if (!result) return -1;
+    int rc = snag_ui_view_read_result(&app->ui, result);
+    json_decref(result);
+    return rc;
+}
+
+static int
+view_queue_mutate(struct app_state *app)
+{
+    struct snag_ui *ui = &app->ui;
+    const json_t *request = ui->frontend_message;
+    struct snag_session *session = &app->session;
+    if (snag_ui_view_admission_acquire(ui, ui->input_attachment) < 0)
+        return snag_ui_view_result(ui, ui->view_request, "rejected", 0u, "conflict");
+    const char *status = "rejected", *reason = "conflict";
+    const char *id = snag_json_string(request, "queue_id");
+    uint64_t creation = (uint64_t)json_integer_value(json_object_get(request, "queue_seq"));
+    uint64_t revision = (uint64_t)json_integer_value(json_object_get(request, "text_seq"));
+    size_t i = queue_after(session, creation - 1u);
+    struct snag_binary_checkpoint_queue_source source;
+    uint64_t seq = 0u;
+    char error[128];
+    if (!queue_view_scope(app, request) || app->managed_initial_sha256 || app->shutdown_prepared) {
+        reason = "unavailable";
+    } else if (i == session->pending_queue_count ||
+        strcmp(session->pending_queue[i].queue_id, id)) {
+        reason = "missing";
+    } else if (snag_session_queue_source(session, i, &source) < 0) {
+        reason = "unavailable";
+    } else if (creation == source.creation && revision == source.text &&
+        strcmp(app->queue_edit_id, id)) {
+        const struct snag_queued_turn *queued = &session->pending_queue[i];
+        bool edit = snag_string_in(snag_json_string(request, "action"), "edit");
+        uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
+        reason = "unavailable";
+        if (!edit || (queue_view_editable(app, queued) && queue_view_protected(app, deadline) &&
+                protected_literal_unchanged(
+                    &app->protected_turn.secrets, queued->text, deadline))) {
+            const char *event = edit ? "future_turn_edited" : "future_turn_cancelled";
+            json_t *data = edit ? json_pack("{s:s,s:s,s:b,s:b}", "queue_id", id,
+                "text", snag_json_string(request, "text"), "read_only", 0,
+                "armed", session->queue_armed) :
+                json_pack("{s:[s],s:s}", "queue_ids", id, "reason", "user");
+            if (data) {
+                uint64_t failures = session->write_failures;
+                json_t *retained = json_incref(data);
+                if (snag_session_commit(session, event, data, &seq, error, sizeof(error)) == 0) {
+                    status = "committed";
+                    reason = event;
+                    if (app->protected_turn.enabled &&
+                        snag_protected_turn_event(&app->protected_turn.turn, seq, event,
+                            retained) < 0)
+                        protected_turn_hold(app);
+                } else if (session->write_failures != failures || errno == ESTALE) {
+                    status = reason = "unknown";
+                    seq = 0u;
+                }
+                json_decref(retained);
+            }
+        }
+    }
+    snag_ui_view_admission_release(ui);
+    int rc = snag_ui_view_result(ui, ui->view_request, status, seq, reason);
+    if (!strcmp(status, "unknown")) snag_app_hold_work(app);
+    if (rc < 0 || !seq) return rc;
+    return snag_app_publish_view_state(app) < 0 ||
+        present_committed_event(app, reason, seq, error, sizeof(error)) < 0 ? -1 : 0;
+}
+
 static int
 view_goal_field(struct app_state *app)
 {
@@ -11272,8 +11435,10 @@ interactive_loop(struct app_state *app, const char *initial)
                 continue;
             }
 #if SNAJPAGENT_VM
-            if (action == SNAG_TERM_GOAL_FIELD) {
-                rc = view_goal_field(app);
+            if (action == SNAG_TERM_GOAL_FIELD || action == SNAG_TERM_QUEUE_READ ||
+                action == SNAG_TERM_QUEUE_MUTATE) {
+                rc = action == SNAG_TERM_GOAL_FIELD ? view_goal_field(app) :
+                    action == SNAG_TERM_QUEUE_READ ? view_queue_read(app) : view_queue_mutate(app);
                 app->ui.input_received_ms = 0u;
                 if (rc < 0) goto ui_failed;
                 continue;
@@ -12282,6 +12447,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
 #if SNAJPAGENT_VM
     app.ui.snapshot_ready_access = app.ui.native && managed && managed->initial_sha256 &&
         !cli->resume && !managed->fork;
+    app.ui.queue_access = app.ui.native && managed && app.session.binary;
     app.ui.direct_tail_access = app.ui.native && managed && app.managed_config_sha256 &&
         !app.managed_subscription_primary && !cli->resume && app.session.binary &&
         app.auth_directory.fd >= 0;
