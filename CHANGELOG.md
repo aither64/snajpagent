@@ -70,14 +70,17 @@
   backoff when automatic retry is enabled. Switching to fallback leaves the
   turn retry budget intact across restart.
 
+- Request the Ultrafast service tier with `/fast ultra` without changing the model
+  or reasoning effort. `/fast on` selects regular Fast.
+
 - Fix Ctrl-C on plain POSIX terminals so it interrupts `/compact` while the
   command checks model limits.
 
 - Return to the live prompt when entering INSERT from workspace history. The
   editor receives any queued keystrokes once the prompt is visible.
 
-- Request the Ultrafast service tier with `/fast ultra` without changing the model
-  or reasoning effort. `/fast on` selects regular Fast.
+- Submit a new question over SV/1 once the original owner confirms that the
+  cancelled turn has ended.
 
 - Resume sessions from deeply nested directories. Hosted IRC rooms shorten
   long working-directory topics without changing the working directory.
