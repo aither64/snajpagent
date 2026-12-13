@@ -820,6 +820,13 @@ select either view directly.  Runtime
 and
 .B /connect
 change network roles without restarting or switching the current view.
+.PP
+On Linux, a supervisor can connect a new managed session to one private IRC
+room over inherited Unix streams. The session configuration fixes the room
+and nicknames. IRC becomes available after the initial input finishes and
+the supervisor attaches both roles. The supervisor can release the connection.
+A disconnect clears queued sends. Reconnecting requires a fresh pair of
+streams. Public history can resume from the last saved position.
 .SS Routing, identity and history
 Listener mode creates one room.  Its default name is the hostname and its initial
 topic shows the server agent's absolute starting working directory. Long paths

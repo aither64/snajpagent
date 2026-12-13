@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Support supervisor-controlled IRC for fresh managed sessions on Linux.
+
 - Request the Ultrafast service tier with `/fast ultra` without changing the model
   or reasoning effort. `/fast on` selects regular Fast.
 
