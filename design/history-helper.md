@@ -357,16 +357,21 @@ values. An uncertain append, a reload attempt or a broken transition
 permanently ends coverage for later pairs on that owner. Earlier verified pages
 remain readable at their original bounds.
 
-For a managed owner selecting between one API-key profile and one pinned Codex
-subscription profile, the writer masks each plain pair with the complete
-owner-private union captured across credential renewal and selection. The
-helper still opens no credential source: it verifies only the acknowledged
-redacted projection and its existing pair proof. A nonempty continuation,
-reasoning or auxiliary output, a changed account, incomplete capture, automatic
-compaction or lost lineage holds the later suffix without affecting an earlier
-proved bound. The writer then erases the union and does not grow it again. The
-original account fence and mixed diagnostic suppression remain active for the
-owner.
+When a managed owner can switch between an API-key profile and a pinned Codex
+subscription profile, the writer masks each protected pair with the full set
+of private credentials captured across renewals and selections. The pair proof
+can include private reasoning records if the final answer and ordered
+continuation match the committed response and its provider, endpoint, model
+and account. The helper verifies the acknowledged redacted projection and
+the pair proof without opening a credential source.
+
+If the writer cannot verify a continuation, it withholds later pairs. The
+same rule applies to auxiliary output outside the pair, a changed account,
+incomplete capture, automatic compaction or lost lineage. Earlier verified
+pages remain readable at their original bounds. The writer erases the
+private credential set and stops retaining sources for later pairs. The
+original account restriction and suppression of provider diagnostics remain
+in force. Protected coding turns use the separate proof described below.
 
 ### Protected coding turns
 
