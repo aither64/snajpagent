@@ -79,9 +79,9 @@
 - Return to the live prompt when entering INSERT from workspace history. The
   editor receives any queued keystrokes once the prompt is visible.
 
-- On managed sessions launched with `--allow-primary-selection`, choose the
-  provider, model and effort for the next turn from two configured API-key
-  profiles.
+- In managed sessions launched with `--allow-primary-selection`, choose
+  the provider, model and effort for the next turn. The launcher can pair
+  two API-key profiles or an API-key profile and a Codex subscription.
 
 - Read the protected prompt and a preview of the committed reply over SV/1.
 

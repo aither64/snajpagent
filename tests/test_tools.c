@@ -1283,6 +1283,114 @@ test_many_secret_sources(void)
 }
 
 static void
+test_secret_set_retained_limit(void)
+{
+    struct snag_credential credential;
+    struct snag_secret_set exact = {0}, full = {0}, grown = {0};
+    struct snag_secret_set ordinary = {0}, retained = {0};
+    struct snag_secret_set source = {0}, expired = {0};
+    struct snag_secret_set seed = {0}, unresolved = {0};
+    struct snag_config retained_config = {0};
+    char error[128] = {0};
+
+    snag_credential_clear(&credential);
+    memset(credential.value, 'x', 31u);
+    credential.value[31] = '\0';
+    credential.len = 31u;
+    size_t exact_limit = 16u * sizeof(*exact.values) + 32u;
+    assert(snag_secret_set_limit(&exact, exact_limit) == 0);
+    assert(snag_secret_set_build(&exact, NULL, &credential, error, sizeof(error)) == 0);
+    assert(exact.retained_bytes == exact_limit);
+    assert(snag_secret_set_build(&exact, NULL, &credential, error, sizeof(error)) == 0);
+    assert(exact.retained_bytes == exact_limit);
+    credential.value[0] = 'y';
+    assert(snag_secret_set_build(&exact, NULL, &credential, error, sizeof(error)) < 0);
+    assert(exact.retained_bytes == exact_limit);
+    snag_secret_set_free(&exact);
+
+    size_t full_limit = 16u * sizeof(*full.values) + 16u * 4u;
+    assert(snag_secret_set_limit(&full, full_limit) == 0);
+    for (unsigned int i = 0u; i < 16u; ++i) {
+        credential.len = 3u;
+        assert(snprintf(credential.value, sizeof(credential.value), "f%02u", i) == 3);
+        assert(snag_secret_set_build(&full, NULL, &credential, error, sizeof(error)) == 0);
+    }
+    assert(full.wire.count == full.capacity && full.retained_bytes == full_limit);
+    size_t duplicate_bytes = full.retained_bytes;
+    assert(snag_secret_set_build(&full, NULL, &credential, error, sizeof(error)) == 0);
+    assert(full.wire.count == 16u && full.retained_bytes == duplicate_bytes);
+    strcpy(credential.value, "new");
+    assert(snag_secret_set_build(&full, NULL, &credential, error, sizeof(error)) < 0);
+    assert(full.wire.count == 16u && full.retained_bytes == duplicate_bytes);
+    snag_secret_set_free(&full);
+
+    size_t grown_limit = 32u * sizeof(*grown.values) + 17u * 4u;
+    assert(snag_secret_set_limit(&grown, grown_limit) == 0);
+    for (unsigned int i = 0u; i < 17u; ++i) {
+        credential.len = 3u;
+        assert(snprintf(credential.value, sizeof(credential.value), "s%02u", i) == 3);
+        assert(snag_secret_set_build(&grown, NULL, &credential, error, sizeof(error)) == 0);
+    }
+    assert(grown.capacity == 32u && grown.retained_bytes == grown_limit);
+    strcpy(credential.value, "end");
+    assert(snag_secret_set_build(&grown, NULL, &credential, error, sizeof(error)) < 0);
+    snag_secret_set_free(&grown);
+
+    assert(snag_secret_set_limit(&retained, SNAG_WIRE_BODY_MAX) == 0);
+    for (unsigned int i = 0u; i < 129u; ++i) {
+        int wrote = snprintf(credential.value, sizeof(credential.value), "%04u", i);
+        assert(wrote == 4);
+        memset(credential.value + wrote, 'z', SNAG_WIRE_SECRET_MAX - (size_t)wrote);
+        credential.value[SNAG_WIRE_SECRET_MAX] = '\0';
+        credential.len = SNAG_WIRE_SECRET_MAX;
+        assert(snag_secret_set_build(&ordinary, NULL, &credential, error, sizeof(error)) == 0);
+        size_t distinct_bytes = ordinary.retained_bytes;
+        assert(snag_secret_set_build(&ordinary, NULL, &credential, error, sizeof(error)) == 0);
+        assert(ordinary.retained_bytes == distinct_bytes);
+        if (i < 127u)
+            assert(snag_secret_set_build(&retained, NULL, &credential, error, sizeof(error)) == 0);
+        else if (i == 127u)
+            assert(snag_secret_set_build(&retained, NULL, &credential, error, sizeof(error)) < 0);
+    }
+    assert(ordinary.retained_bytes > SNAG_WIRE_BODY_MAX);
+    snag_secret_set_free(&ordinary);
+    snag_secret_set_free(&retained);
+
+    strcpy(credential.value, "deadline-source");
+    credential.len = strlen(credential.value);
+    assert(snag_secret_set_build(&source, NULL, &credential, error, sizeof(error)) == 0);
+    uint64_t deadline = snag_monotonic_ms();
+    assert(snag_secret_set_build_until(
+               &expired, NULL, &credential, deadline, error, sizeof(error)) < 0);
+    assert(expired.wire.count == 0u);
+    assert(snag_secret_set_merge_until(
+               &expired, &source, deadline, error, sizeof(error)) < 0);
+    assert(expired.wire.count == 0u);
+    snag_secret_set_free(&source);
+    snag_secret_set_free(&expired);
+
+    assert(snag_config_add_secret(
+               &retained_config, "\"retained-seed\"", NULL, error, sizeof(error)) == 0);
+    snag_secret_source_snapshot(&retained_config.secrets[0]);
+    strcpy(credential.value, "retained-seed");
+    credential.len = strlen(credential.value);
+    size_t seed_limit = 16u * sizeof(*seed.values) + credential.len + 1u;
+    assert(snag_secret_set_limit(&seed, seed_limit) == 0);
+    assert(snag_secret_set_build_retained_until(&seed, &retained_config, &credential, UINT64_MAX,
+               error, sizeof(error)) == 0);
+    assert(seed.wire.count == 1u && seed.retained_bytes == seed_limit && seed.checked_config &&
+           !seed.unresolved_sources);
+    assert(snag_config_add_secret(
+               &retained_config, "\"unresolved-seed\"", NULL, error, sizeof(error)) == 0);
+    assert(snag_secret_set_build_retained_until(
+               &unresolved, &retained_config, NULL, UINT64_MAX, error, sizeof(error)) == 0);
+    assert(unresolved.checked_config && unresolved.unresolved_sources);
+    snag_secret_set_free(&seed);
+    snag_secret_set_free(&unresolved);
+    snag_config_free(&retained_config);
+}
+
+static void
 test_pinned_output_lifetime(void)
 {
     struct snag_config config;
@@ -1433,6 +1541,7 @@ main(int argc, char **argv)
     test_all_provider_secrets_removed_and_redacted();
     test_secret_snapshot_rotation();
     test_many_secret_sources();
+    test_secret_set_retained_limit();
     test_pinned_output_lifetime();
     test_apply_patch_rejects_null_result();
     test_provider_secret_redacted("printf secret-value-for-test");

@@ -14,6 +14,8 @@ struct snag_provider_failure {
     char code[64];
     char type[64];
     char message[256];
+    unsigned char private_decision_key[32];
+    bool private_decision_key_present;
     /* Positive provider facts; zero means absent, never a measured zero. */
     uint64_t context_limit_tokens;
     uint64_t requested_input_tokens;

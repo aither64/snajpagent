@@ -420,6 +420,18 @@ snag_app_provider_run(struct app_state *app, const char *prompt, const json_t *s
         .progress = snag_app_context_progress,
         .transport = &app->provider_transport,
     };
+#if SNAJPAGENT_VM && defined(SNAJPAGENT_TEST_TRANSPORT_ENDPOINTS)
+    if (!strcmp(prompt, "synthetic mixed instructions")) {
+        const struct snag_secret_set *retained = &app->managed_subscription_secrets;
+        if (!app->managed_subscription_primary ||
+            !app->managed_subscription_protection_failed || retained->values ||
+            retained->capacity || retained->retained_bytes || retained->retained_limit ||
+            retained->wire.values || retained->wire.count || retained->checked_config ||
+            retained->unresolved_sources)
+            return snag_errorf(
+                error, error_size, "fixture: mixed protection remained before transport");
+    }
+#endif
     return snag_provider_responses_create_observed(&connection, create_request,
         snag_app_stream_public, app, hosted_search_activity, app, snag_app_request_ready, app,
         graph, failure, protection, preview, error, error_size, retry_count);

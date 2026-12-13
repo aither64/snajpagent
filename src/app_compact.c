@@ -28,6 +28,25 @@ active_reason(const char *reason)
         reason, "proactive hard_budget provider_rejection model_switch image_boundary");
 }
 
+#if SNAJPAGENT_VM
+static void
+compaction_started_protection_lost(struct app_state *app)
+{
+    if (app->managed_subscription_primary) managed_subscription_protection_lost(app);
+}
+
+#ifdef SNAJPAGENT_TEST_TRANSPORT_ENDPOINTS
+bool
+snag_app_compaction_fixture_preserves_nonmixed(void)
+{
+    struct app_state app = {0};
+
+    compaction_started_protection_lost(&app);
+    return !app.direct_history.ineligible;
+}
+#endif
+#endif
+
 static json_t *
 compaction_interrupted_data(const char *compact_id, const char *reason)
 {
@@ -41,6 +60,9 @@ commit_rendered(
     uint64_t seq;
 
     if (!data) return snag_fail(error, error_size, ENOMEM, "cannot allocate %s event", type);
+#if SNAJPAGENT_VM
+    if (!strcmp(type, "compaction_started")) compaction_started_protection_lost(app);
+#endif
     if (snag_session_commit(&app->session, type, data, &seq, error, error_size) < 0) return -1;
     if (snag_ui_send(&app->ui,
             (struct snag_ui_command){.kind = SNAG_UI_EVENT, .text = type, .data.seq = seq}) < 0) {
@@ -145,7 +167,7 @@ run_responses_compaction(struct app_state *app, const json_t *create_request,
     rc = snag_provider_prepare_failure(&failure, failure.http_status, rc, false);
     /* A lost body can benefit from shrinking the source. A rejection cannot. */
     if (rc < 0 && !snag_provider_preflight_handled(rc) &&
-        (failure.code[0] || failure.type[0] || failure.message[0])) {
+        snag_app_provider_failure_has_facts(&failure)) {
         rc = SNAG_PROVIDER_REJECTED;
     }
     if (rc != 0) goto out;
@@ -472,6 +494,22 @@ run_compaction_attempt(struct app_state *app, const char *reason, bool active_pr
                     error, error_size) < 0)
                 goto out;
             started = true;
+#if SNAJPAGENT_VM && defined(SNAJPAGENT_TEST_TRANSPORT_ENDPOINTS)
+            if (app->managed_subscription_primary) {
+                const struct snag_secret_set *retained = &app->managed_subscription_secrets;
+
+                if (!app->direct_history.ineligible ||
+                    !app->managed_subscription_protection_failed ||
+                    app->managed_subscription_local_ms || retained->values || retained->capacity ||
+                    retained->retained_bytes || retained->retained_limit || retained->wire.values ||
+                    retained->wire.count || retained->checked_config ||
+                    retained->unresolved_sources) {
+                    (void)snag_errorf(error, error_size,
+                        "fixture: mixed protection remained before compaction transport");
+                    goto out;
+                }
+            }
+#endif
             if (snag_app_provider_activity(app, true) < 0) goto out;
             stage_rc = native ? snag_app_provider_compact(app, projection.create_request.value,
                                     credential, &output, error, error_size)

@@ -3068,18 +3068,32 @@ instance retains the journal selection, and lookup there cannot attribute a
 prior request.
 .PP
 A managed session normally keeps these settings fixed. A launcher can enable
-selection when it starts a fresh session with exactly two API-key profiles.
-It passes the private option
+selection by passing
 .B --allow-primary-selection
-at startup. Once the owner has consumed the initial input and is idle, it accepts
+when it starts a fresh session with two profiles. Once the owner has consumed
+the initial input and is idle, it accepts
 .B select_primary
 or a single
 .B /model PROVIDER/MODEL/EFFORT
-command from the attached terminal. Both paths use the credentials already loaded
-for the chosen profile. Use literal model names for the initial selection and all
-later changes.
-The selection applies to the live session and leaves the configuration file
-unchanged.
+command from the attached terminal. Use literal model names for the initial
+selection and all later changes. The selection applies to the live session
+and leaves the configuration file unchanged.
+.PP
+The launcher can configure two API-key profiles or pair an API-key profile
+with a Codex subscription. For the latter, start on the first profile with
+its API key. Configure the second profile as
+.B codex
+with ChatGPT authentication at the standard endpoint and no API key.
+Sign in before launch and keep the same account throughout the session.
+The owner rejects a configuration reload if it cannot verify the original
+subscription account.
+Leave fallback and exact token counting off.
+.PP
+With a subscription profile, SV/1 withholds both the live prompt and the
+reply preview, even after a switch back to the API key. Protected history
+covers plain final answers only. Protected history stops at the last verified
+exchange if the owner attempts a reload, starts automatic compaction, receives
+a reply that requires structured continuation or loses credential protection.
 .PP
 Typed command requests use the same serialized owner queue and reconnect receipts.
 Completed dispatch returns an immutable report containing the command and its
