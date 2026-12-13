@@ -6,6 +6,14 @@
 #include "render.h"
 #include "session_host.h"
 
+struct snag_view_response_route {
+    uint64_t seq;
+    char turn[SNAG_ID_HEX_LEN + 1u], response[SNAG_ID_HEX_LEN + 1u];
+    char provider[SNAG_CONFIG_PROVIDER_NAME_MAX + 1u], model[SNAG_MODEL_MAX_BYTES];
+    char effort[SNAG_EFFORT_MAX_BYTES];
+    bool fallback;
+};
+
 /* Engine-owned preferences and last acknowledged input state, not a renderer. */
 struct snag_ui {
     struct snag_ui_runtime *runtime;
@@ -38,6 +46,7 @@ struct snag_ui {
         const char *status, *program; /* Static Daybreak observation spellings. */
         char turn[SNAG_ID_HEX_LEN + 1u], response[SNAG_ID_HEX_LEN + 1u];
     } fallback_daybreak;
+    struct snag_view_response_route last_completed_response;
     /* Engine-only semantic output acknowledgement. Borrowed text, no terminal frames. */
     void (*observe)(void *, const char *, const char *, const char *);
     void *observe_opaque;

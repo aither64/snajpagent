@@ -129,6 +129,8 @@ prompt = {label}
         self.addCleanup(owner.close)
         self.assertEqual(owner.capabilities["instance"], observer.capabilities["instance"])
         owner.bind()
+        initial_state = owner.states[-1] if owner.states else owner.until("state")["state"]
+        self.assertNotIn("last_completed_response", initial_state)
 
         options = {"private_input": annotation} if annotation else {}
         if annotation:
@@ -150,6 +152,19 @@ prompt = {label}
             self.assertEqual(owner.until("error")["message"], "request ID already used")
         self.assertEqual(state["managed_new_off_v1"], 1)
         self.assertEqual(state["active_goal_count"], 0)
+        terminal, = [row for row in read_events(self.journal)
+                     if row["type"] == "response_completed"]
+        self.assertEqual(state["last_completed_response"], {
+            "turn_id": terminal["data"]["turn_id"], "response_id": terminal["data"]["response_id"],
+            "seq": terminal["seq"], "provider": "codex-lb", "model": "host-model",
+            "effort": "medium", "fallback": False,
+        })
+        refreshed = history.View(directory)
+        try:
+            self.assertEqual(refreshed.until("state")["state"]["last_completed_response"],
+                             state["last_completed_response"])
+        finally:
+            refreshed.close()
         bound = read_boundary(self.journal)
         self.assertEqual(bound["seq"], expected_seq)
         self.assertEqual(bound["end"], self.journal.stat().st_size)
