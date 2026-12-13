@@ -309,6 +309,13 @@ at its real record position, then waits for the matching close. The first
 pair requires version 2 and later pairs require version 3. Repeated turn,
 response or Submit IDs hold the entire result.
 
+A verified idle selection preserves coverage of the preceding direct turns.
+The reader follows each `model_selection_changed` event from the previous
+provider, model and effort to the new values. The next turn must match those
+values. An uncertain append, a reload attempt or a broken transition
+permanently ends coverage for later pairs on that owner. Earlier verified pages
+remain readable at their original bounds.
+
 At a safe cut, `protected_progress` echoes `session` and `request` and carries
 `staged`, `checked` and empty `rows`. These sequence counters are monotonic,
 with `checked` at or below `staged`. Closure may require one final deferral

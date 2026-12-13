@@ -92,6 +92,8 @@ static atomic_int pending_shutdown_signal;
 static _Atomic(struct snag_ui *) shutdown_ui;
 static void write_resume_command(struct app_state *, const char *, const char *);
 static int submit_idle(struct app_state *, const char *, enum snag_render_view, bool, bool *);
+static int managed_primary_command(
+    struct app_state *, const char *, const char *, bool *, bool *);
 static const char *direct_input_refusal(const struct app_state *);
 static int refresh_metrics(struct app_state *, bool);
 
@@ -6690,7 +6692,7 @@ direct_protection_sources(const struct app_state *app)
     const struct snag_provider_config *provider = app->turn_provider;
     const struct snag_config *config = app->config;
     if (!app->managed_config_sha256 || app->direct_history.ineligible ||
-        !provider || provider != snag_config_provider(config, config->provider) ||
+        !provider || provider != snag_config_provider(config, app->session.default_provider) ||
         provider->auth != SNAG_AUTH_API_KEY ||
         !provider->auth_state || !provider->api_key.retained || !provider->api_key.snapshot ||
         json_array_size(config->mcp_credentials))
@@ -8843,6 +8845,42 @@ submit_idle(
         return rc < 0 ? 3 : 0;
     }
     if (snag_text_blank(prompt)) return 0;
+    if (app->managed_primary_selection && observed_submit && single_line &&
+        !app->ui.input_interface && !app->ui.input_terminal_command &&
+        !app->ui.input_captured && !app->ui.input_local &&
+        app->ui.input_terminal_attachment) {
+        struct snag_command_line commands = {0};
+        int parsed = snag_command_line_parse(prompt, strlen(prompt), '/', &commands);
+        if (parsed < 0 && !commands.error) {
+            snag_buf_free(&commands.parts);
+            return 3;
+        }
+        const char *submitted = prompt;
+        while (isspace((unsigned char)*submitted)) ++submitted;
+        bool single_model_mutation = !commands.chained &&
+            !strncmp(submitted, "/model", 6u) &&
+            isspace((unsigned char)submitted[6]);
+        if (commands.error && single_model_mutation) {
+            if (!app->ui.input_echoed &&
+                snag_ui_submitted(&app->ui, app->ui.label, prompt, true) < 0) {
+                rc = 3;
+            } else {
+                rc = app_error(app, commands.error) < 0 ? 3 : 0;
+            }
+            *prompt_ready = false;
+            handled = true;
+        } else if (!commands.error && !commands.chained && commands.count == 1u) {
+            const char *line = (const char *)commands.parts.data;
+            if (!strncmp(line, "/model", 6u) && isspace((unsigned char)line[6])) {
+                const char *value = line + 6u;
+                while (isspace((unsigned char)*value)) ++value;
+                if (*value && strcmp(value, "list"))
+                    rc = managed_primary_command(app, prompt, line, prompt_ready, &handled);
+            }
+        }
+        snag_buf_free(&commands.parts);
+        if (handled) return rc;
+    }
     /* A non-blank user submission ends post-cancel deferral: the user is
      * present, so subsequent ready chains (queue/timer/goal) may run. The
      * direct turn itself also clears interrupt_requested on entry. */
@@ -9033,6 +9071,99 @@ primary_selection_proof(const struct snag_ui *ui, const struct snag_session *ses
         "effort", session->default_effort);
 }
 
+static bool
+provider_model_is_alias(const struct snag_provider_config *provider, const char *model)
+{
+    if (!provider || !model) return false;
+    for (size_t i = 0u; i < provider->model_count; ++i)
+        if (!strcmp(provider->models[i].name, model)) return true;
+    return false;
+}
+
+struct primary_selection_result {
+    const char *status, *detail;
+    char error[256];
+    uint64_t seq;
+    bool accepted;
+    bool revoke_tail;
+};
+
+/* The caller holds the originating attachment through the final idle check and
+ * append. A failed append can close the local passive-read flag under that
+ * lease; notification waits until the caller releases it. */
+static void
+primary_selection_apply(struct app_state *app, const char *provider_name, const char *model,
+    const char *effort, struct primary_selection_result *result)
+{
+    struct snag_session *session = &app->session;
+    const struct snag_provider_config *provider = snag_config_provider(app->config, provider_name);
+    const struct snag_model_cache *capacity_cache =
+        app->settings_catalog_current ? &app->model_cache : NULL;
+    const struct snag_model_cache *allowed_cache =
+        app->managed_primary_selection ? NULL : capacity_cache;
+    struct snag_context_choice choice = {session->context_mode, session->context_tokens};
+    struct snag_model_capacity capacity;
+
+    *result = (struct primary_selection_result){.status = "rejected"};
+    if (app->managed_config_sha256 && !app->managed_primary_selection) {
+        result->detail = "managed provider settings are fixed";
+    } else if (app->managed_initial_sha256) {
+        result->detail = "initial input is held";
+    } else if (app->settings_write_uncertain) {
+        result->detail = "previous primary selection requires fresh recovery";
+    } else if (!primary_selection_idle(app)) {
+        result->detail = "owner is busy";
+    } else if (!provider ||
+        (app->managed_primary_selection && provider_model_is_alias(provider, model)) ||
+        !snag_model_primary_allowed(allowed_cache, app->config, provider,
+            snag_provider_catalog_protocol(provider), model, effort)) {
+        result->detail = "primary selection target unavailable";
+    } else if (app->managed_primary_selection &&
+        snag_auth_config_check(provider, result->error, sizeof(result->error)) < 0) {
+        result->detail = result->error;
+    } else if (snag_model_capacity_resolve(capacity_cache, app->config, provider, model,
+            snag_provider_catalog_protocol(provider), &choice, &capacity, result->error,
+            sizeof(result->error)) < 0) {
+        result->detail = result->error;
+    } else if (model_selection_matches(session, provider_name, model, effort)) {
+        result->accepted = true;
+    } else {
+        json_t *data = model_selection_event(session, provider_name, model, effort);
+        uint64_t failures = session->write_failures;
+        if (!data) {
+            result->detail = "primary selection could not be staged";
+        } else if (snag_session_commit(session, "model_selection_changed", data, &result->seq,
+                result->error, sizeof(result->error)) < 0) {
+            result->detail = result->error;
+            if (session->write_failures != failures || errno == ESTALE) {
+                /* This append may exist without an attributable live result. */
+                app->settings_write_uncertain = true;
+                result->status = "unknown";
+#if SNAJPAGENT_VM
+                app->direct_history.ineligible = true;
+                snag_ui_direct_tail_close(&app->ui);
+                result->revoke_tail = true;
+#endif
+            }
+        } else {
+            result->accepted = true;
+        }
+    }
+}
+
+static int
+primary_selection_present(struct app_state *app, uint64_t seq)
+{
+    if (!seq) return 0;
+    char error[256] = {0};
+    app->prompt_context.valid = false;
+    snag_app_voice_event(app, "model_selection_changed", NULL);
+    if (snag_app_publish_view_state(app) < 0 ||
+        present_committed_event(app, "model_selection_changed", seq, error, sizeof(error)) < 0)
+        return -1;
+    return set_input_prompt(app, false);
+}
+
 static int
 select_primary(struct app_state *app)
 {
@@ -9047,67 +9178,87 @@ select_primary(struct app_state *app)
             ui, ui->view_request, "rejected", 0u, "originating controller detached");
     }
 
-    char revision[SNAG_SHA256_HEX_LEN + 1u], error[256] = {0};
+    char revision[SNAG_SHA256_HEX_LEN + 1u];
     snag_ui_settings_revision(ui, session, revision);
-    const char *status = "rejected", *detail = NULL;
-    const struct snag_provider_config *provider = snag_config_provider(app->config, provider_name);
-    const struct snag_model_cache *cache =
-        app->settings_catalog_current ? &app->model_cache : NULL;
-    struct snag_context_choice choice = {session->context_mode, session->context_tokens};
-    struct snag_model_capacity capacity;
-    uint64_t seq = 0u;
+    struct primary_selection_result result = {.status = "rejected"};
     json_t *proof = NULL;
     if (strcmp(snag_json_string(request, "session"), session->id) ||
         strcmp(snag_json_string(request, "instance"), ui->view_instance) ||
         strcmp(snag_json_string(request, "expected_settings_revision"), revision)) {
-        detail = "stale primary settings observation";
-    } else if (app->managed_config_sha256) {
-        detail = "managed provider settings are fixed";
-    } else if (app->settings_write_uncertain) {
-        detail = "previous primary selection requires fresh recovery";
-    } else if (!primary_selection_idle(app)) {
-        detail = "owner is busy";
-    } else if (!provider || !snag_model_primary_allowed(cache, app->config, provider,
-            snag_provider_catalog_protocol(provider), model, effort)) {
-        detail = "primary selection target unavailable";
-    } else if (snag_model_capacity_resolve(cache, app->config, provider, model,
-            snag_provider_catalog_protocol(provider), &choice, &capacity, error,
-            sizeof(error)) < 0) {
-        detail = error;
-    } else if (model_selection_matches(session, provider_name, model, effort)) {
-        proof = primary_selection_proof(ui, session, 0u);
+        result.detail = "stale primary settings observation";
     } else {
-        json_t *data = model_selection_event(session, provider_name, model, effort);
-        uint64_t failures = session->write_failures;
-        if (!data) {
-            detail = "primary selection could not be staged";
-        } else if (snag_session_commit(session, "model_selection_changed", data, &seq, error,
-                sizeof(error)) < 0) {
-            detail = error;
-            if (session->write_failures != failures || errno == ESTALE) {
-                /* A new ID cannot claim a pending candidate from this append. */
-                app->settings_write_uncertain = true;
-                status = "unknown";
-            }
-        } else {
-            proof = primary_selection_proof(ui, session, seq);
-        }
+        primary_selection_apply(app, provider_name, model, effort, &result);
+        if (result.accepted) proof = primary_selection_proof(ui, session, result.seq);
     }
     snag_ui_view_admission_release(ui);
+#if SNAJPAGENT_VM
+    if (result.revoke_tail) revoke_direct_tail(app);
+#endif
 
-    if (seq) {
-        app->prompt_context.valid = false;
-        snag_app_voice_event(app, "model_selection_changed", NULL);
-    }
     int rc = proof ? snag_ui_view_control_result(ui, proof) :
-        snag_ui_view_result(ui, ui->view_request, detail ? status : "unknown", 0u,
-            detail ? detail : "could not retain primary selection proof");
+        snag_ui_view_result(ui, ui->view_request, result.detail ? result.status : "unknown", 0u,
+            result.detail ? result.detail : "could not retain primary selection proof");
     json_decref(proof);
-    if (rc < 0 || !seq) return rc;
-    if (snag_ui_view_state(ui, session) < 0 ||
-        present_committed_event(app, "model_selection_changed", seq, error, sizeof(error)) < 0)
+    return rc < 0 ? rc : primary_selection_present(app, result.seq);
+}
+
+static int
+managed_primary_command(
+    struct app_state *app, const char *source, const char *command,
+    bool *prompt_ready, bool *handled)
+{
+    *handled = true;
+    *prompt_ready = false;
+    const char *value = command + 6u;
+    while (isspace((unsigned char)*value)) ++value;
+    if (!app->ui.input_echoed &&
+        snag_ui_submitted(&app->ui, app->ui.label, source, true) < 0)
         return -1;
-    return set_input_prompt(app, false);
+    char *copy = snag_strdup_checked(value, SNAG_CONFIG_PATH_MAX);
+    if (!copy) return app_error(app, "model selector is too long") < 0 ? 3 : 0;
+    char *selector = trim_selector_part(copy);
+    struct snag_context_choice choice;
+    char ignored[256] = {0};
+    bool save = strip_model_save_suffix(selector);
+    int context = save ? 0 :
+        snag_model_context_suffix(selector, &choice, ignored, sizeof(ignored));
+    char *parts[3];
+    int split = !save && context == 0 ? snag_model_split_selector(selector, parts) : 0;
+    bool exact = split == 3;
+    for (size_t i = 0u; exact && i < 3u; ++i) {
+        parts[i] = trim_selector_part(parts[i]);
+        exact = parts[i][0] != '\0';
+    }
+    if (!exact) {
+        int rc = change_model(app, value, false);
+        free(copy);
+        return rc < 0 ? 3 : 0;
+    }
+    uint64_t generation = app->ui.input_terminal_attachment;
+    if (snag_ui_view_admission_acquire(&app->ui, generation) < 0) {
+        free(copy);
+        return app_error(app, "originating controller detached");
+    }
+    struct primary_selection_result result;
+    primary_selection_apply(app, parts[0], parts[1], parts[2], &result);
+    snag_ui_view_admission_release(&app->ui);
+#if SNAJPAGENT_VM
+    if (result.revoke_tail) revoke_direct_tail(app);
+#endif
+    int rc;
+    if (!result.accepted) {
+        rc = app_error(app, result.detail ? result.detail :
+            "could not confirm primary selection");
+    } else {
+        rc = primary_selection_present(app, result.seq);
+        if (!rc)
+            rc = app_textf(app, SNAG_UI_HOST, "model for next turn: %s / %s / %s (until changed)",
+                app->session.default_provider, app->session.default_model,
+                app->session.default_effort);
+    }
+    free(copy);
+    *prompt_ready = result.accepted && result.seq && rc == 0;
+    return rc < 0 ? 3 : 0;
 }
 
 static json_t *
@@ -9589,6 +9740,7 @@ direct_ui(struct snag_app_direct *direct, struct snag_ui *ui)
 
 struct managed_new {
     const char *config_sha256, *initial_sha256;
+    bool allow_primary_selection;
 };
 
 static bool
@@ -9602,6 +9754,24 @@ managed_gateway_config(const struct snag_config *config)
         config->model[0] && !snag_string_in(config->model, "none default") &&
         !config->fallback_model[0] && !snag_irc_enabled(config) &&
         !json_object_size(config->mcp_servers);
+}
+
+static bool
+managed_selection_config(const struct snag_config *config)
+{
+    if (!managed_gateway_config(config) || config->provider_count != 2u) return false;
+    const struct snag_provider_config *initial =
+        snag_config_provider(config, config->provider);
+    if (provider_model_is_alias(initial, config->model)) return false;
+    for (size_t i = 0u; i < config->provider_count; ++i) {
+        const struct snag_provider_config *provider = &config->providers[i];
+        if (provider->auth != SNAG_AUTH_API_KEY ||
+            provider->api_key.kind == SNAG_SECRET_NONE ||
+            provider->exact_token_count != SNAG_TOKEN_COUNT_OFF ||
+            provider->fallback_daybreak)
+            return false;
+    }
+    return true;
 }
 
 #ifdef __linux__
@@ -9647,6 +9817,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     if (managed) {
         app.managed_config_sha256 = managed->config_sha256;
         app.managed_initial_sha256 = managed->initial_sha256;
+        app.managed_primary_selection = managed->allow_primary_selection;
     }
     app.auth_directory.fd = -1;
     app.metrics_started_ms = snag_monotonic_ms();
@@ -9739,11 +9910,14 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     app.config_allow_create = cli->config_path == NULL;
     if (managed) {
         if (snag_config_load_snapshot(&config, cli->config_path, dotdir, managed->config_sha256,
-                error, sizeof(error)) < 0 || !managed_gateway_config(&config))
+                error, sizeof(error)) < 0 ||
+            !(managed->allow_primary_selection ? managed_selection_config(&config)
+                                                : managed_gateway_config(&config)))
             goto invalid;
         config.auto_update = false;
         config.allow_model_change = false;
-        app.ui.managed_new_off = true;
+        app.ui.managed_new_select = managed->allow_primary_selection;
+        app.ui.managed_new_off = !managed->allow_primary_selection;
         snag_ui_managed_initial_pending(&app.ui, true);
     } else if (snag_config_load(&config, cli->config_path, dotdir, error, sizeof(error)) < 0) {
         goto invalid;
@@ -10489,7 +10663,9 @@ snag_app_managed_new_main(int argc, char **argv)
 {
     const int report_fd = 3;
 #if SNAJPAGENT_VM
-    if (argc == 14 && !strcmp(argv[2], "--dotdir") && !strcmp(argv[4], "--config") &&
+    bool selection = argc == 15 && !strcmp(argv[14], "--allow-primary-selection");
+    if ((argc == 14 || selection) && !strcmp(argv[2], "--dotdir") &&
+        !strcmp(argv[4], "--config") &&
         !strcmp(argv[6], "--auth-dir") && !strcmp(argv[8], "--name") &&
         !strcmp(argv[10], "--config-sha256") && !strcmp(argv[12], "--initial-sha256") &&
         managed_report_socket(report_fd) && snag_session_host_supported() &&
@@ -10510,7 +10686,7 @@ snag_app_managed_new_main(int argc, char **argv)
             cli.config_path = argv[5];
             cli.auth_dir = argv[7];
             cli.session_name = argv[9];
-            const struct managed_new managed = {argv[11], argv[13]};
+            const struct managed_new managed = {argv[11], argv[13], selection};
             struct snag_session_process process;
             int rc = snag_session_process_start(&process);
             if (rc == 0) {

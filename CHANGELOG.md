@@ -13,6 +13,10 @@
 - Return to the live prompt when entering INSERT from workspace history. The
   editor receives any queued keystrokes once the prompt is visible.
 
+- On managed sessions launched with `--allow-primary-selection`, choose the
+  provider, model and effort for the next turn from two configured API-key
+  profiles.
+
 - Read the protected prompt and a preview of the committed reply over SV/1.
 
 - Submit a new question over SV/1 once the original owner confirms that the
