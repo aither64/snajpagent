@@ -390,6 +390,14 @@ exclusive `before` selector and `next_before` refer to group starts. The
 helper checks the typed events and anchors before it returns the stored masked
 text. An unproved response, source or cut leaves an empty hold.
 
+On the current first `turns: 1` page (`before: 0`, `through` equal to the
+watermark sequence), integer `final: 1` requests a `final` field. It identifies
+`turn`, `response`, `item` and the protected row `id` of the latest real turn's
+unique completed assistant final answer. The row must be on the page and its
+text must equal the full original bytes. Otherwise the field is null. A seed,
+refusal, partial answer or masked row cannot supply the identity. Later groups
+supersede earlier candidates. Pages that omit the option keep their shape.
+
 At a safe cut, `protected_progress` echoes `session` and `request` and carries
 `staged`, `checked` and empty `rows`. These sequence counters are monotonic,
 with `checked` at or below `staged`. Closure may require one final deferral
