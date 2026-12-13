@@ -1067,9 +1067,22 @@ class SessionViewTests(unittest.TestCase):
 
     @unittest.skipUnless(TRANSPORT.is_file(), 'standalone engine transport fixture required')
     def test_submit_direct_on_supporting_standalone_owner(self):
+        started = threading.Event()
+
+        def held(handler, provider_request, sequence):
+            if sequence == 1:
+                started.set()
+                self.release.wait(10)
+            try:
+                self.provider.reply(handler, self.provider.response_body(
+                    sequence, 'standalone answer').encode(), close_header=True)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        self.provider.runtime_handler = held
         self.detach()
         peer = self.view(bind=True)
-        self.assertIn('submit_direct', peer.capabilities['features'])
+        self.assertTrue({'submit_direct', 'cancel_turn'} <= set(peer.capabilities['features']))
         observer = self.view()
         state = observer.until('state')['state']
         self.assertFalse(state['active'])
@@ -1093,7 +1106,28 @@ class SessionViewTests(unittest.TestCase):
                          (frontier['seq'] + 1, request['text']))
         self.assertEqual(receipt, dict(pending, status='committed', seq=committed['seq'],
                                       event='input_received', draft_cleared=0))
-        self.wait_event('turn_completed', committed['seq'])
+        self.assertTrue(started.wait(5))
+        turn = self.wait_event('turn_started', committed['seq'])['data']['turn_id']
+        observer.until('state', lambda row: row['state']['active_turn_id'] == turn)
+        busy = peer.direct_request('must not become pending work', read_boundary(self.journal))
+        peer.send(**busy)
+        busy_reply = peer.result(busy['id'])
+        self.assertEqual((busy_reply['status'], busy_reply['seq']), ('rejected', 0))
+        cancel = uuid.uuid4().hex
+        peer.send(type='cancel_turn', generation=peer.generation, id=cancel, turn_id=turn)
+        intent = peer.result(cancel)
+        self.assertEqual((intent['status'], intent['event'], intent['turn_id']),
+                         ('committed', 'turn_cancel_requested', turn))
+        self.assertEqual(self.wait_event('turn_cancel_requested', committed['seq'])['seq'],
+                         intent['seq'])
+        interrupted = self.wait_event('turn_interrupted', intent['seq'])
+        self.assertEqual(interrupted['data'],
+                         {'turn_id': turn, 'origin': 'user', 'reason': 'cancelled'})
+        self.release.set()
+        idle = observer.until('state', lambda row: not row['state']['active'] and
+                              row['state']['seq'] >= interrupted['seq'])['state']
+        current = {key: idle[key] for key in ('seq', 'end', 'sha256')}
+        self.assertEqual(read_boundary(self.journal), current)
         self.assertEqual(peer.draft(), draft)
         peer.send(type='detach', generation=peer.generation)
         peer.until('detached')
@@ -1101,24 +1135,58 @@ class SessionViewTests(unittest.TestCase):
         self.assertNotEqual(peer.generation, request['generation'])
         self.assertEqual(peer.capabilities['instance'], request['instance'])
         self.assertEqual(observer.receipt(request['id']), receipt)
+        self.assertEqual(observer.receipt(cancel), intent)
+        peer.send(**request)
+        self.assertEqual(peer.result(request['id']), receipt)
         before = self.journal.read_bytes()
+        detached = peer.direct_request('old controller input', current,
+                                       generation=request['generation'])
+        peer.send(**detached)
+        self.assertEqual(peer.until('error')['id'], detached['id'])
+        self.assertEqual(observer.receipt(detached['id'])['status'], 'unknown')
         stale = peer.direct_request('stale standalone input', frontier)
         peer.send(**stale)
         held = peer.result(stale['id'])
-        self.assertEqual((held['operation'], held['status'], held['seq'], held['event']),
-                         ('submit_direct', 'rejected', 0, 'stale direct input frontier'))
+        self.assertEqual((held['operation'], held['status'], held['seq']),
+                         ('submit_direct', 'rejected', 0))
+        invalid = peer.direct_request('/retry', current)
+        peer.send(**invalid)
+        self.assertEqual(peer.until('error')['id'], invalid['id'])
         self.assertEqual(peer.draft(), draft)
         self.assertEqual(self.journal.read_bytes(), before)
         self.assertEqual(len(self.provider.requests), 1)
 
-        ordinary = peer.result(peer.submit('ordinary standalone input'))
-        self.assertEqual((ordinary['status'], ordinary['event']), ('committed', 'input_received'))
-        self.wait_event('turn_completed', ordinary['seq'])
+        fresh = peer.direct_request('different standalone question', current)
+        peer.send(**fresh)
+        settled = peer.result(fresh['id'])
+        self.assertEqual((settled['status'], settled['seq'], settled['event'],
+                          settled['draft_cleared']),
+                         ('committed', current['seq'] + 1, 'input_received', 0), settled)
+        self.assertEqual(held['event'], 'stale direct input frontier')
+        self.assertEqual(observer.receipt(stale['id']), held)
+        self.assertEqual(self.wait_event('input_received', current['seq'])['data']['text'],
+                         fresh['text'])
+        second = self.wait_event('turn_started', settled['seq'])
+        self.assertNotEqual(second['data']['turn_id'], turn)
+        self.wait_event('turn_completed', second['seq'])
+        peer.send(**fresh)
+        self.assertEqual(peer.result(fresh['id']), settled)
+        self.assertEqual(observer.receipt(fresh['id']), settled)
+        self.assertEqual([row['type'] for row in self.events() if row['type'] in
+                         ('input_received', 'turn_started', 'turn_cancel_requested',
+                          'turn_interrupted', 'turn_completed')],
+                         ['input_received', 'turn_started', 'turn_cancel_requested',
+                          'turn_interrupted', 'input_received', 'turn_started', 'turn_completed'])
         queued = uuid.uuid4().hex
         peer.send(type='queue', generation=peer.generation, id=queued, text='paused standalone queue')
         result = peer.result(queued)
         self.assertEqual((result['status'], result['event']), ('committed', 'future_turn_queued'))
-        self.assertFalse(self.wait_event('future_turn_queued', ordinary['seq'])['data']['armed'])
+        self.assertFalse(self.wait_event('future_turn_queued', settled['seq'])['data']['armed'])
+        blocked = peer.direct_request('must not use the queue', read_boundary(self.journal))
+        before = self.journal.read_bytes()
+        peer.send(**blocked)
+        self.assertEqual(peer.result(blocked['id'])['event'], 'owner is busy')
+        self.assertEqual(self.journal.read_bytes(), before)
         self.assertEqual(len(self.provider.requests), 2)
         self.assertEqual(peer.draft(), draft)
         self.assertEqual(self.identity(), self.owner_identity)

@@ -57,6 +57,15 @@ struct snag_output_cache {
     struct snag_buf data;
     bool valid;
 };
+/* Every nonzero state defers retries, timers and goal continuation.
+ * Only conditional input can pass a cancellation proved closed by this live engine. */
+enum snag_app_interrupt {
+    SNAG_INTERRUPT_NONE,
+    SNAG_INTERRUPT_REQUESTED,
+    SNAG_INTERRUPT_CANCEL_PENDING,
+    SNAG_INTERRUPT_CANCEL_CLOSED
+};
+
 struct app_state {
     const char *program;
     struct snag_provider_transport provider_transport;
@@ -196,7 +205,7 @@ struct app_state {
     bool control_requested, applying_controls;
     bool tool_waiting, transfer_waiting, yield_requested;
     uint64_t input_generation;
-    bool interrupt_requested;
+    enum snag_app_interrupt interrupt_requested;
     bool goal_armed;
     /* Process-local delivery latch. Compaction/resume/capacity recovery only
      * adds orientation to the next real provider request; it never starts one. */
