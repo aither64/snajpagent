@@ -111,7 +111,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                "type": "server_error", "message": "fixture-native-failure"}}
             self.reply(self.server.failure, json.dumps(error).encode())
             return
-        if getattr(self.server, "compact_delay", False):
+        if len(self.server.requests) == getattr(self.server, "compact_delay_at", 0):
             self.server.compact_entered.set()
             assert self.server.compact_release.wait(10)
         capsule = {"type": "compaction", "encrypted_content": "opaque-api-continuation"}
@@ -359,7 +359,7 @@ def check_smaller_model_rate_limit(binary, code="proxy_overloaded"):
     print("Smaller model: native429, same-turn recovery, retained input and resume: ok")
 
 
-def check_usage_limit_with_goal(binary, *, goal=True):
+def check_usage_limit_with_goal(binary, *, goal=True, exit_during_next_compaction=False):
     with tempfile.TemporaryDirectory(prefix="snag-compact-usage-") as directory:
         root = Path(directory).resolve()
         state, config = root / "state", root / "config.ini"
@@ -369,6 +369,10 @@ def check_usage_limit_with_goal(binary, *, goal=True):
         server.catalog_delay, server.invalid_output = False, None
         server.failure_code = "usage_limit_reached"
         server.omit_input_usage = True
+        if exit_during_next_compaction:
+            server.compact_delay_at = 4
+            server.compact_entered = threading.Event()
+            server.compact_release = threading.Event()
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         text = ("[agent]\nmodel=gpt-fixture\nread_agents_md=false\nmax_turn_retries=0\n"
@@ -417,37 +421,73 @@ def check_usage_limit_with_goal(binary, *, goal=True):
             if goal:
                 # Stop the next goal turn only after proving this one recovered.
                 events = read_events(journal)
-                interrupted = next(e["seq"] for e in events
-                                   if e["type"] == "compaction_interrupted")
-                turn_id = next(e["data"]["turn_id"] for e in reversed(events)
-                               if e["seq"] < interrupted and e["type"] == "turn_started")
-                deadline = time.monotonic() + 10
-                while not any(e["type"] == "turn_completed" and e["seq"] > interrupted and
-                              e["data"]["turn_id"] == turn_id
-                              for e in read_events(journal)):
-                    assert time.monotonic() < deadline, "goal did not finish the pending turn"
-                    time.sleep(.02)
-                os.write(child.master, b"/goal pause\r")
-                child.until(b"Goal paused", timeout=10)
+                interrupted, = [e for e in events if e["type"] == "compaction_interrupted"]
+                assert interrupted["data"]["reason"] == "error"
+                turn_start = next(e for e in reversed(events)
+                                  if e["seq"] < interrupted["seq"] and e["type"] == "turn_started")
+                turn_id = turn_start["data"]["turn_id"]
+                previous = sum(e["seq"] < interrupted["seq"] and e["type"] == "turn_completed"
+                               for e in events)
+                settled = wait_event_count(state, "turn_completed", previous + 1)
+                assert any(e["seq"] > interrupted["seq"] and e["type"] == "turn_completed" and
+                           e["data"]["turn_id"] == turn_id for e in settled), (
+                    "compaction recovery did not complete its original turn", turn_id)
+                if exit_during_next_compaction:
+                    assert server.compact_entered.wait(5), "next goal did not start compaction before exit"
+                else:
+                    os.write(child.master, b"/goal pause\r")
+                    child.until(b"Goal paused", timeout=10)
             os.write(child.master, b"/exit\r")
             child.wait(0)
             events = read_events(journal)
-            interrupted, = [e for e in events if e["type"] == "compaction_interrupted"]
-            recovered = next(e for e in events if e["seq"] > interrupted["seq"] and
-                             e["type"] == "turn_completed")
             if goal:
-                assert recovered["data"]["turn_id"] == turn_id
-            pending = [e for e in events if interrupted["seq"] <= e["seq"] <= recovered["seq"]]
-            assert any(e["type"] == "turn_recovery" for e in pending)
-            assert not any(e["type"] in ("goal_paused", "goal_blocked", "turn_failed")
-                           for e in pending)
-            assert [r[0] for r in server.requests][:3] == [
-                "/v1/responses/compact", "/v1/responses/compact", "/v1/responses"]
+                interrupted = next(e for e in events if e["type"] == "compaction_interrupted")
+                recovered = next(e for e in events if e["seq"] > interrupted["seq"] and
+                                 e["type"] == "turn_completed" and e["data"]["turn_id"] == turn_id)
+                assert [e for e in events if e["seq"] <= recovered["seq"] and
+                        e["type"] == "compaction_interrupted"] == [interrupted]
+                compact_id = interrupted["data"]["compact_id"]
+                attempt = [e for e in events if e["type"] in (
+                    "compaction_started", "compaction_interrupted", "compaction_completed") and
+                    e["data"]["compact_id"] == compact_id]
+                assert [e["type"] for e in attempt] == ["compaction_started", "compaction_interrupted"], (
+                    "original compact must have one start and one interruption")
+                assert turn_start["seq"] < attempt[0]["seq"] < interrupted["seq"] and attempt[1] == interrupted
+                pending = [e for e in events if interrupted["seq"] <= e["seq"] <= recovered["seq"]]
+                assert any(e["type"] == "turn_recovery" and e["data"]["turn_id"] == turn_id for e in pending)
+                assert not any(e["type"] in ("goal_paused", "goal_blocked", "turn_failed")
+                               for e in pending)
+                assert [r[0] for r in server.requests][:3] == [
+                    "/v1/responses/compact", "/v1/responses/compact", "/v1/responses"]
+                if exit_during_next_compaction:
+                    later = [e for e in events if e["seq"] > recovered["seq"]]
+                    next_turn, = [e for e in later if e["type"] == "turn_started"]
+                    next_compact, = [e for e in later if e["type"] == "compaction_started"]
+                    next_interruption, = [e for e in later if e["type"] == "compaction_interrupted"]
+                    assert next_turn["data"]["input_kind"] == "goal" and next_turn["data"]["turn_id"] != turn_id
+                    assert next_turn["seq"] < next_compact["seq"] < next_interruption["seq"]
+                    assert next_compact["data"]["compact_id"] != compact_id
+                    assert next_interruption["data"]["compact_id"] == next_compact["data"]["compact_id"]
+                    assert next_interruption["data"]["reason"] == "user"
+                    assert [r[0] for r in server.requests][3:] == ["/v1/responses/compact"]
+            else:
+                interrupted, = [e for e in events if e["type"] == "compaction_interrupted"]
+                recovered = next(e for e in events if e["seq"] > interrupted["seq"] and
+                                 e["type"] == "turn_completed")
+                pending = [e for e in events if interrupted["seq"] <= e["seq"] <= recovered["seq"]]
+                assert any(e["type"] == "turn_recovery" for e in pending)
+                assert not any(e["type"] in ("goal_paused", "goal_blocked", "turn_failed")
+                               for e in pending)
+                assert [r[0] for r in server.requests][:3] == [
+                    "/v1/responses/compact", "/v1/responses/compact", "/v1/responses"]
             for _, _, _, raw in server.requests:
                 assert b"usage_limit_reached" not in raw
                 assert b"snajpagent recovery" not in raw, "failure was sent back to the model"
-            assert any(failed_prompt.encode() in row[3] for row in server.requests)
+            prompt_requests = server.requests[:3] if goal else server.requests
+            assert any(failed_prompt.encode() in row[3] for row in prompt_requests)
         finally:
+            if exit_during_next_compaction:
+                server.compact_release.set()
             if child:
                 child.close()
             server.shutdown()
@@ -1052,6 +1092,7 @@ if __name__ == "__main__":
         check_compact_unavailable(binary, reject=reject)
     for goal in (False, True):
         check_usage_limit_with_goal(binary, goal=goal)
+    check_usage_limit_with_goal(binary, exit_during_next_compaction=True)
     for automatic in (False, True):
         for always in (False, True):
             check_compact_timeout(binary, always, automatic)
