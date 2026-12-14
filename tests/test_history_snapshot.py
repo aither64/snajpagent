@@ -906,11 +906,95 @@ exact_token_count = false
                     "Only this child replied <redacted:secret>",
                 ])
                 self.assertEqual(len(self.provider.requests), 3)
+                self.check_restored_fork_queue(child)
+            else:
+                self.check_restored_fork_private_turns(child, front, journal, cold_request, cold)
         receipt = self.owner.receipt(self.scope["initial"]["id"])
         self.assertEqual((receipt["status"], receipt["seq"]),
                          ("committed", self.scope["initial"]["seq"]))
-        self.stop_managed(child)
+        if not (lifecycle and with_goals):
+            self.stop_managed(child)
         self.stop_managed(self.owner)
+
+    def check_restored_fork_queue(self, child):
+        identity = {key: child.capabilities[key] for key in ("session", "instance")}
+        for text in ("Queued " + SECRET, "Editable child queue entry"):
+            request = uuid.uuid4().hex
+            child.send(type="queue", generation=child.generation, id=request,
+                       text=text, route="rollout")
+            self.assertEqual(child.result(request)["status"], "committed")
+        child.send(type="queue_read", after=0, **identity)
+        page = child.until("queue_page")
+        self.assertFalse(page["armed"])
+        self.assertEqual([(row["text"], row["editable"]) for row in page["entries"]], [
+            ("Queued <redacted:secret>", False), ("Editable child queue entry", True),
+        ])
+        for target, expected in zip(page["entries"], ("rejected", "committed"), strict=True):
+            edit = dict(type="queue_mutate", action="edit", id=uuid.uuid4().hex,
+                        generation=child.generation, text="Edited child queue entry",
+                        **identity, **{key: target[key] for key in
+                                       ("queue_id", "queue_seq", "text_seq")})
+            child.send(**edit)
+            self.assertEqual(child.result(edit["id"])["status"], expected)
+        child.send(type="queue_read", after=0, **identity)
+        self.assertEqual([row["text"] for row in child.until("queue_page")["entries"]],
+                         ["Queued <redacted:secret>", "Edited child queue entry"])
+        self.assertEqual(len(self.provider.requests), 3)
+
+    def check_restored_fork_private_turns(self, child, front, journal, scope, cold):
+        caption = "Read the child file"
+        private = "/fixture/private-after-fork-restore.txt"
+        annotated = caption + "\n" + private
+        last_text = "Continue the child work"
+        annotation = dict(visible_bytes=len(caption.encode()), literals=[private])
+
+        def respond(handler, request, sequence):
+            self.assertIn(sequence, (3, 4))
+            self.assertEqual(self.provider.latest_user(request),
+                             annotated if sequence == 3 else last_text)
+            body = history.ProtectedHistoryTests.snapshot_response(
+                sequence, "Echo " + private + " and " + SECRET, "plain")
+            self.provider.reply(handler, body, close_header=True)
+
+        self.provider.runtime_handler = respond
+        bound = scope["watermark"]
+        inputs = []
+        for text, options in ((annotated, {"private_input": annotation}), (last_text, {})):
+            sent = child.direct_request(text, bound, **options)
+            child.send(**sent)
+            result = child.result(sent["id"])
+            self.assertEqual((result["status"], result["event"]),
+                             ("committed", "input_received"))
+            inputs.append(dict(seq=result["seq"], source="submit", request=sent["id"]))
+            close = self.wait_event(journal, "turn_completed", after=result["seq"])
+            state = child.until("state", lambda row:
+                                not row["state"]["active"] and
+                                row["state"]["seq"] > close["seq"])["state"]
+            bound = {key: state[key] for key in ("seq", "end", "sha256")}
+        inputs[0]["private_input_sha256"] = private_digest(annotation)
+        frame = dict(scope, watermark=bound, through=bound["seq"], turns=1)
+        page, = self.replies(frame, session=child.capabilities["session"],
+                             dotdir=journal.parent.parent.parent)
+        self.assertEqual(page["type"], "protected_turns_page", page)
+        self.assertEqual(page["proofs"][:-2], cold["proofs"])
+        self.assertEqual([proof["input"] for proof in page["proofs"][-2:]], inputs)
+        self.assertEqual([proof["instance"] for proof in page["proofs"][-2:]],
+                         [child.capabilities["instance"]] * 2)
+        self.assertEqual([row["text"] for row in page["rows"][-4:]], [
+            caption, "Echo <redacted:secret> and <redacted:secret>",
+            last_text, "Echo <redacted:secret> and <redacted:secret>",
+        ])
+        identity = {key: child.capabilities[key] for key in ("session", "instance")}
+        operation = uuid.uuid4().hex
+        child.send(type="prepare_shutdown", id=operation, generation=child.generation,
+                   watermark=bound, **identity)
+        prepared = child.result(operation)
+        self.assertEqual((prepared["status"], prepared["watermark"], prepared["direct_covered"]),
+                         ("prepared", bound, False))
+        self.assertEqual(len(self.provider.requests), 4)
+        child.close()
+        front.close()
+        self.assertTrue(select.select([child.fixture_pidfd], [], [], 5)[0])
 
     def activate_manual_fork(self, child, state):
         policy = state["managed_goal_policy_v1"]
@@ -985,6 +1069,9 @@ exact_token_count = false
             policy = state["managed_goal_policy_v1"]
             self.assertEqual((policy["enabled"], policy["phase"]), (False, "held"))
             self.assertEqual(state["active_goal_count"], 0)
+            for goal in fork["goals"]:
+                field = observer.goal_field(observer.goal_scope(state), goal["child_id"], "objective")
+                self.assertEqual((field["status"], field.get("value")), ("ok", goal["objective"]))
         self.wait_terminal(master.fileno(), b"READY>")
         master.close()
         front.wait(timeout=8)

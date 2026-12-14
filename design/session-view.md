@@ -571,6 +571,14 @@ or digest. A resumed owner starts idle with automatic work held. It publishes
 the current input guard only after the scan succeeds and accepts one guarded
 explicit input before releasing the hold.
 
+After the direct scan and credential checks succeed, the owner retains the
+checked mask set used for the proof, including the verified subscription union
+where applicable. It starts the protected-turn reducer with the verified local
+turn count and last close. A seed-only Fork uses sequence 2 and zero local
+turns. Protected goal-field reads, queue text and new private inputs keep their
+existing checks. New work can acquire coding-turn protection through the
+ordinary capture path.
+
 For a fixed-provider Fork, `initial_seq` and `initial_request_id` in the
 prepared receipt and the 11-field restart cut carry sequence 2 and the
 `session_forked.operation` ID. The event also carries a separate display

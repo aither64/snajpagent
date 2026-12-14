@@ -3154,6 +3154,10 @@ new request with the current input guard to continue.
 For subscription sessions, a change to the stored login can prevent a
 managed restart even when the account stays the same.
 .PP
+When a managed session restarts from a verified direct history, the owner
+rebuilds the credential masks for protected goal fields, queue text and
+new private inputs. The existing scope and admission checks still apply.
+.PP
 A supervisor can start a separate managed session from one verified
 prompt and final answer. Check
 .B snapshot_ready

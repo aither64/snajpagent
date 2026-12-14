@@ -7159,7 +7159,8 @@ direct_protection_request(const struct app_state *app, const json_t *request, co
 struct managed_resume_scan {
     struct app_state *app;
     const struct managed_resume *resume;
-    uint64_t expected, input_seq, completed_seq, turns, created_ms;
+    const struct snag_secret_set *masks;
+    uint64_t expected, input_seq, completed_seq, turns, created_ms, last_close;
     char turn[SNAG_ID_HEX_LEN + 1u], response[SNAG_ID_HEX_LEN + 1u];
     char provider[SNAG_CONFIG_PROVIDER_NAME_MAX + 1u];
     char model[SNAG_MODEL_MAX_BYTES];
@@ -7169,6 +7170,7 @@ struct managed_resume_scan {
 };
 
 static bool managed_fork_fields_safe(const struct snag_config *, const json_t *);
+static bool managed_protected_masks(const struct app_state *, struct snag_secret_set *);
 
 static bool
 managed_resume_string(const json_t *value, const char *key, const char *expected)
@@ -7189,22 +7191,13 @@ managed_resume_scan_reset(struct managed_resume_scan *scan)
 }
 
 static bool
-managed_resume_masked(struct app_state *app, const char *text, const char *expected)
+managed_resume_masked(const struct snag_secret_set *masks, const char *text, const char *expected)
 {
-    struct snag_secret_set local = {0};
-    const struct snag_secret_set *secrets = &app->managed_subscription_secrets;
-    if (!app->managed_subscription_primary) {
-        if (snag_secret_set_build_retained_until(
-                &local, app->config, NULL, UINT64_MAX, NULL, 0u) < 0)
-            return false;
-        secrets = &local;
-    }
     struct snag_buf preview = {.max = SNAG_VM_PREVIEW_BYTES};
     bool valid = expected && snag_vm_terminal_preview(&preview, text, strlen(text),
-        &secrets->wire, UINT64_MAX) == 0 && preview.len == strlen(expected) &&
+        &masks->wire, UINT64_MAX) == 0 && preview.len == strlen(expected) &&
         (!preview.len || !memcmp(preview.data, expected, preview.len));
     snag_buf_free(&preview);
-    snag_secret_set_free(&local);
     return valid;
 }
 
@@ -7310,9 +7303,9 @@ managed_resume_projection(struct managed_resume_scan *scan,
             scan->app->session.id) && managed_resume_string(projection, "turn", scan->turn) &&
         managed_resume_string(projection, "response", scan->response) && request_ok &&
         snag_json_integer_u64(input, "seq", &input_seq) == 0 && input_seq == scan->input_seq &&
-        managed_resume_masked(scan->app, scan->prompt, snag_json_string(input, "text")) &&
+        managed_resume_masked(scan->masks, scan->prompt, snag_json_string(input, "text")) &&
         json_array_size(rows) == 1u &&
-        managed_resume_masked(scan->app, scan->final, snag_json_string(row, "text")) &&
+        managed_resume_masked(scan->masks, scan->final, snag_json_string(row, "text")) &&
         snag_json_integer_u64(json_object_get(projection, "terminal"), "seq", &terminal_seq) == 0 &&
         terminal_seq == scan->completed_seq;
     json_decref(projection);
@@ -7343,6 +7336,7 @@ managed_resume_fork(struct managed_resume_scan *scan, const struct snag_binary_r
 
     direct_protection_pair(scan->pairs, user, assistant);
     scan->fork_seen = true;
+    scan->last_close = 2u;
     return true;
 }
 
@@ -7452,6 +7446,7 @@ managed_resume_record(void *opaque, const struct snag_binary_record *record, uin
         if (!strcmp(scan->provider, scan->app->config->provider))
             scan->gateway_covered = true;
         ++scan->turns;
+        scan->last_close = sequence;
         managed_resume_scan_reset(scan);
         return 0;
     }
@@ -7568,7 +7563,7 @@ managed_fork_resume_features(const struct app_state *app, const struct snag_bina
 
 static bool
 managed_resume_direct_prefix(struct app_state *app, const struct managed_resume *resume,
-    struct managed_resume_scan *scan)
+    struct snag_secret_set *masks, struct managed_resume_scan *scan)
 {
     struct snag_session view;
     struct snag_binary_identity identity;
@@ -7597,6 +7592,7 @@ managed_resume_direct_prefix(struct app_state *app, const struct managed_resume 
         goto done;
     bool fork = app->session.fork != NULL;
     if (fork && !managed_fork_resume_features(app, &identity)) goto done;
+    if (!managed_protected_masks(app, masks)) goto done;
     struct snag_journal_cursor tail = {.offset = (int64_t)resume->cut.end,
         .next_seq = resume->cut.seq + 1u};
     memcpy(tail.prev_sha256, resume->cut.sha256, sizeof(tail.prev_sha256));
@@ -7606,7 +7602,7 @@ managed_resume_direct_prefix(struct app_state *app, const struct managed_resume 
         rc = snag_history_scan_stage(history, &tail, 32u * 1024u * 1024u, &checked);
     if (rc) goto done;
     *scan = (struct managed_resume_scan){.app = app, .resume = resume, .expected = 1u,
-        .created_ms = identity.created_ms};
+        .masks = masks, .created_ms = identity.created_ms};
     for (unsigned int pass = 0u; rc >= 0 && pass < 4u; ++pass) {
         rc = snag_history_scan_records(
             history, 32u * 1024u * 1024u, managed_resume_record, scan, &checked);
@@ -7640,11 +7636,12 @@ managed_resume_restore_protection(struct app_state *app, const struct managed_re
         if (!app->session.fork && member_resume_restore(app, resume)) return 0;
     } else {
         struct managed_resume_scan scan = {0};
+        struct snag_secret_set masks = {0};
         const struct snag_provider_config *gateway = app->managed_subscription_primary
             ? snag_config_provider(app->config, app->config->provider) : NULL;
         char current[SNAG_AUTH_REVISION_MAX + 1u];
         if ((!app->managed_subscription_primary || managed_gateway_key_current(gateway)) &&
-            managed_resume_direct_prefix(app, resume, &scan) &&
+            managed_resume_direct_prefix(app, resume, &masks, &scan) &&
             (!app->managed_subscription_primary ||
                 (managed_subscription_auth_current(app, current) &&
                     !strcmp(current, resume->auth_revision)))) {
@@ -7653,8 +7650,14 @@ managed_resume_restore_protection(struct app_state *app, const struct managed_re
             app->direct_history.covered_turns = scan.turns;
             memcpy(app->direct_history.covered_pairs, scan.pairs, sizeof(scan.pairs));
             app->managed_subscription_gateway_covered = scan.gateway_covered;
+            /* The verified prefix supplies only a close for future protected turns. */
+            app->protected_turn.turn.last_close = scan.last_close;
+            app->protected_turn.secrets = masks;
+            app->protected_turn.covered_turns = scan.turns;
+            app->protected_turn.enabled = true;
             return 0;
         }
+        snag_secret_set_free(&masks);
     }
     return snag_fail(error, error_size, ENOTSUP,
         "managed resume protected history could not be verified");
@@ -7687,6 +7690,18 @@ checked_direct_literals(const struct snag_secret_set *protection, uint64_t deadl
         if (!snag_utf8_valid((const unsigned char *)secret, strlen(secret), true)) return false;
     }
     return deadline == UINT64_MAX || snag_monotonic_ms() < deadline;
+}
+
+static bool
+managed_protected_masks(const struct app_state *app, struct snag_secret_set *masks)
+{
+    uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
+    return snag_secret_set_limit(masks, SNAG_WIRE_BODY_MAX) == 0 &&
+        snag_secret_set_build_retained_until(masks, app->config, NULL, deadline, NULL, 0u) == 0 &&
+        (!app->managed_subscription_primary ||
+            snag_secret_set_merge_until(masks, &app->managed_subscription_secrets,
+                deadline, NULL, 0u) == 0) &&
+        checked_direct_literals(masks, deadline);
 }
 
 static bool
@@ -10372,8 +10387,11 @@ prepare_shutdown_resume_covered(struct app_state *app)
         app->direct_history.covered_turns != session->turn_count)
         return false;
     struct managed_resume_scan scan = {0};
-    return managed_resume_direct_prefix(app, &resume, &scan) &&
+    struct snag_secret_set masks = {0};
+    bool covered = managed_resume_direct_prefix(app, &resume, &masks, &scan) &&
         !memcmp(scan.pairs, app->direct_history.covered_pairs, sizeof(scan.pairs));
+    snag_secret_set_free(&masks);
+    return covered;
 }
 
 static int
@@ -12342,14 +12360,8 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         goto invalid;
     }
     if (managed && !managed->resume) {
-        uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
-        struct snag_secret_set *secrets = &app.protected_turn.secrets;
-        app.protected_turn.enabled = snag_secret_set_limit(secrets, SNAG_WIRE_BODY_MAX) == 0 &&
-            snag_secret_set_build_retained_until(secrets, &config, NULL, deadline, NULL, 0u) == 0 &&
-            (!app.managed_subscription_primary ||
-                snag_secret_set_merge_until(secrets, &app.managed_subscription_secrets,
-                    deadline, NULL, 0u) == 0) &&
-            checked_direct_literals(secrets, deadline);
+        app.protected_turn.enabled =
+            managed_protected_masks(&app, &app.protected_turn.secrets);
         if (!app.protected_turn.enabled) protected_turn_hold(&app);
     }
     if (app.managed_resume &&
