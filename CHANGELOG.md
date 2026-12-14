@@ -95,6 +95,10 @@
   boundary and resume it there without repeating the first prompt.
   Protected history remains available across successive managed restarts.
 
+- Let supervisors seal and reopen a fixed-provider forked session even before
+  its first local turn. Protected history retains the inherited exchange across
+  restarts.
+
 - Start a separate managed session from one verified exchange without repeating
   the original request.
 
