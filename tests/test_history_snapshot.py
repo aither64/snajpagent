@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import os
+import select
 import stat
 import subprocess
 import sys
@@ -387,8 +388,12 @@ exact_token_count = false
     def replies(self, *requests, binary=BINARY, session=None, dotdir=None):
         frames = [json.dumps(request, separators=(",", ":")).encode() + b"\n"
                   for request in requests]
-        self.assertTrue(all(len(frame) <= (768 if "fork" in request else 512)
-                            for frame, request in zip(frames, requests)))
+        for frame, request in zip(frames, requests, strict=True):
+            if "fork" in request:
+                maximum = 896 if "sealed" in request else 768
+            else:
+                maximum = 640 if "sealed" in request else 512
+            self.assertLessEqual(len(frame), maximum)
         child = subprocess.run([str(binary), "--internal-history-v1", str(dotdir or self.dotdir),
                                 session or self.session, "protected"], input=b"".join(frames),
                                capture_output=True, timeout=15, cwd=self.root,
@@ -584,7 +589,13 @@ exact_token_count = false
     def test_goal_fork_seed_and_first_child_turn(self):
         self.fork_seed_and_first_child_turn(True)
 
-    def fork_seed_and_first_child_turn(self, with_goals):
+    def test_fork_shutdown_sealed_reads_and_resume(self):
+        self.fork_seed_and_first_child_turn(False, lifecycle=True)
+
+    def test_goal_fork_shutdown_sealed_reads_and_resume(self):
+        self.fork_seed_and_first_child_turn(True, lifecycle=True)
+
+    def fork_seed_and_first_child_turn(self, with_goals, lifecycle=False):
         self.exchange(policy=with_goals)
         goals = None
         if with_goals:
@@ -721,6 +732,7 @@ exact_token_count = false
                          ["session_created", "session_forked", "session_named"])
         forked = events[1]
         self.assertEqual(forked["seq"], 2)
+        self.assertFalse(any(row["type"] == "input_received" for row in events))
         self.assertEqual({key: forked["data"][key] for key in seed if key != "goals"},
                          {key: value for key, value in seed.items() if key != "goals"})
         if with_goals:
@@ -746,13 +758,7 @@ exact_token_count = false
                 self.assertEqual((after["turns"], after["tokens_used"], after["active_ms"]),
                                  (0, 0, 0))
                 self.assertEqual(after["token_budget"], before["token_budget"])
-            for action in ("install", "activate"):
-                update = dict(type="goal_policy", action=action, enabled=False, id=uuid.uuid4().hex,
-                              generation=child.generation,
-                              policy_generation=policy["policy_generation"],
-                              **child.goal_scope(first_state))
-                child.send(**update)
-                self.assertEqual(child.result(update["id"])["status"], "committed")
+            self.activate_manual_fork(child, first_state)
             self.assertEqual(read_boundary(journal),
                              {key: first_state[key] for key in ("seq", "end", "sha256")})
         framed = b"".join(len(value.encode()).to_bytes(8, "big") + value.encode()
@@ -790,6 +796,19 @@ exact_token_count = false
             self.assertEqual(self.replies(request, binary=Path(predecessor), session=sid, dotdir=child_dotdir),
                              [INVALID])
 
+        if lifecycle:
+            sealed_request = dict(request, sealed=bound)
+            sealed_page, = self.replies(sealed_request, session=sid, dotdir=child_dotdir)
+            with self.subTest("seed and setup cut"):
+                self.assertEqual(sealed_page, dict(seed_page, request=sealed_request))
+            bad_seal = dict(bound, sha256="0" * 64)
+            self.assertEqual(self.replies(dict(sealed_request, sealed=bad_seal),
+                                          session=sid, dotdir=child_dotdir), [INVALID])
+            self.assertEqual(self.replies(dict(sealed_request, initial=self.scope["initial"]),
+                                          session=sid, dotdir=child_dotdir), [INVALID])
+            child, front = self.replace_fork_owner(child, front, observer, journal, bound,
+                forked["data"], with_goals)
+
         follow_prompt = "Child-only follow-up"
         follow_answer = "Child-only answer"
 
@@ -820,7 +839,10 @@ exact_token_count = false
                             message["state"]["seq"] == close["seq"])["state"]
         self.assertEqual(state["active_goal_count"], 0)
         final = read_boundary(journal)
-        page_request = dict(request, watermark=final, through=final["seq"])
+        page_request = dict(request, watermark=final, through=final["seq"],
+                            instance=child.capabilities["instance"])
+        if lifecycle:
+            page_request["sealed"] = bound
         page, = self.replies(page_request, session=sid, dotdir=child_dotdir)
         cold_page, = self.replies(page_request, session=sid, dotdir=child_dotdir)
         self.assertEqual(cold_page, page)
@@ -836,11 +858,154 @@ exact_token_count = false
         self.assertFalse(page["more"])
         self.assertEqual(page["next_before"], 0)
         self.assertEqual(len(self.provider.requests), 2)
+        if lifecycle:
+            journal_events = read_events(journal)
+            self.assertEqual([row["data"]["turn_number"] for row in journal_events
+                              if row["type"] == "turn_started"], [1])
+            self.assertEqual([row["seq"] for row in journal_events
+                              if row["type"] == "session_forked"], [2])
+            self.assertEqual(page["request"], page_request)
+            self.assertEqual(page["proofs"][1]["instance"], child.capabilities["instance"])
+            for bad_seal in (dict(bound, end=bound["end"] - 1), page["proofs"][1]["terminal"]):
+                wrong, = self.replies(dict(page_request, sealed=bad_seal),
+                                      session=sid, dotdir=child_dotdir)
+                self.assertEqual((wrong.get("type"), wrong.get("rows")), ("coverage_hold", []))
+            current = child.capabilities["instance"]
+            child, front = self.replace_fork_owner(child, front, child, journal, final,
+                forked["data"], with_goals)
+            cold_request = dict(page_request, instance=child.capabilities["instance"], sealed=final)
+            cold, = self.replies(cold_request, session=sid, dotdir=child_dotdir)
+            self.assertEqual(cold, dict(page, request=cold_request))
+            self.assertNotEqual(child.capabilities["instance"], current)
+            if not with_goals:
+                second_prompt = "After the next restore " + SECRET
+                second_answer = "Only this child replied " + SECRET
+
+                def respond_resumed(handler, provider_request, sequence):
+                    self.assertEqual(sequence, 3)
+                    self.assertEqual(self.provider.latest_user(provider_request), second_prompt)
+                    self.provider.reply(handler,
+                        history.ProtectedHistoryTests.snapshot_response(
+                            sequence, second_answer, "plain"),
+                        close_header=True)
+
+                self.provider.runtime_handler = respond_resumed
+                next_input = child.direct_request(second_prompt, final)
+                child.send(**next_input)
+                receipt = child.result(next_input["id"])
+                self.assertEqual(receipt["status"], "committed")
+                close = self.wait_event(journal, "turn_completed", after=receipt["seq"])
+                extended = read_boundary(journal)
+                self.assertEqual(extended["seq"], close["seq"])
+                latest_request = dict(cold_request, watermark=extended, through=extended["seq"])
+                latest, = self.replies(latest_request, session=sid, dotdir=child_dotdir)
+                self.assertEqual(latest["proofs"][:2], cold["proofs"])
+                self.assertEqual(latest["proofs"][2]["instance"], child.capabilities["instance"])
+                self.assertEqual([row["text"] for row in latest["rows"][-2:]], [
+                    "After the next restore <redacted:secret>",
+                    "Only this child replied <redacted:secret>",
+                ])
+                self.assertEqual(len(self.provider.requests), 3)
         receipt = self.owner.receipt(self.scope["initial"]["id"])
         self.assertEqual((receipt["status"], receipt["seq"]),
                          ("committed", self.scope["initial"]["seq"]))
         self.stop_managed(child)
         self.stop_managed(self.owner)
+
+    def activate_manual_fork(self, child, state):
+        policy = state["managed_goal_policy_v1"]
+        for action in ("install", "activate"):
+            update = dict(type="goal_policy", action=action, enabled=False, id=uuid.uuid4().hex,
+                          generation=child.generation,
+                          policy_generation=policy["policy_generation"],
+                          **child.goal_scope(state))
+            child.send(**update)
+            self.assertEqual(child.result(update["id"])["status"], "committed")
+
+    def replace_fork_owner(self, child, front, observer, journal, bound, fork, with_goals):
+        directory = journal.parent
+        dotdir = directory.parent.parent
+        original = journal.read_bytes()
+        count = len(self.provider.requests)
+        catalog_count = len(self.provider.catalog_requests)
+        session = child.capabilities["session"]
+        instance = child.capabilities["instance"]
+        operation = uuid.uuid4().hex
+
+        child.send(type="prepare_shutdown", id=operation, generation=child.generation,
+                   session=session, instance=instance, watermark=bound)
+        sealed = child.result(operation)
+        self.assertEqual((sealed["status"], sealed.get("direct_covered")),
+                         ("prepared", True), sealed)
+        self.assertEqual((sealed["watermark"], sealed["draft_cleared"],
+                          sealed["initial_seq"], sealed["initial_request_id"]),
+                         (bound, 0, 2, fork["operation"]))
+        passive = history.View(directory)
+        self.addCleanup(passive.close)
+        self.assertEqual(passive.receipt(operation), sealed)
+        passive.close()
+        child.close()
+        front.close()
+        self.assertTrue(select.select([observer.fixture_pidfd], [], [], 5)[0])
+
+        files = [self.file_identity(path) for path in (directory, directory / "lock", journal)]
+        prefix = [file[key] for file in files for key in ("dev", "ino")]
+        fields = prefix + [str(bound[key]) for key in ("seq", "end", "sha256")]
+        args = ["--internal-managed-new-v1", "--dotdir", str(dotdir),
+                "--config", str(self.configuration), "--auth-dir", str(self.authdir),
+                "--resume", session, "--config-sha256", digest(self.configuration_text),
+                "--resume-cut"]
+        flags = ["--goal-policy-v1"] if with_goals else []
+
+        def launch(origin, *, policy_flags=flags, rejected=False):
+            cut = ":".join([*fields, *origin])
+            return self.managed_new_frontend(self.root, [*args, cut, *policy_flags],
+                                             expected_failure=rejected)
+
+        mismatched_flags = [] if with_goals else ["--goal-policy-v1"]
+        self.assertIsNone(launch(["2", fork["operation"]], policy_flags=mismatched_flags,
+                                 rejected=True))
+        self.assertIsNone(launch(["2", fork["request_id"]], rejected=True))
+        self.assertIsNone(launch(["1", fork["operation"]], rejected=True))
+        key = self.root / "key"
+        if count > 1 or with_goals:
+            changed = "different-synthetic-key" if count > 1 else fork["goals"][0]["objective"]
+            try:
+                key.write_text(changed + "\n")
+                self.assertIsNone(launch(["2", fork["operation"]], rejected=True))
+            finally:
+                key.write_text(SECRET + "\n")
+        sid, front, master = launch(["2", fork["operation"]])
+        self.assertEqual(sid, session)
+        observer = self.managed_new_observer(directory, front)
+        self.assertNotEqual(observer.capabilities["instance"], instance)
+        state = observer.until("state")["state"]
+        self.assertEqual({key: state[key] for key in ("seq", "end", "sha256")}, bound)
+        if with_goals:
+            policy = state["managed_goal_policy_v1"]
+            self.assertEqual((policy["enabled"], policy["phase"]), (False, "held"))
+            self.assertEqual(state["active_goal_count"], 0)
+        self.wait_terminal(master.fileno(), b"READY>")
+        master.close()
+        front.wait(timeout=8)
+        resumed = history.View(directory)
+        self.addCleanup(resumed.close)
+        resumed.fixture_pidfd = observer.fixture_pidfd
+        self.assertEqual(resumed.capabilities["instance"], observer.capabilities["instance"])
+        resumed.bind()
+        if with_goals:
+            held = resumed.direct_request("Keep the restored goal policy held", bound)
+            resumed.send(**held)
+            self.assertEqual(resumed.result(held["id"])["status"], "rejected")
+            self.activate_manual_fork(resumed, state)
+        for inherited_id in (fork["request_id"], fork["operation"]):
+            duplicate = dict(resumed.direct_request("Do not reuse the Fork identity", bound),
+                             id=inherited_id)
+            resumed.send(**duplicate)
+            self.assertEqual(resumed.result(duplicate["id"])["status"], "rejected")
+        self.assertEqual((len(self.provider.requests), journal.read_bytes()), (count, original))
+        self.assertEqual(len(self.provider.catalog_requests), catalog_count)
+        return resumed, front
 
     def test_negotiated_turns_cover_tool_cycle_and_read_again(self):
         self.exchange()

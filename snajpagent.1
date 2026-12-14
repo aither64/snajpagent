@@ -3167,6 +3167,13 @@ plain final answer. Each prompt and answer is limited to 16 KiB, and the
 sealed snapshot is limited to 512 KiB. This private startup is available on
 Linux.
 .PP
+A supervisor can prepare a fixed-provider child for shutdown before its
+first local turn or once protected history covers all its direct turns.
+Use sequence 2 and the fork operation ID from the shutdown receipt in the
+restart cut. The inherited rows keep their own display IDs. On restart,
+the owner verifies the sealed child journal and checks that the current
+credentials remain protected. It then waits for explicit input.
+.PP
 Typed command requests use the same serialized owner queue and reconnect receipts.
 Completed dispatch returns an immutable report containing the command and its
 immediate output. Reports stay outside model context, survive owner restarts,

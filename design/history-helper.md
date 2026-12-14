@@ -265,6 +265,13 @@ The helper binds that complete fork object into its retained key and echoes it
 unchanged. It requires the fork feature in the binary header, the unique
 sequence-2 `session_forked` event and a recomputed matching role-text digest.
 
+The fork request may also carry an exact predecessor `sealed` watermark.
+Only this combination allows up to 896 bytes including the newline. The helper
+echoes both objects and verifies the cut at the seed, permitted inert setup or
+a closed protected prefix. The inherited pair has no producing writer. Each
+subsequent group stays entirely on one side of the seal and retains its actual
+writer identity.
+
 A goal-bearing child's request uses `seed_sha256` in place of
 `snapshot_sha256`. The helper checks the sequence-2 event against the seed
 commitment and recomputes the role-text digest. Both child forms return the

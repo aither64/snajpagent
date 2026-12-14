@@ -1509,6 +1509,28 @@ snag_fork_goals_valid(const json_t *rows, bool mapped)
     return valid;
 }
 
+void
+snag_session_fork_pair_hash(const char *user, const char *assistant,
+    char out[SNAG_SHA256_HEX_LEN + 1u])
+{
+    static const char *const role[] = {"user", "assistant"};
+    const char *text[] = {user, assistant};
+    struct snag_sha256 sha;
+    snag_sha256_init(&sha);
+    for (size_t i = 0u; i < 2u; ++i) {
+        const char *part[] = {role[i], text[i]};
+        for (size_t j = 0u; j < 2u; ++j) {
+            uint64_t length = strlen(part[j]);
+            unsigned char be[8];
+            for (size_t k = 0u; k < sizeof(be); ++k)
+                be[sizeof(be) - 1u - k] = (unsigned char)(length >> (8u * k));
+            snag_sha256_update(&sha, be, sizeof(be));
+            snag_sha256_update(&sha, part[j], (size_t)length);
+        }
+    }
+    snag_sha256_final_hex(&sha, out);
+}
+
 bool
 snag_session_fork_valid(const json_t *data, const char *child)
 {
