@@ -35,6 +35,9 @@
   its first local turn. Protected history retains the inherited exchange across
   restarts.
 
+- Restore credential protection for goal fields, queue text and new private
+  inputs when a managed direct session restarts from a verified cut.
+
 - Start a separate managed session from one verified exchange without repeating
   the original request.
 
