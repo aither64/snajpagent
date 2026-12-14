@@ -571,6 +571,19 @@ or digest. A resumed owner starts idle with automatic work held. It publishes
 the current input guard only after the scan succeeds and accepts one guarded
 explicit input before releasing the hold.
 
+For a fixed-provider Fork, `initial_seq` and `initial_request_id` in the
+prepared receipt and the 11-field restart cut carry sequence 2 and the
+`session_forked.operation` ID. The event also carries a separate display
+`request_id`. Preparation and restart verify the exact child and sealed
+prefix, including the immutable fork event and its pair digest. They build a
+complete mask set to check the inherited texts and seed goal objectives and
+check the current fixed API key against its captured value. The inherited pair
+contributes once to coverage and has zero local turns. Each local direct turn,
+starting with local turn 1, needs its adjacent version-3 projection, close
+and matching serving credentials. The replacement accepts a fresh explicit
+direct submission at the verified frontier through the ordinary controller
+and goal-policy checks. An error hold does not authorize that submission.
+
 On Linux, mixed subscription restart also requires the exact stored-login
 revision sampled with the credential. Native ChatGPT writes set
 `user.snajpagent.auth-revision` on the temporary credential inode before its
