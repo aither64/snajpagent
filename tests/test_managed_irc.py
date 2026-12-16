@@ -54,7 +54,8 @@ class ManagedIRCTests(unittest.TestCase):
         return pair
 
     def launch(self, name, opt_in=True, invalid_fd=False, host_packet=None, host_digest=None,
-               respond_with=None, mixed=False, login_first=False, tagged_login=False):
+               respond_with=None, mixed=False, login_first=False, tagged_login=False,
+               steering_all=False):
         temporary = tempfile.TemporaryDirectory(prefix="sjirc-")
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name).resolve()
@@ -97,6 +98,8 @@ operator_nick = {name}_operator
 color = never
 prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}}{{rollout-active: BUSY>}}
 """
+        if steering_all:
+            config += "\n[model-limit codex-lb/host-model]\nsteering = all\n"
         login = """[provider codex]
 auth = chatgpt
 base_url = https://chatgpt.com/backend-api/codex
@@ -329,7 +332,6 @@ exact_token_count = false
                 marker = "synthetic room text irc-ui-secret"
                 sent = lead_owner.result(lead_owner.submit(marker, route=route))
                 self.assertEqual(sent["status"], "committed")
-                self.completed(lead_owner, sent["seq"])
                 private = lead_owner.result(lead_owner.command(
                     "/query member_operator synthetic direct irc-ui-secret"))
                 self.assertEqual(private["status"], "completed")
@@ -435,28 +437,114 @@ exact_token_count = false
             self.command(ctl, ids, creds, RELEASE, side, transfer, RELEASED)
         self.stop_managed(view)
 
-    def test_protected_room_turn_tracks_admission_without_disclosing_chat(self):
-        lead = self.launch("lead")
-        member = self.launch("member")
+    def test_supervised_room_admits_only_addressed_chat(self):
+        private = "synthetic private admission"
+        busy, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def reply_to_member(provider, wire, sequence):
+            if private in provider.latest_user(wire):
+                busy.set()
+                assert release.wait(8), "fixture did not release its response"
+            return provider.response_body(sequence, "synthetic completion")
+
+        lead = self.launch("lead", steering_all=True)
+        member = self.launch("member", respond_with=reply_to_member, steering_all=True)
+        self.addCleanup(release.set)
+        writers = (lead, member)
         initial = {}
-        for owner, _, _, _, _, request, prompt, _, _ in (lead, member):
+        for owner, _, _, _, _, request, prompt, _, _ in writers:
             receipt = owner.result(owner.submit(prompt, request=request))
             self.assertEqual(receipt["status"], "committed")
             initial[owner] = receipt["seq"]
             self.completed(owner, receipt["seq"])
-        agent, operator = self.pair(), self.pair()
-        for side, (_, _, control, credentials, ids, *_) in enumerate((lead, member)):
-            self.offer(control, ids, credentials, side, 1, (agent[side], operator[side]))
-        for side, (_, _, control, credentials, ids, *_) in enumerate((lead, member)):
-            self.command(control, ids, credentials, ACTIVATE, side, 1, ACTIVATED)
-        owner, journal, _, _, _, request, _, _, _ = lead
-        source, _ = self.room_state(owner)
+
+        def attach(transfer):
+            agent, operator = self.pair(), self.pair()
+            for side, (_, _, control, credentials, ids, *_) in enumerate(writers):
+                self.offer(control, ids, credentials, side, transfer, (agent[side], operator[side]))
+            for side, (_, _, control, credentials, ids, *_) in enumerate(writers):
+                self.command(control, ids, credentials, ACTIVATE, side, transfer, ACTIVATED)
+
+        def withdraw(transfer):
+            for side, (_, _, control, credentials, ids, *_) in enumerate(writers):
+                self.command(control, ids, credentials, RELEASE, side, transfer, RELEASED)
+
+        def requests():
+            calls = []
+            for owner, *_ in writers:
+                provider = owner.fixture_provider
+                with provider.lock:
+                    self.assertIsNone(provider.failure)
+                    calls.append(list(provider.requests))
+            return calls
+
+        def chat_records(journal, text):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                events = [row for row in read_events(journal)
+                          if row["type"] == "irc_event_v2" and row["data"]["text"] == text]
+                if any(row["data"]["routing"]["direction"] == "incoming" or
+                       row["data"]["routing"]["state"] == "acknowledged" for row in events):
+                    return events
+                time.sleep(.02)
+            self.fail("missing room message or its correlated delivery")
+
+        def assert_passive(text):
+            for _, journal, *_ in writers:
+                for row in chat_records(journal, text):
+                    self.assertEqual([row["data"][key] for key in ("input", "urgent", "reply")],
+                                     [False, False, False])
+
+        def pages():
+            pages = []
+            for _, journal, *_ in writers:
+                view = View(journal.parent)
+                try:
+                    state, route = self.room_state(view)
+                    _, page = self.read_chat(view, state, route)
+                    pages.append([row for row in page["rows"] if row["stream"] and row["sequence"]])
+                finally:
+                    view.close()
+            return pages
+
+        def send(view, text, route):
+            request = view.submit(text, route=route)
+            receipt = view.result(request)
+            self.assertEqual((receipt["status"], receipt["event"]), ("committed", "irc_event_v2"))
+            self.assertEqual(view.receipt(request), receipt)
+            return receipt
+
+        attach(1)
+        joined = [self.room_state(writer[0]) for writer in writers]
+        baseline = [read_boundary(writer[1])["seq"] for writer in writers]
+        self.assertEqual(list(map(len, requests())), [1, 1])
+
+        # Observe both the hosted event and the client's correlated operator delivery.
+        passive = ("synthetic hosted room line", "lead_agent_extra is a different nick")
+        for writer, (_, route), text in zip(writers, joined, passive):
+            send(writer[0], text, route)
+            for _, journal, *_ in writers:
+                chat_records(journal, text)
+        time.sleep(.25)  # Beyond native idle room coalescing.
+        self.assertEqual(list(map(len, requests())), [1, 1])
+        for text in passive:
+            assert_passive(text)
+        before_reconnect = [[row for row in rows if row["text"] in passive] for rows in pages()]
+        for rows in before_reconnect:
+            self.assertEqual([row["text"] for row in rows], list(passive))
+        self.assertEqual([(row["stream"], row["sequence"]) for row in before_reconnect[0]],
+                         [(row["stream"], row["sequence"]) for row in before_reconnect[1]])
+
+        owner, journal, _, _, _, request, *_ = lead
         peer = member[0]
-        _, route = self.room_state(peer)
-        chat = "lead_agent: synthetic room admission"
-        self.assertEqual(peer.result(peer.submit(chat, route=route))["status"], "committed")
-        admitted = self.wait_event(journal, "irc_admitted", after=source["seq"])
-        self.assertTrue(admitted["data"]["sequences"])
+        chat = "LeAd_AgEnT: synthetic room admission"
+        send(peer, chat, joined[1][1])
+        admitted = self.wait_event(journal, "irc_admitted", after=baseline[0])
+        sources = chat_records(journal, chat)
+        self.assertEqual(admitted["data"]["sequences"],
+                         [row["seq"] for row in sources if row["data"]["input"]])
+        self.assertEqual(len(admitted["data"]["sequences"]), 1)
         self.completed(owner, admitted["seq"])
         protected = self.protected_turns(owner, journal, initial[owner], request)
         self.assertEqual(protected["type"], "protected_turns_page", protected.get("reason"))
@@ -465,8 +553,55 @@ exact_token_count = false
         self.assertEqual(protected["proofs"][-1]["kind"], "direct")
         self.assertEqual(protected["rows"][-1]["text"], "synthetic completion")
         self.assertNotIn(chat, json.dumps(protected["rows"]))
-        for side, (view, _, control, credentials, ids, *_) in enumerate((lead, member)):
-            self.command(control, ids, credentials, RELEASE, side, 1, RELEASED)
+        self.assertEqual(list(map(len, requests())), [2, 1])
+
+        opened = owner.result(owner.command("/query member_agent"))
+        self.assertEqual(opened["status"], "completed")
+        query = opened["selection"]
+        self.assertEqual((query["identity"], query["peer"]), ("operator", "member_agent"))
+        send(owner, private, query)
+        self.assertTrue(busy.wait(8))
+        admitted = self.wait_event(member[1], "irc_admitted", after=baseline[1])
+        sources = chat_records(member[1], private)
+        self.assertEqual(admitted["data"]["sequences"],
+                         [row["seq"] for row in sources if row["data"]["input"]])
+        self.assertEqual(len(admitted["data"]["sequences"]), 1)
+        observer = View(member[1].parent)
+        self.addCleanup(observer.close)
+        state = observer.until("state", lambda row: row["state"]["active"] and
+                               row["state"]["seq"] > admitted["seq"])["state"]
+        observed_query, = (row["route"] for row in state["queries"]
+                           if row["route"]["peer"] == "lead_operator")
+        scope, private_page = self.read_chat(observer, state, observed_query)
+        self.assertEqual([row["text"] for row in private_page["rows"]], [private])
+        during_turn = "synthetic room line during an active turn"
+        send(owner, during_turn, joined[0][1])
+        assert_passive(during_turn)
+        withdraw(1)
+        observer.send(type="irc_read", **scope)
+        self.assertEqual(observer.until("irc_read"), {"type": "irc_read", "status": "unavailable"})
+        release.set()
+        self.completed(peer, admitted["seq"])
+        private_history = self.protected_turns(peer, member[1], initial[peer], member[5])
+        self.assertEqual(private_history, {"type": "coverage_hold", "reason": "unsupported",
+                                          "rows": []})
+
+        attach(2)
+        retained = [[row for row in rows if row["text"] in passive] for rows in pages()]
+        self.assertEqual(retained, before_reconnect)
+        for writer, mark, addressed, calls in zip(writers, baseline, (chat, private), requests()):
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[-1]["latest"].count(addressed), 1)
+            self.assertFalse(calls[-1]["corrected"])
+            for text in (*passive, during_turn):
+                self.assertNotIn(text, json.dumps(calls[-1]["body"]["input"]))
+            delta = [row["type"] for row in read_events(writer[1]) if row["seq"] > mark]
+            for kind in ("irc_admitted", "turn_started", "response_started", "turn_completed"):
+                self.assertEqual(delta.count(kind), 1, (writer[1].name, kind))
+            self.assertNotIn("steering_added", delta)
+            self.assertNotIn("irc_reply_reminder", delta)
+        withdraw(2)
+        for view, *_ in writers:
             self.stop_managed(view)
 
     def host_definition(self, name="record_result"):

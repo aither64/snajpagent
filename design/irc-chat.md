@@ -848,6 +848,16 @@ acknowledges local attachment. IRC registration, joining and delivery use
 their own protocol evidence. Commands and activation and release replies
 leave the device and inode fields zero.
 
+In a supervised room, live channel chat without an urgent mention is
+passive on both the host and the client. The writer uses the joined endpoint's
+accepted agent nick and case mapping to recognize a live message mention.
+Passive room chat keeps its journal record, room history, display and send
+receipt with input, urgent and reply clear. It stays out of automatic input,
+steering, sleep counts and later input batches. Local agent deliveries still
+settle reply tracking. Eligible incoming agent queries retain their urgency
+and exact reply targets. Ordinary TCP sessions keep their configured room
+admission and steering.
+
 Release repeats the exact transfer, side and endpoint with no rights.
 It works during a turn. While a pair is active, release is the only next
 command. Control readiness and loss take priority over stream I/O. Both
@@ -867,8 +877,8 @@ events.
 ## Compatibility And Non-Goals
 
 - The implementation does not support multiple hosted rooms, room discovery,
-  direct messages as model control, file transfer, IRC services, TLS, accounts,
-  persistence independent of the snajpagent session, or server-to-server IRC.
+  file transfer, IRC services, TLS, accounts, persistence independent of the
+  snajpagent session, or server-to-server IRC.
 - Combined server/client mode does not relay third-party messages between
   servers. It gives one local agent and operator access to several endpoints.
 - IRC formatting/control codes from peers are stripped or rendered harmless;
