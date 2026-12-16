@@ -12,7 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const char *const actors[] = {NULL, "user", "model"};
+static const char *const actors[] = {NULL, "user", "model", "host"};
 static const char *const pauses[] = {
     NULL, "input_closed", "provider_policy", "refusal", "session_resumed", "turn_stopped", "user"
 };
@@ -502,6 +502,8 @@ read_goal(const json_t *data, struct snag_binary_event *event)
         event->kind == SNAG_BINARY_GOAL_COMPLETED) {
         int actor = read_name(data, "actor", actors, sizeof(actors) / sizeof(actors[0]));
         if (actor < 0) return -1;
+        if (actor == SNAG_BINARY_HOST && event->kind != SNAG_BINARY_GOAL_BLOCKED_WAIT_FOR)
+            return invalid();
         event->data.goal.actor = (enum snag_binary_actor)actor;
     }
     switch (event->kind) {

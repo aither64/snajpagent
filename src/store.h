@@ -24,6 +24,7 @@
 #define SNAG_MAX_GOAL_PROMPT (1024u * 1024u)
 #define SNAG_BANNER_MAX (4u * 1024u)
 #define SNAG_MAX_GOAL_BLOCKER (64u * 1024u)
+#define SNAG_GOAL_POLICY_WAIT "external: provider policy stop"
 #define SNAG_GOAL_CONTINUATION_TEXT "Continue the active goal from its durable state."
 #define SNAG_HOST_CONTEXT_BEGIN                                                                    \
     "[snajpagent host continuation — not a new user message]\n"                                    \
@@ -342,6 +343,7 @@ int snag_goals_restore(struct snag_session *, uint64_t, uint64_t, uint64_t);
 int snag_timers_restore(struct snag_session *, uint64_t, uint64_t);
 int snag_timers_refresh(struct snag_session *);
 bool snag_goal_wait_valid(const char *wait_for);
+bool snag_goal_policy_held(const json_t *goal);
 const char *snag_goal_wait_for(const struct snag_session *session);
 
 void snag_store_init(struct snag_store *store);

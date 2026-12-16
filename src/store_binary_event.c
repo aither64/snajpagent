@@ -4668,7 +4668,9 @@ encode_fields(struct snag_buf *out, const struct snag_binary_event *event)
         return write_text(out, event->data.goal.text, 1u, SNAG_MAX_GOAL_PROMPT);
     case SNAG_BINARY_GOAL_BLOCKED:
     case SNAG_BINARY_GOAL_BLOCKED_WAIT_FOR:
-        if (event->data.goal.actor != SNAG_BINARY_MODEL) return invalid();
+        if (event->data.goal.actor != SNAG_BINARY_MODEL &&
+            (event->kind != SNAG_BINARY_GOAL_BLOCKED_WAIT_FOR ||
+                event->data.goal.actor != SNAG_BINARY_HOST)) return invalid();
         if (event->kind == SNAG_BINARY_GOAL_BLOCKED && event->data.goal.wait_for.size) {
             return invalid();
         }
@@ -5014,7 +5016,9 @@ decode_fields(struct fields *fields, struct snag_binary_event *event)
         return read_text(fields, &event->data.goal.text, 1u, SNAG_MAX_GOAL_PROMPT);
     case SNAG_BINARY_GOAL_BLOCKED:
     case SNAG_BINARY_GOAL_BLOCKED_WAIT_FOR:
-        if (!read_uint(fields, 1u, &value) || value != SNAG_BINARY_MODEL) return false;
+        if (!read_uint(fields, 1u, &value) || (value != SNAG_BINARY_MODEL &&
+                (event->kind != SNAG_BINARY_GOAL_BLOCKED_WAIT_FOR || value != SNAG_BINARY_HOST)))
+            return false;
         event->data.goal.actor = (enum snag_binary_actor)value;
         if (!read_text(fields, &event->data.goal.text, 1u, SNAG_MAX_GOAL_BLOCKER)) return false;
         return event->kind == SNAG_BINARY_GOAL_BLOCKED ||

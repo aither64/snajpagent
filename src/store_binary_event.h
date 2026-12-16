@@ -105,7 +105,7 @@ enum snag_binary_kind {
     SNAG_BINARY_PINNED_COMMANDS_UPDATED = 274
 };
 
-enum snag_binary_actor { SNAG_BINARY_USER = 1, SNAG_BINARY_MODEL = 2 };
+enum snag_binary_actor { SNAG_BINARY_USER = 1, SNAG_BINARY_MODEL = 2, SNAG_BINARY_HOST = 3 };
 enum snag_binary_protocol { SNAG_BINARY_RESPONSES = 1 };
 enum snag_binary_steering {
     SNAG_BINARY_STEERING_DEFAULT = 0,

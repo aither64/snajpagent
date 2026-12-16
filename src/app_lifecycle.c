@@ -552,6 +552,8 @@ snag_app_goal_tool(struct app_state *app, const struct snag_response_item *call,
         json_object_get(goal, "status"));
     if (!snag_goal_unfinished(status))
         return tool_result(false, "goal is already finished", result);
+    if (snag_goal_policy_held(goal))
+        return tool_result(false, "This goal is held after a provider policy stop.", result);
     const char *id = snag_json_string(goal, "id");
     json_t *text_value = json_object_get(call->arguments, "text");
     json_t *wait_value = json_object_get(call->arguments, "wait_for");
@@ -580,7 +582,7 @@ snag_app_goal_tool(struct app_state *app, const struct snag_response_item *call,
         const char *wait = json_string_value(wait_value);
         if (status != SNAG_GOAL_ACTIVE || !goal_text_valid(text, SNAG_MAX_GOAL_BLOCKER))
             return tool_result(false, "block needs an active goal and a nonblank reason", result);
-        if (!snag_goal_wait_valid(wait))
+        if (!snag_goal_wait_valid(wait) || !strcmp(wait, SNAG_GOAL_POLICY_WAIT))
             return tool_result(false, "block requires wait_for naming a valid dependency", result);
         if (commit_goal_event(app, "goal_blocked", json_pack("{s:s,s:s,s:s,s:s}",
                 "goal_id", id, "actor", "model", "reason", text, "wait_for", wait),

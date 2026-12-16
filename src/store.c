@@ -1048,6 +1048,14 @@ snag_skill_binding_active(const struct snag_session *session, const json_t *entr
 }
 
 bool
+snag_goal_policy_held(const json_t *goal)
+{
+    const char *wait = snag_json_string(goal, "wait_for");
+    return json_integer_value(json_object_get(goal, "status")) == SNAG_GOAL_BLOCKED &&
+        wait && !strcmp(wait, SNAG_GOAL_POLICY_WAIT);
+}
+
+bool
 snag_goal_wait_valid(const char *wait_for)
 {
     if (!snag_text_valid(wait_for, 1u, SNAG_MAX_GOAL_BLOCKER)) return false;
@@ -1747,9 +1755,14 @@ apply_event_one(struct snag_session *session, const char *type, const json_t *da
         } else if (strcmp(action, "blocked") == 0) {
             const char *wait_for = snag_json_string(data, "wait_for");
             bool has_wait = json_object_get(data, "wait_for") != NULL;
+            bool policy_wait = wait_for && !strcmp(wait_for, SNAG_GOAL_POLICY_WAIT);
+            bool host_hold = actor && !strcmp(actor, "host") && policy_wait &&
+                session->active_turn && !session->response_open && session->policy_stopped &&
+                !strcmp(goal_id, session->active_goal_id);
             if (!snag_json_exact_keys(
                     data, has_wait ? "actor goal_id reason wait_for" : "actor goal_id reason") ||
-                status != SNAG_GOAL_ACTIVE || !model ||
+                status != SNAG_GOAL_ACTIVE || (!model && !host_hold) ||
+                (live && model && policy_wait) ||
                 (has_wait && !snag_goal_wait_valid(wait_for)) ||
                 !snag_text_valid(reason, 1u, SNAG_MAX_GOAL_BLOCKER) || snag_text_blank(reason) ||
                 replace_text(session, &session->goal_blocker, "goal_blocker", reason,
