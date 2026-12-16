@@ -119,7 +119,8 @@ same_controls(const struct snag_session *a, const struct snag_session *b)
     json_object_del(right, "goals");
     json_object_del(left, "timers");
     json_object_del(right, "timers");
-    assert(json_object_size(left) == 97u && json_equal(left, right));
+    assert(json_object_size(left) == 97u + (a->active_goal_id[0] != '\0') &&
+        json_equal(left, right));
     json_decref(left);
     json_decref(right);
 }
@@ -162,6 +163,8 @@ roundtrip(const struct snag_session *value, struct snag_buf *wire)
     copy_fields(expected, value, flags, COUNT(flags));
     memcpy(expected + offsetof(struct snag_session, fallback_model),
         value->fallback_model, sizeof(value->fallback_model));
+    memcpy(expected + offsetof(struct snag_session, active_goal_id),
+        value->active_goal_id, sizeof(value->active_goal_id));
     memcpy(expected + offsetof(struct snag_session, turn_fallback_used),
         &value->turn_fallback_used, sizeof(value->turn_fallback_used));
     memcpy(expected + offsetof(struct snag_session, turn_fallback_active),
@@ -535,6 +538,15 @@ test_store_binary_controls(void)
      * sequence; failures preserve every destination byte. */
     wire.data[0] = 1u;
     reject_decode(wire.data, wire.len - 8u);
+    value.active_turn = true;
+    value.active_goal = true;
+    memset(value.active_goal_id, 'a', 32u);
+    value.active_goal_id[32] = '\0';
+    roundtrip(&value, &wire);
+    assert(wire.data[0] == 5u && wire.data[1] == 0u);
+    test_store_binary_controls_state(&value);
+    value.active_turn = false;
+    assert(snag_binary_checkpoint_controls_encode(&wire, &value) < 0);
     snag_buf_free(&wire);
     snag_session_close(&value);
 }

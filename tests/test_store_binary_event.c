@@ -1412,9 +1412,14 @@ test_turn_starts(void)
         }
     }
 
+    event = turn_start_event();
+    event.data.started.origin = SNAG_BINARY_TURN_GOAL;
+    event.data.started.has_goal_id = true;
+    memset(event.data.started.goal_id, 0x5a, sizeof(event.data.started.goal_id));
+    roundtrip(&event);
     snag_buf_reset(&payload);
     assert(!snag_buf_append(&payload, "keep", 4u));
-    for (unsigned int variant = 0; variant < 8u; ++variant) {
+    for (unsigned int variant = 0; variant < 9u; ++variant) {
         event = turn_start_event();
         if (variant == 0u) event.data.started.number = 0;
         if (variant == 1u) {
@@ -1428,6 +1433,7 @@ test_turn_starts(void)
         }
         if (variant == 6u) event.data.started.cwd = text("");
         if (variant == 7u) event.data.started.text = text("");
+        if (variant == 8u) event.data.started.has_goal_id = true;
         assert(snag_binary_event_encode(&payload, &event) < 0);
         assert(payload.len == 4u && !memcmp(payload.data, "keep", 4u));
     }
