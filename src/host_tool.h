@@ -21,6 +21,7 @@ struct snag_host_tool {
 };
 
 int snag_host_tool_open(struct snag_host_tool *, int, const char *);
+int snag_host_context_open(struct snag_host_tool *, int, const char *);
 void snag_host_tool_close(struct snag_host_tool *);
 bool snag_host_tool_named(const struct snag_host_tool *, const char *);
 void snag_host_tool_context(const struct snag_host_tool *, struct snag_context_control *);

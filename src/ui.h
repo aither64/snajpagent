@@ -46,6 +46,7 @@ struct snag_ui {
     bool view_listening, view_goal_directory, submit_direct, managed_new_off;
     bool managed_new_select, goal_access, direct_tail_access, snapshot_ready_access,
         protected_direct, queue_access;
+    json_t *managed_peer_startup;
     /* Fixed for this managed owner; a zero inode leaves the evidence absent. */
     uint64_t managed_auth_dev, managed_auth_ino;
     char view_request[SNAG_ID_HEX_LEN + 1u];

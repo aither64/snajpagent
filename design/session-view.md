@@ -1121,6 +1121,29 @@ The definition belongs to the original owner. A retained function-call
 record conveys no execution permission. Readers that predate the reserved
 namespace can refuse a journal containing one of these calls.
 
+For a fixed managed IRC cohort, append `--host-context-v1 SHA256
+--irc-control-v2`. A lead retains `--initial-sha256 C`. A fresh peer
+supplies the single `--peer` flag in its place. FD 4 accepts one packet
+with the same credentials, digest and size checks as a host tool definition.
+Its complete shape is `{"v":1,"type":"host_context","instructions":"…"}`.
+The owner closes FD 4 after reading the packet and supplies the instructions
+as developer context on shared provider requests, including compaction. The
+provider must support individual developer items. The packet defines no tool.
+FD 3 reports READY as usual. FD 5 holds work while the supervisor joins the
+owners to the room. The original lead Submit commits and returns its receipt
+while held. Once joined custody accepts RUN, the lead dispatches that input
+once and peers can accept addressed work.
+
+A peer publishes `startup:{seq:1,end,sha256,context_sha256}` in SV/1 state
+and in its shutdown proof. The first three fields bind the durable
+`session_created` boundary. The last field identifies the frozen FD 4 packet.
+Use the peer's `startup` object in the protected turns request in place of
+`initial`. A verified passive prefix has an empty turns page. The first
+covered turn can follow passive IRC records and begin with a verified IRC
+admission. To resume, retain the first nine cut fields and append
+`:peer:<end>:<sha256>:<context_sha256>`. Pass the same context on FD 4 and
+wait for authenticated RUN on the successor's newly joined FD 5 custody.
+
 With the optional final argument, the launcher supplies exactly two profiles.
 They are either two API-key profiles, or an initial API-key profile followed by
 the literal `codex` ChatGPT profile at its standard endpoint. The mixed form

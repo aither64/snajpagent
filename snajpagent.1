@@ -3115,6 +3115,15 @@ session. The model sees the tool name with the prefix
 Only a writable turn can call it. If the result is unknown, check the operation
 with the supervisor before trying again.
 .PP
+For supervised IRC on Linux, a launcher can provide fixed instructions on
+file descriptor 4 with
+.BR --host-context-v1 .
+A peer can start with
+.B --peer
+and wait for a message that mentions it by name. The lead can accept its
+opening prompt while members join the room. Work starts when the supervisor
+confirms that everyone has joined.
+.PP
 The launcher can configure two API-key profiles or pair an API-key profile
 with a Codex subscription. For the latter, start on the first profile with
 its API key. Configure the second profile as

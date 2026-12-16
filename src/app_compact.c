@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "app_internal.h"
+#include "host_tool.h"
 #include "media.h"
 
 #include "context.h"
@@ -325,8 +326,11 @@ run_compaction_attempt(struct app_state *app, const char *reason, bool active_pr
         if (bytes < source_budget) source_budget = bytes >= 1u ? (uint64_t)bytes : 1u;
     }
     if (error_size) error[0] = '\0';
-    const struct snag_context_control control = {
+    struct snag_context_control control = {
         .cancelled = snag_app_context_cancelled, .opaque = app};
+#if defined(__linux__) && SNAJPAGENT_VM
+    if (app->managed_irc_v2) snag_host_tool_context(app->host_tool, &control);
+#endif
     for (;;) {
         if (snag_app_provider_activity(app, true) < 0) goto out;
         /* The oversized-first exception belongs to the first attempt only: once

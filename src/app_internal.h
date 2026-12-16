@@ -102,6 +102,7 @@ struct app_state {
     bool managed_owner;
     const char *managed_config_sha256, *managed_initial_sha256;
     bool managed_primary_selection, managed_resume, member_resume_held;
+    bool managed_startup_held, managed_startup_dispatch;
     bool managed_scoped_goal_arm, managed_scoped_goal_work;
 #if SNAJPAGENT_VM
     bool managed_subscription_primary, managed_subscription_protection_failed;
@@ -204,7 +205,7 @@ struct app_state {
     struct snag_irc_custody *irc_custody;
     struct snag_host_tool *host_tool;
 #endif
-    bool irc_supervised;
+    bool irc_supervised, managed_irc_v2;
     bool irc_history_sources_changed;
     struct snag_irc_destinations irc_destinations;
     struct snag_irc_destinations irc_request_destinations;
