@@ -15,6 +15,9 @@
 
 - Let supervisors read protected IRC history on supported managed sessions.
 
+- Let a version 2 IRC supervisor join several managed sessions to one room
+  and release or reconnect a member independently.
+
 - Fix Ctrl-C on plain POSIX terminals so it interrupts `/compact` while the
   command checks model limits.
 

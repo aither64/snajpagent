@@ -823,8 +823,9 @@ change network roles without restarting or switching the current view.
 .PP
 On Linux, a supervisor can connect a new managed session to one private IRC
 room over inherited Unix streams. The session configuration fixes the room
-and nicknames. IRC becomes available after the initial input finishes and
-the supervisor attaches both roles.
+and nicknames. With version 1 of the IRC control protocol, IRC becomes
+available after the initial input finishes and the supervisor attaches both
+roles.
 In a supervised room, mention the agent's nick to start or steer shared work.
 Other room messages stay in chat history without starting or steering a turn,
 even when steering is set to
@@ -834,6 +835,12 @@ to its sender.
 The supervisor can release the connection.
 A disconnect clears queued sends. Reconnecting requires a fresh pair of
 streams. Public history can resume from the last saved position.
+.PP
+With version 2 of the IRC control protocol, a supervisor can attach several
+managed sessions to one room. Releasing a member closes that member's two
+streams. Other members keep their routes and the room keeps its history.
+The supervisor can also release the whole room.
+.PP
 Use
 .B /query
 to list your saved operator queries. Select the conversation with
