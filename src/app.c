@@ -6740,6 +6740,11 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 if (wait_rc < 0) goto fail;
                 if (wait_rc == 2) goto user_interrupted;
                 if (wait_rc == 0) {
+                    if (commit_event(app, "turn_recovery",
+                            snag_app_turn_failed_data(turn_id, "provider",
+                                "Retrying the overloaded fallback call."),
+                            error, sizeof(error)) < 0)
+                        goto fail;
                     fallback = FALLBACK_READY;
                     fallback_history_only = sent_with_fallback_history_only;
                     continue;
