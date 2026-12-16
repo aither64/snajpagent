@@ -893,6 +893,33 @@ the stream changed. Saved options keep both TCP roles disabled, and an
 ordinary resume cannot restore the control or start work from old stream
 events.
 
+### Version 2 stream custody
+
+The version 2 control uses the same descriptor identities, packet layout,
+credentials and command numbers as version 1. Registration announces version
+2. The supervisor serializes OFFER and ACTIVATE exchanges on each owner.
+The host starts one room on the first activation. Its two local identities
+join at that point. Each later host transfer adds one agent/operator pair on
+the same endpoint. The client attaches one pair at a time. Activation confirms
+the local attachment. The supervisor checks live JOIN for both roles of each
+client before starting work.
+
+A nonzero RELEASE names one previously accepted transfer. The host shuts down
+both streams for that transfer before acknowledging, including if either
+stream has already closed. The room keeps its other peers, local routes and
+history cursor. Each replacement pair has fresh descriptors and a higher
+transfer number. RELEASE with transfer zero closes the entire endpoint.
+When traffic arrives on the control descriptor, the owner pauses transport
+I/O while it is authenticated and classified. Control loss or a conflicting
+packet shuts down every stream of that endpoint.
+
+RUN (8) and RUNNING (9) use transfer zero, the bound endpoint and side, and
+carry no descriptors. The first RUN requires joined custody and a ready
+startup boundary. Repeating the exact RUN on that endpoint acknowledges the
+existing transition. Defined journal records and SV/1 IRC read fields are
+shared with version 1. A version 1 supervisor or owner continues to use the
+original single-pair exchange.
+
 ## Compatibility And Non-Goals
 
 - The implementation does not support multiple hosted rooms, room discovery,
