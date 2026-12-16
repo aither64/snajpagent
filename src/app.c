@@ -6505,8 +6505,9 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             report_message = error[0] ? error : "response setup could not be persisted";
             goto fail;
         }
-        /* Preparation can loop before sending; consume the override only here.
-         * Subsequent calls, including recovery in a new run_turn, use primary. */
+        /* A completed fallback is a one-call override. A confirmed overload
+         * can leave this same call pending without reopening the primary. */
+        bool sent_with_fallback_history_only = fallback_history_only;
         fallback = FALLBACK_NONE;
         fallback_history_only = false;
         compacted_before_response = false;
@@ -6720,6 +6721,38 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             if (!app->stream_failed && provider_failure.new_input &&
                 snag_goals_status(&app->session) != SNAG_GOAL_ACTIVE)
                 retry->limit = retry->attempts;
+            /* An explicit, empty overload on the fallback means this call did
+             * not complete. Unlike an identical terminal rejection, repeating
+             * it later is useful; no accepted output or calls are replayed. */
+            if (fallback_call && !classification.policy && !retry->new_input &&
+                !app->stream_failed && !app->stream_item_seen && !app->partial_count &&
+                !graph.count && snag_app_retry_allowed(app) &&
+                (!strcmp(provider_failure.code, "server_is_overloaded") ||
+                    !strcmp(provider_failure.type, "server_is_overloaded")) &&
+                snag_provider_failure_retryable(provider_failure.http_status,
+                    provider_failure.code, provider_failure.type)) {
+                if (record_response_failure(app, retry, turn_id, response_id, cycle,
+                        "provider", failure, partial, provider_retry_count, &provider_failure,
+                        error, sizeof(error)) < 0)
+                    goto fail;
+                (void)failure_notice(app, "Fallback overloaded; retrying the pending call", true);
+                int wait_rc = turn_recovery_wait(app, retry);
+                if (wait_rc < 0) goto fail;
+                if (wait_rc == 2) goto user_interrupted;
+                if (wait_rc == 0) {
+                    fallback = FALLBACK_READY;
+                    fallback_history_only = sent_with_fallback_history_only;
+                    continue;
+                }
+                retry->stop_retries = true;
+                const char *reason = wait_rc == 3 ? "Automatic retry disabled."
+                                                   : "Fallback retry stopped.";
+                if (fail_turn(app, retry, turn_id, "provider_failure", "provider", reason,
+                        error, sizeof(error)) < 0)
+                    goto fail;
+                result = 4;
+                goto out;
+            }
             /* A repeated identical provider rejection would replay byte-identically:
              * stop the turn instead of burning the whole budget on it. */
             if (!provider_failure.new_input &&
