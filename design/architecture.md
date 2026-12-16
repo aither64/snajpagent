@@ -395,8 +395,11 @@ fallback-start event commits, the loop retains that selection through preparatio
 and consumes the override at `response_started`. Before the next call,
 `turn_model_changed` restores primary preferences, including when model identities
 match but context windows differ. Resume also restores primary before sending.
-Fallback failures retain ordinary retry/policy-stop behavior; each separate
-primary call can select fallback again. The shared prompt refreshes at the same
+With automatic retry enabled, an explicit `server_is_overloaded` response
+from the fallback, before any output or tool activity, leaves that call pending.
+The process retries the same fallback with cancellable backoff. Policy stops
+and other failures keep their existing behavior. Each separate primary call
+can select fallback again. The shared prompt refreshes at the same
 request boundary as credentials, capacity and provider selection. No alternate
 transport or credential path exists.
 
