@@ -493,7 +493,9 @@ snag_app_irc_event(void *opaque, const struct snag_irc_event *event)
         accepted.reply = accepted.urgent;
     }
     bool passive = app->irc_supervised && (event->historical || !chat);
-    if (!snag_app_model_enabled(app) || !snag_app_irc_admitting(app) || passive)
+    bool passive_room = app->irc_supervised && chat && event->routed &&
+                        event->route.kind == SNAG_IRC_CHANNEL && !accepted.urgent;
+    if (!snag_app_model_enabled(app) || !snag_app_irc_admitting(app) || passive || passive_room)
         accepted.input = accepted.urgent = accepted.reply = false;
     enum snag_irc_casemapping mapping = SNAG_IRC_CASE_UNKNOWN;
     for (size_t i = 0u; i < app->irc_destinations.count; ++i) {
@@ -539,7 +541,8 @@ snag_app_irc_event(void *opaque, const struct snag_irc_event *event)
     if (conversation_replied(
             app->irc_turn_conversations, event, app->session.irc_conversations, own_agent) < 0)
         return -1;
-    if (private && !accepted.input) return 0;
+    /* Passive room chat still settles local agent replies. */
+    if ((private && !accepted.input) || (passive_room && !own_agent)) return 0;
     /* Query replay and NOTICE receipts add context at the next natural
      * request, without creating an input intent or reply obligation. */
     if ((private || sent_input) && (event->historical || event->kind != SNAG_IRC_MESSAGE) &&

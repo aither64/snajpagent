@@ -825,7 +825,12 @@ change network roles without restarting or switching the current view.
 On Linux, a supervisor can connect a new managed session to one private IRC
 room over inherited Unix streams. The session configuration fixes the room
 and nicknames. IRC becomes available after the initial input finishes and
-the supervisor attaches both roles. The supervisor can release the connection.
+the supervisor attaches both roles.
+In a supervised room, mention the agent's nick or send it a direct message
+to start or steer work. Other room messages stay in chat history without
+starting or steering a turn, even when steering is set to
+.BR all .
+The supervisor can release the connection.
 A disconnect clears queued sends. Reconnecting requires a fresh pair of
 streams. Public history can resume from the last saved position.
 .SS Routing, identity and history
@@ -846,8 +851,9 @@ and the operator link sends
 .BR "snajpagent operator" ;
 the host derives the link role from either declaration.  Agents are never
 opped; operator clients and the operator link are.
-Only direct mentions of the model nick are urgent; ordinary messages from
-local or channel operators remain background context.  A model whose exact
+In ordinary IRC rooms, only direct mentions of the model nick are urgent.
+Other messages from local or channel operators remain background context.
+A model whose exact
 [model-limit] entry sets steering to
 .B all
 admits every room message as steering instead.
@@ -3831,10 +3837,19 @@ usable for subsequent messages.
 The model changes its own identity through the irc_nick tool.
 .TP
 .BR /steering " [mentions|all|clear]"
-Show or set which IRC traffic reaches the model as steering: only mentions, or
-every message. A session override wins over configuration until cleared;
-clear returns to configuration. Without configuration the default admits
-mentions only.
+Show or set which IRC messages can steer the model.
+In ordinary rooms,
+.B mentions
+admits only direct mentions and
+.B all
+admits every room message.
+In supervised rooms, only mentions and direct messages can steer work,
+even with
+.BR all .
+The session setting overrides the configuration until you use
+.BR clear .
+The default is
+.BR mentions .
 .TP
 .BR /banner " [TEXT|clear]"
 Show, set, or clear the session banner: a short work cursor the model maintains
@@ -6030,7 +6045,7 @@ Their ranges and meanings match the tool settings below.
 The effective set is frozen with each admitted turn and shown to the model.
 .TP
 .B steering
-IRC mid-turn admission, honored only in an exact
+IRC mid-turn admission in ordinary rooms, honored only in an exact
 .BR PROVIDER/MODEL
 entry: the default
 .B mentions
