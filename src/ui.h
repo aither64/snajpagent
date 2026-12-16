@@ -115,6 +115,7 @@ struct snag_ui_command {
     const char *label;
     size_t len;
     bool retain_only;
+    bool transient;
     /* Selected conversation for local presentation; NULL names the rollout. */
     const json_t *route;
     /* Exact locally painted event identity, retained for replay acknowledgement. */
@@ -231,6 +232,8 @@ enum snag_render_view snag_ui_view(const struct snag_ui *ui);
 bool snag_ui_enabled(const struct snag_ui *ui, enum snag_presentation kind);
 void snag_ui_free(struct snag_ui *ui);
 int snag_ui_text(struct snag_ui *ui, enum snag_ui_operation op, const char *text);
+int snag_ui_irc_private_text(struct snag_ui *, enum snag_ui_operation, const char *,
+    const struct snag_irc_conversation_target *);
 int snag_ui_capture_route(struct snag_ui *ui, const char *text);
 uint32_t snag_ui_pause_remaining(struct snag_ui *ui);
 int snag_ui_open(struct snag_ui *ui, char *error, size_t error_size);

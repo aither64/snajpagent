@@ -334,6 +334,7 @@ out:
 bool
 snag_presentation_event_selected(const json_t *route, const char *type, const json_t *data)
 {
+    if (snag_irc_private_record(type, data)) return false;
     if (!route) return strcmp(type, "irc_event") && strcmp(type, "irc_event_v2");
     if (json_object_get(route, "room")) {
         if (strcmp(type, "irc_event") && strcmp(type, "irc_event_v2")) return false;

@@ -206,6 +206,10 @@ int snag_irc_event_reference(struct snag_buf *, const struct snag_irc_event *);
 /* Record type and payload revision must agree; legacy records reject routing fields. */
 int snag_irc_event_record_read(const char *, const json_t *, struct snag_irc_event *);
 bool snag_irc_event_model_visible(const struct snag_irc_event *);
+bool snag_irc_event_private_query(const struct snag_irc_event *);
+bool snag_irc_private_record(const char *type, const json_t *data);
+bool snag_irc_private_input(const char *, const struct snag_irc_conversation_target *, bool);
+bool snag_irc_saved_query(const json_t *, struct snag_irc_conversation_target *);
 int snag_irc_event_capture_reply(
     struct snag_irc_event *, const json_t *, enum snag_irc_casemapping);
 /* Only for payloads retained after typed record validation. */

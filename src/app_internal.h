@@ -63,7 +63,7 @@ struct app_audio;
 struct app_voice;
 struct app_voice_import;
 struct app_voice_switch;
-struct app_irc_summary;
+struct app_irc_job;
 struct app_view_terminal;
 struct app_transfer;
 struct snag_wire_secrets;
@@ -219,7 +219,9 @@ struct app_state {
     struct snag_buf irc_urgent;
     struct snag_buf irc_urgent_refs, irc_background_refs;
     struct snag_buf irc_background;
-    struct app_irc_summary *irc_summary;
+    struct app_irc_job *irc_summary;
+    struct app_irc_job *irc_private;
+    struct snag_buf irc_private_pending;
     uint64_t irc_summary_attempt_count;
     bool irc_sleep_released;
     struct snag_instruction_set turn_instructions;
@@ -469,6 +471,7 @@ void snag_app_preview_observe(void *, enum snag_provider_preview_event,
 #endif
 int snag_app_commit_event(
     struct app_state *app, const char *type, json_t *data, char *error, size_t error_size);
+int snag_app_commit_private_irc(struct app_state *, const struct snag_irc_event *, uint64_t *);
 bool snag_app_measured_input(struct app_state *app, uint64_t *tokens);
 const char *snag_app_service_tier(const struct app_state *app,
     const struct snag_provider_config *provider, const char *model);
@@ -625,9 +628,12 @@ int snag_app_provider_activity(struct app_state *app, bool active);
 int snag_app_request_ready(void *opaque);
 int snag_app_irc_event(void *opaque, const struct snag_irc_event *event);
 bool snag_app_irc_admitting(const struct app_state *);
+bool snag_app_irc_key_only(const struct app_state *);
 void snag_app_irc_fence(struct app_state *);
 #if defined(__linux__) && SNAJPAGENT_VM
 json_t *snag_app_irc_history_read(void *, const json_t *);
+int snag_app_irc_saved_history(struct app_state *, const struct snag_irc_conversation_target *,
+    uint64_t);
 #endif
 int snag_app_irc_trace(void *opaque, unsigned int level, char direction, const char *endpoint,
     const char *text, size_t len);
@@ -661,6 +667,11 @@ void snag_app_irc_summary_start(
 int snag_app_irc_summary_take(struct app_state *, char *, size_t);
 void snag_app_irc_summary_retry_policy(struct app_state *);
 void snag_app_irc_summary_close(struct app_state *);
+void snag_app_irc_private_enqueue(struct app_state *, const struct snag_irc_event *, uint64_t);
+void snag_app_irc_private_fence(struct app_state *);
+void snag_app_irc_private_close(struct app_state *);
+bool snag_app_irc_private_busy(const struct app_state *);
+void snag_app_irc_private_service(struct app_state *, const struct snag_provider_config *);
 bool snag_app_exact_count_enabled(
     enum snag_token_count_mode mode, enum snag_count_capability capability);
 int snag_app_provider_count(struct app_state *app, const json_t *count_request,

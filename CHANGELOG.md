@@ -73,8 +73,9 @@
 - Set token budgets for managed goals and read their recorded usage.
 
 - Support supervisor-controlled IRC for fresh managed sessions on Linux.
-  In supervised rooms, only mentions and direct messages can start or steer
-  work.
+  In supervised rooms, mention the agent to start or steer shared work.
+  Direct messages to an agent can get a private reply. Operators can reopen
+  their own saved queries after disconnecting on supported key-only sessions.
 
 - Allow a Linux supervisor to provide one tool to a new managed session.
 

@@ -172,6 +172,9 @@ snag_app_irc_conversation_send(struct app_state *app,
         return snag_fail(error, error_size, EACCES,
             "Viewing the model's chat; open your own conversation to reply");
     if (target->kind == SNAG_IRC_QUERY) {
+        if (app->irc_supervised && !target->destination)
+            return snag_fail(error, error_size, ESTALE,
+                "IRC query is read-only while disconnected");
         struct snag_irc_query_target query = {.destination = target->destination,
             .generation = target->generation, .identity = target->identity};
         memcpy(query.connection, target->connection, sizeof(query.connection));
@@ -216,7 +219,9 @@ query_list(struct app_state *app)
     if (!text.len && snag_buf_printf(&text, "No operator queries opened. Use /query NICK.\n") < 0)
         goto fail;
     if (snag_buf_terminate(&text) < 0) goto fail;
-    rc = snag_app_report(app, SNAG_UI_HOST, (const char *)text.data);
+    rc = app->irc_supervised ? snag_ui_irc_private_text(&app->ui, SNAG_UI_HOST,
+        (const char *)text.data, NULL) :
+        snag_app_report(app, SNAG_UI_HOST, (const char *)text.data);
     snag_buf_free(&text);
     return rc;
 fail:
@@ -241,6 +246,34 @@ channel_presentation(struct snag_irc_conversation_target *out,
 enum operator_resolution {
     OP_QUERY, OP_MESSAGE, OP_CHANNEL_VIEW, OP_CHANNEL_JOIN, OP_CHANNEL_ACTION
 };
+
+static int
+saved_operator_query(struct app_state *app, const char *id,
+    struct snag_irc_conversation_target *target)
+{
+    const char *connection;
+    json_t *entry;
+    bool found = false;
+    if (!snag_hex_is_lower(id, SNAG_ID_HEX_LEN)) return -1;
+    json_object_foreach(app->session.irc_conversations, connection, entry) {
+        const json_t *item = json_object_get(json_object_get(entry, "conversations"), id);
+        if (!item) continue;
+        struct snag_irc_event event;
+        if (snag_irc_event_record_read("irc_event_v2", json_object_get(item, "data"), &event) < 0)
+            return -1;
+        if (event.route.identity != SNAG_IRC_OPERATOR || !snag_irc_event_private_query(&event))
+            continue;
+        if (found) return -1;
+        *target = (struct snag_irc_conversation_target){.kind = SNAG_IRC_QUERY,
+            .identity = SNAG_IRC_OPERATOR, .generation = event.route.generation};
+        memcpy(target->connection, event.route.connection, sizeof(target->connection));
+        memcpy(target->conversation, event.route.conversation, sizeof(target->conversation));
+        memcpy(target->peer, event.route.peer, sizeof(target->peer));
+        if (!snag_irc_saved_query(app->session.irc_conversations, target)) return -1;
+        found = true;
+    }
+    return found ? 0 : -1;
+}
 
 static int
 operator_conversation(struct app_state *app, const char *operand,
@@ -289,13 +322,19 @@ operator_conversation(struct app_state *app, const char *operand,
         struct snag_irc_query_target selected;
         if (snag_app_irc_query_target(app, &app->ui.input_scopes,
             app->session.irc_conversations, SNAG_IRC_OPERATOR, preferred,
-            operand, &frozen, &selected, error, error_size) < 0) return -1;
+            operand, &frozen, &selected, error, error_size) < 0) {
+            return app->irc_supervised && resolution == OP_QUERY && query_id ?
+                saved_operator_query(app, query_id, target) : -1;
+        }
         *target = (struct snag_irc_conversation_target){.kind = SNAG_IRC_QUERY,
             .destination = selected.destination, .generation = selected.generation,
             .identity = selected.identity};
         memcpy(target->connection, selected.connection, sizeof(target->connection));
         memcpy(target->conversation, selected.conversation, sizeof(target->conversation));
         memcpy(target->peer, selected.peer, sizeof(target->peer));
+        if (app->irc_supervised &&
+            !snag_irc_saved_query(app->session.irc_conversations, target))
+            return snag_fail(error, error_size, ESTALE, "IRC query is unavailable");
         return 0;
     }
     if (resolution == OP_MESSAGE || resolution == OP_CHANNEL_ACTION)
@@ -399,6 +438,7 @@ connection_command(struct app_state *app, const char *text)
             struct snag_irc_event event;
             if (snag_irc_event_record_read("irc_event_v2", json_object_get(item, "data"),
                 &event) < 0) goto fail;
+            if (snag_irc_event_private_query(&event)) continue;
             if (event.route.kind == SNAG_IRC_CONNECTION_EVENTS) {
                 if (scope && event.route.identity == SNAG_IRC_OPERATOR) {
                     struct snag_irc_conversation_target target = {
@@ -438,6 +478,11 @@ done:
 static int
 connection_action(struct app_state *app, bool whois, const char *text)
 {
+    const struct snag_irc_conversation_target *selected = &app->ui.input_conversation;
+    if (whois && app->ui.input_view == SNAG_RENDER_CHAT && selected->kind == SNAG_IRC_QUERY &&
+        snag_irc_stream_endpoint_valid(selected->endpoint))
+        return snag_ui_irc_private_text(&app->ui, SNAG_UI_ERROR,
+            "Use a public IRC view for /whois", selected);
     char error[256u] = {0};
     struct snag_buf report = {.max = SNAG_MAX_IRC_SNAPSHOT};
     const struct snag_irc_scope *scope = snag_irc_scope_resolve(&app->ui.input_scopes,
@@ -447,7 +492,6 @@ connection_action(struct app_state *app, bool whois, const char *text)
     if (!scope) goto done;
     struct snag_irc_query_target frozen = scope->target;
     frozen.identity = SNAG_IRC_OPERATOR;
-    const struct snag_irc_conversation_target *selected = &app->ui.input_conversation;
     if (app->ui.input_view == SNAG_RENDER_CHAT && selected->conversation[0]) {
         frozen.identity = selected->identity;
         frozen.generation = selected->generation;
@@ -586,6 +630,12 @@ snag_app_irc_command(struct app_state *app, const char *line, bool *handled)
     }
     goto done;
 rejected:
+    if (app->irc_supervised && (query || ((message || notice) && target.kind != SNAG_IRC_CHANNEL) ||
+            (action && target.kind == SNAG_IRC_QUERY))) {
+        rc = snag_ui_irc_private_text(&app->ui, SNAG_UI_ERROR, "IRC command failed",
+            app->ui.input_view == SNAG_RENDER_CHAT ? &app->ui.input_conversation : NULL);
+        goto done;
+    }
     if (report.len && snag_buf_terminate(&report) < 0) {
         rc = -1;
         goto done;

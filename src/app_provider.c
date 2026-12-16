@@ -1020,7 +1020,7 @@ snag_app_tool_run(struct app_state *app, const struct snag_response_item *call,
                       : snag_buf_printf(&state, "no active endpoints\n");
         struct snag_irc_destinations destinations;
         snag_irc_destinations(app->irc, &destinations);
-        if (!rc && query_listing(&state, &destinations,
+        if (!rc && !app->irc_supervised && query_listing(&state, &destinations,
             app->session.irc_conversations) < 0) rc = -1;
         if (!rc && channel_listing(&state, &destinations, app->session.irc_conversations) < 0)
             rc = -1;
@@ -1081,10 +1081,15 @@ snag_app_tool_run(struct app_state *app, const struct snag_response_item *call,
                 app, selector, text, topic, notice, action, result, error, error_size);
         if (!topic && !nick && selector && strcmp(selector, "all") &&
             (!*selector || strspn(selector, "0123456789") != strlen(selector))) {
+            if (app->irc_supervised) {
+                *result = snag_tool_result_terminal(false,
+                    "Choose a joined room. Shared work cannot send private IRC messages.");
+                return *result ? 0 : -1;
+            }
             return irc_tool_query_send(
                 app, selector, text, notice, action, result, error, error_size);
         }
-        if (!topic && !nick && !selector &&
+        if (!topic && !nick && !selector && !app->irc_supervised &&
             query_listing(NULL, NULL, app->irc_request_conversations)) {
             *result = snag_tool_result_terminal(false,
                 "Select query:CONVERSATION_ID or endpoint/nick for a private message; "

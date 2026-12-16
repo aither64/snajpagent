@@ -402,7 +402,9 @@ Assistant rows use the actual terminal public ordinals, including proved
 partials on interruption.
 IRC admissions consume exact prior model-visible room records. A room turn
 can appear with an IRC input witness and only its rollout output rows.
-Passive chat and reminders remain in their own history. Private query input
+Passive chat and reminders remain in their own history. Supervised private
+queries record chat without shared admission. Their reply-only model requests
+create no coding turns or public rows. An older input-bearing query still
 holds the protected rollout. A retained host tool selects coding-turn
 coverage, which verifies tool disposition and returns only its fixed labels.
 
