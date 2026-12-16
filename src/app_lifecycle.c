@@ -401,6 +401,9 @@ change_goal(struct app_state *app, const char *command, const json_t *goal,
         json_object_get(goal, "status"));
     if (!snag_goal_unfinished(status))
         return snag_fail(error, size, EINVAL, "goal is already finished");
+    if (snag_goal_policy_held(goal) && snag_string_in(command, "pause resume"))
+        return snag_fail(error, size, EPERM,
+            "This goal remains held after a provider policy stop.");
     const char *type;
     json_t *data;
     if (!strcmp(command, "pause")) {
@@ -451,7 +454,8 @@ snag_app_goal_command(struct app_state *app, const char *line, bool active)
             const json_t *goal;
             json_object_foreach(goals, id, goal) {
                 (void)id;
-                if (!snag_goal_unfinished((enum snag_goal_status)json_integer_value(
+                if (snag_goal_policy_held(goal) ||
+                    !snag_goal_unfinished((enum snag_goal_status)json_integer_value(
                         json_object_get(goal, "status")))) continue;
                 if ((rc = change_goal(app, command, goal, error, sizeof(error))) < 0) break;
             }
@@ -524,6 +528,8 @@ snag_app_goal_tool(struct app_state *app, const struct snag_response_item *call,
     *result = NULL;
     size_t limit = app->config->max_goal_prompt_bytes;
     if (!strcmp(call->name, "create_goal")) {
+        if (snag_goal_scope_active(&app->session))
+            return tool_result(false, "Continue the assigned goal only in this turn.", result);
         const char *objective;
         if (!snag_json_arg_keys(call->arguments, "objective", "", error, error_size) ||
             !snag_json_arg_text(call->arguments, "objective", 1u, limit, false, &objective,
@@ -569,6 +575,8 @@ snag_app_goal_tool(struct app_state *app, const struct snag_response_item *call,
         snag_string_in(action, "rewrite block"))
         return tool_result(false, "goal is locked by the operator", result);
     if (!strcmp(action, "rewrite")) {
+        if (snag_goal_scope_active(&app->session))
+            return tool_result(false, "Keep the assigned goal's original scope.", result);
         const char *text = json_string_value(text_value);
         if (!goal_text_valid(text, limit))
             return tool_result(false, "new goal wording exceeds the configured limit or is invalid",

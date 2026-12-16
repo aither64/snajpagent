@@ -7916,6 +7916,8 @@ submit_idle(
             if (snag_app_queue_arm(app, true) < 0) return 3;
             rc = run_ready_chains(app);
         }
+    } else if (retry && app->session.goal_policy_handoff) {
+        (void)app_error(app, "The policy-stopped turn cannot be retried; see /goal for status.");
     } else if (retry && !app->session.last_turn_failed && !app->session.active_turn &&
                !app->session.pending_input) {
         (void)app_error(app, "no failed turn to retry");
