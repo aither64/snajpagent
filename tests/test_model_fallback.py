@@ -522,6 +522,45 @@ class ModelFallbackTests(unittest.TestCase):
                               if event['type'] == 'turn_fallback_started']), 1)
         self.assertFalse(any(event['type'] == 'tool_started' for event in self.owner.events()))
 
+    def overload(self, handler):
+        body = self.provider.event('response.failed', {'response': {'error': {
+            'code': 'server_is_overloaded', 'message': 'fixture temporary overload'}}})
+        self.provider.reply(handler, body.encode(), close_header=True)
+
+    def test_repeated_fallback_overload_retries_the_same_call(self):
+        self.command('/fallback fake/two-model/high')
+        self.command('/retry auto on', 'Automatic retry: ON')
+        times = []
+
+        def respond(handler, request, sequence):
+            times.append(time.monotonic())
+            if sequence <= 4:
+                return self.overload(handler)
+            self.provider.reply(handler, self.provider.response_body(
+                sequence, 'finished after overload').encode(), close_header=True)
+
+        self.provider.runtime_handler = respond
+        os.write(self.owner.initial.master, b'Finish the harmless worksheet fixture.\r')
+        self.completed()
+        self.assertEqual(self.models(), ['host-model'] + ['two-model'] * 4)
+        for start, next_request, minimum in zip(times[1:4], times[2:5], (.20, .40, .80)):
+            self.assertGreaterEqual(next_request - start, minimum)
+        events = self.owner.events()
+        self.assertEqual(sum(e['type'] == 'turn_fallback_started' for e in events), 1)
+        self.assertEqual(sum(e['type'] == 'response_failed' for e in events), 4)
+        self.assertFalse(any(e['type'] in ('turn_failed', 'tool_started') for e in events))
+        os.write(self.owner.initial.master, b'Check the next worksheet fixture.\r')
+        self.completed(2)
+        self.assertEqual(self.models()[-1], 'host-model')
+
+    def test_fallback_overload_does_not_override_retry_off(self):
+        self.command('/fallback fake/two-model/high')
+        self.command('/retry auto off', 'Automatic retry: OFF')
+        self.provider.runtime_handler = lambda handler, request, sequence: self.overload(handler)
+        os.write(self.owner.initial.master, b'Finish the harmless worksheet fixture.\r')
+        self.owner.wait_event('turn_failed')
+        self.assertEqual(self.models(), ['host-model', 'two-model'])
+
     def test_non_policy_provider_failure_triggers_fallback(self):
         self.command('/fallback fake/two-model/high')
 
