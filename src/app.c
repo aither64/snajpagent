@@ -10322,8 +10322,13 @@ service_managed_irc(void *opaque, bool idle)
     bool settled = idle && !app->managed_initial_sha256 &&
         (app->ui.managed_peer_startup || app->managed_original_input_sequence) &&
         !app->shutdown_prepared && owner_idle(app, false);
-    int rc = snag_irc_custody_service_ready(custody, app->irc, app->config, app->session.cwd,
-        startup_ready || settled, startup_ready);
+    bool contact_ready = app->ui.irc_contact && !app->managed_startup_held &&
+        !app->managed_startup_dispatch &&
+        !app->automatic_work_held && !app->shutdown_prepared && !app->input_closed &&
+        !atomic_load(&pending_shutdown_signal) && !snag_ui_leaving(&app->ui) &&
+        !snag_app_goal_policy_pending(app) && snag_app_model_enabled(app);
+    int rc = snag_irc_custody_service_contact(custody, app->irc, app->config, app->session.cwd,
+        startup_ready || settled, startup_ready, contact_ready);
     if (rc < 0 && snag_irc_custody_fd(custody) >= 0) {
         /* Fatal runtime retirement: join before closing the borrowed control. */
         snag_irc_close(app->irc);
@@ -12754,6 +12759,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     }
     if (app.irc_supervised) {
         app.ui.irc_history_read = snag_app_irc_history_read;
+        app.ui.irc_contact = app.managed_irc_v2 && !app.ui.managed_peer_startup;
         app.ui.irc_control_opaque = &app;
     }
 #endif

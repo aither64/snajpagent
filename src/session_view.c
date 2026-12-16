@@ -292,6 +292,7 @@ struct snag_view_server {
     struct view_receipt *receipts, *pending;
     int (*irc_reader)(void *, uint64_t, const json_t *);
     uint64_t irc_read_serial;
+    bool irc_contact;
 };
 
 static void
@@ -783,6 +784,12 @@ snag_view_server_irc_reader(struct snag_view_server *server,
     int (*reader)(void *, uint64_t, const json_t *))
 {
     server->irc_reader = reader;
+}
+
+void
+snag_view_server_irc_contact(struct snag_view_server *server)
+{
+    if (server) server->irc_contact = true;
 }
 
 static bool
@@ -1801,6 +1808,11 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         if (features && server->irc_reader &&
             (json_array_append_new(features, json_string("irc_read")) < 0 ||
                 json_array_append_new(features, json_string("irc_private_v1")) < 0)) {
+            json_decref(capabilities);
+            return -1;
+        }
+        if (features && server->irc_contact &&
+            json_array_append_new(features, json_string("irc_contact_v1")) < 0) {
             json_decref(capabilities);
             return -1;
         }

@@ -2101,6 +2101,7 @@ apply_session(struct snag_ui_display *display, const struct snag_ui_command *com
         }
         if (command->data.listen.irc_read)
             snag_view_server_irc_reader(display->view, view_irc_read);
+        if (command->data.listen.irc_contact) snag_view_server_irc_contact(display->view);
         snag_view_server_direct_tail_guard(display->view, &display->runtime->direct_tail_guard,
             &display->runtime->direct_tail_closed);
         snag_view_server_direct_tail_access(display->view,
@@ -3908,13 +3909,15 @@ snag_ui_session_listen(struct snag_ui *ui, const struct snag_session *session)
         (ui->managed_new_off || ui->managed_new_select);
     bool snapshot_ready = ui->native && !ui->direct && ui->snapshot_ready_access;
     bool irc_read = false;
+    bool irc_contact = false;
 #if defined(__linux__) && SNAJPAGENT_VM
     irc_read = ui->irc_history_read != NULL;
+    irc_contact = ui->irc_contact;
 #endif
     int rc = snag_ui_send(ui, (struct snag_ui_command){.kind = SNAG_UI_SESSION_LISTEN,
         .data.listen = {session, ui->view_instance, ui->submit_direct, goal_directory,
             ui->goal_access, ui->direct_tail_access, prepare_shutdown, snapshot_ready, irc_read,
-            goal_policy, ui->queue_access}});
+            goal_policy, ui->queue_access, irc_contact}});
     if (!rc) {
         ui->view_listening = SNAJPAGENT_VM && session != NULL;
         ui->view_goal_directory = ui->view_listening && goal_directory;

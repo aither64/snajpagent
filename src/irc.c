@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+#ifdef __linux__
+#define _GNU_SOURCE
+#endif
 #include "irc_internal.h"
 #include "json.h"
 #include "snajpagent.h"
@@ -177,6 +180,7 @@ struct snag_irc_core {
     bool hosting;
     bool connected_streams;
     bool streams_closed;
+    bool contact;
     bool stream_host_fanout;
     int streams_control;
     atomic_bool *streams_retired;
@@ -1484,6 +1488,8 @@ snag_irc_core_channel_action(struct snag_irc_core *irc,
     const struct snag_irc_channel_target *target, enum snag_irc_channel_action action,
     const char *text, struct snag_buf *report, char *error, size_t error_size)
 {
+    if (irc && irc->contact)
+        return snag_fail(error, error_size, EACCES, "Use an explicit paired channel target");
     if (!irc || !target || (unsigned int)target->identity > SNAG_IRC_AGENT ||
         (unsigned int)action > SNAG_IRC_CHANNEL_TOPIC)
         return snag_errno(EINVAL);
@@ -1928,6 +1934,8 @@ int
 snag_irc_core_query_open(struct snag_irc_core *irc, enum snag_irc_identity identity,
     const char *peer, struct snag_irc_query_target *target, char *error, size_t error_size)
 {
+    if (irc && irc->contact)
+        return snag_fail(error, error_size, EACCES, "Use an explicit paired channel target");
     if (!irc || !irc->connection[0] || !target || (unsigned int)identity > SNAG_IRC_AGENT ||
         !peer || !nick_valid(peer))
         return snag_fail(error, error_size, EINVAL, "invalid IRC query target");
@@ -2093,6 +2101,8 @@ snag_irc_core_query_send(struct snag_irc_core *irc, const struct snag_irc_query_
     enum snag_irc_event_kind kind, const char *text, bool action, struct snag_buf *report,
     char *error, size_t error_size)
 {
+    if (irc && irc->contact)
+        return snag_fail(error, error_size, EACCES, "Use an explicit paired channel target");
     if (!irc || !target || (unsigned int)target->identity > SNAG_IRC_AGENT ||
         (kind != SNAG_IRC_MESSAGE && kind != SNAG_IRC_NOTICE) ||
         (action && kind != SNAG_IRC_MESSAGE) || !text || !*text ||
@@ -2140,6 +2150,14 @@ snag_irc_core_channel_send(struct snag_irc_core *irc, const struct snag_irc_chan
     if (!sender->registered || sender->private_broken ||
         !link_name_equal(sender, sender->nick, sender->accepted_nick))
         return snag_fail(error, error_size, ENOTCONN, "IRC identity is disconnected or renaming");
+    if (irc->contact) {
+        if (role != LINK_AGENT || kind != SNAG_IRC_MESSAGE || action) {
+            return snag_fail(error, error_size, EACCES, "Paired channels accept agent messages");
+        }
+        if (!snag_irc_core_contact_ready(irc)) {
+            return snag_fail(error, error_size, ENOTCONN, "The paired agent is unavailable");
+        }
+    }
     struct snag_irc_event routing = {0};
     route_init(irc, &routing, role, SNAG_IRC_CHANNEL, channel->id);
     memcpy(routing.route.target, channel->room, sizeof(routing.route.target));
@@ -2219,6 +2237,9 @@ server_chat(struct snag_irc_core *irc, struct irc_conn *peer, enum snag_irc_even
         return kind == SNAG_IRC_NOTICE
                    ? 0
                    : queue_line(peer, ":%s 412 %s :No text to send", irc->server_name, peer->nick);
+    if (irc->contact && (!peer->agent_role || kind != SNAG_IRC_MESSAGE ||
+            strcmp(target, irc->room) || !snag_irc_core_contact_ready(irc)))
+        return 0;
     if (*target != '#') return server_private(irc, peer, kind, target, text);
     if (!peer->joined || irc_casecmp(target, irc->room) != 0) {
         if (kind == SNAG_IRC_NOTICE) return 0;
@@ -2426,6 +2447,9 @@ server_dispatch(struct snag_irc_core *irc, struct irc_conn *peer, char *line)
     if (strcmp(message.command, "NICK") == 0) {
         const char *next = message.param_count ? message.params[0] : "";
         char old[sizeof(peer->nick)];
+        if (irc->contact && strcmp(next, peer->agent_role ? SNAG_IRC_CONTACT_CLIENT :
+                SNAG_IRC_CONTACT_OPERATOR_CLIENT))
+            return 1;
         if (!nick_valid(next)) {
             if (irc->connected_streams && !peer->registered) return 1;
             return queue_line(peer, ":%s 432 * %s :Erroneous nickname", irc->server_name, next);
@@ -2458,6 +2482,9 @@ server_dispatch(struct snag_irc_core *irc, struct irc_conn *peer, char *line)
             if (irc->connected_streams && !peer->registered) return 1;
             return queue_line(peer, ":%s 461 * USER :Not enough parameters", irc->server_name);
         }
+        if (irc->contact && (message.param_count != 4u ||
+                strcmp(message.params[3], irc->listen)))
+            return 1;
         (void)snag_strcpy(peer->user, sizeof(peer->user), message.params[0]);
         if (!irc->connected_streams && message.param_count >= 4u &&
             strcmp(message.params[3], SNAJPAGENT_NAME " agent") == 0)
@@ -2492,6 +2519,7 @@ server_dispatch(struct snag_irc_core *irc, struct irc_conn *peer, char *line)
             strcmp(message.command, "NOTICE") == 0 ? SNAG_IRC_NOTICE : SNAG_IRC_MESSAGE,
             message.params[0], message.params[1]);
     }
+    if (irc->contact && snag_string_in(message.command, "TOPIC MODE")) return 0;
     if (strcmp(message.command, "TOPIC") == 0) return server_topic(irc, peer, &message);
     if (strcmp(message.command, "MODE") == 0) return server_mode(irc, peer, &message);
     if ((snag_string_in(message.command, "NAMES WHO")) && !peer->registered)
@@ -2588,7 +2616,8 @@ client_handshake(struct snag_irc_core *irc, struct irc_conn *link)
     link->room[0] = '\0';
     if (irc->room_explicit) (void)snag_strcpy(link->room, sizeof(link->room), irc->room);
     if (queue_line(link, "CAP LS 302") < 0 || queue_line(link, "NICK %s", link->nick) < 0 ||
-        queue_line(link, "USER %s 0 * :" SNAJPAGENT_NAME " %s", link->nick, role_text) < 0)
+        (irc->contact ? queue_line(link, "USER %s 0 * :%s", link->nick, link->endpoint) :
+            queue_line(link, "USER %s 0 * :" SNAJPAGENT_NAME " %s", link->nick, role_text)) < 0)
         return -1;
     return 0;
 }
@@ -3254,6 +3283,7 @@ client_dispatch(struct snag_irc_core *irc, struct irc_conn *link, char *line)
         (direct || !strcmp(message.params[0], "*")) && message.prefix &&
         !strcmp(message.prefix, link->server))
         return connection_notice(irc, link, message.params[message.param_count - 1u]);
+    if (irc->contact && direct) return 0;
     if (direct && sender && link->registered) {
         /* echo-message supplies the send receipt separately from the delivered
          * copy of a message addressed to our own nick. */
@@ -3448,6 +3478,7 @@ client_dispatch(struct snag_irc_core *irc, struct irc_conn *link, char *line)
             if (!link->event_stream[0] && !link->historical && irc->conns[i].registered &&
                 link_name_equal(link, sender, irc->conns[i].accepted_nick))
                 return 0;
+        if (irc->contact && !link->historical && !snag_irc_core_contact_ready(irc)) return 0;
         if (strlen(message.params[1]) > SNAG_IRC_TEXT_MAX) return 1;
         struct irc_member *member = member_find(link, channel, sender);
         return link_emit(irc, link,
@@ -3783,14 +3814,33 @@ snag_irc_core_streams_joined(const struct snag_irc_core *irc, size_t pairs)
         const struct irc_conn *peer = &irc->conns[i];
         if (!peer->used || !peer->joined || peer->fd == SNAG_SOCKET_INVALID) continue;
         snag_socket_event fd = {.fd = peer->fd};
+#ifdef POLLRDHUP
+        if (irc->contact) fd.events = POLLRDHUP;
+#endif
         if (snag_socket_poll(&fd, 1u, 0) == 0) ++joined;
     }
     return joined == 2u * pairs;
 }
 
+bool
+snag_irc_core_contact_ready(const struct snag_irc_core *irc)
+{
+    if (!irc->contact || !snag_irc_core_streams_joined(irc, 1u)) return false;
+    for (size_t role = 0u; role < 2u; ++role) {
+        const struct irc_conn *link = &irc->conns[role];
+        struct irc_channel *channel = channel_find(link, irc->room);
+        if (!channel || !channel->joined || channel->parting) return false;
+        if (!irc->hosting && (!member_find(link, channel, SNAG_IRC_CONTACT_HOST) ||
+                !member_find(link, channel, SNAG_IRC_CONTACT_OPERATOR_HOST)))
+            return false;
+    }
+    return true;
+}
+
 static int
 core_open(struct snag_irc_core **out, const struct snag_config *config, const char *cwd,
-    bool network, struct snag_irc_streams *streams, uint64_t transfer, snag_irc_event_fn event_fn,
+    bool network, struct snag_irc_streams *streams, uint64_t transfer, bool contact,
+    snag_irc_event_fn event_fn,
     snag_irc_trace_fn trace_fn, void *event_opaque, char *error, size_t error_size)
 {
     struct snag_irc_core *irc;
@@ -3824,6 +3874,7 @@ core_open(struct snag_irc_core **out, const struct snag_config *config, const ch
     irc->hosting = config->irc.listen_explicit;
     irc->connected_streams = streams != NULL;
     irc->stream_host_fanout = irc->hosting && streams && transfer != 0u;
+    irc->contact = contact;
     irc->streams_control = -1;
     irc->event_fn = event_fn;
     irc->trace_fn = trace_fn;
@@ -3879,7 +3930,7 @@ core_open(struct snag_irc_core **out, const struct snag_config *config, const ch
             link->line_limit = SNAG_IRC_LINE_MAX;
         }
     }
-    if (irc->hosting) {
+    if (irc->hosting && !irc->contact) {
         char display[IRC_TOPIC_MAX + 1u];
         const char *topic = cwd;
         size_t length = strlen(cwd);
@@ -3931,18 +3982,18 @@ snag_irc_core_open(struct snag_irc_core **out, const struct snag_config *config,
     bool network, snag_irc_event_fn event_fn, snag_irc_trace_fn trace_fn, void *event_opaque,
     char *error, size_t error_size)
 {
-    return core_open(out, config, cwd, network, NULL, 0u, event_fn, trace_fn, event_opaque, error,
-        error_size);
+    return core_open(out, config, cwd, network, NULL, 0u, false, event_fn, trace_fn,
+        event_opaque, error, error_size);
 }
 
 int
 snag_irc_core_open_streams(struct snag_irc_core **out, const struct snag_config *config,
-    const char *cwd, struct snag_irc_streams *streams, uint64_t transfer,
+    const char *cwd, struct snag_irc_streams *streams, uint64_t transfer, bool contact,
     snag_irc_event_fn event_fn, snag_irc_trace_fn trace_fn, void *event_opaque, char *error,
     size_t error_size)
 {
-    return core_open(out, config, cwd, false, streams, transfer, event_fn, trace_fn, event_opaque,
-        error, error_size);
+    return core_open(out, config, cwd, false, streams, transfer, contact, event_fn, trace_fn,
+        event_opaque, error, error_size);
 }
 
 void
@@ -4153,6 +4204,10 @@ snag_irc_core_tick(
         fds[count++] = (snag_socket_event){(snag_socket)irc->streams_control, SNAG_NET_READ, 0};
     }
     size_t first_io = count;
+    int stream_hup = SNAG_NET_ERROR | SNAG_NET_HUP | SNAG_NET_INVALID;
+#ifdef POLLRDHUP
+    if (irc->contact) stream_hup |= POLLRDHUP;
+#endif
     if (irc->listener != SNAG_SOCKET_INVALID) {
         fds[count].fd = irc->listener;
         fds[count].events = SNAG_NET_READ;
@@ -4186,6 +4241,9 @@ snag_irc_core_tick(
             (link->connecting || link->output_offset < link->output.len || private_ready(link)
                     ? SNAG_NET_WRITE
                     : 0);
+#ifdef POLLRDHUP
+        if (irc->contact) fds[count].events |= POLLRDHUP;
+#endif
         fds[count].revents = 0;
         owners[count++] = link;
     }
@@ -4200,7 +4258,7 @@ snag_irc_core_tick(
     }
     if (irc->connected_streams && !irc->stream_host_fanout) {
         for (size_t i = first_io; i < count; ++i) {
-            if (fds[i].revents & (SNAG_NET_ERROR | SNAG_NET_HUP | SNAG_NET_INVALID)) {
+            if (fds[i].revents & stream_hup) {
                 close_streams(irc, "The managed IRC connection is unavailable.");
                 return irc->callback_failed ? -1 : 0;
             }
@@ -4443,6 +4501,8 @@ int
 snag_irc_core_send(struct snag_irc_core *irc, bool model, enum snag_irc_event_kind kind,
     const char *text, char *error, size_t error_size)
 {
+    if (irc && irc->contact)
+        return snag_fail(error, error_size, EACCES, "Use an explicit paired channel target");
     enum link_role role = model ? LINK_AGENT : LINK_OPERATOR;
 
     if (irc && irc->streams_closed)
@@ -4457,6 +4517,8 @@ snag_irc_core_connection_action(struct snag_irc_core *irc,
     const struct snag_irc_query_target *target, enum snag_irc_connection_action action,
     const char *text, struct snag_buf *report, char *error, size_t error_size)
 {
+    if (irc && irc->contact)
+        return snag_fail(error, error_size, EACCES, "Use an explicit paired channel target");
     if (!irc || !target || (unsigned int)action > SNAG_IRC_CONNECTION_WHOIS)
         return snag_errno(EINVAL);
     if (target->identity != SNAG_IRC_OPERATOR)
@@ -4659,6 +4721,7 @@ snag_irc_core_view(const struct snag_irc_core *irc, struct snag_irc_view *view)
         view->joined = !irc->streams_closed && irc->conn_count >= first + 2u &&
             irc->conns[first].joined && irc->conns[first + 1u].joined;
     }
+    if (irc->contact) view->joined = snag_irc_core_contact_ready(irc);
     view->connecting = !irc->hosting && !view->joined &&
                        irc->conns[LINK_AGENT].fd != SNAG_SOCKET_INVALID;
     if (irc->hosting || irc->conns[LINK_AGENT].outgoing)

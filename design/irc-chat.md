@@ -920,6 +920,45 @@ existing transition. Defined journal records and SV/1 IRC read fields are
 shared with version 1. A version 1 supervisor or owner continues to use the
 original single-pair exchange.
 
+### Independent paired endpoints
+
+The `irc_contact_v1` session-view capability identifies support at a
+qualified managed v2 owner. Its control can admit independent rooms after RUN.
+The supervisor owns authority for the pair and supplies an opaque
+`contact.<host label>.<client label>/<32 lowercase hex>` endpoint.
+The supervisor supplies two distinct lowercase alphanumeric labels with
+optional dashes. A newly authorized connection
+uses a fresh endpoint. Each owner's control commands identify its local
+registered session and instance, the endpoint, its side and a nonzero
+transfer. Contact transfers increase for each writer independently of
+the primary room.
+
+The v2 record layout and credential checks also cover the contact
+operations.
+
+| Command | Reply | Rights and effect |
+| --- | --- | --- |
+| OFFER (10) | ACCEPTED (11) | Two Unix stream descriptors in agent, operator order. The reply returns their ordered device and inode pairs. |
+| ACTIVATE (12) | ACTIVATED (13) | Attach the exact held pair. Activate the host first. |
+| RELEASE (14) | RELEASED (15) | Close only the specified contact and confirm the exact transfer. |
+| PROBE (16) | READY (17) or PENDING (18) | Observe admission and both joined identities. |
+
+Only OFFER carries rights. ACTIVATE, RELEASE and PROBE use zero stream
+identities and receive replies with zero stream identities. For a valid
+command whose contact is absent, stale or unavailable, PENDING leaves
+current custody intact. Only RELEASED proves exact closure. Close and
+settle the retained stream witnesses if the control exchange becomes
+uncertain.
+
+The room is `#contact-<endpoint hex>`. The agent nicks are `host` and `client` with
+separate `operator_host` and `operator_client` identities. The client presents
+the complete endpoint when it registers both identities. The endpoint
+owns its own room stream and channel membership. Use `irc_state` to find
+the joined `channel:CONVERSATION_ID` and its `peer_session` label. Use
+`irc_send` with that exact target. The label is descriptive. Live peer agent mentions can start or steer work. Catch-up stays
+passive. Each journal keeps the scoped sender, receipt and stream position.
+
+
 ## Compatibility And Non-Goals
 
 - The implementation does not support multiple hosted rooms, room discovery,
