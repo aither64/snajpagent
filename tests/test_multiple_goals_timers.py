@@ -97,6 +97,43 @@ class MultipleControllersTests(unittest.TestCase):
         self.assertIn(b'completed', output)
         self.stop(resumed)
 
+    def test_policy_stop_is_attributed_to_the_current_goal(self):
+        def stop_one(handler, request, sequence):
+            if sequence <= 3:
+                return self.respond(handler, request, sequence)
+            self.requests.append(request)
+            body = self.provider.event('response.failed', {'response': {'error': {
+                'code': 'vendor.new_policy_refusal', 'message': 'fixture terminal refusal'}}})
+            self.provider.reply(handler, body.encode(), close_header=True)
+
+        self.steps = [
+            ('create_goal', {'objective': 'first: sort the worksheet fixture'}),
+            ('create_goal', {'objective': 'second: count items in the other worksheet fixture'}),
+            (None, 'GOALS_RECORDED'),
+        ]
+        self.provider.runtime_handler = stop_one
+        child = self.start()
+        self.send(child, 'Create both independent fixture goals.', 'fixture terminal refusal')
+        child.until(b'READY>', 10)
+        journal, events = self.events()
+        goals = [e['data']['goal_id'] for e in events if e['type'] == 'goal_started']
+        assigned, = [e['data'] for e in events if e['type'] == 'turn_started'
+                     and e['data']['input_kind'] == 'goal']
+        self.assertEqual(assigned['goal_id'], goals[0])
+        held, = [e['data'] for e in events if e['type'] == 'goal_blocked']
+        self.assertEqual(held['goal_id'], goals[0])
+        self.assertEqual(held['actor'], 'host')
+        self.assertFalse(any(e['type'] == 'goal_paused' for e in events))
+        self.assertEqual(len(self.requests), 4)
+        self.stop(child)
+        child = self.start('--resume', journal.parent.name)
+        output = self.send(child, '/goal', 'external: provider policy stop')
+        self.assertIn(goals[0].encode(), output)
+        output = self.send(child, '/goal', 'second: count items')
+        self.assertIn(goals[1].encode(), output)
+        self.assertEqual(len(self.requests), 4)
+        self.stop(child)
+
     def test_continuation_can_start_after_existing_goal_blocks(self):
         self.steps = [
             ('create_goal', {'objective': 'blocked_outcome'}),
@@ -321,14 +358,18 @@ class MultipleControllersTests(unittest.TestCase):
         self.assertFalse(any(e['type'] in ('turn_recovery', 'turn_fallback_started',
             'response_output_correction', 'turn_completed') for e in events))
         if goal:
-            paused, = [e['data'] for e in events if e['type'] == 'goal_paused']
-            self.assertEqual(paused['reason'], 'provider_policy')
+            started, = [e['data'] for e in events if e['type'] == 'turn_started']
+            held, = [e['data'] for e in events if e['type'] == 'goal_blocked']
+            self.assertEqual(held['goal_id'], started['goal_id'])
+            self.assertEqual(held['actor'], 'host')
+            self.assertEqual(held['wait_for'], 'external: provider policy stop')
+            self.assertFalse(any(e['type'] == 'goal_paused' for e in events))
         self.send(child, '/help', '/mcp')
         self.assertEqual(len(self.requests), 1)
         self.stop(child)
         if resume:
             child = self.start('--resume', journal.parent.name)
-            self.send(child, '/goal', 'paused')
+            self.send(child, '/goal', 'external: provider policy stop')
             time.sleep(.3)
             self.assertEqual(len(self.requests), 1, 'resume must preserve the policy stop')
             self.stop(child)
