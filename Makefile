@@ -511,6 +511,7 @@ check: $(BIN) $(TEST_BIN) build/voice-eval-driver
 	python3 tests/test_top.py ./$(BIN)
 	python3 tests/test_session_catalog.py ./$(BIN)
 	python3 tests/test_session_listing.py ./$(BIN)
+	python3 tests/test_native_session_creation.py ./$(BIN)
 	./tests/test_irc
 	./tests/test_irc_address
 	./tests/test_irc_event
