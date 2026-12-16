@@ -161,6 +161,7 @@ struct turn_retry {
     bool pending, new_input;
     bool stop_retries;
     bool settings_invalid;
+    bool attributed_policy_stop;
     char last_failure_code[64];
     char last_failure_type[64];
     char last_failure_message[256];
@@ -5161,10 +5162,45 @@ snag_app_close_active_processes(struct app_state *app, const char *turn_id, cons
     }
     return 0;
 }
+/* Only a recorded terminal refusal can hold an attributed goal. Write its
+ * hold before closing the failed turn so recovery can finish either boundary
+ * without assuming the owner or dispatching another request for it. */
+static int
+finish_attributed_policy_stop(struct app_state *app, const char *turn_id,
+    char *error, size_t error_size)
+{
+    const struct snag_session *s = &app->session;
+    if (!s->active_goal_id[0] || !s->policy_stopped) return 0;
+    const char *message = s->policy_stopped == SNAG_POLICY_STOP_REFUSAL
+        ? "The response refused this goal turn; the refused action is closed."
+        : "Provider policy stopped this goal turn; the refused action is closed.";
+    const json_t *goal = snag_goal_find(s, s->active_goal_id);
+    if (json_integer_value(json_object_get(goal, "status")) == SNAG_GOAL_ACTIVE &&
+        commit_event(app, "goal_blocked", json_pack("{s:s,s:s,s:s,s:s}",
+            "goal_id", s->active_goal_id, "actor", "host", "reason", message,
+            "wait_for", SNAG_GOAL_POLICY_WAIT), error, error_size) < 0)
+        return -1;
+    if (terminalize_pending(app, turn_id, "recovery_unstarted", error, error_size) < 0 ||
+        snag_app_close_active_processes(app, turn_id, "provider_failure", false,
+            error, error_size) < 0 ||
+        commit_event(app, "turn_failed", snag_app_turn_failed_data(turn_id, "provider", message),
+            error, error_size) < 0)
+        return -1;
+    return 1;
+}
+
 static int
 fail_turn(struct app_state *app, struct turn_retry *retry, const char *turn_id, const char *cause,
     const char *class_name, const char *message, char *error, size_t error_size)
 {
+    if (app->turn_policy_stopped) {
+        int stopped = finish_attributed_policy_stop(app, turn_id, error, error_size);
+        if (stopped < 0) return -1;
+        if (stopped > 0) {
+            retry->attributed_policy_stop = true;
+            return 0;
+        }
+    }
     if (turn_retry_available(app, retry) ||
         (app->turn_policy_stopped && app->session.process_count && !app->execute)) {
         json_t *data = snag_app_turn_failed_data(turn_id, class_name, message);
@@ -5311,6 +5347,9 @@ recover_session(struct app_state *app, char *error, size_t error_size)
             return -1;
         return app_warning(app, "recovered deliberate turn cancellation");
     }
+    int stopped = finish_attributed_policy_stop(app, turn_id, error, error_size);
+    if (stopped < 0) return -1;
+    if (stopped > 0) return app_warning(app, "recovered a recorded goal policy stop");
     if (session->response_handoff ||
         (!session->policy_stopped && snag_goals_status(session) != SNAG_GOAL_ACTIVE &&
             session->turn_retry_attempts > session->turn_retry_limit)) {
@@ -6968,6 +7007,14 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             result = 4;
             goto out;
         }
+        if (decision.outcome == SNAG_GRAPH_REFUSAL && app->session.active_goal_id[0]) {
+            app->turn_policy_stopped = SNAG_POLICY_STOP_REFUSAL;
+            if (fail_turn(app, retry, turn_id, "provider_failure", "provider",
+                    "The response refused this goal turn.", error, sizeof(error)) < 0)
+                goto fail;
+            result = 4;
+            goto out;
+        }
         /* Once a complete response is durable, ordinary late steering keeps
          * this turn alive and becomes the next cycle's exact context. Model-
          * requested deferral is different: it intentionally crosses the turn
@@ -7297,7 +7344,7 @@ run_tracked_turn(struct app_state *app, const char *prompt, const struct snag_qu
         rc = run_turn(
             app, &retry, retained, queued, goal_turn, timer_turn, read_only, retained_content);
         if (app->session.turn_count != turns) queued = NULL;
-        if (app->turn_policy_stopped) {
+        if (app->turn_policy_stopped && !retry.attributed_policy_stop) {
             retry.attempts = 0u;
             char error[256] = {0};
             const char *reason = app->turn_policy_stopped == SNAG_POLICY_STOP_REFUSAL
