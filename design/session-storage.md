@@ -3654,16 +3654,20 @@ validation of nonempty images.
 The acknowledged cache frontier is independently checked before final publication.
 The parent-directory namespace lock coordinates name inspection and the final
 rename; callers exclude uncoordinated changes to that namespace. Existing file,
-directory and symlink names are collisions. The prepared session and its callback
-owners remain unchanged until publication; the accepted native owner then replaces
-them and releases their old custody. A final parent-directory synchronization
-failure reports uncertain durability with the native owner installed, preventing
-a retry from reusing the old prepared state after the public name already exists.
+directory and symlink names are collisions. On Windows the provisional writer
+and all its file handles close before the rename. Published writer opens and
+liveness probes use the same namespace lock so the publisher can retake the
+session's exclusive lock before anything else claims it. The publisher restores
+the seed under that lock with strict tail validation. POSIX keeps the original
+writer across the rename. The prepared session and its callback owners remain
+unchanged until publication; the published owner then replaces them and releases
+their old custody. If reopening or final parent-directory synchronization fails,
+the error identifies the published session and a retry cannot re-publish it.
 
 Pre-publication failures retain the original prepared owner and identify the
 private .creating-ID-NONCE directory for recovery. Provisional bytes confer no
-public session or checkpoint authority. All allocations needed for accepted
-resource handoff precede publication. Default creation uses this production-linked
+public session or checkpoint authority. The published path is allocated before
+the rename. Default creation uses this production-linked
 backend. Existing legacy sessions retain their format until explicit stopped,
 locked conversion with `snajpagent convert`.
 

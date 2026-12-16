@@ -149,7 +149,7 @@ conversion_session(struct snag_store *store, const char *id, bool optimize,
     struct snag_context_control control = {.cancelled = conversion_cancelled};
     enum conversion_outcome outcome = FAILED;
     if (snag_store_open_session_directory(store, source, id, error, size) < 0) goto done;
-    int format = snag_store_open_session_files(source, false, error, size);
+    int format = snag_store_open_published_session_files(store, source, error, size);
     if (format < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EBUSY) {
             outcome = SKIPPED;

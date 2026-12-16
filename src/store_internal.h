@@ -109,14 +109,20 @@ json_t *snag_checkpoint_state_encode(const struct snag_session *session);
 int snag_checkpoint_state_decode(const json_t *data, struct snag_session *state);
 
 bool snag_store_trash_id(const char *name, char id[SNAG_ID_HEX_LEN + 1u]);
+struct snag_directory_lock;
+int snag_store_lock_session_names(const struct snag_store *, struct snag_directory_lock *,
+    char *, size_t);
 int snag_store_verify_private_fd(
     int fd, bool directory, const char *name, char *error, size_t error_size);
 /* Full resolved ID; open only the private directory, without replay or a writer. */
 int snag_store_open_session_directory(struct snag_store *store, struct snag_session *session,
     const char *id, char *error, size_t error_size);
 /* Existing opens return 1 for native, 0 for legacy; only absence permits fallback.
- * New creation remains legacy until native provisional persistence is integrated. */
+ * Use the published entry point unless publication already holds the namespace lock
+ * or the directory is private (provisional, trash, or a fixture). */
 int snag_store_open_session_files(struct snag_session *, bool create, char *, size_t);
+int snag_store_open_published_session_files(const struct snag_store *, struct snag_session *,
+    char *, size_t);
 int snag_store_load_binary_session(struct snag_session *, enum snag_tail_policy, char *, size_t);
 int snag_store_remove_upload_staging(int session_fd, char *error, size_t error_size);
 int snag_store_scan_log(struct snag_session *session, enum snag_tail_policy tail_policy,

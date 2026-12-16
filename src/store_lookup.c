@@ -175,7 +175,7 @@ open_full_id(struct snag_store *store, struct snag_session *session, const char 
     size_t error_size)
 {
     if (snag_store_open_session_directory(store, session, id, error, error_size) < 0) return -1;
-    int format = snag_store_open_session_files(session, false, error, error_size);
+    int format = snag_store_open_published_session_files(store, session, error, error_size);
     if (format < 0) return -1;
     int rc = format ? snag_store_load_binary_session(session, SNAG_TAIL_TRUNCATE, error, error_size)
                     : snag_store_scan_log(session, SNAG_TAIL_TRUNCATE, error, error_size);
@@ -321,7 +321,7 @@ snag_session_open_last(
 }
 
 bool
-snag_session_is_live(const struct snag_session *session)
+snag_session_is_live(const struct snag_store *store, const struct snag_session *session)
 {
     int fd;
     bool live;
@@ -331,11 +331,20 @@ snag_session_is_live(const struct snag_session *session)
      * would also drop its original POSIX record lock. */
     if (session->lock_fd >= 0) return true;
     if (session->dir_fd < 0) return false;
+#ifdef _WIN32
+    /* The probe itself temporarily takes the writer lock. */
+    struct snag_directory_lock names = {.fd = -1};
+    if (snag_store_lock_session_names(store, &names, NULL, 0u) < 0) return false;
+#else
+    (void)store;
+#endif
     fd = snag_create_private_at(session->dir_fd, "lock", false);
-    if (fd < 0) return false;
-    live = snag_lock_file(fd, false) < 0 && (errno == EAGAIN || errno == EACCES);
+    live = fd >= 0 && snag_lock_file(fd, false) < 0 && (errno == EAGAIN || errno == EACCES);
     saved_errno = errno;
-    (void)close(fd);
+    if (fd >= 0) (void)close(fd);
+#ifdef _WIN32
+    (void)snag_directory_lock_release(&names);
+#endif
     errno = saved_errno;
     return live;
 }
@@ -1146,7 +1155,7 @@ list_sessions(struct snag_store *store, const char *owned_id, uint64_t stored_li
         }
         /* Closing a second descriptor of our lock drops the owner's POSIX lock. */
         bool live = owned_id && !strcmp(owned_id, entry);
-        if (!live) live = snag_session_is_live(snapshot);
+        if (!live) live = snag_session_is_live(store, snapshot);
         if (!stored_limit && !live) {
             json_decref(summary.owner);
             snag_session_close(snapshot);

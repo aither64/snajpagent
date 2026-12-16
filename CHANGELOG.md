@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Fix native session creation on Windows. The session journal is published
+  under its final ID before the first provider turn.
+
 - Request the Ultrafast service tier with `/fast ultra` without changing the model
   or reasoning effort. `/fast on` selects regular Fast.
 

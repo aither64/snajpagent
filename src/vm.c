@@ -2157,7 +2157,7 @@ session_request(struct vm *vm, const char *selector)
     int rc = snag_session_locate(&vm->store, &location, selector, NULL, NULL, error, sizeof(error));
     if (!rc) {
         memcpy(id, location.id, sizeof(id));
-        live = snag_session_is_live(&location);
+        live = snag_session_is_live(&vm->store, &location);
     }
     snag_session_close(&location);
     if (rc < 0) command_error(vm, error);

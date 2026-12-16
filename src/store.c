@@ -294,6 +294,21 @@ snag_session_close(struct snag_session *session)
     }
     snag_session_init(session);
 }
+int
+snag_store_lock_session_names(const struct snag_store *store, struct snag_directory_lock *lock,
+    char *error, size_t error_size)
+{
+    /* Bound contention so a stalled publisher cannot freeze another startup. */
+    uint64_t deadline = snag_monotonic_ms() + 5000u;
+    while (snag_directory_lock_acquire(store->sessions_fd, lock) < 0) {
+        if ((errno != EAGAIN && errno != EWOULDBLOCK) ||
+            snag_monotonic_ms() >= deadline || snag_sleep_ms(10u) < 0)
+            return snag_errorf(error, error_size, "cannot lock session names: %s",
+                strerror(errno));
+    }
+    return 0;
+}
+
 static int
 lock_session(int dir_fd, int *fd_out, char *error, size_t error_size)
 {
@@ -340,6 +355,25 @@ snag_store_open_session_files(
         return snag_errorf(error, error_size, "cannot seek event log: %s", strerror(errno));
     return native ? 1 : 0;
 }
+int
+snag_store_open_published_session_files(const struct snag_store *store,
+    struct snag_session *session, char *error, size_t error_size)
+{
+#ifdef _WIN32
+    struct snag_directory_lock names = {.fd = -1};
+    if (snag_store_lock_session_names(store, &names, error, error_size) < 0) return -1;
+    int format = snag_store_open_session_files(session, false, error, error_size);
+    int saved = errno;
+    if (snag_directory_lock_release(&names) < 0 && format >= 0)
+        return snag_errorf(error, error_size, "cannot release session names: %s", strerror(errno));
+    errno = saved;
+    return format;
+#else
+    (void)store;
+    return snag_store_open_session_files(session, false, error, error_size);
+#endif
+}
+
 static bool
 session_closure_event(const char *type)
 {

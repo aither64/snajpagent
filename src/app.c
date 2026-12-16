@@ -8759,7 +8759,7 @@ select_startup_session(
         rc = -1;
         goto out;
     }
-    if (live) *live = snag_session_is_live(&target);
+    if (live) *live = snag_session_is_live(&app.store, &target);
 out:
     snag_session_close(&target);
     snag_store_close(&app.store);

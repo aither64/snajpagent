@@ -7555,6 +7555,8 @@ with the native session files for inspection and recovery.
 Append-only native journal, created for new persisted sessions together with
 the two checkpoint slots and history index. The directory becomes visible
 after the first checkpoint receipt and cache frontier are verified.
+On Windows the provisional files are closed before publication, then the owner
+reopens the session before its first provider request.
 An existing native journal takes precedence over
 the legacy log. Resume validates its checkpoint receipts and bounded suffix;
 damaged native storage or unavailable required checkpoint data stops recovery.

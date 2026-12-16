@@ -98,22 +98,6 @@ native_name_available(struct snag_store *store, const char *id, char *error, siz
     return 0;
 }
 
-static int
-native_names_lock(struct snag_store *store, struct snag_directory_lock *lock,
-    char *error, size_t error_size)
-{
-    /* Concurrent creation only holds this lock for name checks and rename.
-     * Bound contention so a stalled publisher cannot freeze another startup. */
-    uint64_t deadline = snag_monotonic_ms() + 5000u;
-    while (snag_directory_lock_acquire(store->sessions_fd, lock) < 0) {
-        if ((errno != EAGAIN && errno != EWOULDBLOCK) ||
-            snag_monotonic_ms() >= deadline || snag_sleep_ms(10u) < 0)
-            return snag_errorf(error, error_size, "cannot lock session names: %s",
-                strerror(errno));
-    }
-    return 0;
-}
-
 int
 snag_store_persist_binary_session(struct snag_store *store, struct snag_session *prepared,
     char *error, size_t error_size)
@@ -136,12 +120,13 @@ snag_store_persist_binary_session(struct snag_store *store, struct snag_session 
     char stage[2u * SNAG_ID_HEX_LEN + sizeof(".creating--")];
     char *parent = NULL;
     char *final_path = NULL;
+    char *provisional_path = NULL;
     bool created = false;
     bool published = false;
     int index_fd = -1;
     int rc = -1;
     int final_error = 0;
-    if (native_names_lock(store, &names, error, error_size) < 0) goto out;
+    if (snag_store_lock_session_names(store, &names, error, error_size) < 0) goto out;
     if (native_name_available(store, prepared->id, error, error_size) < 0) goto out;
     if (snag_directory_lock_release(&names) < 0) goto out;
     if (snag_random_id(nonce) < 0) goto out;
@@ -181,21 +166,53 @@ snag_store_persist_binary_session(struct snag_store *store, struct snag_session 
     index_fd = -1;
     if (bootstrap_native_checkpoint(candidate, query_fd, NULL, error, error_size) < 0 ||
         snag_sync_file(query_fd) < 0) goto out;
-    if (native_names_lock(store, &names, error, error_size) < 0 ||
-        native_name_available(store, prepared->id, error, error_size) < 0 ||
-        snag_rename_at(store->sessions_fd, stage, store->sessions_fd, prepared->id) < 0)
+    if (snag_store_lock_session_names(store, &names, error, error_size) < 0 ||
+        native_name_available(store, prepared->id, error, error_size) < 0)
         goto out;
+    provisional_path = candidate->dir_path;
+    candidate->dir_path = NULL;
+#ifdef _WIN32
+    /* Windows can reject a directory rename while any of its children are open.
+     * Keep the namespace lock until the normal writer lock is held again. */
+    snag_session_close(candidate);
+#endif
+    if (snag_rename_at(store->sessions_fd, stage, store->sessions_fd, prepared->id) < 0) goto out;
     published = true;
-    int unlock_error = snag_directory_lock_release(&names) < 0 ? errno : 0;
-    free(candidate->dir_path);
     candidate->dir_path = final_path;
     final_path = NULL;
+#ifdef _WIN32
+    char open_error[256] = {0};
+    memcpy(candidate->id, prepared->id, sizeof(candidate->id));
+    candidate->dir_fd = snag_open_read_security_at(store->sessions_fd, prepared->id, true);
+    int format = -1;
+    if (candidate->dir_fd >= 0 && snag_store_verify_private_fd(candidate->dir_fd, true,
+            "published native session directory", open_error, sizeof(open_error)) == 0)
+        format = snag_store_open_session_files(candidate, false, open_error, sizeof(open_error));
+    int reopen_error = 0;
+    if (format < 0) reopen_error = errno;
+    else if (!format) reopen_error = EINVAL;
+#endif
+    int unlock_error = snag_directory_lock_release(&names) < 0 ? errno : 0;
+#ifdef _WIN32
+    if (!reopen_error && (snag_store_load_binary_session(candidate, SNAG_TAIL_REJECT,
+            open_error, sizeof(open_error)) < 0 ||
+            snag_session_binary_index_status(candidate, open_error, sizeof(open_error)) < 0))
+        reopen_error = errno;
+#endif
     *old = *prepared;
     *prepared = *candidate;
     snag_session_init(candidate);
     snag_session_close(old);
     /* The public name now belongs to the native owner even if durability fails. */
     int synced = snag_sync_dir(store->sessions_fd);
+#ifdef _WIN32
+    if (reopen_error) {
+        (void)snag_fail(error, error_size, reopen_error,
+            "session %s published but could not reopen: %s", prepared->id,
+            open_error[0] ? open_error : strerror(reopen_error));
+        goto out;
+    }
+#endif
     if (synced || unlock_error) {
         int why = synced < 0 ? errno : synced > 0 ? ENOTSUP : unlock_error;
         (void)snag_fail(error, error_size, why,
@@ -215,7 +232,7 @@ out:
         char *reason = strdup(message);
         if (reason) {
             (void)snag_errorf(error, error_size, "%s; provisional native session: %s",
-                reason, candidate->dir_path);
+                reason, provisional_path ? provisional_path : candidate->dir_path);
             free(reason);
         }
     }
@@ -225,6 +242,7 @@ out:
     snag_buf_free(&index);
     free(parent);
     free(final_path);
+    free(provisional_path);
     errno = final_error;
     return rc;
 }
