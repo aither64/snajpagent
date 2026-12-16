@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "audio_device.h"
+#include "fs.h"
 #include "pcm.h"
 #include "secret_source.h"
 #include <stdlib.h>
@@ -7,7 +8,6 @@
 
 #if SNAJPAGENT_AUDIO_DEVICE
 #include <speex/speex_echo.h>
-#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <unistd.h>

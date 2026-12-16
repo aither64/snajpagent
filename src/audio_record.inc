@@ -102,14 +102,16 @@ record_open(struct audio_recording **out, int directory, const char *id)
     const char *suffix[] = {"mic.s16le", "playback.s16le", "index.tsv"};
     FILE **files[] = {&r->track[0], &r->track[1], &r->index};
     unsigned int created = 0;
+    int saved;
     for (unsigned int i = 0; i < 3; ++i) {
         snprintf(path[i], sizeof(path[i]), "voice-audio-%s-%s", id, suffix[i]);
-        int fd = openat(directory, path[i], O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
-            0600);
+        int fd = snag_create_private_at(directory, path[i], true);
         if (fd < 0) goto failed;
         ++created;
         if (!(*files[i] = fdopen(fd, "wb"))) {
-            close(fd);
+            saved = errno;
+            (void)close(fd);
+            errno = saved;
             goto failed;
         }
     }
@@ -126,10 +128,11 @@ record_open(struct audio_recording **out, int directory, const char *id)
     *out = r;
     return 0;
 failed:
+    saved = errno;
     for (unsigned int i = 0; i < created; ++i) {
-        if (*files[i]) fclose(*files[i]);
-        unlinkat(directory, path[i], 0);
+        if (*files[i]) (void)fclose(*files[i]);
+        (void)snag_unlink_at(directory, path[i], false);
     }
     free(r);
-    return -1;
+    return snag_errno(saved);
 }
