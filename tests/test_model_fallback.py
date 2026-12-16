@@ -531,10 +531,15 @@ class ModelFallbackTests(unittest.TestCase):
         self.command('/fallback fake/two-model/high')
         self.command('/retry auto on', 'Automatic retry: ON')
         times = []
+        # One call has three transport attempts (initial plus two retries).
+        # Exhaust that budget on the primary and on three fallback calls.
+        transport_attempts = 3
+        failed_calls = 4
+        failed_attempts = transport_attempts * failed_calls
 
         def respond(handler, request, sequence):
             times.append(time.monotonic())
-            if sequence <= 4:
+            if sequence <= failed_attempts:
                 return self.overload(handler)
             self.provider.reply(handler, self.provider.response_body(
                 sequence, 'finished after overload').encode(), close_header=True)
@@ -542,12 +547,16 @@ class ModelFallbackTests(unittest.TestCase):
         self.provider.runtime_handler = respond
         os.write(self.owner.initial.master, b'Finish the harmless worksheet fixture.\r')
         self.completed()
-        self.assertEqual(self.models(), ['host-model'] + ['two-model'] * 4)
-        for start, next_request, minimum in zip(times[1:4], times[2:5], (.20, .40, .80)):
-            self.assertGreaterEqual(next_request - start, minimum)
+        self.assertEqual(self.models(), ['host-model'] * transport_attempts +
+                         ['two-model'] * (failed_attempts - transport_attempts + 1))
+        for group, minimum in enumerate((.20, .40, .80), start=2):
+            boundary = group * transport_attempts
+            self.assertGreaterEqual(times[boundary] - times[boundary - 1], minimum)
         events = self.owner.events()
         self.assertEqual(sum(e['type'] == 'turn_fallback_started' for e in events), 1)
-        self.assertEqual(sum(e['type'] == 'response_failed' for e in events), 4)
+        failures = [e['data'] for e in events if e['type'] == 'response_failed']
+        self.assertEqual([e['retry_count'] for e in failures], [2] * failed_calls)
+        self.assertEqual(sum(e['type'] == 'turn_recovery' for e in events), failed_calls - 1)
         self.assertFalse(any(e['type'] in ('turn_failed', 'tool_started') for e in events))
         os.write(self.owner.initial.master, b'Check the next worksheet fixture.\r')
         self.completed(2)
