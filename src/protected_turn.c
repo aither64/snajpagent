@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "protected_turn.h"
 #include "base.h"
+#include "config.h"
 #include "context.h"
 #include "irc.h"
 #include "json.h"
@@ -34,6 +35,24 @@ cycle_matches(const struct snag_protected_turn *turn, const json_t *data)
     return turn->response_open && same(data, "turn_id", turn->turn) &&
         same(data, "response_id", turn->response) &&
         snag_json_integer_u64(data, "cycle", &cycle) == 0 && cycle == turn->cycle;
+}
+
+static bool
+selection_valid(const json_t *data)
+{
+    return snag_json_bounded_string(json_object_get(data, "provider"),
+               SNAG_CONFIG_PROVIDER_NAME_MAX) &&
+        snag_json_bounded_string(json_object_get(data, "model"), SNAG_CONFIG_MODEL_MAX - 1u) &&
+        snag_json_bounded_string(json_object_get(data, "effort"), SNAG_CONFIG_EFFORT_MAX - 1u);
+}
+
+static bool
+selection_matches(const json_t *data, const json_t *selected)
+{
+    return selection_valid(data) &&
+        same(data, "provider", snag_json_string(selected, "provider")) &&
+        same(data, "model", snag_json_string(selected, "model")) &&
+        same(data, "effort", snag_json_string(selected, "effort"));
 }
 
 static int
@@ -141,6 +160,12 @@ begin_turn(struct snag_protected_turn *turn, uint64_t seq, const json_t *data)
     const char *id = event_id(data, "turn_id");
     const char *kind = snag_json_string(data, "input_kind");
     if (turn->start || !id || !plain_source(data)) return snag_errno(ENOTSUP);
+    json_t *primary = json_object_get(data, "config");
+    if (selection_valid(primary) && !same(primary, "provider", "codex")) {
+        turn->primary = json_incref(primary);
+    } else if (turn->mixed) {
+        return snag_errno(ENOTSUP);
+    }
     if (snag_string_in(kind, "direct")) {
         if (!turn->input || !plain_source(turn->input) ||
             !json_equal(json_object_get(turn->input, "text"), json_object_get(data, "text")))
@@ -252,6 +277,14 @@ start_response(struct snag_protected_turn *turn, uint64_t seq, const json_t *dat
         snag_json_integer_u64(data, "cycle", &cycle) < 0 || cycle != turn->cycle + 1u ||
         consume_steers(turn, seq, data) < 0)
         return snag_errno(ENOTSUP);
+    bool primary = turn->primary && selection_matches(data, turn->primary);
+    if (turn->mixed && (turn->fallback_dispatched ||
+            !(turn->fallback ? selection_matches(data, turn->fallback) : primary))) {
+        return snag_errno(ENOTSUP);
+    }
+    turn->primary_response = primary && !turn->fallback;
+    turn->fallback_dispatched = turn->fallback != NULL;
+    turn->fallback_failure = 0u;
     if (!turn->responses) turn->responses = json_object();
     if (json_object_set(turn->responses, id, json_true()) < 0) return -1;
     memcpy(turn->response, id, sizeof(turn->response));
@@ -318,6 +351,13 @@ end_response(struct snag_protected_turn *turn, uint64_t seq, const char *type, c
     bool partial = strcmp(type, "response_completed") != 0;
     const json_t *items = json_object_get(data, partial ? "partial_public" : "items");
     if (!cycle_matches(turn, data) || !json_is_array(items)) return snag_errno(EBADMSG);
+    if (turn->mixed && !partial) {
+        const char *scope = snag_json_string(data, "continuation_scope");
+        if (!scope || !same(data, "continuation_scope", scope) ||
+            !snag_hex_is_lower(scope, SNAG_SHA256_HEX_LEN)) {
+            return snag_errno(ENOTSUP);
+        }
+    }
     if (partial &&
         !(same(data, "origin", "user") && same(data, "reason", "cancelled") && turn->cancelled) &&
         !(same(data, "origin", "steering") && same(data, "reason", "steered")) &&
@@ -387,7 +427,8 @@ tool_event(struct snag_protected_turn *turn, uint64_t seq, const char *type, con
 }
 
 static int
-empty_failed_response(struct snag_protected_turn *turn, const char *type, const json_t *data)
+empty_failed_response(struct snag_protected_turn *turn, uint64_t seq, const char *type,
+    const json_t *data)
 {
     if (!cycle_matches(turn, data) || json_array_size(turn->fragments) ||
         json_array_size(json_object_get(data, "partial_public")) || turn->cancelled ||
@@ -397,7 +438,55 @@ empty_failed_response(struct snag_protected_turn *turn, const char *type, const 
                 !json_is_false(json_object_get(data, "new_input")) ||
                 json_object_get(data, "policy"))))
         return snag_errno(ENOTSUP);
+    if (turn->primary_response && !strcmp(type, "response_failed")) {
+        uint64_t retries, attempts;
+        if (json_is_array(json_object_get(data, "partial_public")) &&
+            snag_json_integer_u64(data, "retry_count", &retries) == 0 && !retries &&
+            snag_json_integer_u64(data, "turn_retry_attempts", &attempts) == 0 && attempts == 1u) {
+            turn->fallback_failure = seq;
+        }
+    }
     turn->response_open = false;
+    return 0;
+}
+
+static void
+fallback_reset(struct snag_protected_turn *turn)
+{
+    json_decref(turn->fallback);
+    turn->fallback = NULL;
+    turn->fallback_dispatched = false;
+}
+
+static int
+fallback_started(struct snag_protected_turn *turn, uint64_t seq, const json_t *data)
+{
+    /* The managed writer emits this event after checking structured availability. */
+    if (!turn->fallback_failure || turn->fallback_failure != seq - 1u ||
+        !turn->primary || turn->fallback || turn->response_open || turn->cancelled ||
+        !same(data, "turn_id", turn->turn) || !selection_valid(data) ||
+        !same(data, "provider", "codex")) {
+        if (turn->mixed) return snag_errno(ENOTSUP);
+        fallback_reset(turn);
+        return 0;
+    }
+    turn->fallback = json_incref((json_t *)data);
+    turn->fallback_failure = 0u;
+    return 0;
+}
+
+static int
+fallback_return(struct snag_protected_turn *turn, const json_t *data)
+{
+    if (turn->mixed && (!turn->primary || !turn->fallback_dispatched || !turn->fallback ||
+            turn->response_open || !same(data, "turn_id", turn->turn) ||
+            !same(data, "old_provider", snag_json_string(turn->fallback, "provider")) ||
+            !same(data, "old_model", snag_json_string(turn->fallback, "model")) ||
+            !same(data, "old_effort", snag_json_string(turn->fallback, "effort")) ||
+            !same(data, "new_effort", snag_json_string(turn->primary, "effort")))) {
+        return snag_errno(ENOTSUP);
+    }
+    fallback_reset(turn);
     return 0;
 }
 
@@ -411,7 +500,8 @@ compact_event(struct snag_protected_turn *turn, uint64_t seq, const char *type, 
         const char *source = snag_json_string(data, "source_sha256");
         const char *scope = snag_json_string(data, "continuation_scope");
         uint64_t through;
-        if (turn->compact[0] || strcmp(old ? old : "", turn->summary) ||
+        if ((turn->mixed && turn->fallback) || turn->compact[0] ||
+            strcmp(old ? old : "", turn->summary) ||
             !source || !snag_hex_is_lower(source, SNAG_SHA256_HEX_LEN) ||
             !scope || !snag_hex_is_lower(scope, SNAG_SHA256_HEX_LEN) ||
             snag_json_integer_u64(data, "source_seq", &through) < 0 ||
@@ -421,6 +511,7 @@ compact_event(struct snag_protected_turn *turn, uint64_t seq, const char *type, 
         memcpy(turn->compact, id, sizeof(turn->compact));
         memcpy(turn->compact_source, source, sizeof(turn->compact_source));
         memcpy(turn->compact_scope, scope, sizeof(turn->compact_scope));
+        if (turn->fallback) fallback_reset(turn);
         return 0;
     }
     if (strcmp(turn->compact, id)) return snag_errno(EBADMSG);
@@ -443,13 +534,18 @@ static int
 close_turn(struct snag_protected_turn *turn, uint64_t seq, const char *type, const json_t *data)
 {
     if (!turn->start || !turn->sampled || turn->response_open || turn->compact[0] ||
-        json_object_size(turn->calls) ||
-        !same(data, "turn_id", turn->turn))
+        json_object_size(turn->calls) || !same(data, "turn_id", turn->turn))
         return snag_errno(ENOTSUP);
+    bool pending_fallback = turn->fallback && !turn->fallback_dispatched;
     if (!strcmp(type, "turn_interrupted")) {
-        if (!turn->cancelled || !same(data, "origin", "user") || !same(data, "reason", "cancelled"))
+        /* Missing entitlement can withdraw a qualified fallback before it sends a response. */
+        bool user = turn->cancelled && same(data, "origin", "user");
+        bool withdrawn = pending_fallback && !turn->cancelled && same(data, "origin", "recovery");
+        if (!(user || withdrawn) || !same(data, "reason", "cancelled"))
             return snag_errno(ENOTSUP);
         turn->outcome = "turn_interrupted";
+    } else if (turn->mixed && pending_fallback) {
+        return snag_errno(ENOTSUP);
     } else if (!strcmp(type, "turn_completed_silent")) {
         if (turn->cancelled || turn->final[0] || !same(data, "response_id", turn->response))
             return snag_errno(ENOTSUP);
@@ -509,12 +605,14 @@ snag_protected_turn_event(struct snag_protected_turn *turn, uint64_t seq, const 
         return 0;
     }
     if (!strcmp(type, "turn_started")) return begin_turn(turn, seq, data);
+    if (!strcmp(type, "turn_fallback_started")) return fallback_started(turn, seq, data);
+    if (!strcmp(type, "turn_model_changed")) return fallback_return(turn, data);
     if (!strcmp(type, "response_started")) return start_response(turn, seq, data);
     if (!strcmp(type, "response_output")) return response_output(turn, data);
     if (snag_string_in(type, "response_completed response_interrupted"))
         return end_response(turn, seq, type, data);
     if (snag_string_in(type, "response_failed response_capacity_rejected"))
-        return empty_failed_response(turn, type, data);
+        return empty_failed_response(turn, seq, type, data);
     if (snag_string_in(type, "tool_started tool_finished"))
         return tool_event(turn, seq, type, data);
     if (!strcmp(type, "turn_cancel_requested") && turn->start && !turn->cancelled &&
@@ -526,13 +624,13 @@ snag_protected_turn_event(struct snag_protected_turn *turn, uint64_t seq, const 
         return close_turn(turn, seq, type, data);
     if (snag_string_in(type,
             "session_created session_named session_options session_checkpoint "
-            "cwd_changed banner_updated model_selection_changed turn_model_changed effort_changed "
+            "cwd_changed banner_updated model_selection_changed effort_changed "
             "context_selection_changed command_shell_changed service_tier_changed "
             "fallback_changed control_requested control_started control_finished "
             "input_admitted steering_updated steering_deferred future_queue_state "
             "goal_started goal_replaced goal_reworded goal_locked goal_paused goal_blocked "
             "goal_completed goal_resumed goal_cancelled goal_blocked_wait_for retry_auto_changed "
-            "turn_yield_requested turn_recovery turn_fallback_started process_output "
+            "turn_yield_requested turn_recovery process_output "
             "process_closed irc_snapshot irc_admitted irc_sleep_set irc_sleep_woke rule_log "
             "rule_transform"))
         return 0;
@@ -549,6 +647,8 @@ snag_protected_turn_close(struct snag_protected_turn *turn)
     json_decref(turn->fragments);
     json_decref(turn->input);
     json_decref(turn->responses);
+    json_decref(turn->primary);
+    json_decref(turn->fallback);
     snag_buf_free(&turn->irc_sources);
     *turn = (struct snag_protected_turn){0};
 }
@@ -574,6 +674,7 @@ snag_protected_turn_advance(struct snag_protected_turn *turn)
     json_t *queue = turn->queue;
     struct snag_buf irc_sources = turn->irc_sources;
     uint64_t last_irc_input = turn->last_irc_input;
+    bool mixed = turn->mixed;
     turn->queue = turn->steers = NULL;
     turn->irc_sources = (struct snag_buf){0};
     snag_protected_turn_close(turn);
@@ -582,6 +683,7 @@ snag_protected_turn_advance(struct snag_protected_turn *turn)
     turn->irc_sources = irc_sources;
     turn->last_irc_input = last_irc_input;
     turn->last_close = last_close;
+    turn->mixed = mixed;
     memcpy(turn->summary, summary, sizeof(turn->summary));
 }
 

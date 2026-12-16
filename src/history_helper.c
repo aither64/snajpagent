@@ -1908,9 +1908,17 @@ startup_passive_record(const char *type, const json_t *data)
     if (snag_string_in(type, "session_named session_options session_checkpoint irc_snapshot"))
         return true;
     struct snag_irc_event event;
-    return type && !strcmp(type, "irc_event_v2") &&
-        snag_irc_event_record_read(type, data, &event) == 0 &&
-        !event.input && !event.urgent && !event.reply;
+    if (!snag_string_in(type, "irc_event irc_event_v2") ||
+        snag_irc_event_record_read(type, data, &event) < 0 ||
+        event.input || event.urgent || event.reply) {
+        return false;
+    }
+    /* Local stream removal emits an unrouted status after its scoped disconnects. */
+    return event.routed ||
+        (event.kind == SNAG_IRC_DISCONNECTED && event.classified &&
+            !event.local && !event.historical && !event.stream[0] && !event.sequence &&
+            snag_irc_stream_endpoint_valid(event.endpoint) &&
+            !strcmp(event.text, "endpoint removed"));
 }
 
 static int
@@ -2266,9 +2274,44 @@ struct protected_restore {
     struct protected_pager *pager;
     snag_protected_scope_fn scope;
     void *opaque;
+    const struct snag_wire_secrets *chat_masks;
     char provider[SNAG_CONFIG_PROVIDER_NAME_MAX + 1u], model[SNAG_MODEL_MAX_BYTES];
+    char effort[SNAG_EFFORT_MAX_BYTES];
     bool completed;
 };
+
+static bool
+protected_chat_text(const char *text, const struct snag_wire_secrets *masks, uint64_t deadline)
+{
+    struct snag_buf preview = {.max = SNAG_VM_PREVIEW_BYTES};
+    size_t size = strlen(text);
+    bool safe = snag_vm_terminal_preview(&preview, text, size, masks, deadline) == 0 &&
+        preview.len == size && (!size || !memcmp(preview.data, text, size));
+    snag_buf_free(&preview);
+    return safe;
+}
+
+static bool
+protected_chat_record(struct protected_restore *restore, const char *type, const json_t *data)
+{
+    struct snag_irc_event event;
+    if (snag_irc_event_record_read(type, data, &event) < 0) return false;
+    if (event.kind != SNAG_IRC_MESSAGE && event.kind != SNAG_IRC_NOTICE) return true;
+
+    uint64_t deadline = restore->pager->read.deadline;
+    return protected_chat_text(event.text, restore->chat_masks, deadline) &&
+        protected_chat_text(event.nick, restore->chat_masks, deadline);
+}
+
+static bool
+protected_restore_selection(const struct protected_restore *restore, const json_t *data)
+{
+    const char *provider = snag_json_string(data, "provider");
+    const char *model = snag_json_string(data, "model");
+    const char *effort = snag_json_string(data, "effort");
+    return provider && model && effort &&
+        restore->scope(restore->opaque, provider, model, effort, NULL);
+}
 
 static int
 protected_restore_record(void *opaque, const struct snag_binary_record *record, uint64_t seq,
@@ -2276,21 +2319,41 @@ protected_restore_record(void *opaque, const struct snag_binary_record *record, 
     const char *type, json_t *data)
 {
     struct protected_restore *restore = opaque;
+    bool mixed = restore->pager->turn.mixed;
+    if (restore->chat_masks && snag_string_in(type, "irc_event irc_event_v2") &&
+        !protected_chat_record(restore, type, data)) {
+        return snag_errno(ENOTSUP);
+    }
     if (type && !strcmp(type, "response_started")) {
         if (!snag_strcpy(restore->provider, sizeof(restore->provider),
                 snag_json_string(data, "provider")) ||
-            !snag_strcpy(restore->model, sizeof(restore->model), snag_json_string(data, "model")))
+            !snag_strcpy(restore->model, sizeof(restore->model), snag_json_string(data, "model"))) {
             return snag_errno(ENOTSUP);
+        }
+        if (mixed && (!protected_restore_selection(restore, data) ||
+                !snag_strcpy(restore->effort, sizeof(restore->effort),
+                    snag_json_string(data, "effort")))) {
+            return snag_errno(ENOTSUP);
+        }
+    } else if (mixed && type && !strcmp(type, "turn_started")) {
+        if (!protected_restore_selection(restore, json_object_get(data, "config"))) {
+            return snag_errno(ENOTSUP);
+        }
+    } else if (mixed && type && !strcmp(type, "turn_fallback_started")) {
+        if (!protected_restore_selection(restore, data)) return snag_errno(ENOTSUP);
     } else if (type && !strcmp(type, "response_completed")) {
-        if (!restore->scope(restore->opaque, restore->provider, restore->model,
-                snag_json_string(data, "continuation_scope")))
+        const char *scope = snag_json_string(data, "continuation_scope");
+        if ((mixed && !scope) || !restore->scope(restore->opaque, restore->provider,
+                restore->model, mixed ? restore->effort : NULL, scope)) {
             return snag_errno(ENOTSUP);
+        }
         restore->completed = true;
     } else if (type && !strcmp(type, "compaction_started")) {
         const char *model = snag_json_string(data, "compaction_model");
-        if (!restore->scope(restore->opaque, NULL, model,
-                snag_json_string(data, "continuation_scope")))
+        const char *scope = snag_json_string(data, "continuation_scope");
+        if ((mixed && !scope) || !restore->scope(restore->opaque, NULL, model, NULL, scope)) {
             return snag_errno(ENOTSUP);
+        }
     }
     return protected_pair_record(restore->pager, record, seq, before, after, type, data);
 }
@@ -2309,8 +2372,8 @@ writer_at_cut(const struct snag_session *writer, const struct snag_journal_curso
 int
 snag_history_restore_protected_turns(struct snag_store *store, struct snag_session *writer,
     const struct snag_journal_cursor *cut, uint64_t original, const char *request,
-    const json_t *startup, snag_protected_scope_fn scope, void *opaque,
-    struct snag_protected_turn *restored)
+    const json_t *startup, bool mixed, const struct snag_wire_secrets *chat_masks,
+    snag_protected_scope_fn scope, void *opaque, struct snag_protected_turn *restored)
 {
     snag_file_info directory, journal;
     if (!writer_at_cut(writer, cut) || !scope || (startup && !startup_valid(startup, cut)) ||
@@ -2327,10 +2390,14 @@ snag_history_restore_protected_turns(struct snag_store *store, struct snag_sessi
     struct protected_pager *pager = protected_pager_open(store, writer->id, instance,
         &input, NULL, NULL, startup, true);
     if (!pager) return -1;
+    pager->turn.mixed = mixed;
+    if (mixed) pager->clean_possible = false;
     pager->read.restoring = true;
     pager->read.deadline = snag_monotonic_ms() + 5000u;
     pager->read.last = cut->next_seq - 1u;
-    struct protected_restore restore = {.pager = pager, .scope = scope, .opaque = opaque};
+    struct protected_restore restore = {
+        .pager = pager, .scope = scope, .opaque = opaque, .chat_masks = chat_masks,
+    };
     uint64_t staged = 0u, checked = 0u;
     int rc = 1;
     for (unsigned int pass = 0u; rc == 1 && pass < 4u; ++pass)
@@ -2341,7 +2408,7 @@ snag_history_restore_protected_turns(struct snag_store *store, struct snag_sessi
         if (!rc) break;
     }
     bool empty = startup && pager->startup_verified && pager->startup_passive && !pager->count;
-    bool closed = rc == 0 && (empty || (restore.completed && pager->count)) &&
+    bool closed = rc == 0 && (empty || ((mixed || restore.completed) && pager->count)) &&
         pager->turn_possible && !pager->turn_close &&
         !pager->turn.start && !pager->turn.input && !pager->turn.compact[0] &&
         pager->count == writer->turn_count && checked == cut->next_seq - 1u &&

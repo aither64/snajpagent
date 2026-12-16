@@ -106,8 +106,10 @@ struct app_state {
     bool managed_scoped_goal_arm, managed_scoped_goal_work;
 #if SNAJPAGENT_VM
     bool managed_subscription_primary, managed_subscription_protection_failed;
+    bool managed_team_fallback;
     bool managed_subscription_transition, managed_subscription_gateway_covered;
     uint64_t managed_resume_hold_seq;
+    uint64_t managed_team_fallback_raw_after;
     char managed_subscription_account[SNAG_ACCOUNT_ID_MAX + 1u];
     char managed_subscription_auth_revision[SNAG_AUTH_REVISION_MAX + 1u];
     struct snag_secret_set managed_subscription_secrets;
@@ -580,6 +582,15 @@ int snag_app_provider_activity(struct app_state *app, bool active);
 int snag_app_irc_event(void *opaque, const struct snag_irc_event *event);
 bool snag_app_irc_admitting(const struct app_state *);
 bool snag_app_irc_key_only(const struct app_state *);
+#if SNAJPAGENT_VM
+/* Copy the original live writer's bounded masks and check its current sources.
+ * The optional revision buffer has room for SNAG_AUTH_REVISION_MAX + 1 bytes.
+ * Exact original revision is required at covered shutdown and restore. */
+const struct snag_wire_secrets *snag_app_team_fallback_live_secrets(
+    const struct app_state *, uint64_t deadline);
+bool snag_app_team_fallback_masks(struct app_state *, struct snag_secret_set *, uint64_t deadline,
+    char *revision);
+#endif
 void snag_app_irc_fence(struct app_state *);
 #if defined(__linux__) && SNAJPAGENT_VM
 json_t *snag_app_irc_history_read(void *, const json_t *);
