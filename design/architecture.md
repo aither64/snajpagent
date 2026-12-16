@@ -395,8 +395,9 @@ fallback-start event commits, the loop retains that selection through preparatio
 and consumes the override at `response_started`. Before the next call,
 `turn_model_changed` restores primary preferences, including when model identities
 match but context windows differ. Resume also restores primary before sending.
-With automatic retry enabled, an explicit `server_is_overloaded` response
-from the fallback, before any output or tool activity, leaves that call pending.
+With automatic retry enabled, if both the primary and fallback explicitly
+report `server_is_overloaded`, the fallback call stays pending if it produced
+no output or tool activity.
 The process retries the same fallback with cancellable backoff. Policy stops
 and other failures keep their existing behavior. Each separate primary call
 can select fallback again. The shared prompt refreshes at the same

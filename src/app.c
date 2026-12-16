@@ -5981,6 +5981,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         (!continuing && app->session.last_turn_failed && !strcmp(prompt, "/retry"));
     enum { FALLBACK_NONE, FALLBACK_PREPARE, FALLBACK_READY } fallback = FALLBACK_NONE;
     bool fallback_history_only = false;
+    bool fallback_from_overload = false;
     unsigned int next_cycle = continuing ? app->session.active_cycle + 1u : 1u;
     struct snag_credential credential;
     struct snag_response_graph graph;
@@ -6653,6 +6654,11 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 provider_retry_count, &provider_failure, error, sizeof(error));
             if (fallback_rc < 0) goto fail;
             if (fallback_rc > 0) {
+                fallback_from_overload = !classification.policy && !cyber_clarifications &&
+                    (!strcmp(provider_failure.code, "server_is_overloaded") ||
+                        !strcmp(provider_failure.type, "server_is_overloaded")) &&
+                    snag_provider_failure_retryable(provider_failure.http_status,
+                        provider_failure.code, provider_failure.type);
                 fallback = FALLBACK_PREPARE;
                 continue;
             }
@@ -6724,7 +6730,8 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             /* An explicit, empty overload on the fallback means this call did
              * not complete. Unlike an identical terminal rejection, repeating
              * it later is useful; no accepted output or calls are replayed. */
-            if (fallback_call && !classification.policy && !retry->new_input &&
+            if (fallback_call && fallback_from_overload && !classification.policy &&
+                !retry->new_input &&
                 !app->stream_failed && !app->stream_item_seen && !app->partial_count &&
                 !graph.count && snag_app_retry_allowed(app) &&
                 (!strcmp(provider_failure.code, "server_is_overloaded") ||
