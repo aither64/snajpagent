@@ -3123,6 +3123,9 @@ A peer can start with
 and wait for a message that mentions it by name. The lead can accept its
 opening prompt while members join the room. Work starts when the supervisor
 confirms that everyone has joined.
+After a login refresh, a managed team may retain readable history without
+being able to resume. Resuming requires the same verified login revision
+for every member.
 .PP
 The launcher can configure two API-key profiles or pair an API-key profile
 with a Codex subscription. For the latter, start on the first profile with
@@ -3135,17 +3138,18 @@ subscription account.
 Leave exact token counting off.
 .PP
 With a subscription profile, SV/1 withholds both the live prompt and the
-reply preview, even after a switch back to the API key. Protected history
-shows the masked prompt and final answer. The owner can reuse private
-reasoning items only for the same provider, endpoint, model and account.
+reply preview. The owner can reuse private reasoning items only for the
+same provider, endpoint, model and account. In a session with selectable
+profiles, protected history shows the masked prompt and final answer.
 A reload attempt, automatic compaction or a gap in protection stops
 coverage at the last verified exchange.
 .PP
-The launcher can set a fixed subscription fallback for the API-key
-profile. If the first request returns an unambiguous availability error
-(HTTP 502, 503 or 504) before any output or tool activity, the owner
-can try the subscription once. Policy and authorization failures stop
-the attempt. The next request uses the selected primary again.
+The launcher can set a fixed subscription fallback for the API-key profile.
+An unambiguous availability error (HTTP 502, 503 or 504) can trigger one
+subscription attempt before the failed call produces any output or tool
+activity. With selectable profiles, only the first call of a turn qualifies.
+Policy and authorization failures stop the attempt. The next request uses
+the selected primary again.
 .B fallback_daybreak
 requires the subscription catalog to confirm access to the requested
 model, effort and Daybreak program. Selecting the subscription as the
@@ -3669,6 +3673,14 @@ A subscription provider with
 handles only structured availability failures reported as HTTP 502, 503 or 504.
 Policy decisions, authorization failures and ambiguous gateway responses stay
 on their normal failure paths. See the provider setting for eligibility.
+.sp
+In a managed session, run
+.B /fallback
+without arguments to see the supervisor's selection. Only the supervisor can
+change it. In a fixed IRC team with Daybreak enabled, each agent can retry an
+eligible failed gateway call once through the subscription. The next call
+starts on the gateway, even when it returns a tool result. Private IRC replies
+stay on the gateway.
 .TP
 .BR /fast " [on|ultra|off|status]"
 Show or set the requested service tier.

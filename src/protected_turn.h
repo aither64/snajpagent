@@ -7,6 +7,7 @@
 
 struct snag_protected_turn {
     json_t *queue, *steers, *items, *calls, *fragments, *input, *responses;
+    json_t *primary, *fallback;
     struct snag_buf irc_sources;
     uint64_t last_irc_input;
     const char *kind, *outcome;
@@ -16,8 +17,10 @@ struct snag_protected_turn {
     char compact[SNAG_ID_HEX_LEN + 1u], summary[SNAG_ID_HEX_LEN + 1u];
     char compact_source[SNAG_SHA256_HEX_LEN + 1u], compact_scope[SNAG_SHA256_HEX_LEN + 1u];
     uint64_t last_close;
+    uint64_t fallback_failure;
     size_t final_row; /* One-based position of a completed assistant final answer. */
     bool input_irc, sampled, response_open, cancelled;
+    bool mixed, primary_response, fallback_dispatched;
 };
 
 void snag_protected_turn_close(struct snag_protected_turn *);

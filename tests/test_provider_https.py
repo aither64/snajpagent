@@ -21,7 +21,7 @@ def event(kind, **data):
     return ("data: " + json.dumps({"type": kind, **data}) + "\n\n").encode()
 
 
-def response(partial=False):
+def response(partial=False, *, text="HTTPS answer once"):
     item = {"id": "message", "type": "message", "status": "in_progress",
             "role": "assistant", "phase": "final_answer", "content": []}
     position = {"item_id": "message", "output_index": 0, "content_index": 0}
@@ -30,7 +30,7 @@ def response(partial=False):
     body += event("response.output_item.added", output_index=0, item=item)
     body += event("response.content_part.added", **position,
                   part={"type": "output_text", "text": "", "annotations": []})
-    text = "partial answer" if partial else "HTTPS answer once"
+    text = "partial answer" if partial else text
     body += event("response.output_text.delta", **position, delta=text)
     if partial:
         return body
@@ -43,10 +43,11 @@ def response(partial=False):
     return body
 
 
-def tool_response(attempt):
+def tool_response(attempt, *, name="exec_command", arguments=None):
+    if arguments is None:
+        arguments = {"command": "printf fixture", "max_output_bytes": 128}
     item = {"id": f"item-{attempt}", "type": "function_call", "status": "completed",
-            "call_id": f"call-{attempt}", "name": "exec_command",
-            "arguments": json.dumps({"command": "printf fixture", "max_output_bytes": 128})}
+            "call_id": f"call-{attempt}", "name": name, "arguments": json.dumps(arguments)}
     identity = f"response-{attempt}"
     body = event("response.created", response={"id": identity, "status": "in_progress",
                                                "output": []})

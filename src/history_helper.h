@@ -11,14 +11,16 @@ struct snag_journal_cursor;
 struct snag_protected_turn;
 struct snag_session;
 struct snag_store;
+struct snag_wire_secrets;
 
 typedef bool (*snag_protected_scope_fn)(void *, const char *provider, const char *model,
-    const char *scope);
+    const char *effort, const char *scope);
 /* The caller owns an idle writer at this exact cut and checks its sources.
  * Success transfers only the verified typed producer frontier. */
 int snag_history_restore_protected_turns(struct snag_store *, struct snag_session *,
     const struct snag_journal_cursor *, uint64_t initial, const char *request,
-    const json_t *startup, snag_protected_scope_fn, void *, struct snag_protected_turn *);
+    const json_t *startup, bool mixed, const struct snag_wire_secrets *chat_masks,
+    snag_protected_scope_fn, void *, struct snag_protected_turn *);
 json_t *snag_history_startup(uint64_t end, const char *sha256, const char *context_sha256);
 
 int snag_history_helper_main(int argc, char **argv);

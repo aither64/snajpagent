@@ -10,6 +10,29 @@ from pathlib import Path
 READER = Path(__file__).resolve().with_name("test_store")
 
 
+def journal_frames(path):
+    """Decode just the fixed-block wire envelope, independently of the C reader."""
+    data = path.read_bytes()
+    assert data[:8] == b"SNAGJNL\0"
+    offset = 96
+    while offset < len(data):
+        end = data.index(0, offset)
+        wire = data[offset:end]
+        decoded = bytearray()
+        for block in range(0, len(wire), 255):
+            chunk = wire[block:block + 255]
+            at = 0
+            while at < len(chunk):
+                count = chunk[at]
+                decoded.extend(chunk[at + 1:at + count])
+                at += count
+                if at < len(chunk):
+                    decoded.append(0)
+        assert decoded[:8] == b"SNAGBAT\0"
+        yield offset, end + 1, decoded
+        offset = end + 1
+
+
 def journal_paths(dotdir):
     sessions = Path(dotdir) / "sessions"
     paths = {path.parent: path for path in sessions.glob("*/events.jsonl")}

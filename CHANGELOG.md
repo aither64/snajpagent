@@ -88,6 +88,10 @@
 - Let a version 2 IRC supervisor join several managed sessions to one room
   and release or reconnect a member independently.
 
+- Managed IRC teams can use a fixed Daybreak subscription fallback for
+  eligible gateway failures. Shared requests return to the gateway after
+  the failed call is retried.
+
 - Fix Ctrl-C on plain POSIX terminals so it interrupts `/compact` while the
   command checks model limits.
 

@@ -411,6 +411,31 @@ irc_history_route(const struct app_state *app, struct snag_irc_conversation_targ
     return false;
 }
 
+static bool
+irc_history_masks(struct app_state *app, struct snag_secret_set *secrets, uint64_t deadline,
+    char *revision)
+{
+    /* A provider call can still be capturing literals for this journal. */
+    return app->protected_turn.enabled && app->protected_turn.rich &&
+        !app->provider_active && !app->session.response_open &&
+        snag_app_team_fallback_masks(app, secrets, deadline, revision);
+}
+
+static bool
+irc_history_masks_current(struct app_state *app, const struct snag_secret_set *before,
+    uint64_t deadline, const char *revision)
+{
+    struct snag_secret_set after = {0};
+    char current[SNAG_AUTH_REVISION_MAX + 1u];
+    bool same = irc_history_masks(app, &after, deadline, current) &&
+        !strcmp(revision, current) && before->wire.count == after.wire.count;
+    for (size_t i = 0u; same && i < after.wire.count; ++i) {
+        same = !strcmp(before->wire.values[i], after.wire.values[i]);
+    }
+    snag_secret_set_free(&after);
+    return same;
+}
+
 json_t *
 snag_app_irc_history_read(void *opaque, const json_t *request)
 {
@@ -421,7 +446,9 @@ snag_app_irc_history_read(void *opaque, const json_t *request)
     const char *instance = snag_json_bounded_string(json_object_get(request, "instance"),
         SNAG_ID_HEX_LEN);
     bool retained = json_integer_value(json_object_get(request, "retained")) == 1;
-    if (!app->irc_supervised || !snag_app_irc_key_only(app) || !session ||
+    bool mixed = app->managed_team_fallback;
+    if (!app->irc_supervised || app->irc_history_sources_changed ||
+        (!mixed && !snag_app_irc_key_only(app)) || !session ||
         strcmp(session, app->session.id) || !instance || strcmp(instance, app->ui.view_instance) ||
         snag_view_conversation_read(json_object_get(request, "route"), &target) < 0 ||
         (target.kind == SNAG_IRC_QUERY &&
@@ -430,21 +457,26 @@ snag_app_irc_history_read(void *opaque, const json_t *request)
             (!snag_app_irc_admitting(app) || !irc_history_route(app, &target)))) {
         return NULL;
     }
-    /* A key-only launch never refreshes its retained sources before a reload. */
     uint64_t deadline = snag_monotonic_ms() + 5000u;
     struct snag_secret_set secrets = {0};
     json_t *result = NULL;
-    if (snag_secret_set_build_retained_until(&secrets, app->config, NULL, deadline, NULL, 0u) ==
-            0 && secrets.checked_config && !secrets.unresolved_sources && secrets.wire.count) {
-        result = snag_ui_irc_history_read(&app->session, &target, request, &secrets.wire, deadline);
+    char revision[SNAG_AUTH_REVISION_MAX + 1u];
+    /* Remasking is authorized by the original writer's continuous set. */
+    bool covered = mixed ? irc_history_masks(app, &secrets, deadline, revision)
+        : snag_secret_set_build_retained_until(&secrets, app->config, NULL, deadline, NULL, 0u) ==
+            0 && secrets.checked_config && !secrets.unresolved_sources && secrets.wire.count;
+    if (covered) {
+        result = snag_ui_irc_history_read(
+            &app->session, &target, request, &secrets.wire, deadline);
     }
-    snag_secret_set_free(&secrets);
-    if (result && ((target.kind == SNAG_IRC_QUERY &&
+    if (result && ((mixed && !irc_history_masks_current(app, &secrets, deadline, revision)) ||
+        (target.kind == SNAG_IRC_QUERY &&
             !snag_irc_saved_query(app->session.irc_conversations, &target)) ||
         (!retained && (!snag_app_irc_admitting(app) || !irc_history_route(app, &target))))) {
         json_decref(result);
         result = NULL;
     }
+    snag_secret_set_free(&secrets);
     return result;
 }
 
@@ -534,6 +566,37 @@ snag_app_irc_fence(struct app_state *app)
     app->irc_background_since_ms = 0u;
 }
 
+static int
+protect_irc_message(struct app_state *app, struct snag_irc_event *event)
+{
+#if SNAJPAGENT_VM
+    if (app->managed_team_fallback &&
+        (event->kind == SNAG_IRC_MESSAGE || event->kind == SNAG_IRC_NOTICE)) {
+        uint64_t deadline = snag_monotonic_ms() + 1000u;
+        const struct snag_wire_secrets *masks = snag_app_team_fallback_live_secrets(app, deadline);
+        struct snag_buf body = {.max = SNAG_VM_PREVIEW_BYTES};
+        struct snag_buf nick = {.data = (unsigned char *)event->nick, .len = strlen(event->nick)};
+        bool safe = masks &&
+            snag_vm_preview_rescan(&nick, masks, deadline) == 0 &&
+            snag_vm_terminal_preview(&body, event->text, strlen(event->text), masks,
+                deadline) == 0 && body.len < sizeof(event->text);
+        if (safe) {
+            if (body.len) memcpy(event->text, body.data, body.len);
+            event->text[body.len] = '\0';
+        }
+        snag_buf_free(&body);
+        if (!safe) {
+            managed_subscription_protection_lost(app);
+            return snag_errno(ENOTSUP);
+        }
+    }
+#else
+    (void)app;
+    (void)event;
+#endif
+    return 0;
+}
+
 int
 snag_app_irc_event(void *opaque, const struct snag_irc_event *event)
 {
@@ -555,6 +618,7 @@ snag_app_irc_event(void *opaque, const struct snag_irc_event *event)
         query.input = query.urgent = query.reply = false;
         query.reply_captured = false;
         query.reply_conversation[0] = query.reply_membership[0] = '\0';
+        if (protect_irc_message(app, &query) < 0) return -1;
         int rc = snag_app_commit_private_irc(app, &query, &sequence);
         if (rc < 0) return rc;
         if (query.route.identity == SNAG_IRC_OPERATOR)
@@ -563,7 +627,7 @@ snag_app_irc_event(void *opaque, const struct snag_irc_event *event)
                 .data.irc = &query});
         if (query.kind == SNAG_IRC_MESSAGE && query.route.direction == SNAG_IRC_INCOMING &&
             !query.local && !query.historical && snag_app_model_enabled(app) &&
-            snag_app_irc_admitting(app) && snag_app_irc_key_only(app))
+            snag_app_irc_admitting(app))
             snag_app_irc_private_enqueue(app, &query, sequence);
         return 0;
     }
@@ -614,6 +678,7 @@ snag_app_irc_event(void *opaque, const struct snag_irc_event *event)
     }
     if (snag_irc_event_capture_reply(&accepted, app->session.irc_conversations, mapping) < 0)
         return -1;
+    if (protect_irc_message(app, &accepted) < 0) return -1;
     if (snag_app_commit_event(app, event->routed ? "irc_event_v2" : "irc_event",
             snag_irc_event_data(&accepted), error, sizeof(error)) < 0)
         return -1;
@@ -630,14 +695,15 @@ snag_app_irc_event(void *opaque, const struct snag_irc_event *event)
         } else if (send && json_object_set_new(send, "state",
             json_integer(event->route.delivery)) < 0) return -1;
         if (send && event->route.revised &&
-            json_object_set_new(send, "revised_text", json_string(event->text)) < 0) return -1;
+            json_object_set_new(send, "revised_text", json_string(accepted.text)) < 0) return -1;
     }
     /* Catch-up restores routing and context; chat bodies are read on /history. */
     bool gap = event->kind == SNAG_IRC_HISTORY_READY &&
         !strncmp(event->text, "history gap", 11u);
     bool history = !gap && (event->historical || event->kind == SNAG_IRC_HISTORY_READY);
+    const struct snag_irc_event *display = strcmp(event->text, accepted.text) ? &accepted : event;
     if (snag_ui_send(&app->ui, (struct snag_ui_command){
-            .kind = history ? SNAG_UI_CONVERSATION : SNAG_UI_IRC, .data.irc = event}) < 0)
+            .kind = history ? SNAG_UI_CONVERSATION : SNAG_UI_IRC, .data.irc = display}) < 0)
         return -1;
     if (!history && event->kind == SNAG_IRC_DISCONNECTED && event->text[0] &&
         event->routed && event->route.kind == SNAG_IRC_CONNECTION_EVENTS &&
@@ -730,6 +796,10 @@ snag_app_irc_trace(void *opaque, unsigned int level, char direction, const char 
     if (!app || !endpoint || !text || (level != 5u && level != 6u) ||
         (direction != '<' && direction != '>'))
         return snag_errno(EINVAL);
+#if SNAJPAGENT_VM
+    /* Transport diagnostics precede the managed journal's local masking. */
+    if (app->managed_team_fallback) return 0;
+#endif
     if (!snag_ui_enabled(&app->ui, level == 6u ? SNAG_PRESENT_WIRE : SNAG_PRESENT_PROTOCOL))
         return 0;
     struct snag_buf safe = {.max = 4u * SNAG_IRC_LINE_MAX};

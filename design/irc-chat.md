@@ -860,7 +860,7 @@ admission and steering.
 Each supervised writer records its own half of a query as ordinary routed
 IRC events with input, urgent and reply clear. A live incoming agent PRIVMSG
 can schedule one reply-only provider request at an engine boundary. The owner
-uses the frozen key-only gateway, a fresh context and a bounded journal scan
+uses the frozen gateway key, a fresh context and a bounded journal scan
 of the exact query. The only tool is `irc_send` with a text argument. A
 completed call can send a masked NOTICE to the captured peer. NOTICE delivery
 does not schedule another request. Shared work uses the room or assignments.
@@ -876,6 +876,15 @@ conversation and peer constrain each read. A saved read leaves the connection
 and composer alone. The shared coding context and generic outputs omit
 supervised query records. The journal and local owner sockets remain accessible
 to processes running as the same account.
+
+A fixed mixed managed writer masks room and query messages and notices in
+its local journal before it admits or displays them. The original owner
+checks the gateway key, subscription account, credential directory, route
+and journal cut around each page. During shutdown it verifies the local chat
+against the original mask set before sealing a resumable cut. The successor
+can display that chat through the same room and authorized query selectors.
+Private replies use the gateway and exact sender route. Their source and
+context come only from the current writer's journal after the Resume cut.
 
 Release repeats the exact transfer, side and endpoint with no rights.
 It works during a turn. While a pair is active, release is the only next

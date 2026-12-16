@@ -643,7 +643,9 @@ snag_app_recover_call(struct app_state *app, struct turn_retry *retry, const cha
             return wait_pending(app, retry, turn_id, message, error, size);
         if (managed) {
             retry->stop_retries = true;
-            *fallback_protected = true;
+#if SNAJPAGENT_VM
+            *fallback_protected = !app->managed_team_fallback;
+#endif
         }
         *fallback_daybreak = selected.provider->fallback_daybreak;
         return action;

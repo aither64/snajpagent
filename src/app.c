@@ -87,6 +87,10 @@ static bool managed_subscription_charge(struct app_state *, uint64_t);
 static uint64_t managed_subscription_deadline(const struct app_state *);
 static bool managed_subscription_account_valid(struct app_state *,
     const struct snag_provider_config *, char *, size_t);
+static bool managed_subscription_auth_current(
+    struct app_state *, char[SNAG_AUTH_REVISION_MAX + 1u]);
+static bool managed_team_fallback_sources_current(const struct app_state *, char *);
+static bool managed_team_fallback_current(struct app_state *);
 
 struct app_view_command {
     const char *line;
@@ -942,7 +946,9 @@ protected_turn_stage(struct app_state *app, const char *type, const json_t *data
         return NULL;
     }
     if (app->protected_turn.clean_projection) return NULL;
-    uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
+    uint64_t started = snag_monotonic_ms();
+    uint64_t deadline = app->managed_team_fallback ? managed_subscription_deadline(app) :
+        started + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
     const size_t *caption = json_object_get(app->protected_turn.input, "private_input_sha256") ?
         &app->protected_turn.caption_bytes : NULL;
     json_t *rows = snag_protected_turn_rows(
@@ -952,6 +958,10 @@ protected_turn_stage(struct app_state *app, const char *type, const json_t *data
     json_decref(rows);
     if (receipt && app->protected_turn.input &&
         json_object_set(receipt, "input", app->protected_turn.input) < 0) {
+        json_decref(receipt);
+        receipt = NULL;
+    }
+    if (app->managed_team_fallback && !managed_subscription_charge(app, started)) {
         json_decref(receipt);
         receipt = NULL;
     }
@@ -968,6 +978,7 @@ protected_turn_next(struct app_state *app)
     app->protected_turn.covered_turns = app->session.turn_count;
     app->protected_turn.checked_dispatches = 0u;
     app->protected_turn.clean_projection = false;
+    if (app->managed_team_fallback) app->managed_subscription_local_ms = 0u;
 }
 #endif
 
@@ -1097,7 +1108,7 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     json_t *turn_data = app->protected_turn.enabled && !turn_close ? json_incref(data) : NULL;
     bool fallback_transition = app->managed_subscription_transition &&
         snag_string_in(type, "response_failed turn_fallback_started");
-    if (app->managed_config_sha256 &&
+    if (app->managed_config_sha256 && !app->managed_team_fallback &&
         !snag_string_in(type, "input_received turn_started input_admitted response_started "
                              "response_output response_completed turn_completed") &&
         !fallback_transition &&
@@ -6720,7 +6731,7 @@ execute_calls(struct app_state *app, const char *turn_id, const struct snag_resp
 
 static int
 fail_daybreak_setup(struct app_state *app, struct turn_retry *retry, const char *turn_id,
-    const char *response_id, char *error, size_t error_size)
+    const char *response_id, bool withdraw, char *error, size_t error_size)
 {
     char message[256];
     (void)snprintf(message, sizeof(message), "Fallback Daybreak unavailable: %.212s",
@@ -6730,9 +6741,13 @@ fail_daybreak_setup(struct app_state *app, struct turn_retry *retry, const char 
             &app->ui, &app->session, turn_id, response_id, "unavailable", NULL) < 0 ||
         snag_app_goal_pause(app, "turn_stopped", error, error_size) < 0)
         return 3;
-    return snag_app_finish_turn_failure(
-        app, retry, turn_id, NULL, "provider", message, error, error_size);
-}
+    if (withdraw) {
+        int rc = interrupt_turn(app, turn_id, "provider_failure", false, "recovery", "cancelled",
+            error, error_size);
+        (void)app_error(app, rc < 0 ? error : message);
+        return rc < 0 ? 3 : 4;
+    }
+    return snag_app_finish_turn_failure(app, retry, turn_id, NULL, "provider", message, error, error_size);}
 
 static int
 finish_user_interrupt(struct app_state *app, const char *turn_id, char *error, size_t error_size)
@@ -7548,27 +7563,55 @@ managed_gateway_masks(const struct app_state *app, const struct snag_secret_set 
 }
 
 static bool
-member_resume_scope(void *opaque, const char *provider, const char *model, const char *scope)
+member_resume_scope(void *opaque, const char *provider, const char *model, const char *effort,
+    const char *scope)
 {
     struct app_state *app = opaque;
     const char *gateway = app->config->provider;
+    if (app->managed_team_fallback) {
+        if (!model) return false;
+        if (!provider || !strcmp(provider, gateway)) {
+            const char *primary_effort = snag_app_resolve_effort(app->config->reasoning_effort);
+            return !strcmp(model, app->config->model) &&
+                (!provider || (effort && primary_effort && !strcmp(effort, primary_effort))) &&
+                (scope ? managed_resume_scope(app, gateway, model, scope) : provider != NULL);
+        }
+        struct snag_model_selection fallback = {0};
+        return effort && managed_fixed_fallback(app->config, &fallback) &&
+            !strcmp(provider, fallback.provider->name) && !strcmp(model, fallback.model) &&
+            !strcmp(effort, fallback.effort) &&
+            (!scope || managed_resume_scope(app, provider, model, scope));
+    }
     return model && (!provider || !strcmp(provider, gateway)) &&
         managed_resume_scope(app, gateway, model, scope);
+}
+
+static bool
+member_resume_sources(struct app_state *app, const struct snag_secret_set *masks)
+{
+    return app->managed_team_fallback ? managed_team_fallback_current(app) :
+        managed_gateway_masks(app, masks);
+}
+
+static bool
+member_typed_prefix(struct app_state *app, const struct managed_resume *resume,
+    const struct snag_wire_secrets *chat_masks, struct snag_protected_turn *restored)
+{
+    struct snag_journal_cursor cut = {
+        .offset = (int64_t)resume->cut.end, .next_seq = resume->cut.seq + 1u,
+    };
+    memcpy(cut.prev_sha256, resume->cut.sha256, sizeof(cut.prev_sha256));
+    return snag_history_restore_protected_turns(&app->store, &app->session, &cut,
+        resume->initial_seq, resume->initial_request, app->ui.managed_peer_startup,
+        app->managed_team_fallback, chat_masks, member_resume_scope, app, restored) == 0;
 }
 
 static bool
 member_resume_prefix(struct app_state *app, const struct managed_resume *resume,
     const struct snag_secret_set *masks, struct snag_protected_turn *restored)
 {
-    struct snag_journal_cursor cut = {
-        .offset = (int64_t)resume->cut.end, .next_seq = resume->cut.seq + 1u,
-    };
-    memcpy(cut.prev_sha256, resume->cut.sha256, sizeof(cut.prev_sha256));
-    return managed_gateway_masks(app, masks) &&
-        snag_history_restore_protected_turns(&app->store, &app->session, &cut,
-            resume->initial_seq, resume->initial_request, app->ui.managed_peer_startup,
-            member_resume_scope, app, restored) == 0 &&
-        managed_gateway_masks(app, masks);
+    return member_resume_sources(app, masks) && member_typed_prefix(app, resume, NULL, restored) &&
+        member_resume_sources(app, masks);
 }
 
 static bool
@@ -7577,8 +7620,11 @@ member_resume_restore(struct app_state *app, const struct managed_resume *resume
     struct snag_secret_set masks = {0};
     struct snag_protected_turn restored = {0};
     uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
-    bool verified = snag_secret_set_limit(&masks, SNAG_WIRE_BODY_MAX) == 0 &&
-        snag_secret_set_build_retained_until(&masks, app->config, NULL, deadline, NULL, 0u) == 0 &&
+    bool retained = app->managed_team_fallback ? managed_protected_masks(app, &masks) :
+        snag_secret_set_limit(&masks, SNAG_WIRE_BODY_MAX) == 0 &&
+        snag_secret_set_build_retained_until(&masks, app->config, NULL,
+            deadline, NULL, 0u) == 0;
+    bool verified = retained &&
         member_resume_prefix(app, resume, &masks, &restored);
     if (!verified) {
         snag_protected_turn_close(&restored);
@@ -7592,6 +7638,7 @@ member_resume_restore(struct app_state *app, const struct managed_resume *resume
     app->protected_turn.covered_turns = app->session.turn_count;
     app->direct_history.ineligible = true;
     app->member_resume_held = true;
+    if (app->managed_team_fallback) app->managed_team_fallback_raw_after = resume->cut.seq;
     return true;
 }
 
@@ -7669,9 +7716,6 @@ done:
     snag_session_close(&view);
     return valid;
 }
-
-static bool managed_subscription_auth_current(
-    struct app_state *, char[SNAG_AUTH_REVISION_MAX + 1u]);
 
 static int
 managed_resume_restore_protection(struct app_state *app, const struct managed_resume *resume,
@@ -7781,10 +7825,29 @@ static bool
 protected_capture(struct app_state *app, const struct snag_secret_set *transport)
 {
     uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
-    return checked_direct_literals(transport, deadline) &&
-        snag_secret_set_merge_until(
-            &app->protected_turn.secrets, transport, deadline, NULL, 0u) == 0 &&
-        checked_direct_literals(&app->protected_turn.secrets, deadline);
+    if (!app->managed_team_fallback) {
+        return checked_direct_literals(transport, deadline) &&
+            snag_secret_set_merge_until(
+                &app->protected_turn.secrets, transport, deadline, NULL, 0u) == 0 &&
+            checked_direct_literals(&app->protected_turn.secrets, deadline);
+    }
+
+    deadline = managed_subscription_deadline(app);
+    if (!checked_direct_literals(transport, deadline) ||
+        !managed_subscription_capture(app, NULL, transport) ||
+        app->managed_subscription_protection_failed) {
+        managed_subscription_protection_lost(app);
+        return false;
+    }
+
+    uint64_t started = snag_monotonic_ms();
+    const struct snag_secret_set *live = &app->managed_subscription_secrets;
+    bool retained = snag_secret_set_merge_until(
+            &app->protected_turn.secrets, live, deadline, NULL, 0u) == 0 &&
+        checked_direct_literals(&app->protected_turn.secrets, deadline) &&
+        managed_subscription_charge(app, started);
+    if (!retained) managed_subscription_protection_lost(app);
+    return retained;
 }
 
 bool
@@ -8238,6 +8301,15 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         if (fallback == FALLBACK_PREPARE) fallback = FALLBACK_READY;
         bool daybreak_call = app->session.turn_fallback_active && fallback_daybreak;
         if (!app->execute && ensure_turn_prompt(app) < 0) goto fail;
+#if SNAJPAGENT_VM
+        if (app->managed_team_fallback && daybreak_call &&
+            !managed_team_fallback_sources_current(app, NULL)) {
+            (void)snag_errorf(
+                error, sizeof(error), "subscription account is unavailable or changed");
+            result = fail_daybreak_setup(app, retry, turn_id, "", false, error, sizeof(error));
+            goto out;
+        }
+#endif
 #ifndef SNAJPAGENT_TEST_FIXTURE
         /* Recovery must apply /model and /configure before checking credentials;
          * the old provider's failed snapshot must not prevent either remedy. */
@@ -8248,7 +8320,8 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                     snag_app_active_input_pump, app, error, sizeof(error)) < 0) {
                 if (daybreak_call && !app->interrupt_requested && !app->control_requested &&
                     !app->model_switch_requested && !app->input_closed) {
-                    result = fail_daybreak_setup(app, retry, turn_id, "", error, sizeof(error));
+                    result = fail_daybreak_setup(app, retry, turn_id, "", false, error,
+                        sizeof(error));
                     goto out;
                 }
                 result = initial_auth ? 2 : 3;
@@ -8259,7 +8332,8 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
 
 #if SNAJPAGENT_VM
         if (app->managed_subscription_primary &&
-            !managed_subscription_capture(app, &credential, NULL)) {
+            (!managed_subscription_capture(app, &credential, NULL) ||
+                (app->managed_team_fallback && app->managed_subscription_protection_failed))) {
             (void)snag_errorf(
                 error, sizeof(error), "subscription account is unavailable or changed");
             result = 3;
@@ -8532,8 +8606,16 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             if (controlled)
                 goto steered_before_response;
             if (provider_rc != 0) {
-                result = fail_daybreak_setup(
-                    app, retry, turn_id, response_id, error, sizeof(error));
+                bool withdraw = false;
+#if SNAJPAGENT_VM
+                /* An authenticated catalog refusal ends the pending attempt without a dispatch. */
+                const struct snag_protected_turn *turn = &app->protected_turn.turn;
+                withdraw = provider_rc == SNAG_PROVIDER_UNSUPPORTED && app->managed_team_fallback &&
+                    app->protected_turn.enabled && turn->fallback && !turn->fallback_dispatched &&
+                    managed_team_fallback_sources_current(app, NULL);
+#endif
+                result = fail_daybreak_setup(app, retry, turn_id, response_id, withdraw, error,
+                    sizeof(error));
                 goto out;
             }
         }
@@ -8567,9 +8649,17 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             ? managed_subscription_deadline(app) : UINT64_MAX;
         bool fallback_candidate = fallback_protected && fallback_call && cycle == 2u;
         if (app->protected_turn.enabled &&
-            (daybreak_call || pure_history_recovery || !protected_render_matches(app, &projection)))
+            ((daybreak_call && !app->managed_team_fallback) ||
+                pure_history_recovery || !protected_render_matches(app, &projection)))
             protected_turn_hold(app);
-        bool clean = !continuing && !timer_turn && !content && !pure_history_recovery &&
+        if (app->managed_team_fallback && daybreak_call &&
+            (!app->protected_turn.enabled || !managed_team_fallback_sources_current(app, NULL))) {
+            (void)snag_errorf(error, sizeof(error), "protected fallback source is unavailable");
+            result = fail_daybreak_setup(app, retry, turn_id, "", false, error, sizeof(error));
+            goto out;
+        }
+        bool clean = !app->managed_team_fallback &&
+            !continuing && !timer_turn && !content && !pure_history_recovery &&
             !app->protected_turn.annotated && !compacted_before_response &&
             ((cycle == 1u && !fallback_call) || fallback_candidate) &&
             direct_public_response(app, &projection, steering, fallback_candidate);
@@ -8582,7 +8672,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         bool direct_request = direct_sources && direct_protection_request(app,
             projection.create_request.value, projection.continuation_scope, protection_deadline);
         direct = direct_request;
-        if (app->managed_subscription_primary &&
+        if (app->managed_subscription_primary && !app->managed_team_fallback &&
             !managed_subscription_charge(app, protection_started))
             direct = false;
         capture_protection =
@@ -8620,7 +8710,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
 #if SNAJPAGENT_VM
         if (app->protected_turn.enabled) protected_dispatch = direct_tail_bound(&app->session);
         if (fallback_candidate) fallback_protected = false;
-        if (app->managed_subscription_primary && !direct)
+        if (app->managed_subscription_primary && !app->managed_team_fallback && !direct)
             managed_subscription_protection_lost(app);
         activate_direct_tail(app, turn_id, response_id, &credential, direct, later);
 #endif
@@ -8679,6 +8769,14 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         if (app->protected_turn.enabled) {
             protected_cycle = protected_dispatch_matches(app, &projection, &protected_dispatch);
             if (!protected_cycle) protected_turn_hold(app);
+        }
+        if (app->managed_team_fallback && daybreak_call &&
+            (!protected_cycle || !managed_team_fallback_sources_current(app, NULL))) {
+            if (snag_app_provider_activity(app, false) < 0) goto fail;
+            result = fail_response(app, retry, turn_id, response_id, cycle, "provider",
+                "Protected fallback request changed before dispatch", NULL, 0u,
+                "provider_failure", NULL, error, sizeof(error)) < 0 ? 3 : 4;
+            goto out;
         }
 #endif
         provider_rc = snag_app_provider_run(app, prompt, steering, cycle,
@@ -8781,7 +8879,13 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 strcmp(rejected_request_hash, projection.create_request.sha256);
             struct snag_model_selection managed_fallback = {0};
 #if SNAJPAGENT_VM
-            if (app->managed_subscription_primary && direct && cycle == 1u &&
+            bool eligible_request = app->managed_team_fallback
+                ? app->protected_turn.enabled && !app->managed_subscription_protection_failed &&
+                    !app->session.cancel_requested && !retry->new_input &&
+                    !snag_ui_interrupt_pending(&app->ui) && !app->shutdown_prepared &&
+                    !atomic_load(&pending_shutdown_signal)
+                : direct && cycle == 1u;
+            if (app->managed_subscription_primary && eligible_request &&
                 !retry->attempts && !provider_retry_count && !app->partial_count &&
                 !graph.count && !app->stream_item_seen &&
                 provider_failure.output_correction == SNAG_OUTPUT_CORRECTION_NONE &&
@@ -8794,7 +8898,9 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                     (struct snag_context_choice){SNAG_CONTEXT_MODE_DEFAULT, 0u};
                 if (snag_app_context_preview(app, managed_fallback.provider,
                         managed_fallback.model, &managed_fallback.context, &capacity,
-                        detail, sizeof(detail)) < 0)
+                        detail, sizeof(detail)) < 0 ||
+                    (app->managed_team_fallback &&
+                        !managed_team_fallback_sources_current(app, NULL)))
                     managed_fallback.provider = NULL;
             }
 #endif
@@ -8968,7 +9074,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 input = NULL;
             }
         }
-        if (app->managed_subscription_primary && !mixed_proof)
+        if (app->managed_subscription_primary && !app->managed_team_fallback && !mixed_proof)
             managed_subscription_protection_lost(app);
 #endif
         struct snag_app_admission terminal = {0};
@@ -10432,7 +10538,7 @@ prepare_shutdown_refusal(struct app_state *app)
 }
 
 static bool
-prepare_shutdown_resume_covered(struct app_state *app)
+prepare_shutdown_prefix_covered(struct app_state *app, const struct snag_wire_secrets *chat_masks)
 {
     const struct snag_session *session = &app->session;
     struct managed_resume resume = {
@@ -10451,7 +10557,9 @@ prepare_shutdown_resume_covered(struct app_state *app)
             app->protected_turn.turn.compact[0])
             return false;
         struct snag_protected_turn restored = {0};
-        bool covered = member_resume_prefix(app, &resume, &app->protected_turn.secrets, &restored);
+        bool covered = app->managed_team_fallback ?
+            member_typed_prefix(app, &resume, chat_masks, &restored) :
+            member_resume_prefix(app, &resume, &app->protected_turn.secrets, &restored);
         snag_protected_turn_close(&restored);
         return covered;
     }
@@ -10476,12 +10584,26 @@ prepare_shutdown_action(struct app_state *app)
     const char *detail = prepare_shutdown_refusal(app);
     json_t *proof = NULL;
     char auth_revision[SNAG_AUTH_REVISION_MAX + 1u] = {0};
-    if (!detail && app->managed_subscription_primary &&
-        (!app->managed_subscription_gateway_covered ||
-            !managed_subscription_auth_current(app, auth_revision)))
-        detail = "subscription credential protection is unavailable";
+    const struct snag_wire_secrets *chat_masks = NULL;
+    if (!detail && app->managed_subscription_primary) {
+        bool exact = (app->managed_team_fallback || app->managed_subscription_gateway_covered) &&
+            managed_subscription_auth_current(app, auth_revision);
+        if (!app->managed_team_fallback && !exact)
+            detail = "subscription credential protection is unavailable";
+        if (app->managed_team_fallback && exact) {
+            uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
+            chat_masks = snag_app_team_fallback_live_secrets(app, deadline);
+            if (!chat_masks) detail = "protected Team chat is unavailable";
+        }
+    }
+    bool direct_covered = false;
     if (!detail) {
-        bool direct_covered = prepare_shutdown_resume_covered(app);
+        direct_covered = prepare_shutdown_prefix_covered(app, chat_masks);
+        if (app->managed_team_fallback && !direct_covered)
+            detail = "protected Team history is unavailable";
+    }
+    if (!detail) {
+        if (app->managed_team_fallback && !auth_revision[0]) direct_covered = false;
         if (direct_covered && auth_revision[0]) {
             char current[SNAG_AUTH_REVISION_MAX + 1u];
             direct_covered = managed_subscription_auth_current(app, current) &&
@@ -11974,7 +12096,7 @@ managed_resume_parse(const char *text, struct managed_resume *resume)
 {
     char copy[768];
     if (!text || !snag_strcpy(copy, sizeof(copy), text)) return false;
-    char *fields[14];
+    char *fields[15];
     size_t count = 0u;
     char *next = copy;
     while (count < sizeof(fields) / sizeof(fields[0])) {
@@ -11984,7 +12106,7 @@ managed_resume_parse(const char *text, struct managed_resume *resume)
         *separator = '\0';
         next = separator + 1u;
     }
-    if ((count != 11u && count != 12u && count != 13u) || strchr(next, ':')) return false;
+    if (count < 11u || count > 14u) return false;
     uint64_t *numbers[] = {&resume->cut.directory_dev, &resume->cut.directory_ino,
         &resume->cut.lock_dev, &resume->cut.lock_ino, &resume->cut.journal_dev,
         &resume->cut.journal_ino, &resume->cut.seq, &resume->cut.end};
@@ -11996,21 +12118,21 @@ managed_resume_parse(const char *text, struct managed_resume *resume)
         !snag_strcpy(resume->cut.sha256, sizeof(resume->cut.sha256), fields[8]) ||
         !snag_hex_is_lower(resume->cut.sha256, SNAG_SHA256_HEX_LEN))
         return false;
-    if (count == 13u) {
-        return !strcmp(fields[9], "peer") && managed_decimal(fields[10], &resume->peer_end) &&
-            resume->peer_end > SNAG_BINARY_HEADER_SIZE && resume->peer_end <= resume->cut.end &&
-            snag_strcpy(resume->peer_sha256, sizeof(resume->peer_sha256), fields[11]) &&
-            snag_hex_is_lower(resume->peer_sha256, SNAG_SHA256_HEX_LEN) &&
-            snag_strcpy(resume->peer_context_sha256, sizeof(resume->peer_context_sha256),
-                fields[12]) &&
-            snag_hex_is_lower(resume->peer_context_sha256, SNAG_SHA256_HEX_LEN);
-    }
-    if (!managed_decimal(fields[9], &resume->initial_seq) || !resume->initial_seq ||
+    if (count >= 13u) {
+        if (strcmp(fields[9], "peer") || !managed_decimal(fields[10], &resume->peer_end) ||
+            resume->peer_end <= SNAG_BINARY_HEADER_SIZE || resume->peer_end > resume->cut.end ||
+            !snag_strcpy(resume->peer_sha256, sizeof(resume->peer_sha256), fields[11]) ||
+            !snag_hex_is_lower(resume->peer_sha256, SNAG_SHA256_HEX_LEN) ||
+            !snag_strcpy(resume->peer_context_sha256, sizeof(resume->peer_context_sha256),
+                fields[12]) ||
+            !snag_hex_is_lower(resume->peer_context_sha256, SNAG_SHA256_HEX_LEN))
+            return false;
+    } else if (!managed_decimal(fields[9], &resume->initial_seq) || !resume->initial_seq ||
         !snag_strcpy(resume->initial_request, sizeof(resume->initial_request), fields[10]) ||
         !snag_hex_is_lower(resume->initial_request, SNAG_ID_HEX_LEN))
         return false;
-    return count == 11u ||
-        (snag_strcpy(resume->auth_revision, sizeof(resume->auth_revision), fields[11]) &&
+    return count == 11u || count == 13u ||
+        (snag_strcpy(resume->auth_revision, sizeof(resume->auth_revision), fields[count - 1u]) &&
             snag_auth_revision_valid(resume->auth_revision));
 }
 #endif
@@ -12138,6 +12260,46 @@ managed_subscription_account_valid(struct app_state *app,
     return valid;
 }
 
+#ifdef __linux__
+static bool
+managed_team_auth_directory_current(const struct app_state *app)
+{
+    snag_file_info pinned, named;
+    if (app->auth_directory.fd < 0 || !app->cli->auth_dir ||
+        snag_fstat(app->auth_directory.fd, &pinned) < 0)
+        return false;
+    int current = snag_auth_directory_open(app->cli->auth_dir, NULL, 0u);
+    if (current < 0) return false;
+    bool exact = snag_fstat(current, &named) == 0 &&
+        pinned.st_dev == named.st_dev && pinned.st_ino == named.st_ino;
+    (void)close(current);
+    return exact;
+}
+#endif
+
+static bool
+managed_team_fallback_sources_current(const struct app_state *app, char *revision)
+{
+#ifdef __linux__
+    struct snag_auth_tokens tokens;
+    char current[SNAG_AUTH_REVISION_MAX + 1u];
+    snag_auth_clear(&tokens);
+    bool valid = managed_team_auth_directory_current(app) &&
+        snag_auth_sample_revision(app->auth_directory.fd, &app->config->providers[1],
+            &tokens, current) == 0 &&
+        !strcmp(tokens.credential.account_id, app->managed_subscription_account) &&
+        managed_gateway_key_current(&app->config->providers[0]) &&
+        managed_team_auth_directory_current(app);
+    snag_auth_clear(&tokens);
+    if (valid && revision) (void)snag_strcpy(revision, SNAG_AUTH_REVISION_MAX + 1u, current);
+    return valid;
+#else
+    (void)app;
+    (void)revision;
+    return false;
+#endif
+}
+
 static int
 managed_subscription_protection_open(
     struct app_state *app, char *error, size_t error_size)
@@ -12194,7 +12356,8 @@ managed_subscription_auth_current(
 {
 #ifdef __linux__
     if (!app->managed_subscription_primary || app->managed_subscription_protection_failed ||
-        !app->managed_subscription_auth_revision[0] || app->auth_directory.fd < 0)
+        !app->managed_subscription_auth_revision[0] || app->auth_directory.fd < 0 ||
+        (app->managed_team_fallback && !managed_team_auth_directory_current(app)))
         return false;
     const struct snag_provider_config *gateway = &app->config->providers[0];
     const struct snag_provider_config *codex = &app->config->providers[1];
@@ -12226,6 +12389,7 @@ managed_subscription_auth_current(
     } else {
         exact = false;
     }
+    if (exact && app->managed_team_fallback) exact = managed_team_auth_directory_current(app);
     if (exact) (void)snag_strcpy(revision, SNAG_AUTH_REVISION_MAX + 1u, sampled);
     snag_auth_clear(&fresh);
     snag_auth_clear(&attached);
@@ -12237,6 +12401,34 @@ managed_subscription_auth_current(
 #endif
 }
 
+static bool
+managed_team_fallback_current(struct app_state *app)
+{
+    char revision[SNAG_AUTH_REVISION_MAX + 1u];
+    return managed_subscription_auth_current(app, revision);
+}
+
+const struct snag_wire_secrets *
+snag_app_team_fallback_live_secrets(const struct app_state *app, uint64_t deadline)
+{
+    const struct snag_secret_set *live = &app->managed_subscription_secrets;
+    return app->managed_team_fallback && !app->managed_subscription_protection_failed &&
+        live->wire.count && checked_direct_literals(live, deadline) ? &live->wire : NULL;
+}
+
+bool
+snag_app_team_fallback_masks(
+    struct app_state *app, struct snag_secret_set *masks, uint64_t deadline, char *revision)
+{
+    const struct snag_secret_set *live = &app->managed_subscription_secrets;
+    bool retained = snag_app_team_fallback_live_secrets(app, deadline) &&
+        managed_team_fallback_sources_current(app, revision) &&
+        snag_secret_set_limit(masks, SNAG_WIRE_BODY_MAX) == 0 &&
+        snag_secret_set_merge_until(masks, live, deadline, NULL, 0u) == 0;
+    if (retained) masks->checked_config = true;
+    return retained;
+}
+
 void
 managed_subscription_protection_lost(struct app_state *app)
 {
@@ -12245,6 +12437,7 @@ managed_subscription_protection_lost(struct app_state *app)
     app->managed_subscription_protection_failed = true;
     app->managed_subscription_local_ms = 0u;
     snag_secret_set_free(&app->managed_subscription_secrets);
+    if (app->managed_team_fallback) protected_turn_hold(app);
 }
 
 static bool
@@ -12446,12 +12639,16 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     app.config_allow_create = cli->config_path == NULL;
     if (managed) {
         if (snag_config_load_snapshot(&config, cli->config_path, dotdir, managed->config_sha256,
-                error, sizeof(error)) < 0 ||
-            !(managed->allow_primary_selection ?
-                    managed_selection_config(&config, &managed_subscription)
-                                                : managed_gateway_config(&config, false)))
+                error, sizeof(error)) < 0)
             goto invalid;
-        if (managed->irc_v2 && snag_config_provider(&config, config.provider)->leading_instructions)
+        bool team_fallback = managed->irc_v2 && config.fallback_model[0];
+        if (!(managed->allow_primary_selection || team_fallback ?
+                managed_selection_config(&config, &managed_subscription) :
+                managed_gateway_config(&config, false)) ||
+            (team_fallback &&
+                (!managed_subscription || config.providers[1].leading_instructions)) ||
+            (managed->irc_v2 &&
+                snag_config_provider(&config, config.provider)->leading_instructions))
             goto invalid;
         config.auto_update = false;
         config.allow_model_change = false;
@@ -12464,6 +12661,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         }
 #if SNAJPAGENT_VM
         app.managed_subscription_primary = managed_subscription;
+        app.managed_team_fallback = team_fallback;
 #endif
         snag_ui_managed_initial_pending(&app.ui, managed->initial_sha256 != NULL);
     } else if (snag_config_load(&config, cli->config_path, dotdir, error, sizeof(error)) < 0) {
@@ -12492,6 +12690,8 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     if (app.managed_subscription_primary &&
         managed_subscription_protection_open(&app, error, sizeof(error)) < 0)
         goto invalid;
+    if (app.managed_team_fallback && !managed_team_fallback_current(&app))
+        goto invalid;
     if (managed && managed->fork && !managed_fork_fields_safe(&config, managed->fork)) {
         invalid_message = "managed fork snapshot cannot be inherited safely";
         goto invalid;
@@ -12501,6 +12701,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
             managed_protected_masks(&app, &app.protected_turn.secrets);
         if (!app.protected_turn.enabled) protected_turn_hold(&app);
         if (managed->irc_v2) app.protected_turn.rich = true;
+        app.protected_turn.turn.mixed = app.managed_team_fallback;
     }
     if (app.managed_resume &&
         (app.managed_subscription_primary != (managed->resume->auth_revision[0] != '\0') ||
@@ -12639,6 +12840,13 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
                 invalid_message = "managed resume primary selection is unavailable";
                 goto invalid;
             }
+#if SNAJPAGENT_VM
+            if (app.managed_team_fallback &&
+                (resume_provider != &config.providers[0] || strcmp(resume_model, config.model) ||
+                    strcmp(resume_effort, snag_app_resolve_effort(config.reasoning_effort)) ||
+                    app.session.fallback_model[0]))
+                goto invalid;
+#endif
             app.automatic_work_held = true;
 #if SNAJPAGENT_VM
             app.managed_original_input_sequence = managed->resume->initial_seq;
@@ -12698,7 +12906,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         }
 #if SNAJPAGENT_VM
         if (app.managed_irc_v2 && (!app.protected_turn.enabled ||
-                !managed_gateway_masks(&app, &app.protected_turn.secrets)))
+                !member_resume_sources(&app, &app.protected_turn.secrets)))
             goto invalid;
         if (managed && managed->peer) {
             /* Keep creation in its own durable batch so its digest anchors peer history. */

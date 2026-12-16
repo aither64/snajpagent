@@ -421,6 +421,19 @@ exclusive `before` selector and `next_before` refer to group starts. The
 helper checks the typed events and anchors before it returns the stored masked
 text. An unproved response, source or cut leaves an empty hold.
 
+A fixed mixed managed writer uses coding-turn receipts throughout. A fallback
+dispatch follows the same turn's clean failed gateway response and the
+writer's adjacent fallback admission. The subscription dispatch matches the
+admitted provider, model and effort. A later call in that turn returns to
+the gateway and retains completed tool results. The writer and typed prefix
+verification check the ordered transitions. Restore also checks the frozen
+selection and provider continuation scopes against the original credential
+proof. A resumable shutdown also verifies that the local chat up to its cut
+requires no further masking. A complete masked turn prefix, including an
+unused peer's verified startup cut, can be sealed for cold History after
+credential revision changes. Cold reads serve the original masked receipts.
+A cold-only cut cannot be resumed.
+
 On the current first `turns: 1` page (`before: 0`, `through` equal to the
 watermark sequence), integer `final: 1` requests a `final` field. It identifies
 `turn`, `response`, `item` and the protected row `id` of the latest real turn's
