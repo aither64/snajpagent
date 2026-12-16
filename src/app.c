@@ -5962,6 +5962,26 @@ compaction_unavailable(int rc)
     return rc == SNAG_PROVIDER_COMPACT_BUSY || rc == SNAG_PROVIDER_UNSUPPORTED;
 }
 
+static const char *
+next_ready_goal(const struct snag_session *session)
+{
+    const char *id, *selected = NULL;
+    const json_t *goal;
+    json_int_t least_turns = 0, earliest = 0;
+    json_object_foreach(session->goals, id, goal) {
+        if (json_integer_value(json_object_get(goal, "status")) != SNAG_GOAL_ACTIVE) continue;
+        json_int_t turns = json_integer_value(json_object_get(goal, "turns"));
+        json_int_t sequence = json_integer_value(json_object_get(goal, "prompt_seq"));
+        if (!selected || turns < least_turns || (turns == least_turns &&
+                (sequence < earliest || (sequence == earliest && strcmp(id, selected) < 0)))) {
+            least_turns = turns;
+            earliest = sequence;
+            selected = id;
+        }
+    }
+    return selected;
+}
+
 static int
 run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
     const struct snag_queued_turn *queued, bool goal_turn, bool timer_turn, bool read_only,
@@ -6079,10 +6099,12 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         app->turn_started_ms = snag_monotonic_ms();
         app->turn_output_tokens = 0u;
         app->turn_prompt_seen = false;
-    }
-    if (!continuing &&
-        commit_input(app, "turn_started",
-            json_pack(
+        const char *goal_id = goal_turn ? next_ready_goal(&app->session) : NULL;
+        if (goal_turn && !goal_id) {
+            result = 0;
+            goto out;
+        }
+        json_t *started = json_pack(
                 "{s:{s:s,s:s,s:o,s:s,s:s,s:s,s:i,s:i,s:i,s:i,s:I,s:I,s:I,s:I,s:I,s:I,s:b,s:I},"
                 "s:s,s:o,s:I,s:b,s:s?,s:o,s:s,s:s,s:I,s:s}",
                 "config", "capability_version", SNAJPAGENT_CAPABILITY_VERSION, "effort",
@@ -6111,9 +6133,14 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 read_only, "queue_id", queued ? queued->queue_id : NULL, "queue_seq",
                 queued ? json_integer((json_int_t)queued->seq) : json_null(), "text", prompt,
                 "turn_id", turn_id, "turn_number", (json_int_t)(app->session.turn_count + 1u),
-                "cwd", app->session.cwd),
-            content, error, sizeof(error)) < 0) {
-        goto fail;
+                "cwd", app->session.cwd);
+        if (!started || (goal_id &&
+                snag_json_set_new(started, "goal_id", json_string(goal_id)) < 0)) {
+            json_decref(started);
+            goto fail;
+        }
+        if (commit_input(app, "turn_started", started, content, error, sizeof(error)) < 0)
+            goto fail;
     }
     int skills_rc = snag_app_skills_begin(app, (goal_turn || timer_turn) ? NULL : prompt,
         continuing, retry_skills, error, sizeof(error));

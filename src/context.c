@@ -1305,6 +1305,10 @@ append_goal_controller(struct context_builder *builder)
         "unchanged. Pause and blocked states remain in force until explicitly resumed. "
         "Target lifecycle tools by goal ID when more than one goal is unfinished.");
     if (rc < 0) return rc;
+    if (s->active_goal_id[0] && append_messagef(builder, "user", 512u,
+            "Current automatic turn is assigned to persistent goal %s. Work only on that "
+            "goal in this turn. Other goals are status, not work requests.",
+            s->active_goal_id) < 0) return -1;
     if (!json_object_size(s->goals))
         return append_host_input(builder->request_input, "No persistent goal is active.");
     const char *id;
