@@ -6291,6 +6291,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
          * the edge set would spuriously interrupt or add an empty cycle. */
         if (!app->session.steering_deferred) app->steering_requested = false;
         bool fallback_call = app->session.turn_fallback_active;
+        bool assigned_goal = app->session.active_goal_id[0] != '\0';
         bool scoped_goal = snag_goal_scope_active(&app->session);
         bool minimal_rebased_request = app->session.context_rebase_seq > app->session.compact_seq &&
                                        !app->session.context_rebase_has_new_results &&
@@ -6662,7 +6663,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         if (provider_failure.output_correction != SNAG_OUTPUT_CORRECTION_NONE &&
             !app->stream_failed &&
             (!cyber_clarification ||
-                (!scoped_goal && cyber_clarifications < SNAG_CYBER_CLARIFICATIONS_MAX))) {
+                (!assigned_goal && cyber_clarifications < SNAG_CYBER_CLARIFICATIONS_MAX))) {
             static const char repeated[] =
                 "assistant output remained invalid after one model-facing correction";
             const char *correction =
@@ -6717,15 +6718,17 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             !provider_failure.clarification_skipped[0])
             (void)snag_strcpy(provider_failure.clarification_skipped,
                 sizeof(provider_failure.clarification_skipped),
-                app->stream_failed ? "output_failure" : "clarification_limit");
+                app->stream_failed ? "output_failure" :
+                assigned_goal ? "assigned_goal" : "clarification_limit");
+        bool policy_correction_seen = cyber_clarification || cyber_clarifications != 0u;
         cyber_clarifications = 0u;
         if (provider_rc < 0 && !app->stream_failed) {
-            int fallback_rc = scoped_goal && classification.policy ? 0 :
+            int fallback_rc = assigned_goal && classification.policy ? 0 :
                 start_turn_fallback(app, retry, turn_id, response_id, cycle,
                     provider_retry_count, &provider_failure, error, sizeof(error));
             if (fallback_rc < 0) goto fail;
             if (fallback_rc > 0) {
-                fallback_from_overload = !classification.policy && !cyber_clarifications &&
+                fallback_from_overload = !classification.policy && !policy_correction_seen &&
                     (!strcmp(provider_failure.code, "server_is_overloaded") ||
                         !strcmp(provider_failure.type, "server_is_overloaded")) &&
                     snag_provider_failure_retryable(provider_failure.http_status,
