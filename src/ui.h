@@ -67,6 +67,7 @@ struct snag_ui {
     /* Engine-owned managed control. Presentation never reads the descriptor. */
     int irc_control_fd;
     int (*irc_control_service)(void *, bool idle);
+    bool irc_contact;
     json_t *(*irc_history_read)(void *, const json_t *);
     void *irc_control_opaque;
 #endif
@@ -135,7 +136,7 @@ struct snag_ui_command {
             const struct snag_session *session;
             char *instance;
             bool submit_direct, goal_directory, goal_access, direct_tail_access,
-                prepare_shutdown, snapshot_ready, irc_read, goal_policy, queue_access;
+                prepare_shutdown, snapshot_ready, irc_read, goal_policy, queue_access, irc_contact;
         } listen;
         struct { uint64_t serial; const json_t *result; } irc_read;
         struct {

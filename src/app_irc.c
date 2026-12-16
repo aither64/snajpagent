@@ -131,6 +131,10 @@ snag_app_irc_channel_target(struct app_state *app, const struct snag_irc_scopes 
     for (size_t i = 0u; i < scopes->count; ++i) {
         const struct snag_irc_scope *scope = &scopes->items[i];
         if (selected && selected != scope) continue;
+        /* A room name alone never selects a separate paired endpoint. */
+        if (app->managed_irc_v2 && snag_irc_contact_endpoint(scope->endpoint) &&
+            (identity != SNAG_IRC_AGENT || (!id && strcmp(address.endpoint, scope->endpoint))))
+            continue;
         const json_t *connection = json_object_get(directory, scope->target.connection);
         const char *key;
         json_t *item;

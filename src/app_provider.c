@@ -561,10 +561,20 @@ channel_listing(
             if (!snag_irc_name_equal(scope->casemapping[SNAG_IRC_AGENT], event.room, scope->room))
                 extra = true;
             bool joined = snag_app_irc_conversation_available(&scopes, directory, &event);
-            if (out &&
-                snag_buf_printf(out, "channel:%s endpoint=%s room=%s generation=%llu joined=%s\n",
+            if (!out) continue;
+            struct snag_irc_contact_labels labels;
+            const char *peer = "";
+            size_t length = 0u;
+            if (scope->contact && snag_irc_contact_labels(scope->endpoint, &labels)) {
+                peer = scope->contact_host ? labels.client : labels.host;
+                length = scope->contact_host ? labels.client_len : labels.host_len;
+                joined = joined && scope->joined;
+            }
+            if (snag_buf_printf(out,
+                    "channel:%s endpoint=%s room=%s generation=%llu joined=%s%s%.*s\n",
                     id, scope->endpoint, event.room, (unsigned long long)event.route.generation,
-                    joined ? "true" : "false") < 0)
+                    joined ? "true" : "false", length ? " peer_session=" : "", (int)length,
+                    peer) < 0)
                 return -1;
         }
     }

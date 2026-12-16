@@ -10,6 +10,8 @@
   In supervised rooms, mention the agent to start or steer shared work.
   Direct messages to an agent can get a private reply. Operators can reopen
   their own saved queries after disconnecting on supported key-only sessions.
+  A managed v2 owner can also use native paired contact rooms with exact
+  channel targets and independent histories.
 
 - Allow a Linux supervisor to provide one tool to a new managed session.
 

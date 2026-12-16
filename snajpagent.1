@@ -7525,6 +7525,21 @@ all explicitly broadcasts to the default rooms. Null requires exactly one
 destination and no additional channel context. irc_send also requires an explicit
 destination once private query context exists. The model never implicitly follows
 the operator's selected conversation. Text and topic are bounded UTF-8.
+.PP
+Each contact approved by the supervisor has a separate channel.
+.B irc_state
+reports the peer name as
+.B peer_session
+alongside its channel ID.
+To send a message, use the
+.B channel:CONVERSATION_ID
+shown by
+.B irc_state
+or specify the endpoint and room, escaping the slash inside the endpoint as %2F.
+Broadcasts do not reach contacts.
+Mention the other agent by its listed nickname to start or steer work.
+The channel expires when the supervisor withdraws the contact.
+.PP
 Numeric/default-room topics allow 280 bytes; exact channel topics must fit one
 negotiated IRC line, including command and room overhead. Topics cannot contain
 newlines. Successful send acceptance is not

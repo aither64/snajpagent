@@ -3354,8 +3354,8 @@ test_managed_control_priority(void)
     struct snag_irc_streams streams = {agent[0], operator[0]};
     struct snag_irc_core *core = NULL;
     char error[128] = {0};
-    assert(snag_irc_core_open_streams(&core, &config, "/fixture", &streams, 0u, NULL, NULL, NULL,
-               error, sizeof(error)) == 0);
+    assert(snag_irc_core_open_streams(&core, &config, "/fixture", &streams, 0u, false, NULL,
+               NULL, NULL, error, sizeof(error)) == 0);
     atomic_bool retired = false;
     snag_irc_core_watch_streams(core, control[0], &retired, NULL);
     assert(snag_irc_core_pending(core) > 0u);

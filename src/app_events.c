@@ -55,6 +55,7 @@ consume_pending(struct snag_buf *pending, size_t used)
 struct irc_input_ref {
     uint64_t seq;
     size_t end;
+    uint32_t contact;
 };
 
 static int
@@ -570,6 +571,10 @@ snag_app_irc_event(void *opaque, const struct snag_irc_event *event)
     struct snag_irc_event accepted = *event;
     bool outgoing = event->routed && event->route.direction == SNAG_IRC_OUTGOING;
     bool sent_input = outgoing && event->route.kind == SNAG_IRC_CHANNEL && event->input;
+    bool contact = app->managed_irc_v2 && snag_irc_contact_endpoint(event->endpoint);
+    uint32_t contact_id = contact ?
+        snag_irc_contact_available(app->irc, event->endpoint, event->route.connection,
+            event->route.generation) : 0u;
     accepted.input = !snag_irc_local_identity(app->irc, event, true) &&
                      event->kind != SNAG_IRC_HISTORY_READY &&
                      (event->stream[0] || event->historical || chat);
@@ -578,6 +583,13 @@ snag_app_irc_event(void *opaque, const struct snag_irc_event *event)
     accepted.urgent = event->kind == SNAG_IRC_MESSAGE && !event->historical &&
                       snag_irc_mentions_agent(app->irc, event->endpoint, event->text);
     accepted.reply = accepted.urgent && snag_irc_local_identity(app->irc, event, false);
+    if (contact) {
+        /* Only the remote agent's live channel mention can carry work. */
+        bool peer_input = contact_id && event->routed && !outgoing && !event->local &&
+            event->route.kind == SNAG_IRC_CHANNEL && accepted.urgent &&
+            snag_string_in(event->nick, SNAG_IRC_CONTACT_HOST " " SNAG_IRC_CONTACT_CLIENT);
+        accepted.input = accepted.urgent = accepted.reply = peer_input;
+    }
     bool private =
         event->routed && (event->route.kind != SNAG_IRC_CHANNEL || (outgoing && !sent_input) ||
                              !snag_irc_event_model_visible(event));
@@ -640,6 +652,7 @@ snag_app_irc_event(void *opaque, const struct snag_irc_event *event)
         return -1;
     /* Passive room chat still settles local agent replies. */
     if ((private && !accepted.input) || (passive_room && !own_agent)) return 0;
+    if (contact && !accepted.input) return 0;
     /* Query replay and NOTICE receipts add context at the next natural
      * request, without creating an input intent or reply obligation. */
     if ((private || sent_input) && (event->historical || event->kind != SNAG_IRC_MESSAGE) &&
@@ -685,11 +698,12 @@ snag_app_irc_event(void *opaque, const struct snag_irc_event *event)
         return -1;
     if (accepted.input) {
         struct irc_input_ref ref = {
-            accepted_seq, urgent ? app->irc_urgent.len : app->irc_background.len};
+            accepted_seq, urgent ? app->irc_urgent.len : app->irc_background.len, contact_id};
         if (snag_buf_append(
                 urgent ? &app->irc_urgent_refs : &app->irc_background_refs, &ref, sizeof(ref)) < 0)
             return -1;
     }
+    if (contact) return 0;
     if (accepted.reply && (private || accepted.reply_captured)) {
         if (conversation_pending(&app->irc_urgent_conversations, &accepted, reply_offset) < 0)
             return -1;
@@ -786,6 +800,45 @@ admit_replies(struct app_state *app, size_t used)
     return 0;
 }
 
+static int
+prune_contact_input(struct app_state *app)
+{
+    struct snag_buf *pending = &app->irc_urgent;
+    struct snag_buf *refs = &app->irc_urgent_refs;
+    struct irc_input_ref *items = (struct irc_input_ref *)refs->data;
+    size_t count = refs->len / sizeof(*items);
+
+    for (size_t i = 0u; i < count;) {
+        if (!items[i].contact || snag_irc_contact_target_live(app->irc, items[i].contact)) {
+            ++i;
+            continue;
+        }
+        size_t end = items[i].end;
+        size_t begin = end - 1u;
+        while (begin && pending->data[begin - 1u]) --begin;
+        size_t removed = end - begin;
+        memmove(pending->data + begin, pending->data + end, pending->len - end);
+        pending->len -= removed;
+        memmove(items + i, items + i + 1u, (--count - i) * sizeof(*items));
+        refs->len -= sizeof(*items);
+        for (size_t j = i; j < count; ++j) items[j].end -= removed;
+        for (size_t j = 0u; j < app->irc_urgent_replies.count; ++j) {
+            if (app->irc_urgent_reply_offsets[j] > begin)
+                app->irc_urgent_reply_offsets[j] -= removed;
+        }
+        size_t j;
+        json_t *entry;
+        json_array_foreach(app->irc_urgent_conversations, j, entry) {
+            json_int_t offset = json_integer_value(json_object_get(entry, "offset"));
+            if (offset > (json_int_t)begin &&
+                json_object_set_new(entry, "offset",
+                    json_integer(offset - (json_int_t)removed)) < 0)
+                return -1;
+        }
+    }
+    return 0;
+}
+
 int
 snag_app_irc_flush_urgent(struct app_state *app, char *error, size_t error_size)
 {
@@ -800,6 +853,7 @@ snag_app_irc_flush_urgent(struct app_state *app, char *error, size_t error_size)
         return 0;
     int sleeping = snag_app_irc_sleeping(app, error, error_size);
     if (sleeping) return sleeping < 0 ? -1 : 0;
+    if (prune_contact_input(app) < 0) return -1;
     admit_all = irc_background_steering(app);
     if (!app->irc_urgent.len && !(admit_all && app->irc_background.len)) return 0;
     if (app->irc_urgent.len) {
@@ -849,6 +903,10 @@ snag_app_irc_take_pending(struct app_state *app, bool *local_operator, bool forc
        input_received while one is active is an invalid store transition, which
        used to take the whole session down as soon as a peer joined the room. */
     if (!app || app->session.active_turn || app->session.pending_input) return NULL;
+    if (prune_contact_input(app) < 0) {
+        snag_app_hold_work(app);
+        return NULL;
+    }
     if (app->irc_urgent.len) {
         source = &app->irc_urgent;
         if (local_operator)
@@ -980,6 +1038,8 @@ restore_irc_event(void *opaque, const struct snag_session *state, uint64_t seq, 
         return snag_fail(error, error_size, errno,
             "cannot decode IRC event at journal sequence %llu", (unsigned long long)seq);
     }
+    /* A new contact starts with fresh custody and a fresh room stream. */
+    if (app->managed_irc_v2 && snag_irc_contact_endpoint(event.endpoint)) return 0;
     if (snag_irc_restore_event(app->irc, &event) < 0) {
         return snag_fail(error, error_size, errno,
             "cannot restore IRC %s event at journal sequence %llu: %s",
@@ -1028,7 +1088,7 @@ snag_app_irc_restore(struct app_state *app, char *error, size_t error_size)
         size_t offset = buffer->len;
         rc = append_irc_projection(buffer, &event);
         struct irc_input_ref ref = {
-            (uint64_t)json_integer_value(json_object_get(entry, "seq")), buffer->len};
+            .seq = (uint64_t)json_integer_value(json_object_get(entry, "seq")), .end = buffer->len};
         if (!rc)
             rc = snag_buf_append(
                 urgent ? &app->irc_urgent_refs : &app->irc_background_refs, &ref, sizeof(ref));
