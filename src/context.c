@@ -1327,6 +1327,13 @@ append_goal_controller(struct context_builder *builder)
     const char *id;
     const json_t *goal;
     json_object_foreach(s->goals, id, goal) {
+        if (snag_goal_policy_held(goal)) {
+            if (append_messagef(builder, "user", 512u,
+                    "Persistent goal %s is held after a provider policy stop. "
+                    "It is not work for this request.", id) < 0)
+                return -1;
+            continue;
+        }
         enum snag_goal_status status = (enum snag_goal_status)json_integer_value(
             json_object_get(goal, "status"));
         const char *replacement = snag_json_string(goal, "replaced_by");

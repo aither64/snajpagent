@@ -2,15 +2,14 @@
 
 # Isolate a denied automatic goal turn
 
-Status: design, not implemented.
+Status: implemented for attributed automatic goal turns.
 
 A session can keep independent goals active for weeks without operator input.
-Today, a turn projects all active goals without identifying which one owns the
-turn. A terminal refusal then pauses every active goal. Merely switching the
-scheduler back on would leave the next turn with the denied turn's request and
-no basis for knowing that it was resuming different work.
+Previously, an automatic turn projected all active goals without identifying
+an owner. A terminal refusal paused the entire set. Merely restarting that
+scheduler would have kept the denied work in the next request.
 
-## Proposed behavior
+## Behavior
 
 - Assign one active goal to each new automatic goal turn. Record that ID on
   the turn boundary and retain it across checkpoint, resume and fork. Select
@@ -30,7 +29,8 @@ no basis for knowing that it was resuming different work.
 - Leave the denied goal held. The model cannot clear a provider hold as part
   of sibling work, and a timer cannot retry it. Present the concrete blocker in
   existing goal status. A task whose approval or effect depends on a held
-  action remains held instead of claiming the dependency was satisfied.
+  action needs its own dependency blocker. Request scoping is not a workspace
+  sandbox; approved sibling work retains the ordinary process permissions.
 
 ## Acceptance
 
