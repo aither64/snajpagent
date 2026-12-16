@@ -46,6 +46,7 @@ struct snag_irc_destination {
     char chantypes[2u][128u];
     char nicks[4096u];
     bool joined, connecting;
+    bool contact, contact_host;
 };
 
 struct snag_irc_destinations {
@@ -259,7 +260,22 @@ int snag_irc_channel_send(struct snag_irc *, const struct snag_irc_channel_targe
 int snag_irc_apply_cli(
     struct snag_config *config, const struct snag_cli *cli, char *error, size_t error_size);
 int snag_irc_normalize(struct snag_config *config, char *error, size_t error_size);
+uint32_t snag_irc_contact_available(const struct snag_irc *, const char *, const char *, uint64_t);
+bool snag_irc_contact_target_live(const struct snag_irc *, uint32_t);
 bool snag_irc_endpoint_equal(const char *a, const char *b);
+bool snag_irc_contact_endpoint(const char *);
+/* Parsed slices borrow the validated endpoint. */
+struct snag_irc_contact_labels {
+    const char *host, *client, *hash;
+    size_t host_len, client_len;
+};
+bool snag_irc_contact_labels(const char *, struct snag_irc_contact_labels *);
+
+#define SNAG_IRC_CONTACT_ROOM "contact"
+#define SNAG_IRC_CONTACT_HOST "host"
+#define SNAG_IRC_CONTACT_CLIENT "client"
+#define SNAG_IRC_CONTACT_OPERATOR_HOST "operator_host"
+#define SNAG_IRC_CONTACT_OPERATOR_CLIENT "operator_client"
 bool snag_irc_stream_endpoint_valid(const char *);
 bool snag_irc_enabled(const struct snag_config *config);
 int snag_irc_open(struct snag_irc **out, const struct snag_config *config, const char *cwd,
@@ -289,7 +305,16 @@ enum snag_irc_custody_operation {
     SNAG_IRC_CUSTODY_ACTIVATE,
     SNAG_IRC_CUSTODY_ACTIVATED,
     SNAG_IRC_CUSTODY_RUN,
-    SNAG_IRC_CUSTODY_RUNNING
+    SNAG_IRC_CUSTODY_RUNNING,
+    SNAG_IRC_CONTACT_OFFER,
+    SNAG_IRC_CONTACT_ACCEPTED,
+    SNAG_IRC_CONTACT_ACTIVATE,
+    SNAG_IRC_CONTACT_ACTIVATED,
+    SNAG_IRC_CONTACT_RELEASE,
+    SNAG_IRC_CONTACT_RELEASED,
+    SNAG_IRC_CONTACT_PROBE,
+    SNAG_IRC_CONTACT_READY,
+    SNAG_IRC_CONTACT_PENDING
 };
 
 struct snag_irc_custody_identity {
@@ -328,6 +353,8 @@ int snag_irc_custody_service(struct snag_irc_custody *, struct snag_irc *,
     const struct snag_config *, const char *cwd, bool idle);
 int snag_irc_custody_service_ready(struct snag_irc_custody *, struct snag_irc *,
     const struct snag_config *, const char *cwd, bool idle, bool run_ready);
+int snag_irc_custody_service_contact(struct snag_irc_custody *, struct snag_irc *,
+    const struct snag_config *, const char *cwd, bool idle, bool run_ready, bool contact_ready);
 /* Shut down the control and inert streams. Call after_unlock to finish. */
 void snag_irc_custody_retire(struct snag_irc_custody *);
 /* Dispose of any deferred descriptors only after releasing the writer lock. */

@@ -353,6 +353,47 @@ snag_irc_stream_endpoint_valid(const char *endpoint)
     return true;
 }
 
+static bool
+contact_label(const char *label, const char *end)
+{
+    if (label == end || *label == '-') return false;
+    for (const char *p = label; p < end; ++p) {
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '-'))
+            return false;
+    }
+    return true;
+}
+
+bool
+snag_irc_contact_labels(const char *endpoint, struct snag_irc_contact_labels *labels)
+{
+    static const char prefix[] = "contact.";
+    if (!snag_irc_stream_endpoint_valid(endpoint) ||
+        strncmp(endpoint, prefix, sizeof(prefix) - 1u))
+        return false;
+    const char *host = endpoint + sizeof(prefix) - 1u;
+    const char *dot = strchr(host, '.');
+    const char *slash = strchr(host, '/');
+    if (!dot || dot >= slash || !contact_label(host, dot) || !contact_label(dot + 1u, slash))
+        return false;
+    size_t host_len = (size_t)(dot - host);
+    size_t client_len = (size_t)(slash - dot - 1u);
+    if (host_len == client_len && !memcmp(host, dot + 1u, host_len)) return false;
+    if (labels) {
+        *labels = (struct snag_irc_contact_labels){host, dot + 1u, slash + 1u,
+            host_len, client_len};
+    }
+    return true;
+}
+
+bool
+snag_irc_contact_endpoint(const char *endpoint)
+{
+    return (endpoint && !strncmp(endpoint, "contact/", 8u) &&
+        snag_hex_is_lower(endpoint + 8u, SNAG_ID_HEX_LEN)) ||
+        snag_irc_contact_labels(endpoint, NULL);
+}
+
 bool
 snag_irc_event_private_query(const struct snag_irc_event *event)
 {

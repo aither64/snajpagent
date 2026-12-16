@@ -94,6 +94,7 @@ void snag_view_server_goal_directory(struct snag_view_server *, bool goal_access
 void snag_view_server_goals(struct snag_view_server *, const json_t *, const json_t *, uint64_t);
 void snag_view_server_irc_reader(struct snag_view_server *,
     int (*)(void *, uint64_t, const json_t *));
+void snag_view_server_irc_contact(struct snag_view_server *);
 int snag_view_server_irc_reply(struct snag_view_server *, uint64_t, const json_t *);
 int snag_view_server_result(struct snag_view_server *, const char *id,
     const char *status, uint64_t seq, const char *event);
