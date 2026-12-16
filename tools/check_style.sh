@@ -92,11 +92,11 @@ fi
 
 printf '%s\n' 'stylecheck: ok'
 
-# Prompt-cache contract: a provider reuses a cached prefix only while the request carries the same
-# cache key, so every provider request envelope must set it and take it from the shared derivation.
-# Fails closed: a new request path cannot quietly ship without cache keys.
+# Ordinary requests use the shared cache-key derivation. The supervised IRC reply
+# request has no shared prefix and supplies neither a cache key nor a continuation.
+# Require each new request producer to declare which contract it follows.
 envelopes=$(grep -l '"store", 0, "stream", 1' src/*.c | sort | tr '\n' ' ')
-test "$envelopes" = "src/app_compact.c src/context.c " || {
+test "$envelopes" = "src/app_compact.c src/app_irc_attention.c src/context.c " || {
     echo "unexpected provider request envelope set: $envelopes" >&2
     exit 1
 }
@@ -106,6 +106,10 @@ for file in src/app_compact.c src/context.c; do
         exit 1
     }
 done
+if grep -q '"prompt_cache_key"' src/app_irc_attention.c; then
+    echo "the private IRC request must not set a prompt cache key" >&2
+    exit 1
+fi
 grep -q 'snag_context_cache_key' src/context.h || {
     echo "src/context.h must declare the shared cache key derivation" >&2
     exit 1

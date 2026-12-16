@@ -209,6 +209,10 @@ int snag_irc_event_read(const json_t *data, struct snag_irc_event *event);
 int snag_irc_event_record_read(const char *, const json_t *, struct snag_irc_event *);
 const char *snag_irc_event_record_type(const struct snag_irc_event *);
 bool snag_irc_event_model_visible(const struct snag_irc_event *);
+bool snag_irc_event_private_query(const struct snag_irc_event *);
+bool snag_irc_private_record(const char *type, const json_t *data);
+bool snag_irc_private_input(const char *, const struct snag_irc_conversation_target *, bool);
+bool snag_irc_saved_query(const json_t *, struct snag_irc_conversation_target *);
 int snag_irc_event_capture_reply(
     struct snag_irc_event *, const json_t *, enum snag_irc_casemapping);
 /* Only for payloads retained after typed record validation. */

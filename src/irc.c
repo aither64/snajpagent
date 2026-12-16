@@ -437,30 +437,6 @@ tcp_endpoint_valid(const char *endpoint)
     return split_endpoint(endpoint, host, sizeof(host), port, sizeof(port)) == 0;
 }
 
-bool
-snag_irc_stream_endpoint_valid(const char *endpoint)
-{
-    size_t len;
-    size_t namespace_len;
-
-    if (!endpoint) return false;
-    len = strlen(endpoint);
-    if (len <= SNAG_ID_HEX_LEN + 1u || len > SNAG_CONFIG_IRC_ENDPOINT_MAX)
-        return false;
-    namespace_len = len - SNAG_ID_HEX_LEN - 1u;
-    if (endpoint[namespace_len] != '/' ||
-        !snag_hex_is_lower(endpoint + namespace_len + 1u, SNAG_ID_HEX_LEN))
-        return false;
-    for (size_t i = 0u; i < namespace_len; ++i) {
-        unsigned char c = (unsigned char)endpoint[i];
-
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
-            return false;
-    }
-    return true;
-}
-
 static bool
 endpoint_valid(const char *endpoint)
 {

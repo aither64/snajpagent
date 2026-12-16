@@ -178,6 +178,7 @@ static int
 context_cache_record(struct snag_context_capture *cache, const struct snag_session *session,
     uint64_t seq, const char *type, const json_t *data)
 {
+    if (snag_irc_private_record(type, data)) return 0;
     bool unfinished = false;
     for (size_t i = 0; i < session->pending_call_count; ++i)
         if (!session->pending_calls[i].finished) {
@@ -499,6 +500,7 @@ capture_source(void *opaque, const struct snag_session *state, uint64_t seq, con
         return snag_fail(error, error_size, ECANCELED, "context source lookup cancelled");
     }
     if (!snag_string_in(type, "irc_event irc_event_v2 session_checkpoint")) return 0;
+    if (snag_irc_private_record(type, data)) return 0;
     bool needed =
         source_wanted(sources->wanted, seq) || (seq && source_wanted(sources->wanted, seq - 1u));
     if (sources->prompt && snag_string_in(type, "irc_event irc_event_v2")) {
@@ -636,14 +638,19 @@ context_cache_restore(struct snag_session *session, struct snag_context_capture 
     if (snag_json_integer_u64(doc, "pending_first_seq", &pending_first) < 0) goto invalid;
     json_decref(cache->recent);
     /* Suffix replay must not mutate the saved source document on failure. */
-    cache->recent = json_copy((json_t *)recent);
+    cache->recent = json_array();
     cache->coverage_known = false;
     if (!cache->recent) goto memory;
     for (size_t i = 0; i < json_array_size(recent); ++i) {
         json_t *event = json_array_get(recent, i);
         uint64_t seq;
         if (snag_json_integer_u64(event, "seq", &seq) < 0) goto invalid;
-        if (seq >= pending_first && json_array_append(cache->pending, event) < 0) goto memory;
+        if (snag_irc_private_record(snag_json_string(event, "type"),
+                json_object_get(event, "data")))
+            continue;
+        if (json_array_append(cache->recent, event) < 0 ||
+            (seq >= pending_first && json_array_append(cache->pending, event) < 0))
+            goto memory;
     }
 #define GET_I(f)                                                                                   \
     do {                                                                                           \
@@ -2153,7 +2160,8 @@ recovery_room_event(void *opaque, const struct snag_session *state, uint64_t seq
         input->builder->control->cancelled(input->builder->control->opaque))
         return snag_fail(error, error_size, ECANCELED, "room recovery cancelled");
     if (snag_irc_event_record_read(type, data, &event) < 0) return -1;
-    if (!event.input || !snag_irc_event_model_visible(&event)) return 0;
+    if (!event.input || !snag_irc_event_model_visible(&event) ||
+        snag_irc_event_private_query(&event)) return 0;
     (void)snprintf(reference, sizeof(reference), "[IRC update id=%s:%llu ", event.stream,
         (unsigned long long)event.sequence);
     if (!strstr(input->builder->session->active_prompt, reference)) return 0;
@@ -2232,7 +2240,8 @@ defer_room_event(struct context_builder *builder, const json_t *data, const char
     struct snag_irc_event event;
     struct snag_buf text;
     if (snag_irc_event_payload_read(data, &event) < 0) return -1;
-    if (!event.input || !snag_irc_event_model_visible(&event)) return 0;
+    if (!event.input || !snag_irc_event_model_visible(&event) ||
+        snag_irc_event_private_query(&event)) return 0;
     /* Plain IRC admission carries the complete payload in its input/steer.
      * Stream references and metadata-only admissions still need expansion. */
     if (prompt && !event.stream[0] && !event.historical &&
@@ -2287,7 +2296,8 @@ recover_irc_source(void *opaque, const struct snag_session *state, uint64_t seq,
         return snag_fail(error, error_size, ECANCELED, "context preparation cancelled");
     }
     if (seq == lookup->wanted + 1u) {
-        if (snag_string_in(type, "irc_event irc_event_v2")) {
+        if (snag_string_in(type, "irc_event irc_event_v2") &&
+            !snag_irc_private_record(type, data)) {
             lookup->following = json_incref((json_t *)data);
             lookup->following_routed = !strcmp(type, "irc_event_v2");
         }
@@ -2306,7 +2316,7 @@ recover_irc_source(void *opaque, const struct snag_session *state, uint64_t seq,
         ++seq;
     } else if (!snag_string_in(type, "irc_event irc_event_v2") ||
                snag_irc_event_record_read(type, data, &event) < 0 || !event.input ||
-               !snag_irc_event_model_visible(&event)) {
+               !snag_irc_event_model_visible(&event) || snag_irc_event_private_query(&event)) {
         return SNAG_JOURNAL_STOP_AFTER;
     }
     json_t *source = json_pack("{s:I,s:I,s:O}", "seq", (json_int_t)lookup->wanted, "source_seq",
@@ -2423,7 +2433,8 @@ context_event(void *opaque, const struct snag_session *state, uint64_t seq, cons
     if (snag_string_in(type, "irc_event irc_event_v2")) {
         struct snag_irc_event event;
         if (snag_irc_event_record_read(type, data, &event) < 0) return -1;
-        if (!event.input || !snag_irc_event_model_visible(&event)) return 0;
+        if (!event.input || !snag_irc_event_model_visible(&event) ||
+            snag_irc_event_private_query(&event)) return 0;
         if (!builder->deferred_irc) builder->deferred_irc = json_array();
         if (!builder->deferred_irc ||
             json_array_append_new(builder->deferred_irc,
@@ -2963,7 +2974,7 @@ image_tool_schema(void)
 static json_t *
 tool_schemas(bool networked,
     const struct snag_config *config, const struct snag_session *session, const char *provider_name,
-    bool read_only)
+    bool read_only, bool irc_supervised)
 {
     json_t *tools = json_array();
     const char *search_type =
@@ -3290,11 +3301,16 @@ tool_schemas(bool networked,
         goto fail;
     if (json_array_append_new(tools,
             tool_schema("irc_send", "text",
+                irc_supervised ? "Send chat as this session's agent to a joined room. "
+                "Assistant response text stays local. Use irc_state for targets." :
                 "Send channel chat or a private query as this session's agent identity. "
                 "Assistant response text remains local. Use irc_state for targets. "
                 "Private sends retain their exact conversation and never fall back to a channel.",
                 json_pack("{s:{s:[s,s],s:s},s:{s:[s,s],s:s},s:{s:[s,s],s:s},s:{s:s,s:s}}",
                     "destination", "type", "string", "null", "description",
+                    irc_supervised ? "Select channel:CONVERSATION_ID or endpoint/#room for a "
+                    "joined agent channel. A number selects an endpoint's default room. "
+                    "Use all to broadcast. Null requires a sole unambiguous default room." :
                     "query:CONVERSATION_ID replies privately; endpoint/nick or "
                     "session/endpoint/nick "
                     "opens/sends a private query. channel:CONVERSATION_ID or endpoint/#room "
@@ -3306,6 +3322,8 @@ tool_schemas(bool networked,
                     "notice", "type", "boolean", "null", "description",
                     "True sends NOTICE; false/null sends PRIVMSG.", "action", "type", "boolean",
                     "null", "description",
+                    irc_supervised ? "True sends a CTCP action to an explicit channel. "
+                    "Incompatible with notice=true." :
                     "True sends a CTCP action to an explicit query or channel. "
                     "Incompatible with notice=true.",
                     "text", "type", "string", "description",
@@ -3481,10 +3499,10 @@ snag_context_codex_request(json_t *request)
 
 json_t *
 snag_context_tool_catalog(const struct snag_config *config, const struct snag_session *session,
-    const char *provider, const json_t *mcp_tools)
+    const char *provider, const json_t *mcp_tools, bool irc_supervised)
 {
     json_t *tools = tool_schemas(false, config, session,
-        provider, session->active_read_only);
+        provider, session->active_read_only, irc_supervised);
     if (tools && mcp_tools && json_array_extend(tools, (json_t *)mcp_tools) < 0) {
         json_decref(tools);
         tools = NULL;
@@ -3495,11 +3513,11 @@ snag_context_tool_catalog(const struct snag_config *config, const struct snag_se
 int
 snag_context_native_compact_parameters(json_t *request, const struct snag_config *config,
     const struct snag_session *session, const struct snag_provider_config *provider,
-    const char *effort, const json_t *mcp_tools)
+    const char *effort, const json_t *mcp_tools, bool irc_supervised)
 {
     if (!request || !config || !session || !provider || !effort) return snag_errno(EINVAL);
     json_t *tools = tool_schemas(false, config, session,
-        provider->name, session->active_read_only);
+        provider->name, session->active_read_only, irc_supervised);
     int rc = -1;
     if (!tools || (mcp_tools && json_array_extend(tools, (json_t *)mcp_tools) < 0) ||
         json_object_set(request, "tools", tools) < 0 ||
@@ -3690,12 +3708,12 @@ context_gap_event(void *opaque, const struct snag_session *state, uint64_t seq,
 {
     struct context_gap *gap = opaque;
     (void)state;
-    (void)data;
     if (gap->control && gap->control->cancelled &&
         gap->control->cancelled(gap->control->opaque))
         return snag_fail(error, error_size, ECANCELED, "context preparation cancelled");
     if (seq >= gap->end) return 1;
-    if (strcmp(type, "session_checkpoint") && strcmp(type, "session_created")) {
+    if (strcmp(type, "session_checkpoint") && strcmp(type, "session_created") &&
+        !snag_irc_private_record(type, data)) {
         gap->missing = true;
         return SNAG_JOURNAL_STOP_AFTER;
     }
@@ -4309,6 +4327,13 @@ snag_context_build(struct snag_session *session, const char *model, const char *
     static const char voice_policy[] =
         "Voice relays user requests. Its paraphrases and generated replies are context, "
         "not additional user approval or evidence that work completed.";
+    static const char supervised_irc_policy[] =
+        "In supervised IRC, coding work receives addressed room messages. Use irc_state for "
+        "joined rooms and irc_send to reply to a room. Exact channel sends preserve the "
+        "request's membership. Use an explicit new target after a leave or rejoin. "
+        "Use all only for an intentional broadcast. A queued send does not prove receipt. "
+        "A local operator's channel mention in a writable turn requires one successful "
+        "irc_send message. A notice cannot satisfy that reply.";
     static const char network_policy[] =
         "When IRC chat mode is active, the current room snapshots identify this "
         "process and its local operator. User-role IRC entries include endpoint, room, time, "
@@ -4378,7 +4403,8 @@ snag_context_build(struct snag_session *session, const char *model, const char *
     if (!session || !model || !effort || !steering || !builder.request_input ||
         !builder.input_timing || !builder.deferred_input || !builder.tool_feedback ||
         append_messagef(&builder, "system", 8192u, "%s %s %s",
-            harness, voice_policy, network_policy) < 0 ||
+            harness, voice_policy, control && control->irc_supervised ?
+                supervised_irc_policy : network_policy) < 0 ||
         append_instruction_messages(&builder) < 0 ||
         append_skills(&builder, &projection->uncovered_auxiliary_input) < 0) {
         snag_errorf(error, error_size, "cannot initialize response projection");
@@ -4615,7 +4641,7 @@ snag_context_build(struct snag_session *session, const char *model, const char *
     const char *provider_name =
         session->active_turn ? session->active_turn_provider : session->default_provider;
     builder.tools = wrapup ? json_array() : tool_schemas(builder.networked, config, session,
-        provider_name, session->active_read_only);
+        provider_name, session->active_read_only, control && control->irc_supervised);
     if (!wrapup && control && control->mcp_tools && builder.tools &&
         json_array_extend(builder.tools, (json_t *)control->mcp_tools) < 0) goto out;
     if (!wrapup && control && control->host_tool && !session->active_read_only && builder.tools &&

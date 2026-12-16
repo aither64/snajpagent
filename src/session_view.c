@@ -270,6 +270,7 @@ struct view_peer {
     size_t report_cursor;
     struct view_receipt *waiting;
     uint64_t irc_read, irc_reply_revision;
+    bool irc_read_retained;
     struct view_peer *next;
 };
 
@@ -713,9 +714,11 @@ snag_view_server_command_result(struct snag_view_server *server, const json_t *r
     struct view_receipt *receipt = id ? find_receipt(server, id) : NULL;
     if (!receipt || !receipt->command) return snag_errno(ENOENT);
     int rc = finish_receipt(server, receipt, json_deep_copy(result), true);
-    if (!rc && !strcmp(snag_json_string(result, "status"), "completed"))
-        rc = snag_view_server_report(server, json_object_get(result, "report"),
-            snag_json_string(result, "report_error"));
+    const json_t *report = json_object_get(result, "report");
+    const char *report_error = snag_json_string(result, "report_error");
+    if (!rc && !strcmp(snag_json_string(result, "status"), "completed") &&
+        (json_is_object(report) || (report_error && *report_error)))
+        rc = snag_view_server_report(server, report, report_error);
     return rc;
 }
 
@@ -795,9 +798,11 @@ irc_read_scope(const struct snag_view_server *server, const json_t *message)
         strcmp(instance, server->instance) ||
         !snag_json_exact_keys(bound, "seq end sha256") || !same_watermark(bound, server->state))
         return false;
+    bool retained = json_integer_value(json_object_get(message, "retained")) == 1;
     struct snag_irc_conversation_target target;
     if (snag_view_conversation_read(route, &target) < 0 ||
-        target.kind == SNAG_IRC_CONNECTION_EVENTS)
+        target.kind == SNAG_IRC_CONNECTION_EVENTS ||
+        (retained && (target.kind != SNAG_IRC_QUERY || target.identity != SNAG_IRC_OPERATOR)))
         return false;
     const json_t *catalog = json_object_get(server->state,
         target.kind == SNAG_IRC_CHANNEL ? "channels" : "queries");
@@ -805,10 +810,10 @@ irc_read_scope(const struct snag_view_server *server, const json_t *message)
     json_t *row;
     json_array_foreach((json_t *)catalog, i, row) {
         const char *role = target.identity == SNAG_IRC_OPERATOR ? "operator" : "agent";
-        if (json_equal(route, json_object_get(row, "route")) &&
-            json_is_true(json_object_get(json_object_get(row, "connected"), role)) &&
-            (target.kind == SNAG_IRC_QUERY || json_is_true(json_object_get(row, "joined"))))
-            return true;
+        if (!json_equal(route, json_object_get(row, "route"))) continue;
+        if (retained) return snag_irc_stream_endpoint_valid(snag_json_string(row, "endpoint"));
+        return json_is_true(json_object_get(json_object_get(row, "connected"), role)) &&
+            (target.kind == SNAG_IRC_QUERY || json_is_true(json_object_get(row, "joined")));
     }
     return false;
 }
@@ -817,8 +822,12 @@ static int
 read_irc(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
 {
     uint64_t before;
+    const json_t *saved = json_object_get(message, "retained");
+    const char *keys = saved ? "type session instance watermark route before retained" :
+        "type session instance watermark route before";
     if (!server->irc_reader || server->stopping || server->irc_read_serial == UINT64_MAX ||
-        !snag_json_exact_keys(message, "type session instance watermark route before") ||
+        !snag_json_exact_keys(message, keys) ||
+        (saved && json_integer_value(saved) != 1) ||
         snag_json_integer_u64(message, "before", &before) < 0 || !irc_read_scope(server, message)) {
         return irc_unavailable(peer);
     }
@@ -828,6 +837,7 @@ read_irc(struct snag_view_server *server, struct view_peer *peer, const json_t *
     if (server->irc_reader(server->callbacks.opaque, serial, message) < 0)
         return irc_unavailable(peer);
     peer->irc_read = serial;
+    peer->irc_read_retained = saved != NULL;
     return 0;
 }
 
@@ -839,7 +849,10 @@ snag_view_server_irc_reply(struct snag_view_server *server, uint64_t serial, con
         if (peer->irc_read != serial) continue;
         peer->irc_read = 0u;
         if (server->stopping || server->exiting || peer->closing) return 0;
-        if (!result || !irc_read_scope(server, result)) return irc_unavailable(peer);
+        const json_t *saved = json_object_get(result, "retained");
+        if (!result || (peer->irc_read_retained ? json_integer_value(saved) != 1 : saved != NULL) ||
+            !irc_read_scope(server, result))
+            return irc_unavailable(peer);
         peer->irc_reply_revision = server->revision;
         return reply(peer, json_incref((json_t *)result));
     }
@@ -1786,7 +1799,8 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             "commands", "reports", "irc_queries", "irc_channels", "irc_connections");
         json_t *features = json_object_get(capabilities, "features");
         if (features && server->irc_reader &&
-            json_array_append_new(features, json_string("irc_read")) < 0) {
+            (json_array_append_new(features, json_string("irc_read")) < 0 ||
+                json_array_append_new(features, json_string("irc_private_v1")) < 0)) {
             json_decref(capabilities);
             return -1;
         }
