@@ -97,42 +97,93 @@ class MultipleControllersTests(unittest.TestCase):
         self.assertIn(b'completed', output)
         self.stop(resumed)
 
-    def test_policy_stop_is_attributed_to_the_current_goal(self):
-        def stop_one(handler, request, sequence):
-            if sequence <= 3:
-                return self.respond(handler, request, sequence)
-            self.requests.append(request)
-            body = self.provider.event('response.failed', {'response': {'error': {
-                'code': 'vendor.new_policy_refusal', 'message': 'fixture terminal refusal'}}})
-            self.provider.reply(handler, body.encode(), close_header=True)
-
+    def test_independent_goals_finish_across_restart_after_a_policy_stop(self):
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        denied_goal = 'DENIED_WORKSHEET_FIXTURE: sort a separate worksheet'
         self.steps = [
-            ('create_goal', {'objective': 'first: sort the worksheet fixture'}),
-            ('create_goal', {'objective': 'second: count items in the other worksheet fixture'}),
+            ('create_goal', {'objective': denied_goal}),
+            ('create_goal', {'objective': 'Write the independent B worksheet result.'}),
+            ('create_goal', {'objective': 'Write the independent C worksheet result.'}),
             (None, 'GOALS_RECORDED'),
         ]
-        self.provider.runtime_handler = stop_one
+        b_path = self.root / 'sheet-b.txt'
+        c_path = self.root / 'sheet-c.txt'
+        after_loss = [
+            ('write_file', {'path': str(b_path), 'content': 'worksheet B complete'}),
+            ('update_goal', {'action': 'complete'}),
+            (None, 'WORKSHEET_B_DONE'),
+            ('write_file', {'path': str(c_path), 'content': 'worksheet C complete'}),
+            ('update_goal', {'action': 'complete'}),
+            (None, 'WORKSHEET_C_DONE'),
+        ]
+
+        def respond(handler, request, sequence):
+            if sequence <= 4:
+                return self.respond(handler, request, sequence)
+            self.requests.append(request)
+            if sequence == 5:
+                body = self.provider.event('response.failed', {'response': {'error': {
+                    'code': 'vendor.new_policy_refusal', 'message': 'fixture terminal refusal'}}})
+            elif sequence == 6:
+                entered.set()
+                if not release.wait(10):
+                    raise AssertionError('fixture never closed the interrupted owner')
+                body = self.provider.response_body(sequence, 'OLD_OWNER_RESPONSE')
+            elif sequence - 7 < len(after_loss):
+                name, arguments = after_loss[sequence - 7]
+                body = (self.provider.function_body(sequence, f'worksheet_{sequence}', name,
+                            arguments) if name else self.provider.response_body(sequence, arguments))
+            else:
+                body = self.provider.response_body(sequence, 'UNEXPECTED_AUTOMATIC_WORK')
+            self.provider.reply(handler, body.encode(), close_header=True)
+
+        self.provider.runtime_handler = respond
         child = self.start()
-        self.send(child, 'Create both independent fixture goals.', 'fixture terminal refusal')
-        child.until(b'READY>', 10)
+        self.send(child, 'Create the three requested independent fixture goals.', 'GOALS_RECORDED')
+        self.assertTrue(entered.wait(10), 'the second goal never received a request')
         journal, events = self.events()
         goals = [e['data']['goal_id'] for e in events if e['type'] == 'goal_started']
-        assigned, = [e['data'] for e in events if e['type'] == 'turn_started'
-                     and e['data']['input_kind'] == 'goal']
-        self.assertEqual(assigned['goal_id'], goals[0])
+        self.assertEqual(len(goals), 3)
         held, = [e['data'] for e in events if e['type'] == 'goal_blocked']
         self.assertEqual(held['goal_id'], goals[0])
         self.assertEqual(held['actor'], 'host')
-        self.assertFalse(any(e['type'] == 'goal_paused' for e in events))
-        self.assertEqual(len(self.requests), 4)
-        self.stop(child)
-        child = self.start('--resume', journal.parent.name)
-        output = self.send(child, '/goal', 'external: provider policy stop')
-        self.assertIn(goals[0].encode(), output)
-        output = self.send(child, '/goal', 'second: count items')
-        self.assertIn(goals[1].encode(), output)
-        self.assertEqual(len(self.requests), 4)
-        self.stop(child)
+        self.assertFalse(b_path.exists() or c_path.exists())
+
+        rows = subprocess.check_output(['ps', '-axww', '-o', 'pid=', '-o', 'command='], text=True)
+        owners = [int(row.split(None, 1)[0]) for row in rows.splitlines()
+                  if '--dotdir ' + str(self.state) + ' ' in row]
+        self.assertTrue(owners)
+        for pid in owners:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        child.close()
+        self.children.remove(child)
+        release.set()
+        resumed = self.start('--resume', journal.parent.name)
+        resumed.until(b'WORKSHEET_C_DONE', 10)
+        resumed.until(b'READY>', 10)
+        self.assertEqual(b_path.read_text(), 'worksheet B complete')
+        self.assertEqual(c_path.read_text(), 'worksheet C complete')
+        _, events = self.events()
+        self.assertEqual([e['data']['goal_id'] for e in events if e['type'] == 'goal_completed'],
+                         goals[1:])
+        self.assertEqual([e['data']['goal_id'] for e in events if e['type'] == 'goal_blocked'],
+                         goals[:1])
+        self.assertFalse(any(e['type'] in ('goal_resumed', 'goal_paused', 'turn_fallback_started')
+                             for e in events))
+        self.assertEqual(len(self.requests), 12)
+        for request in self.requests[5:]:
+            text = request_text(request)
+            for excluded in (denied_goal, 'fixture terminal refusal', 'OLD_OWNER_RESPONSE'):
+                self.assertNotIn(excluded, text)
+            names = {tool.get('name') for tool in request['tools']}
+            self.assertTrue({'write_file', 'exec_command', 'update_goal'} <= names)
+            self.assertFalse({'read_session_history', 'list_goals'} & names)
+        self.stop(resumed)
 
     def test_continuation_can_start_after_existing_goal_blocks(self):
         self.steps = [

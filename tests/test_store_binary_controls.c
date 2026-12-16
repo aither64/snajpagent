@@ -119,7 +119,8 @@ same_controls(const struct snag_session *a, const struct snag_session *b)
     json_object_del(right, "goals");
     json_object_del(left, "timers");
     json_object_del(right, "timers");
-    assert(json_object_size(left) == 97u + (a->active_goal_id[0] != '\0') &&
+    assert(json_object_size(left) == 97u + (a->active_goal_id[0] != '\0') +
+        (a->goal_policy_fence_seq ? 2u : 0u) &&
         json_equal(left, right));
     json_decref(left);
     json_decref(right);
@@ -165,6 +166,10 @@ roundtrip(const struct snag_session *value, struct snag_buf *wire)
         value->fallback_model, sizeof(value->fallback_model));
     memcpy(expected + offsetof(struct snag_session, active_goal_id),
         value->active_goal_id, sizeof(value->active_goal_id));
+    memcpy(expected + offsetof(struct snag_session, goal_policy_fence_seq),
+        &value->goal_policy_fence_seq, sizeof(value->goal_policy_fence_seq));
+    memcpy(expected + offsetof(struct snag_session, goal_policy_handoff),
+        &value->goal_policy_handoff, sizeof(value->goal_policy_handoff));
     memcpy(expected + offsetof(struct snag_session, turn_fallback_used),
         &value->turn_fallback_used, sizeof(value->turn_fallback_used));
     memcpy(expected + offsetof(struct snag_session, turn_fallback_active),
@@ -548,6 +553,21 @@ test_store_binary_controls(void)
     assert(wire.data[0] == 5u && wire.data[1] == 0u);
     test_store_binary_controls_state(&attributed);
     attributed.active_turn = false;
+    reject_encode(&attributed);
+    attributed.active_turn = true;
+    attributed.goal_policy_fence_seq = 1u;
+    roundtrip(&attributed, &wire);
+    assert(wire.data[0] == 6u);
+    test_store_binary_controls_state(&attributed);
+    attributed.active_turn = false;
+    attributed.active_goal = false;
+    memset(attributed.active_goal_id, 0, sizeof(attributed.active_goal_id));
+    attributed.last_turn_failed = true;
+    attributed.goal_policy_handoff = true;
+    roundtrip(&attributed, &wire);
+    assert(wire.data[0] == 6u);
+    test_store_binary_controls_state(&attributed);
+    attributed.last_turn_failed = false;
     reject_encode(&attributed);
     snag_session_close(&attributed);
     snag_buf_free(&wire);
