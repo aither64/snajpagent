@@ -98,6 +98,9 @@ class MultipleControllersTests(unittest.TestCase):
         self.stop(resumed)
 
     def test_independent_goals_finish_across_restart_after_a_policy_stop(self):
+        config = self.state / 'config.ini'
+        config.write_text(config.read_text().replace('max_turn_retries=0',
+            'max_turn_retries=0\nfallback_model=fixture/fallback-model/medium:60000'))
         entered = threading.Event()
         release = threading.Event()
         self.addCleanup(release.set)
@@ -125,7 +128,7 @@ class MultipleControllersTests(unittest.TestCase):
             self.requests.append(request)
             if sequence == 5:
                 body = self.provider.event('response.failed', {'response': {'error': {
-                    'code': 'vendor.new_policy_refusal', 'message': 'fixture terminal refusal'}}})
+                    'code': 'cyber_policy', 'message': 'fixture terminal refusal'}}})
             elif sequence == 6:
                 entered.set()
                 if not release.wait(10):
@@ -173,7 +176,8 @@ class MultipleControllersTests(unittest.TestCase):
                          goals[1:])
         self.assertEqual([e['data']['goal_id'] for e in events if e['type'] == 'goal_blocked'],
                          goals[:1])
-        self.assertFalse(any(e['type'] in ('goal_resumed', 'goal_paused', 'turn_fallback_started')
+        self.assertFalse(any(e['type'] in ('goal_resumed', 'goal_paused', 'turn_fallback_started',
+                                                 'response_output_corrected')
                              for e in events))
         self.assertEqual(len(self.requests), 12)
         for request in self.requests[5:]:
