@@ -3944,7 +3944,18 @@ snag_context_compact_request_build(struct snag_session *session, const char *mod
         goto out;
     }
     if (ensure_conversation_input(builder.request_input) < 0) goto out;
-    projection->create_request.value = compact_count_request_object(builder.request_input, model);
+    /* A frozen role belongs on the wire, outside the journal-derived source. */
+    json_t *wire = builder.request_input;
+    if (control && control->developer_instructions) {
+        wire = json_copy(wire);
+        if (!wire || json_array_append_new(wire, json_pack("{s:s,s:s}", "role", "developer",
+                "content", control->developer_instructions)) < 0) {
+            json_decref(wire);
+            goto out;
+        }
+    }
+    projection->create_request.value = compact_count_request_object(wire, model);
+    if (wire != builder.request_input) json_decref(wire);
     if (!projection->create_request.value) {
         snag_errorf(error, error_size, "cannot build compact request");
         goto out;
@@ -4576,6 +4587,9 @@ snag_context_build(struct snag_session *session, const char *model, const char *
     if (wrapup && append_host_input(builder.request_input,
             "Finish this turn with a short summary of the work already done.") < 0) goto out;
     if (freeze_host_context(&builder, controller_start, projection) < 0) goto out;
+    if (control && control->developer_instructions &&
+        append_message(&builder, "developer", control->developer_instructions) < 0)
+        goto out;
     const char *provider_name =
         session->active_turn ? session->active_turn_provider : session->default_provider;
     builder.tools = wrapup ? json_array() : tool_schemas(builder.networked, config, session,

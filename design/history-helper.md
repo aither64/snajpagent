@@ -388,6 +388,13 @@ every page and progress echo. It accepts the existing clean-pair and inert
 Fork evidence and complete coding-turn receipts. An untagged request retains
 its original pair contract.
 
+A managed peer starts without a Submit. For that writer, send the attested
+SV/1 `startup` object in place of `initial` and request `turns: 1`. The
+helper checks the sequence 1 creation boundary against the journal. The
+supervisor supplies the context digest from the attested owner. Passive IRC
+records before the first turn produce no rollout rows. A fully checked peer
+with only a passive prefix returns an empty page at the requested bound.
+
 A version 4 proof contains `instance`, `policy`, `turn`, `start`, `kind`,
 `outcome`, `close`, `receipt` and ordered `items`, plus `v: 4`. Its close
 is the actual completed, silently completed or explicitly user-interrupted

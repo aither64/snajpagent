@@ -53,6 +53,7 @@ struct snag_context_control {
     const char *irc_replies;
     const json_t *mcp_tools; /* Borrowed, immutable active-turn catalog. */
     const char *host_instructions;
+    const char *developer_instructions;
     const json_t *host_tool;
     /* Permit an idle display projection and keep checkpoint writes disabled.
      * The derived request cache may advance; no turn or request is admitted. */

@@ -4119,6 +4119,11 @@ snag_ui_view_state_tail(struct snag_ui *ui, const struct snag_session *session,
         return -1;
     }
     if (ui->view_listening) {
+        if (ui->managed_peer_startup &&
+            json_object_set(state, "startup", ui->managed_peer_startup) < 0) {
+            json_decref(state);
+            return -1;
+        }
         char revision[SNAG_SHA256_HEX_LEN + 1u];
         snag_ui_settings_revision(ui, session, revision);
         if (json_object_set_new(state, "settings_revision", json_string(revision)) < 0) {
