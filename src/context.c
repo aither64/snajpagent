@@ -42,6 +42,7 @@ struct context_builder {
     char active_turn_id[SNAG_ID_HEX_LEN + 1u];
     char target_turn_id[SNAG_ID_HEX_LEN + 1u];
     bool active_turn;
+    bool scoped_turn_matches;
     bool input_timed;
     bool irc_input_pending;
     bool networked;
@@ -1296,6 +1297,18 @@ append_goal_controller(struct context_builder *builder)
 {
     if (!builder->session) return 0;
     const struct snag_session *s = builder->session;
+    if (snag_goal_scope_active(s)) {
+        const json_t *goal = snag_goal_find(s, s->active_goal_id);
+        const char *prompt = snag_json_string(goal, "prompt");
+        if (!prompt) return -1;
+        return append_messagef(builder, "user", SNAG_MAX_GOAL_PROMPT + 2048u,
+            "Current automatic turn is assigned to persistent goal %s. Work only on that "
+            "already-authorized independent goal. A separate policy-stopped task stays closed. "
+            "Do not retrieve, retry or work around it. If this goal depends on a stopped action, "
+            "record that dependency instead. Earlier shared conversation is archived, not task "
+            "context. Use this goal's approved workspace artifacts to recover its prior work."
+            "\nCurrent goal wording:\n%s", s->active_goal_id, prompt);
+    }
     bool suspended = s->active_read_only || s->active_queued || s->pending_queue_count;
     int rc = append_host_input(builder->request_input, suspended ?
         "Persistent goal controller suspended for read-only or queued work. Saved goals follow; "
@@ -1356,6 +1369,7 @@ append_history_orientation(struct context_builder *builder)
     enum snag_history_orientation orientation =
         builder->control ? builder->control->history_orientation : SNAG_HISTORY_ORIENTATION_NONE;
 
+    if (snag_goal_scope_active(builder->session)) return 0;
     if (orientation == SNAG_HISTORY_ORIENTATION_NONE)
         return append_host_input(builder->request_input, "History orientation: current context.");
     if (orientation == SNAG_HISTORY_ORIENTATION_COMPACT)
@@ -1453,7 +1467,7 @@ append_rollout_log_location(struct context_builder *builder)
     const size_t quoted_path_max = (SNAG_PATH_MAX_BYTES + sizeof("/events.jsonl")) * 6u + 2u;
     int rc = -1;
 
-    if (!builder->session) return 0;
+    if (!builder->session || snag_goal_scope_active(builder->session)) return 0;
     if (!builder->session->dir_path) return snag_errno(EINVAL);
     const char *name = rollout_log_name(builder->session);
     struct snag_buf path = {.max = SNAG_PATH_MAX_BYTES + sizeof("/events.jsonl")};
@@ -3201,8 +3215,10 @@ tool_schemas(bool networked,
                     "Legacy max_output_tokens uses the same token units. Null uses the configured "
                     "ceiling; larger requests are capped. "
                     "Supply only one output-limit field."))) < 0 ||
-        json_array_append_new(tools, snag_context_read_tool_schema("read_session_history")) < 0 ||
-        json_array_append_new(tools,
+        (!snag_goal_scope_active(session) &&
+            (json_array_append_new(tools,
+                snag_context_read_tool_schema("read_session_history")) < 0 ||
+            json_array_append_new(tools,
             tool_schema("list_goals", "",
                 "List bounded durable goal identities, final/current statuses and copy-on-write "
                 "parent/replacement lineage. "
@@ -3212,7 +3228,7 @@ tool_schemas(bool networked,
                     "Exclusive goal-creation event sequence upper bound; omission/null selects "
                     "newest goals.",
                     "limit", "type", "integer", "null", "minimum", 1, "maximum", 50, "description",
-                    "Maximum goal identities to return; omission/null selects 20."))) < 0 ||
+                    "Maximum goal identities to return; omission/null selects 20."))) < 0)) ||
         json_array_append_new(tools,
             tool_schema("set_command_shell", "path",
                 "Select the executable shell used by later exec_command calls in this session. "
@@ -3780,6 +3796,23 @@ context_recent_each(struct snag_context_capture *cache, struct context_builder *
     return 0;
 }
 
+/* Shared summaries cannot prove which goal contributed a fact. Select the
+ * assigned goal's verified turns instead, and ignore all older entry points. */
+static int
+scoped_goal_event(void *opaque, const struct snag_session *state, uint64_t seq,
+    const char *type, const json_t *data, char *error, size_t error_size)
+{
+    struct context_builder *builder = opaque;
+    const struct snag_session *session = builder->session;
+    if (seq <= session->goal_policy_fence_seq) return 0;
+    if (!strcmp(type, "turn_started")) {
+        const char *goal = snag_json_string(data, "goal_id");
+        builder->scoped_turn_matches = goal && !strcmp(goal, session->active_goal_id);
+    }
+    if (!builder->scoped_turn_matches || !strncmp(type, "irc_", 4u)) return 0;
+    return context_event(opaque, state, seq, type, data, error, error_size);
+}
+
 int
 snag_context_compact_output_valid(const json_t *output, char output_hash[SNAG_SHA256_HEX_LEN + 1u],
     size_t *output_bytes, char *error, size_t error_size)
@@ -3827,6 +3860,9 @@ snag_context_compact_request_build(struct snag_session *session, const char *mod
 
     if (!projection) return snag_errno(EINVAL);
     snag_context_projection_free(projection);
+    if (snag_goal_scope_active(session))
+        return snag_fail(error, error_size, EACCES,
+            "shared-session compaction is unavailable during independent goal work");
     memset(&builder, 0, sizeof(builder));
     builder.session = session;
     builder.control = control;
@@ -4342,7 +4378,16 @@ snag_context_build(struct snag_session *session, const char *model, const char *
     bool history_recovery_only =
         control && control->history_orientation == SNAG_HISTORY_ORIENTATION_RECOVERY &&
         control->goal_recovery_rebase;
-    if (history_recovery_only) {
+    if (snag_goal_scope_active(session)) {
+        struct snag_context_capture *cache = NULL;
+        builder.compact_seq = session->goal_policy_fence_seq;
+        builder.compact_walk_seq = builder.compact_seq;
+        if (context_cache_get(session, &cache, error, error_size, control) < 0 ||
+            context_source_require(cache, session, builder.compact_walk_seq,
+                control, error, error_size) < 0 ||
+            context_recent_each(cache, &builder, scoped_goal_event, error, error_size) < 0)
+            goto out;
+    } else if (history_recovery_only) {
         if (prepare_history_recovery_orientation(&builder, error, error_size) < 0) goto out;
     } else {
         /* context_rebased covers the earlier journal without a compacted
@@ -4472,7 +4517,7 @@ snag_context_build(struct snag_session *session, const char *model, const char *
     }
     if (ensure_conversation_input(builder.request_input) < 0) goto out;
     controller_start = json_array_size(builder.request_input);
-    if (append_worknote(&builder, session->cwd) < 0) {
+    if (!snag_goal_scope_active(session) && append_worknote(&builder, session->cwd) < 0) {
         snag_errorf(error, error_size, "cannot install the local work note");
         goto out;
     }
@@ -4510,7 +4555,8 @@ snag_context_build(struct snag_session *session, const char *model, const char *
         "Host tool feedback for the latest batch: none.") < 0) goto out;
     if (append_goal_controller(&builder) < 0 || append_timer_controller(&builder) < 0 ||
         append_history_orientation(&builder) < 0 ||
-        append_banner(&builder) < 0 || append_process_state(&builder) < 0) {
+        (!snag_goal_scope_active(session) && append_banner(&builder) < 0) ||
+        append_process_state(&builder) < 0) {
         snag_errorf(error, error_size, "cannot append active controller state");
         goto out;
     }

@@ -1048,6 +1048,12 @@ snag_skill_binding_active(const struct snag_session *session, const json_t *entr
 }
 
 bool
+snag_goal_scope_active(const struct snag_session *session)
+{
+    return session && session->active_goal_id[0] && session->goal_policy_fence_seq;
+}
+
+bool
 snag_goal_policy_held(const json_t *goal)
 {
     const char *wait = snag_json_string(goal, "wait_for");
@@ -2472,6 +2478,7 @@ apply_event_one(struct snag_session *session, const char *type, const json_t *da
         session->turn_retry_attempts = 0u;
         session->active_turn = true;
         session->last_turn_failed = false;
+        session->goal_policy_handoff = false;
         session->max_parallel_commands = (uint32_t)max_parallel;
         session->default_yield_ms = (uint32_t)default_yield;
         session->max_wait_ms = (uint32_t)max_wait;
@@ -3408,6 +3415,17 @@ apply_event_one(struct snag_session *session, const char *type, const json_t *da
                     goto invalid;
                 session->last_turn_failed = true;
                 session->retry_read_only = session->active_read_only;
+                if (session->active_goal_id[0] && session->policy_stopped &&
+                    snag_goal_policy_held(snag_goal_find(session, session->active_goal_id))) {
+                    session->goal_policy_fence_seq = seq;
+                    session->goal_policy_handoff = true;
+                    session->context_rebase_seq = seq;
+                    memcpy(session->context_rebase_turn_id, session->active_turn_id,
+                        sizeof(session->context_rebase_turn_id));
+                    session->context_rebase_has_new_results = false;
+                    session->context_meter.valid = false;
+                    session->usage_anchor.valid = false;
+                }
             }
             clear_pending_steering(session);
         }

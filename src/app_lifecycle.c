@@ -545,7 +545,13 @@ snag_app_goal_tool(struct app_state *app, const struct snag_response_item *call,
             json_string_length(id_value) != SNAG_ID_HEX_LEN ||
             !snag_hex_is_lower(json_string_value(id_value), SNAG_ID_HEX_LEN)))
         return tool_result(false, "id must be a goal ID or null", result);
-    const json_t *goal = snag_goal_select(&app->session, json_string_value(id_value));
+    const char *requested_id = json_string_value(id_value);
+    if (snag_goal_scope_active(&app->session)) {
+        if (requested_id && strcmp(requested_id, app->session.active_goal_id))
+            return tool_result(false, "Only the assigned goal can change in this turn.", result);
+        requested_id = app->session.active_goal_id;
+    }
+    const json_t *goal = snag_goal_select(&app->session, requested_id);
     if (!goal) return tool_result(false,
         "specify an unfinished goal ID from the goal list", result);
     enum snag_goal_status status = (enum snag_goal_status)json_integer_value(

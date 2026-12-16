@@ -384,6 +384,10 @@ encode_state(const struct snag_session *s)
     if (s->irc_conversations) JSON_FIELD(irc_conversations);
     if (s->irc_activity) JSON_FIELD(irc_activity);
     if (s->active_goal_id[0]) PUT("active_goal_id", json_string(s->active_goal_id));
+    if (s->goal_policy_fence_seq) {
+        PUT("goal_policy_fence_seq", json_integer((json_int_t)s->goal_policy_fence_seq));
+        PUT("goal_policy_handoff", json_boolean(s->goal_policy_handoff));
+    }
     if (json_object_size(s->goals)) JSON_FIELD(goals);
     if (json_object_size(s->timers)) JSON_FIELD(timers);
     if (s->active_skills) JSON_FIELD(active_skills);
@@ -608,6 +612,14 @@ decode_state(const json_t *data, struct snag_session *s)
         (!s->active_turn || !s->active_goal || !active_goal_id ||
             !snag_hex_is_lower(active_goal_id, SNAG_ID_HEX_LEN) ||
             !snag_strcpy(s->active_goal_id, sizeof(s->active_goal_id), active_goal_id))) return -1;
+    const json_t *handoff = json_object_get(data, "goal_policy_handoff");
+    if (json_object_get(data, "goal_policy_fence_seq") || handoff) {
+        if (snag_json_integer_u64(data, "goal_policy_fence_seq", &s->goal_policy_fence_seq) < 0 ||
+            !s->goal_policy_fence_seq || s->goal_policy_fence_seq > s->context_rebase_seq ||
+            !json_is_boolean(handoff)) return -1;
+        s->goal_policy_handoff = json_is_true(handoff);
+        if (s->goal_policy_handoff && (s->active_turn || !s->last_turn_failed)) return -1;
+    }
     s->retry_auto = snag_json_string(s->strings, "retry_auto");
     if (json_object_get(s->strings, "retry_auto") &&
         !snag_string_in(s->retry_auto, "on off")) return -1;

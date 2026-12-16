@@ -112,14 +112,23 @@ still requires `/next` or explicit goal start/resume; an open editor prevents dr
 
 Automatic continuation proceeds while any goal is active. When none is active,
 paused goals retain their explicit stop and blocked goals retain their dependency.
-The idle notice identifies each paused or blocked goal. Policy stops and explicit
-turn interruption pause active goals. Ordinary errors retain active goals and use
-the existing retry path. No per-goal turn or step budget is added.
+The idle notice identifies each paused or blocked goal. An explicit interruption,
+or a policy stop in an older turn without an assigned goal, retains the usual
+pause behavior. A final refusal in an assigned automatic turn holds just that
+turn's goal. Recovery does not reopen it or repeat an uncertain tool call.
+Independent ready goals can proceed with their existing workspace permissions.
+They receive only their own goal and attributed conversation after the policy
+boundary, not the refused request, shared transcript or shared summaries. Older
+work stays in the archive and can continue through the goal's existing workspace
+artifacts. This is a request-context boundary, not a filesystem sandbox.
+Ordinary errors retain the existing retry path. No per-goal turn or step budget
+is added.
 
 Goal state is an immutable ID-keyed directory. Legacy scalar fields remain a
 last-event compatibility projection, not a selected goal cursor. Events target
-one ID; replacements retain parent/replacement links. Goal turns count against
-all active goals represented in that turn. Native checkpoints retain every goal
+one ID; replacements retain parent/replacement links. New automatic turns are
+assigned to one ready goal, preferring fewer prior turns and older receipts.
+Legacy unassigned turns retain their original counting semantics. Native checkpoints retain every goal
 and its literal origins. Old single-goal records restore as a one-entry directory;
 saved wording is never checked against a later lower configured limit.
 

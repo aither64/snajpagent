@@ -609,7 +609,9 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
         set_input_prompt(app, app->session.active_turn) < 0)
         return snag_errorf(error, error_size, "context prompt could not be updated");
     if (strcmp(type, "turn_failed") == 0 && snag_goals_status(&app->session) != SNAG_GOAL_ACTIVE)
-        return app_warning(app, "turn failed; try /retry to continue");
+        return app_warning(app, app->session.goal_policy_handoff
+            ? "Goal held after a provider policy stop; see /goal for status."
+            : "turn failed; try /retry to continue");
     return 0;
 }
 int
@@ -6289,12 +6291,13 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
          * the edge set would spuriously interrupt or add an empty cycle. */
         if (!app->session.steering_deferred) app->steering_requested = false;
         bool fallback_call = app->session.turn_fallback_active;
+        bool scoped_goal = snag_goal_scope_active(&app->session);
         bool minimal_rebased_request = app->session.context_rebase_seq > app->session.compact_seq &&
                                        !app->session.context_rebase_has_new_results &&
                                        strcmp(app->session.context_rebase_turn_id, turn_id) == 0;
         /* A rejection survives fresh-input handoff, interruption and reopen. Only
          * the rejected binding and uncompacted lineage require preparation here. */
-        if (snag_input_observation_matches(&app->session.capacity_rejection,
+        if (!scoped_goal && snag_input_observation_matches(&app->session.capacity_rejection,
                 app->turn_provider->name, app->turn_model, app->turn_effort, provider_source_hash,
                 app->session.compact_id)) {
             apply_capacity_ceiling(app, app->turn_provider, app->turn_model, &app->turn_capacity);
@@ -6339,7 +6342,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 error[0] ? error : "response context projection failed", error, sizeof(error));
             goto out;
         }
-        bool pure_history_recovery = minimal_rebased_request ||
+        bool pure_history_recovery = scoped_goal || minimal_rebased_request ||
             (fallback_call && fallback_history_only) ||
             (app->history_orientation == SNAG_HISTORY_ORIENTATION_RECOVERY &&
                 app->history_recovery_rebase);
@@ -6658,7 +6661,8 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             provider_failure.output_correction == SNAG_OUTPUT_CORRECTION_CYBER_POLICY;
         if (provider_failure.output_correction != SNAG_OUTPUT_CORRECTION_NONE &&
             !app->stream_failed &&
-            (!cyber_clarification || cyber_clarifications < SNAG_CYBER_CLARIFICATIONS_MAX)) {
+            (!cyber_clarification ||
+                (!scoped_goal && cyber_clarifications < SNAG_CYBER_CLARIFICATIONS_MAX))) {
             static const char repeated[] =
                 "assistant output remained invalid after one model-facing correction";
             const char *correction =
@@ -6716,8 +6720,9 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 app->stream_failed ? "output_failure" : "clarification_limit");
         cyber_clarifications = 0u;
         if (provider_rc < 0 && !app->stream_failed) {
-            int fallback_rc = start_turn_fallback(app, retry, turn_id, response_id, cycle,
-                provider_retry_count, &provider_failure, error, sizeof(error));
+            int fallback_rc = scoped_goal && classification.policy ? 0 :
+                start_turn_fallback(app, retry, turn_id, response_id, cycle,
+                    provider_retry_count, &provider_failure, error, sizeof(error));
             if (fallback_rc < 0) goto fail;
             if (fallback_rc > 0) {
                 fallback_from_overload = !classification.policy && !cyber_clarifications &&
@@ -7121,7 +7126,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 report_message = "final answer could not be written to stdout";
                 goto output_fail;
             }
-            if (!fallback_call && !skip_proactive_compaction &&
+            if (!scoped_goal && !fallback_call && !skip_proactive_compaction &&
                 snag_app_compact_after_turn(app, error, sizeof(error)) < 0)
                 (void)app_warning(app, error);
             result = 0;
@@ -7344,6 +7349,11 @@ run_tracked_turn(struct app_state *app, const char *prompt, const struct snag_qu
         rc = run_turn(
             app, &retry, retained, queued, goal_turn, timer_turn, read_only, retained_content);
         if (app->session.turn_count != turns) queued = NULL;
+        if (retry.attributed_policy_stop && app->session.goal_policy_handoff && !app->execute &&
+            !app->input_closed && snag_goals_status(&app->session) == SNAG_GOAL_ACTIVE) {
+            rc = 0;
+            break;
+        }
         if (app->turn_policy_stopped && !retry.attributed_policy_stop) {
             retry.attempts = 0u;
             char error[256] = {0};
@@ -7780,7 +7790,8 @@ run_ready_chains(struct app_state *app)
             if (turn_rc != 0 && turn_rc != SNAG_APP_INPUT_READY) return turn_rc;
             continue;
         }
-        if (app->goal_armed && !app->session.last_turn_failed &&
+        if (app->goal_armed &&
+            (!app->session.last_turn_failed || app->session.goal_policy_handoff) &&
             app->session.pending_queue_count == 0u &&
             snag_goals_status(&app->session) == SNAG_GOAL_ACTIVE) {
             turn_rc =

@@ -365,6 +365,10 @@ snag_binary_checkpoint_controls_encode(struct snag_buf *out, const struct snag_s
         }
         version = 5u;
     }
+    if (value->goal_policy_fence_seq) version = 6u;
+    if (value->goal_policy_fence_seq > value->context_rebase_seq ||
+        (value->goal_policy_handoff && (!value->goal_policy_fence_seq || value->active_turn ||
+            !value->last_turn_failed))) rc = snag_errno(EINVAL);
     if (!rc) rc = put_number(&encoded, version, 2u);
     if (!rc) rc = put_number(&encoded, flags, 4u);
     for (size_t i = 0u; !rc && i < COUNT(control_texts); ++i) {
@@ -396,8 +400,11 @@ snag_binary_checkpoint_controls_encode(struct snag_buf *out, const struct snag_s
     if (!rc && version >= 5u) {
         const struct text_field field = {offsetof(struct snag_session, active_goal_id),
             sizeof(value->active_goal_id), 16u};
-        rc = put_text(&encoded, value, &field);
+        if (version >= 6u) rc = put_number(&encoded, value->active_goal_id[0] != '\0', 1u);
+        if (!rc) rc = put_text(&encoded, value, &field);
     }
+    if (!rc && version >= 6u) rc = put_number(&encoded, value->goal_policy_fence_seq, 8u);
+    if (!rc && version >= 6u) rc = put_number(&encoded, value->goal_policy_handoff, 1u);
     if (!rc) rc = snag_buf_append(out, encoded.data, encoded.len);
     snag_buf_free(&encoded);
     return rc;
@@ -409,7 +416,7 @@ snag_binary_checkpoint_controls_decode(const void *data, size_t size, struct sna
     if (!data || !out) return snag_errno(EINVAL);
     struct fields fields = {.data = data, .size = size};
     uint64_t version, flags;
-    if (get_number(&fields, 2u, &version) < 0 || version < 1u || version > 5u ||
+    if (get_number(&fields, 2u, &version) < 0 || version < 1u || version > 6u ||
         get_number(&fields, 4u, &flags) < 0 || flags >> COUNT(control_flags))
         return snag_errno(EINVAL);
     struct snag_session value = {0};
@@ -458,8 +465,20 @@ snag_binary_checkpoint_controls_decode(const void *data, size_t size, struct sna
     if (version >= 5u) {
         const struct text_field field = {offsetof(struct snag_session, active_goal_id),
             sizeof(value.active_goal_id), 16u};
-        if (!value.active_turn || !value.active_goal ||
-            get_text(&fields, &value, &field, true) < 0) return snag_errno(EINVAL);
+        uint64_t owned = 1u;
+        if (version >= 6u && (get_number(&fields, 1u, &owned) < 0 || owned > 1u))
+            return snag_errno(EINVAL);
+        if (owned && (!value.active_turn || !value.active_goal ||
+                get_text(&fields, &value, &field, true) < 0)) return snag_errno(EINVAL);
+    }
+    if (version >= 6u) {
+        uint64_t handoff;
+        if (get_number(&fields, 8u, &value.goal_policy_fence_seq) < 0 ||
+            !value.goal_policy_fence_seq ||
+            value.goal_policy_fence_seq > value.context_rebase_seq ||
+            get_number(&fields, 1u, &handoff) < 0 || handoff > 1u ||
+            (handoff && (value.active_turn || !value.last_turn_failed))) return snag_errno(EINVAL);
+        value.goal_policy_handoff = handoff != 0u;
     }
     if (value.format_version < 2u || fields.offset != fields.size) return snag_errno(EINVAL);
     unsigned char *target = (unsigned char *)out;
@@ -475,6 +494,8 @@ snag_binary_checkpoint_controls_decode(const void *data, size_t size, struct sna
         memcpy(target + control_flags[i], base + control_flags[i], sizeof(bool));
     memcpy(out->fallback_model, value.fallback_model, sizeof(value.fallback_model));
     memcpy(out->active_goal_id, value.active_goal_id, sizeof(value.active_goal_id));
+    out->goal_policy_fence_seq = value.goal_policy_fence_seq;
+    out->goal_policy_handoff = value.goal_policy_handoff;
     out->turn_fallback_used = value.turn_fallback_used;
     out->turn_fallback_active = value.turn_fallback_active;
     out->turn_fallback_context.mode = value.turn_fallback_context.mode;

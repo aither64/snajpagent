@@ -157,6 +157,9 @@ struct snag_session {
     char active_turn_id[SNAG_ID_HEX_LEN + 1u];
     /* Empty on legacy automatic turns and on ordinary input. */
     char active_goal_id[SNAG_ID_HEX_LEN + 1u];
+    /* The latest closed attributed refusal is an automatic-context boundary. */
+    uint64_t goal_policy_fence_seq;
+    bool goal_policy_handoff;
     char active_response_id[SNAG_ID_HEX_LEN + 1u];
     char final_item_id[SNAG_ID_HEX_LEN + 1u];
     char final_response_id[SNAG_ID_HEX_LEN + 1u];
@@ -344,6 +347,7 @@ int snag_timers_restore(struct snag_session *, uint64_t, uint64_t);
 int snag_timers_refresh(struct snag_session *);
 bool snag_goal_wait_valid(const char *wait_for);
 bool snag_goal_policy_held(const json_t *goal);
+bool snag_goal_scope_active(const struct snag_session *);
 const char *snag_goal_wait_for(const struct snag_session *session);
 
 void snag_store_init(struct snag_store *store);

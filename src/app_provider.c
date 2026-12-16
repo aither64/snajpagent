@@ -726,6 +726,12 @@ int
 snag_app_tool_run(struct app_state *app, const struct snag_response_item *call,
     const struct snag_credential *credential, json_t **result, char *error, size_t error_size)
 {
+    if (call && call->name && snag_goal_scope_active(&app->session) &&
+        snag_string_in(call->name, "read_session_history list_goals")) {
+        *result = snag_tool_result_terminal(false,
+            "Shared session history is unavailable in this independent goal turn.");
+        return *result ? 0 : -1;
+    }
     if (call && call->name && !strncmp(call->name, "mcp_", 4u))
         return snag_mcp_call(app->mcp, call, snag_app_active_input_pump, app, result);
     if (call && call->name && !strcmp(call->name, "read_tool_output"))
