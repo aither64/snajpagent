@@ -77,6 +77,10 @@
 
 - Allow a Linux supervisor to provide one tool to a new managed session.
 
+- Start supervised IRC peers with fixed instructions. Hold the lead's first
+  turn while the supervisor joins the room, and retain protected history for
+  peers that have yet to run a turn.
+
 - Let supervisors read protected IRC history on supported managed sessions.
 
 - Let a version 2 IRC supervisor join several managed sessions to one room

@@ -364,7 +364,8 @@ snag_app_irc_admitting(const struct app_state *app)
 {
 #if defined(__linux__) && SNAJPAGENT_VM
     if (app->irc_supervised) {
-        return !app->automatic_work_held && !app->shutdown_prepared &&
+        return !app->automatic_work_held && !app->managed_startup_held &&
+            !app->shutdown_prepared &&
             !snag_app_goal_policy_pending(app) && snag_irc_custody_live(app->irc_custody, app->irc);
     }
 #else

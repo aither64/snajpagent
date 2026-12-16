@@ -2,6 +2,8 @@
 #ifndef SNAJPAGENT_HISTORY_HELPER_H
 #define SNAJPAGENT_HISTORY_HELPER_H
 
+#include "json.h"
+
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -16,7 +18,8 @@ typedef bool (*snag_protected_scope_fn)(void *, const char *provider, const char
  * Success transfers only the verified typed producer frontier. */
 int snag_history_restore_protected_turns(struct snag_store *, struct snag_session *,
     const struct snag_journal_cursor *, uint64_t initial, const char *request,
-    snag_protected_scope_fn, void *, struct snag_protected_turn *);
+    const json_t *startup, snag_protected_scope_fn, void *, struct snag_protected_turn *);
+json_t *snag_history_startup(uint64_t end, const char *sha256, const char *context_sha256);
 
 int snag_history_helper_main(int argc, char **argv);
 

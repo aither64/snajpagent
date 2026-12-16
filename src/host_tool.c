@@ -120,20 +120,46 @@ host_field(const json_t *record, const char *key, size_t max)
     return value && *value ? value : NULL;
 }
 
-int
-snag_host_tool_open(struct snag_host_tool *tool, int fd, const char *digest)
+static json_t *
+host_definition(struct snag_host_tool *tool, int fd, const char *digest)
 {
-    if (!snag_hex_is_lower(digest, SNAG_SHA256_HEX_LEN) || !host_peer(tool, fd))
-        return snag_errno(EINVAL);
+    if (!snag_hex_is_lower(digest, SNAG_SHA256_HEX_LEN) || !host_peer(tool, fd)) {
+        errno = EINVAL;
+        return NULL;
+    }
     tool->fd = fd;
     char bytes[HOST_DEFINITION_BYTES];
     ssize_t count = host_receive(tool, bytes, sizeof(bytes));
-    if (count <= 0) return -1;
+    if (count <= 0) return NULL;
     char actual[SNAG_SHA256_HEX_LEN + 1u];
     snag_sha256_hex(bytes, (size_t)count, actual);
     json_t *record = !strcmp(actual, digest) ?
         json_loadb(bytes, (size_t)count, JSON_REJECT_DUPLICATES, NULL) : NULL;
     snag_secret_clear(bytes, (size_t)count);
+    return record;
+}
+
+int
+snag_host_context_open(struct snag_host_tool *tool, int fd, const char *digest)
+{
+    json_t *record = host_definition(tool, fd, digest);
+    const char *type = host_field(record, "type", 12u);
+    if (!snag_json_exact_keys(record, "v type instructions") ||
+        json_integer_value(json_object_get(record, "v")) != 1 ||
+        !type || strcmp(type, "host_context") || !host_field(record, "instructions", 16u * 1024u)) {
+        json_decref(record);
+        return snag_errno(EINVAL);
+    }
+    tool->definition = record;
+    (void)close(tool->fd);
+    tool->fd = -1;
+    return 0;
+}
+
+int
+snag_host_tool_open(struct snag_host_tool *tool, int fd, const char *digest)
+{
+    json_t *record = host_definition(tool, fd, digest);
     json_t *definition = json_object_get(record, "tool");
     const char *type = host_field(record, "type", 9u);
     const char *name = host_field(definition, "name", SNAG_HOST_TOOL_NAME_MAX);
@@ -169,7 +195,13 @@ snag_host_tool_named(const struct snag_host_tool *tool, const char *name)
 void
 snag_host_tool_context(const struct snag_host_tool *tool, struct snag_context_control *context)
 {
-    context->host_instructions = snag_json_string(tool->definition, "instructions");
+    const char *instructions = snag_json_string(tool->definition, "instructions");
+    const char *type = snag_json_string(tool->definition, "type");
+    if (snag_string_in(type, "host_context")) {
+        context->developer_instructions = instructions;
+        return;
+    }
+    context->host_instructions = instructions;
     context->host_tool = tool->fd >= 0 ? tool->schema : NULL;
 }
 
