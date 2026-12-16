@@ -225,16 +225,12 @@ barge_source_order(void)
     snag_voice_free(e.voice);
 }
 
-static uint64_t acknowledgement_sent;
-
 static int
-delayed_progress(void *opaque, const json_t *event)
+unexpected_progress(void *opaque, const json_t *event)
 {
     (void)opaque;
-    assert(!strcmp(snag_json_string(event, "type"), "session.context.append"));
-    assert(!snag_sleep_ms(5u));
-    acknowledgement_sent = snag_monotonic_ms();
-    return 0;
+    (void)event;
+    return -1;
 }
 
 static void
@@ -242,7 +238,7 @@ acknowledgement_clock(void)
 {
     struct evaluation e = {0};
     e.started = snag_monotonic_ms();
-    struct snag_voice_io io = {delayed_progress, notice, play, interrupt};
+    struct snag_voice_io io = {unexpected_progress, notice, play, interrupt};
     json_t *tools = json_array();
     e.voice = snag_voice_new(&io, &e, "fixture", "asr", "cove", tools);
     json_decref(tools);
@@ -260,8 +256,10 @@ acknowledgement_clock(void)
     json_decref(event);
     assert(!strcmp(e.call, "call"));
     uint64_t queued_at = 0u;
+    uint64_t admitted_at = snag_monotonic_ms();
+    /* Native admission advances the local clock without injecting provider context. */
     assert(!send_queued(&e, &queued_at));
-    assert(acknowledgement_sent && queued_at >= acknowledgement_sent);
+    assert(queued_at >= admitted_at && queued_at <= snag_monotonic_ms());
     snag_voice_free(e.voice);
 }
 
