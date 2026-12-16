@@ -568,13 +568,15 @@ class MultipleControllersTests(unittest.TestCase):
             time.sleep(.6)
             return None, 'OLD_OWNER_RESPONSE'
 
-        def cancel(request):
-            ids = re.findall(r'Armed model timer ([0-9a-f]{32}):', request_text(request))
-            self.assertTrue(ids)
-            return 'timer', {'action': 'cancel', 'id': ids[-1]}
+        def recover(request):
+            self.assertIn('CRASH_WAKE', request_text(request))
+            self.assertNotIn('OLD_OWNER_RESPONSE', request_text(request))
+            return None, 'CRASH_RECOVERED'
 
-        self.steps = [('timer', {'delay_ms': 1000, 'text': 'CRASH_WAKE', 'recurring': True}),
-                      (None, 'CRASH_ARMED'), interrupted, cancel, (None, 'CRASH_RECOVERED')]
+        # A recurring timer can legitimately generate a distinct second input
+        # while the old process is being killed and the new one is starting.
+        self.steps = [('timer', {'delay_ms': 1000, 'text': 'CRASH_WAKE'}),
+                      (None, 'CRASH_ARMED'), interrupted, recover]
         child = self.start()
         self.send(child, 'Schedule the crash-recovery fixture reminder.', 'CRASH_ARMED')
         self.assertTrue(admitted.wait(5))
