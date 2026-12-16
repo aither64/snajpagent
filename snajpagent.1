@@ -577,14 +577,15 @@ Waiting operator prompts run before the next automatic goal turn.
 .B /goal
 lists all goals and their IDs.
 .B /goal pause
-pauses all unfinished goals at a turn boundary;
+pauses unfinished goals at a turn boundary;
 .B /goal resume
-resumes them with explicit operator direction. Add an ID to target one goal.
+resumes paused and ordinarily blocked goals. Add an ID to target one goal.
+Goals held by a provider policy stop stay held.
 .B /goal clear ID
 cancels that goal while retaining history.
 Pausing leaves commands already running intact.
-Ordinary errors retain the goal and recover automatically.  Policy stops and
-provider refusals pause automatic goal continuation.
+Ordinary errors retain the goal and recover automatically. A policy stop on an
+assigned automatic goal holds that goal; unrelated active goals can continue.
 Explicit turn interruption pauses automatic goal work.
 .SS Leave and resume a session
 On Linux and macOS, interactive ANSI terminal sessions keep running when their terminal
@@ -3428,8 +3429,9 @@ to disable future automatic switches, or
 .B /fallback off save
 to save that default.
 .sp
-Eligible cyber-policy clarification runs on the primary model before fallback.
-The configured fallback then handles only the failed API call. Named refusals,
+An assigned automatic goal stops on a policy error without clarification or
+fallback. On other turns, eligible clarification runs on the primary model
+before fallback. The fallback handles only the failed API call. Named refusals,
 including
 .B content_filter
 and
@@ -3458,9 +3460,15 @@ default when the suffix is omitted. The primary context choice is preserved.
 The rollout and session journal retain the primary failure reason. If a response
 body is malformed, the diagnostic describes the failure without printing raw
 provider text. Automatic fallback operates independently of /retry auto.
-A fallback error follows normal recovery or policy-stop handling, without
-recursively falling back. A separate primary API call can fall back again in the
-same turn. Each selected provider uses its
+If both the primary and fallback report
+.B server_is_overloaded
+before any response output or tool activity on the fallback, the pending
+fallback call retries on the same route with increasing delays while automatic
+retry is enabled. Ctrl-C or
+.B /retry auto off
+stops the retry. This backoff is local to the running process.
+Other fallback errors follow normal recovery or policy-stop handling. A separate
+primary API call can fall back again in the same turn. Each selected provider uses its
 configured credentials and access rules. Sessions using this feature require
 a binary with per-call fallback support for replay and resume.
 .TP
@@ -4322,8 +4330,10 @@ one-shot execution exits with status 2. With automatic retry enabled, active
 goals recover ordinary failures without an attempt limit. Same-process
 recovery retains live command handles; after restart their outcomes are settled
 without reusing old handles. Eligible policy failures use the
-configured /fallback before policy-stop handling. Remaining policy stops survive
-restart and require clarification.
+configured /fallback before policy-stop handling on turns without an assigned
+goal. A policy stop on an assigned goal remains held across restart.
+.B /retry
+cannot reopen that turn.
 .TP
 .B /retry auto [on|off]
 Show the automatic transport and turn retry state and its source. Explicit
@@ -4353,10 +4363,9 @@ replay time.  A submitted editor line retains its original local prompt clock;
 queued dispatch renders a new normal prompt with the dispatch-time local clock.
 UTC provenance and the displayed clock describe different events.
 .SS Goals
-Current source retains several independent persistent goals. The model receives
-every goal and state and chooses useful work among active goals. Automatic turns
-continue while any goal is active, with no per-goal turn or step budget. Blocking
-or completing one goal leaves others unchanged. With no active goals, explicit
+Each automatic goal turn is assigned to one ready goal. Blocking or completing
+that goal leaves other goals unchanged. Automatic goal work has no per-goal turn
+or step budget. With no active goals, explicit
 pauses and recorded blockers remain in force. Terminal and replaced goals remain
 visible in the list and history.
 .PP
@@ -4369,11 +4378,15 @@ extra goal work in those requests. An unarmed queue requires /next or explicit
 goal start/resume, and an open queue editor prevents draining.
 .PP
 Ordinary errors retain active goals and use interruptible recovery without an
-attempt limit. Eligible policy failures first use the configured fallback.
-Remaining policy stops, provider refusals and explicit turn interruption
-pause active goals. Session resume preserves saved stops and wording, even if a
-later configured wording limit is lower. Clearing a draft leaves active goals
-running; Ctrl-C on an empty composer interrupts the turn and pauses them.
+attempt limit. An assigned goal that receives a provider policy stop or explicit
+model refusal stays held across restart. Use
+.B /goal
+to see its blocker. Independent active goals can continue with ordinary
+workspace permissions and without receiving the stopped task as context.
+Older or unassigned turns retain the session-wide stop. Session resume preserves
+saved stops and wording even if the configured wording limit is lower.
+Clearing a draft leaves active goals running; Ctrl-C on an empty composer
+interrupts the turn and pauses automatic work.
 .TP
 .BR /state " goal, " /state " goal status"
 List every goal's full ID, state, wording lock, revision, turn count, wording,
@@ -7440,13 +7453,13 @@ changing the caller's environment.  On POSIX, use a POSIX-compatible shell.
 .PP
 Resume preserves the saved goal state: active goals continue, while paused,
 blocked, completed and cancelled goals keep their recorded states. A retained
-provider-policy stop pauses an active goal and waits for operator clarification;
-reopening or resuming the goal alone does not clear that stop. Other sessions
+provider-policy stop holds its assigned goal. Session resume preserves the hold
+and continues eligible independent goals. Other sessions
 gain no goal pause or resume transition merely from reopening.
 Resume automatically displays the saved goal and wording,
 including its status, revision, lock, blocker and wait channel, even with history disabled.
-Paused and blocked goal wording remains in ordinary model context after resume
-and compaction; it need not be re-entered.  Inactive goals do not restart work.
+Other paused and blocked goals retain their wording after resume and compaction.
+Inactive goals do not restart work.
 Queued turns retain their saved arming state.  Armed queues continue after
 recovered active work; use
 .B /next
@@ -8061,7 +8074,9 @@ error can use the configured single-call fallback. Without an eligible fallback,
 its diagnostic is retained, active goals pause and the interactive session
 remains available for inspection. Review the blocked workflow before submitting
 further work.
-For an eligible
+Policy stops on assigned automatic goals close the owning turn without
+clarification or fallback; unrelated goals continue. The following behavior
+applies to turns without an assigned goal. For an eligible
 .B cyber_policy
 rejection, the model receives a durable clarification instruction immediately,
 with up to five attempts per consecutive clarification sequence. The count

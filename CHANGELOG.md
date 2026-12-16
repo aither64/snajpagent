@@ -8,6 +8,12 @@
   under its final ID before the first provider turn. Skills discovery checks
   state-directory permissions and stops at the drive root outside Git projects.
 
+- Hold an automatic goal that receives a policy stop while unrelated goals
+  continue, including after a session restart. `/goal` shows the blocker.
+
+- Retry a confirmed overload on the pending fallback route with cancellable
+  backoff when automatic retry is enabled.
+
 - Request the Ultrafast service tier with `/fast ultra` without changing the model
   or reasoning effort. `/fast on` selects regular Fast.
 
