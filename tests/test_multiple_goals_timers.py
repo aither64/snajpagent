@@ -177,7 +177,7 @@ class MultipleControllersTests(unittest.TestCase):
         self.assertEqual([e['data']['goal_id'] for e in events if e['type'] == 'goal_blocked'],
                          goals[:1])
         self.assertFalse(any(e['type'] in ('goal_resumed', 'goal_paused', 'turn_fallback_started',
-                                                 'response_output_corrected')
+                                                 'response_output_correction')
                              for e in events))
         self.assertEqual(len(self.requests), 12)
         for request in self.requests[5:]:
