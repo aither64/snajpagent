@@ -1147,7 +1147,7 @@ snag_skills_activate(const json_t *catalog, const char *id, const char *argument
 json_t *
 snag_skills_settings_load(const char *dotdir, char *error, size_t size)
 {
-    int parent = snag_open_inspect_path(NULL, dotdir);
+    int parent = snag_open_inspect_security_path(NULL, dotdir);
     if (parent >= 0) {
         struct snag_file_privacy privacy;
         bool private = snag_fd_privacy(parent, &privacy) == 0 &&
@@ -1171,7 +1171,7 @@ snag_skills_settings_load(const char *dotdir, char *error, size_t size)
         free(path);
         return json_pack("{s:i}", "version", 1);
     }
-    int fd = snag_open_inspect_path(NULL, path);
+    int fd = snag_open_inspect_security_path(NULL, path);
     struct snag_file_privacy privacy;
     if (fd < 0) {
         (void)snag_errorf(error, size, "cannot inspect skills settings file %s: %s",

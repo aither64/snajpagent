@@ -3809,8 +3809,8 @@ snag_write_full(int fd, const void *data, size_t len)
 
 /* Reject special files before opening; O_NONBLOCK also prevents FIFO races.
  * O_NOFOLLOW on every component prevents symlink traversal, including parents. */
-int
-snag_open_inspect_at(int parent, const char *name)
+static int
+open_inspect_at(int parent, const char *name, bool security)
 {
     snag_file_info before, after;
     int fd;
@@ -3820,7 +3820,8 @@ snag_open_inspect_at(int parent, const char *name)
         errno = EINVAL;
         return -1;
     }
-    fd = snag_open_read_at(parent, name, false);
+    fd = security ? snag_open_read_security_at(parent, name, false) :
+                    snag_open_read_at(parent, name, false);
     if (fd < 0) return -1;
     if (snag_fstat(fd, &after) < 0 || before.st_dev != after.st_dev ||
         before.st_ino != after.st_ino || (!S_ISREG(after.st_mode) && !S_ISDIR(after.st_mode))) {
@@ -3832,7 +3833,13 @@ snag_open_inspect_at(int parent, const char *name)
 }
 
 int
-snag_open_inspect_path(const char *cwd, const char *path)
+snag_open_inspect_at(int parent, const char *name)
+{
+    return open_inspect_at(parent, name, false);
+}
+
+static int
+open_inspect_path(const char *cwd, const char *path, bool security)
 {
     char *copy, *part, *save = NULL;
     struct snag_buf full;
@@ -3856,7 +3863,8 @@ snag_open_inspect_path(const char *cwd, const char *path)
     }
     char first = copy[root];
     copy[root] = '\0';
-    int root_fd = snag_open_read(copy, true);
+    int root_fd = security ? snag_open_read_security_at(-1, copy, true) :
+                             snag_open_read(copy, true);
     copy[root] = first;
     if (root_fd < 0) goto out;
     ancestors[count++] = root_fd;
@@ -3870,7 +3878,7 @@ snag_open_inspect_path(const char *cwd, const char *path)
             }
             if (part[1] == '.' && count > 1u) (void)close(ancestors[--count]);
         } else {
-            int next = snag_open_inspect_at(ancestors[count - 1u], part);
+            int next = open_inspect_at(ancestors[count - 1u], part, security);
             if (next < 0) goto out;
             ancestors[count++] = next;
         }
@@ -3884,4 +3892,16 @@ out: {
 }
     snag_buf_free(&full);
     return fd;
+}
+
+int
+snag_open_inspect_path(const char *cwd, const char *path)
+{
+    return open_inspect_path(cwd, path, false);
+}
+
+int
+snag_open_inspect_security_path(const char *cwd, const char *path)
+{
+    return open_inspect_path(cwd, path, true);
 }
