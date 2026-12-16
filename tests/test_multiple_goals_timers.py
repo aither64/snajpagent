@@ -565,11 +565,13 @@ class MultipleControllersTests(unittest.TestCase):
 
     def test_restart_after_timer_admission_keeps_one_wakeup(self):
         admitted = threading.Event()
+        released = threading.Event()
+        self.addCleanup(released.set)
 
         def interrupted(request):
             self.assertIn('CRASH_WAKE', request_text(request))
             admitted.set()
-            time.sleep(.6)
+            self.assertTrue(released.wait(15), 'test did not terminate the interrupted owner')
             return None, 'OLD_OWNER_RESPONSE'
 
         def recover(request):
@@ -588,6 +590,7 @@ class MultipleControllersTests(unittest.TestCase):
         received = [event for event in events if event['type'] == 'input_received'
                     and event['data'].get('origin') == 'timer']
         self.assertEqual(len(received), 1)
+        self.assertNotIn('OLD_OWNER_RESPONSE', json.dumps(events))
         rows = subprocess.check_output(['ps', '-axww', '-o', 'pid=', '-o', 'command='], text=True)
         for row in rows.splitlines():
             if '--dotdir ' + str(self.state) + ' ' in row:
@@ -597,6 +600,7 @@ class MultipleControllersTests(unittest.TestCase):
                     pass
         child.close()
         self.children.remove(child)
+        released.set()
         resumed = self.start('--resume', journal.parent.name)
         resumed.until(b'CRASH_RECOVERED', 10)
         _, events = self.events()
