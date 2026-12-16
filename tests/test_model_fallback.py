@@ -562,6 +562,21 @@ class ModelFallbackTests(unittest.TestCase):
         self.completed(2)
         self.assertEqual(self.models()[-1], 'host-model')
 
+    def test_ctrl_c_cancels_the_pending_fallback_after_overload(self):
+        self.command('/fallback fake/two-model/high')
+        self.command('/retry auto on', 'Automatic retry: ON')
+        self.provider.runtime_handler = lambda handler, request, sequence: self.overload(handler)
+        os.write(self.owner.initial.master, b'Finish the harmless worksheet fixture.\r')
+        self.owner.initial.until(b'Fallback overloaded; retrying the pending call', 10)
+        os.write(self.owner.initial.master, b'\x03')
+        self.owner.wait_event('turn_interrupted')
+        count = len(self.provider.requests)
+        time.sleep(.65)
+        self.assertEqual(len(self.provider.requests), count)
+        events = self.owner.events()
+        self.assertEqual(sum(e['type'] == 'turn_fallback_started' for e in events), 1)
+        self.assertFalse(any(e['type'] in ('turn_completed', 'tool_started') for e in events))
+
     def test_fallback_overload_does_not_override_retry_off(self):
         self.command('/fallback fake/two-model/high')
         self.command('/retry auto off', 'Automatic retry: OFF')
