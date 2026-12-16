@@ -421,6 +421,10 @@ class MultipleControllersTests(unittest.TestCase):
         if resume:
             child = self.start('--resume', journal.parent.name)
             self.send(child, '/goal', 'external: provider policy stop')
+            self.send(child, '/retry', 'policy-stopped turn cannot be retried')
+            self.send(child, '/goal resume', 'external: provider policy stop')
+            if goal:
+                self.send(child, '/goal resume ' + held['goal_id'], 'goal remains held')
             time.sleep(.3)
             self.assertEqual(len(self.requests), 1, 'resume must preserve the policy stop')
             self.stop(child)
