@@ -276,6 +276,7 @@ int snag_irc_attach_streams(struct snag_irc *, const struct snag_config *, const
     enum snag_irc_stream_side, const char *endpoint, struct snag_irc_streams, char *, size_t);
 
 #define SNAG_IRC_CUSTODY_VERSION 1u
+#define SNAG_IRC_CUSTODY_VERSION_2 2u
 enum snag_irc_custody_operation {
     SNAG_IRC_CUSTODY_REGISTER = 1u,
     SNAG_IRC_CUSTODY_OFFER,
@@ -283,7 +284,9 @@ enum snag_irc_custody_operation {
     SNAG_IRC_CUSTODY_ACCEPTED,
     SNAG_IRC_CUSTODY_RELEASED,
     SNAG_IRC_CUSTODY_ACTIVATE,
-    SNAG_IRC_CUSTODY_ACTIVATED
+    SNAG_IRC_CUSTODY_ACTIVATED,
+    SNAG_IRC_CUSTODY_RUN,
+    SNAG_IRC_CUSTODY_RUNNING
 };
 
 struct snag_irc_custody_identity {
@@ -310,12 +313,18 @@ int snag_irc_custody_prepare(int control_fd);
  * The caller owns its fd after failure; a failed registration shuts it down. */
 int snag_irc_custody_open(
     struct snag_irc_custody **, int control_fd, int writer_lock_fd, const char *, const char *);
+int snag_irc_custody_open_version(struct snag_irc_custody **, int control_fd,
+    int writer_lock_fd, const char *, const char *, unsigned int version);
 /* One nonblocking dispatch. Returns 1 on receipt, 0 when idle, -1 on retirement. */
 int snag_irc_custody_dispatch(struct snag_irc_custody *);
 int snag_irc_custody_fd(const struct snag_irc_custody *);
 bool snag_irc_custody_live(const struct snag_irc_custody *, const struct snag_irc *);
+bool snag_irc_custody_attached(const struct snag_irc_custody *, const struct snag_irc *);
+bool snag_irc_custody_running(const struct snag_irc_custody *);
 int snag_irc_custody_service(struct snag_irc_custody *, struct snag_irc *,
     const struct snag_config *, const char *cwd, bool idle);
+int snag_irc_custody_service_ready(struct snag_irc_custody *, struct snag_irc *,
+    const struct snag_config *, const char *cwd, bool idle, bool run_ready);
 /* Shut down the control and inert streams. Call after_unlock to finish. */
 void snag_irc_custody_retire(struct snag_irc_custody *);
 /* Dispose of any deferred descriptors only after releasing the writer lock. */

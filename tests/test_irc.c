@@ -3395,10 +3395,10 @@ test_managed_control_priority(void)
     struct snag_irc_streams streams = {agent[0], operator[0]};
     struct snag_irc_core *core = NULL;
     char error[128] = {0};
-    assert(snag_irc_core_open_streams(&core, &config, "/fixture", &streams, NULL, NULL, NULL,
+    assert(snag_irc_core_open_streams(&core, &config, "/fixture", &streams, 0u, NULL, NULL, NULL,
                error, sizeof(error)) == 0);
     atomic_bool retired = false;
-    snag_irc_core_watch_streams(core, control[0], &retired);
+    snag_irc_core_watch_streams(core, control[0], &retired, NULL);
     assert(snag_irc_core_pending(core) > 0u);
     const char message[] = "PING :stale\r\n";
     assert(send(agent[1], message, sizeof(message) - 1u, 0) == (ssize_t)sizeof(message) - 1);
@@ -3450,6 +3450,134 @@ static void
 assert_fd_closed(int fd)
 {
     assert(fcntl(fd, F_GETFD) < 0 && errno == EBADF);
+}
+
+static void
+v2_host_command(struct snag_irc_custody *custody, struct snag_irc *host,
+    const struct snag_config *config, int control, unsigned int operation, uint64_t transfer,
+    const int *fds, size_t count)
+{
+    struct snag_irc_custody_record request = custody_test_record(SNAG_IRC_STREAM_HOST, transfer);
+    request.version = SNAG_IRC_CUSTODY_VERSION_2;
+    request.operation = (unsigned char)operation;
+    custody_test_send(control, &request, fds, count);
+    assert(snag_irc_custody_service_ready(custody, host, config, "/fixture", true, true) == 1);
+    struct snag_irc_custody_record reply = custody_test_reply(control, getpid());
+    switch (operation) {
+    case SNAG_IRC_CUSTODY_OFFER:
+        request.operation = SNAG_IRC_CUSTODY_ACCEPTED;
+        request.streams[0] = custody_test_identity(fds[0]);
+        request.streams[1] = custody_test_identity(fds[1]);
+        break;
+    case SNAG_IRC_CUSTODY_RELEASE:
+        request.operation = SNAG_IRC_CUSTODY_RELEASED;
+        break;
+    default:
+        request.operation = (unsigned char)(operation + 1u);
+        break;
+    }
+    assert(!memcmp(&request, &reply, sizeof(reply)));
+}
+
+static void
+attach_v2_test_pair(struct snag_irc_custody *custody, struct snag_irc *host,
+    const struct snag_config *config, int control, uint64_t transfer, int peers[2u])
+{
+    int streams[2u];
+    for (size_t role = 0u; role < 2u; ++role) {
+        int pair[2u];
+        assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) == 0);
+        streams[role] = pair[0];
+        peers[role] = pair[1];
+    }
+    v2_host_command(custody, host, config, control, SNAG_IRC_CUSTODY_OFFER,
+        transfer, streams, 2u);
+    assert(close(streams[0]) == 0 && close(streams[1]) == 0);
+    v2_host_command(custody, host, config, control, SNAG_IRC_CUSTODY_ACTIVATE,
+        transfer, NULL, 0u);
+}
+
+static void
+test_managed_v2_fanout(bool stale_release)
+{
+    size_t before = test_socket_count();
+    int control[2u];
+    int passcred = 1;
+    char path[] = "/tmp/snag-irc-lock-XXXXXX";
+    int lock = mkstemp(path);
+    assert(lock >= 0 && unlink(path) == 0 && snag_lock_file(lock, false) == 0);
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, control) == 0);
+    for (size_t i = 0u; i < 2u; ++i)
+        assert(setsockopt(control[i], SOL_SOCKET, SO_PASSCRED, &passcred, sizeof(passcred)) == 0);
+    struct snag_config config;
+    init_server_config(&config, 1u);
+    struct capture capture = {0};
+    struct snag_irc *host = open_managed(&config, &capture);
+    struct snag_irc_custody *custody = NULL;
+    assert(snag_irc_custody_open_version(
+        &custody, control[1], lock, custody_session, custody_instance,
+        SNAG_IRC_CUSTODY_VERSION_2) == 0);
+    struct snag_irc_custody_record registration = custody_test_reply(control[0], getpid());
+    assert(registration.version == SNAG_IRC_CUSTODY_VERSION_2 &&
+        registration.operation == SNAG_IRC_CUSTODY_REGISTER);
+
+    int first[2u], second[2u];
+    char wire[8192u];
+    attach_v2_test_pair(custody, host, &config, control[0], 1u, first);
+    register_peer(host, first[0], "first", true, wire, sizeof(wire));
+    register_peer(host, first[1], "operator_first", false, wire, sizeof(wire));
+    attach_v2_test_pair(custody, host, &config, control[0], 2u, second);
+    register_peer(host, second[0], "second", true, wire, sizeof(wire));
+    register_peer(host, second[1], "operator_second", false, wire, sizeof(wire));
+    assert(!snag_irc_custody_running(custody));
+    v2_host_command(custody, host, &config, control[0], SNAG_IRC_CUSTODY_RUN, 0u, NULL, 0u);
+    v2_host_command(custody, host, &config, control[0], SNAG_IRC_CUSTODY_RUN, 0u, NULL, 0u);
+    assert(snag_irc_custody_running(custody));
+
+    send_text(first[0], "PRIVMSG #lab :both pairs share this room\r\n");
+    wait_wire(host, second[1], wire, sizeof(wire), "both pairs share this room");
+    struct snag_irc_event message = capture.last_message;
+    send_text(first[0], "PRIVMSG second :private for second\r\n");
+    wait_wire(host, second[0], wire, sizeof(wire), "private for second");
+    drain_ready(host, second[1], wire, sizeof(wire));
+    assert(!strstr(wire, "private for second"));
+
+    drain_ready(host, second[0], wire, sizeof(wire));
+    assert(shutdown(first[0], SHUT_RDWR) == 0);
+    wait_wire(host, second[0], wire, sizeof(wire), " QUIT :connection closed\r\n");
+    assert(strstr(wire, ":operator_first!operator_first@"));
+    v2_host_command(custody, host, &config, control[0], SNAG_IRC_CUSTODY_RELEASE,
+        1u, NULL, 0u);
+    assert(close(first[0]) == 0 && close(first[1]) == 0);
+    assert(snag_irc_custody_live(custody, host));
+    send_text(second[0], "PRIVMSG #lab :only the second pair remains\r\n");
+    wait_wire(host, second[1], wire, sizeof(wire), "only the second pair remains");
+    assert(!strcmp(capture.last_message.stream, message.stream));
+    assert(capture.last_message.sequence > message.sequence);
+
+    attach_v2_test_pair(custody, host, &config, control[0], 3u, first);
+    register_peer(host, first[0], "first", true, wire, sizeof(wire));
+    assert(strstr(wire, "only the second pair remains"));
+    register_peer(host, first[1], "operator_first", false, wire, sizeof(wire));
+    if (stale_release) {
+        struct snag_irc_custody_record request = custody_test_record(SNAG_IRC_STREAM_HOST, 1u);
+        request.version = SNAG_IRC_CUSTODY_VERSION_2;
+        request.operation = SNAG_IRC_CUSTODY_RELEASE;
+        custody_test_send(control[0], &request, NULL, 0u);
+        assert(snag_irc_custody_service_ready(custody, host, &config, "/fixture", true, true) < 0);
+        custody_test_empty(control[0], true);
+    } else {
+        v2_host_command(custody, host, &config, control[0], SNAG_IRC_CUSTODY_RELEASE,
+            0u, NULL, 0u);
+    }
+    assert(!snag_irc_custody_attached(custody, host));
+    assert(close(first[0]) == 0 && close(first[1]) == 0);
+    assert(close(second[0]) == 0 && close(second[1]) == 0);
+    assert(close(control[0]) == 0 && close(lock) == 0);
+    snag_irc_close(host);
+    snag_irc_custody_free_after_unlock(custody);
+    snag_config_free(&config);
+    assert(test_socket_count() == before);
 }
 
 static void
@@ -3862,6 +3990,13 @@ main(int argc, char **argv)
         return 0;
     }
 #ifdef __linux__
+    if (argc == 2 && !strcmp(argv[1], "--managed-v2")) {
+        test_managed_v2_fanout(false);
+        test_managed_v2_fanout(true);
+        snag_network_free();
+        puts("test_irc managed v2 fanout: ok");
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--private-custody")) {
         test_private_custody_cases();
         snag_network_free();
@@ -3882,6 +4017,8 @@ main(int argc, char **argv)
         return 0;
     }
     test_managed_control_priority();
+    test_managed_v2_fanout(false);
+    test_managed_v2_fanout(true);
     test_managed_irc(managed_endpoint);
     test_managed_irc_rejection();
     test_managed_irc_host_roles();
