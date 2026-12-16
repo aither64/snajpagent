@@ -587,6 +587,7 @@ clear_turn_state(struct snag_session *session)
     session->active_read_only = false;
     session->active_queued = false;
     session->active_goal = false;
+    session->active_goal_id[0] = '\0';
     session->cancel_requested = false;
     session->steering_deferred = false;
     session->policy_stopped = SNAG_POLICY_STOP_NONE;
@@ -2317,9 +2318,10 @@ apply_event_one(struct snag_session *session, const char *type, const json_t *da
         cwd_key = json_object_get(data, "cwd") ? "cwd" : "workspace";
         fields_len = snprintf(fields, sizeof(fields),
             "config input_kind instructions queue_id queue_seq%s text turn_id "
-            "turn_number %s%s",
+            "turn_number %s%s%s",
             json_object_get(data, "read_only") ? " read_only" : "", cwd_key,
-            json_object_get(data, "received_at_ms") ? " received_at_ms" : "");
+            json_object_get(data, "received_at_ms") ? " received_at_ms" : "",
+            json_object_get(data, "goal_id") ? " goal_id" : "");
         if (fields_len < 0 || (size_t)fields_len >= sizeof(fields)) goto invalid;
         /* Workspace-era turns predate the per-turn execution settings; their
          * absence uses the current defaults instead of refusing the record. */
@@ -2402,6 +2404,13 @@ apply_event_one(struct snag_session *session, const char *type, const json_t *da
                     json_is_true(json_object_get(pending, "read_only")))
                 goto invalid;
         }
+        const char *goal_id = snag_json_string(data, "goal_id");
+        if (json_object_get(data, "goal_id")) {
+            if (!goal || !goal_id || !snag_hex_is_lower(goal_id, SNAG_ID_HEX_LEN) ||
+                json_integer_value(json_object_get(snag_goal_find(session, goal_id), "status")) !=
+                    SNAG_GOAL_ACTIVE)
+                goto invalid;
+        }
         if (goal) {
             if (json_object_get(data, "content")) goto invalid;
             if (snag_goals_status(session) != SNAG_GOAL_ACTIVE ||
@@ -2464,6 +2473,7 @@ apply_event_one(struct snag_session *session, const char *type, const json_t *da
         session->active_read_only = json_is_true(json_object_get(data, "read_only"));
         session->active_queued = queued;
         session->active_goal = goal;
+        if (goal_id) memcpy(session->active_goal_id, goal_id, sizeof(session->active_goal_id));
         session->steering_deferred = false;
         if (replace_text(session, &session->active_prompt, "active_prompt", text,
                 SNAG_MAX_DIRECT_PROMPT) < 0)
@@ -3489,7 +3499,8 @@ apply_event(struct snag_session *s, const char *type, const json_t *data, uint64
             const char *id;
             const json_t *goal;
             json_object_foreach(s->goals, id, goal) {
-                if (json_integer_value(json_object_get(goal, "status")) != SNAG_GOAL_ACTIVE)
+                if ((s->active_goal_id[0] && strcmp(id, s->active_goal_id)) ||
+                    json_integer_value(json_object_get(goal, "status")) != SNAG_GOAL_ACTIVE)
                     continue;
                 json_t *updated = json_copy((json_t *)goal);
                 json_int_t turns = json_integer_value(json_object_get(goal, "turns"));

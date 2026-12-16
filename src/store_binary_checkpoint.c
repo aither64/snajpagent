@@ -358,6 +358,13 @@ snag_binary_checkpoint_controls_encode(struct snag_buf *out, const struct snag_s
         if (!rc && number) version = 3u;
     }
     if (value->fallback_model[0] || value->turn_fallback_used) version = 4u;
+    if (value->active_goal_id[0]) {
+        if (!value->active_turn || !value->active_goal) {
+            snag_buf_free(&encoded);
+            return snag_errno(EINVAL);
+        }
+        version = 5u;
+    }
     if (!rc) rc = put_number(&encoded, version, 2u);
     if (!rc) rc = put_number(&encoded, flags, 4u);
     for (size_t i = 0u; !rc && i < COUNT(control_texts); ++i) {
@@ -377,7 +384,7 @@ snag_binary_checkpoint_controls_encode(struct snag_buf *out, const struct snag_s
         rc = load_number(value, &control_irc_numbers[i], &number);
         if (!rc) rc = put_number(&encoded, number, control_irc_numbers[i].wire);
     }
-    if (!rc && version == 4u) {
+    if (!rc && version >= 4u) {
         const struct text_field field = {offsetof(struct snag_session, fallback_model),
             sizeof(value->fallback_model), 0u};
         rc = put_text(&encoded, value, &field);
@@ -385,6 +392,11 @@ snag_binary_checkpoint_controls_encode(struct snag_buf *out, const struct snag_s
         if (!rc) rc = put_number(&encoded, value->turn_fallback_active, 1u);
         if (!rc) rc = put_number(&encoded, value->turn_fallback_context.mode, 1u);
         if (!rc) rc = put_number(&encoded, value->turn_fallback_context.tokens, 8u);
+    }
+    if (!rc && version >= 5u) {
+        const struct text_field field = {offsetof(struct snag_session, active_goal_id),
+            sizeof(value->active_goal_id), 16u};
+        rc = put_text(&encoded, value, &field);
     }
     if (!rc) rc = snag_buf_append(out, encoded.data, encoded.len);
     snag_buf_free(&encoded);
@@ -397,7 +409,7 @@ snag_binary_checkpoint_controls_decode(const void *data, size_t size, struct sna
     if (!data || !out) return snag_errno(EINVAL);
     struct fields fields = {.data = data, .size = size};
     uint64_t version, flags;
-    if (get_number(&fields, 2u, &version) < 0 || version < 1u || version > 4u ||
+    if (get_number(&fields, 2u, &version) < 0 || version < 1u || version > 5u ||
         get_number(&fields, 4u, &flags) < 0 || flags >> COUNT(control_flags))
         return snag_errno(EINVAL);
     struct snag_session value = {0};
@@ -428,7 +440,7 @@ snag_binary_checkpoint_controls_decode(const void *data, size_t size, struct sna
         if (get_number(&fields, control_irc_numbers[i].wire, &number) < 0 ||
             save_number(&value, &control_irc_numbers[i], number) < 0) return -1;
     }
-    if (version == 4u) {
+    if (version >= 4u) {
         const struct text_field field = {offsetof(struct snag_session, fallback_model),
             sizeof(value.fallback_model), 0u};
         uint64_t used, active, mode, tokens;
@@ -443,6 +455,12 @@ snag_binary_checkpoint_controls_decode(const void *data, size_t size, struct sna
         value.turn_fallback_active = active != 0u;
         value.turn_fallback_context = (struct snag_context_choice){mode, tokens};
     }
+    if (version >= 5u) {
+        const struct text_field field = {offsetof(struct snag_session, active_goal_id),
+            sizeof(value.active_goal_id), 16u};
+        if (!value.active_turn || !value.active_goal ||
+            get_text(&fields, &value, &field, true) < 0) return snag_errno(EINVAL);
+    }
     if (value.format_version < 2u || fields.offset != fields.size) return snag_errno(EINVAL);
     unsigned char *target = (unsigned char *)out;
     for (size_t i = 0u; i < COUNT(control_texts); ++i) {
@@ -456,6 +474,7 @@ snag_binary_checkpoint_controls_decode(const void *data, size_t size, struct sna
     for (size_t i = 0u; i < COUNT(control_flags); ++i)
         memcpy(target + control_flags[i], base + control_flags[i], sizeof(bool));
     memcpy(out->fallback_model, value.fallback_model, sizeof(value.fallback_model));
+    memcpy(out->active_goal_id, value.active_goal_id, sizeof(value.active_goal_id));
     out->turn_fallback_used = value.turn_fallback_used;
     out->turn_fallback_active = value.turn_fallback_active;
     out->turn_fallback_context.mode = value.turn_fallback_context.mode;

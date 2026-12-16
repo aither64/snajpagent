@@ -609,13 +609,15 @@ static int
 encode_turn_start(struct snag_buf *out, const struct snag_binary_turn_start *turn)
 {
     if (!turn->number || (unsigned int)turn->origin > SNAG_BINARY_TURN_TIMER ||
-        (turn->read_only && !turn->has_read_only)) {
+        (turn->read_only && !turn->has_read_only) ||
+        (turn->has_goal_id && turn->origin != SNAG_BINARY_TURN_GOAL)) {
         return invalid();
     }
     bool content = turn->content.data || turn->content.size ||
         input_reference_set(&turn->content_ref);
     uint64_t flags = (turn->has_read_only ? 1u : 0u) | (turn->read_only ? 2u : 0u) |
-        (turn->has_received_ms ? 4u : 0u) | (content ? 8u : 0u) | (turn->workspace ? 16u : 0u);
+        (turn->has_received_ms ? 4u : 0u) | (content ? 8u : 0u) | (turn->workspace ? 16u : 0u) |
+        (turn->has_goal_id ? 32u : 0u);
     if (snag_buf_append(out, turn->id, 16u) < 0 || write_uint(out, turn->number, 8u) < 0 ||
         write_uint(out, turn->origin, 1u) < 0 || write_uint(out, flags, 1u) < 0 ||
         (turn->has_received_ms && write_uint(out, turn->received_ms, 8u) < 0)) {
@@ -636,7 +638,8 @@ encode_turn_start(struct snag_buf *out, const struct snag_binary_turn_start *tur
         write_input_text(out, turn->text, &turn->text_ref, SNAG_BINARY_INPUT_TEXT, maximum) < 0) {
         return -1;
     }
-    return content ? write_input_content(out, turn->content, &turn->content_ref) : 0;
+    if (content && write_input_content(out, turn->content, &turn->content_ref) < 0) return -1;
+    return turn->has_goal_id ? snag_buf_append(out, turn->goal_id, 16u) : 0;
 }
 
 static bool
@@ -646,7 +649,7 @@ decode_turn_start(struct fields *fields, struct snag_binary_turn_start *turn)
     uint64_t flags;
     if (!read_id(fields, turn->id) || !read_uint(fields, 8u, &turn->number) || !turn->number ||
         !read_uint(fields, 1u, &value) || value > SNAG_BINARY_TURN_TIMER ||
-        !read_uint(fields, 1u, &flags) || flags > 31u ||
+        !read_uint(fields, 1u, &flags) || flags > 63u ||
         ((flags & 2u) && !(flags & 1u))) {
         return false;
     }
@@ -655,6 +658,8 @@ decode_turn_start(struct fields *fields, struct snag_binary_turn_start *turn)
     turn->read_only = (flags & 2u) != 0;
     turn->has_received_ms = (flags & 4u) != 0;
     turn->workspace = (flags & 16u) != 0;
+    turn->has_goal_id = (flags & 32u) != 0;
+    if (turn->has_goal_id && turn->origin != SNAG_BINARY_TURN_GOAL) return false;
     if (turn->has_received_ms && !read_uint(fields, 8u, &turn->received_ms)) {
         return false;
     }
@@ -669,7 +674,8 @@ decode_turn_start(struct fields *fields, struct snag_binary_turn_start *turn)
         read_turn_config(fields, &turn->config) &&
         read_input_instructions(fields, &turn->instructions, &turn->instructions_ref, true) &&
         read_input_text(fields, &turn->text, &turn->text_ref, SNAG_BINARY_INPUT_TEXT, maximum) &&
-        (!(flags & 8u) || read_input_content(fields, &turn->content, &turn->content_ref));
+        (!(flags & 8u) || read_input_content(fields, &turn->content, &turn->content_ref)) &&
+        (!turn->has_goal_id || read_id(fields, turn->goal_id));
 }
 
 static int
@@ -3789,7 +3795,7 @@ static const struct archive_schema archive_schemas[] = {
         "received_at_ms", "text"),
     ARCHIVE_SCHEMA(SNAG_BINARY_TURN_STARTED, "config", "content", "cwd", "input_kind",
         "instructions", "queue_id", "queue_seq", "read_only", "received_at_ms", "text", "turn_id",
-        "turn_number", "workspace"),
+        "turn_number", "workspace", "goal_id"),
     ARCHIVE_SCHEMA(SNAG_BINARY_TURN_YIELD_REQUESTED, "turn_id"),
     ARCHIVE_SCHEMA(SNAG_BINARY_TURN_CANCEL_REQUESTED, "turn_id"),
     ARCHIVE_SCHEMA(SNAG_BINARY_TURN_RECOVERY, "class", "message", "retry_attempts", "turn_id"),

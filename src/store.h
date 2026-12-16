@@ -154,6 +154,8 @@ struct snag_session {
     char prev_sha256[SNAG_SHA256_HEX_LEN + 1u];
     struct snag_voice_history_root voice_history;
     char active_turn_id[SNAG_ID_HEX_LEN + 1u];
+    /* Empty on legacy automatic turns and on ordinary input. */
+    char active_goal_id[SNAG_ID_HEX_LEN + 1u];
     char active_response_id[SNAG_ID_HEX_LEN + 1u];
     char final_item_id[SNAG_ID_HEX_LEN + 1u];
     char final_response_id[SNAG_ID_HEX_LEN + 1u];

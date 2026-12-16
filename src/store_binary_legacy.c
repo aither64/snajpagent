@@ -1846,7 +1846,8 @@ static int
 read_turn_start(const json_t *data, struct snag_binary_turn_start *turn, struct snag_buf *scratch)
 {
     if (!snag_json_arg_keys(data, "config input_kind instructions queue_id queue_seq "
-        "text turn_id turn_number", "cwd workspace read_only received_at_ms content", NULL, 0u) ||
+        "text turn_id turn_number", "cwd workspace read_only received_at_ms content goal_id",
+        NULL, 0u) ||
         (json_object_get(data, "cwd") && json_object_get(data, "workspace"))) {
         return invalid();
     }
@@ -1857,7 +1858,10 @@ read_turn_start(const json_t *data, struct snag_binary_turn_start *turn, struct 
     turn->has_read_only = json_object_get(data, "read_only") != NULL;
     turn->read_only = json_is_true(json_object_get(data, "read_only"));
     turn->has_received_ms = json_object_get(data, "received_at_ms") != NULL;
-    if (read_id(data, "turn_id", turn->id) < 0 ||
+    turn->has_goal_id = json_object_get(data, "goal_id") != NULL;
+    if ((turn->has_goal_id && (turn->origin != SNAG_BINARY_TURN_GOAL ||
+                                  read_id(data, "goal_id", turn->goal_id) < 0)) ||
+        read_id(data, "turn_id", turn->id) < 0 ||
         snag_json_integer_u64(data, "turn_number", &turn->number) < 0 ||
         read_text(data, "text", &turn->text) < 0 ||
         read_text(data, turn->workspace ? "workspace" : "cwd", &turn->cwd) < 0 ||
@@ -3424,13 +3428,15 @@ put_turn_start(json_t *data, const struct snag_binary_turn_start *turn)
         return unsupported();
     }
     if (turn->number > INT64_MAX || turn->queue_seq > INT64_MAX ||
+        (turn->has_goal_id && turn->origin != SNAG_BINARY_TURN_GOAL) ||
         (turn->has_received_ms && turn->received_ms > INT64_MAX) ||
         (turn->origin == SNAG_BINARY_TURN_GOAL && (turn->read_only || turn->content.size ||
          turn->text.size != strlen(SNAG_GOAL_CONTINUATION_TEXT) ||
          memcmp(turn->text.data, SNAG_GOAL_CONTINUATION_TEXT, turn->text.size)))) {
         return invalid();
     }
-    if (put_id(data, "turn_id", turn->id) < 0 ||
+    if ((turn->has_goal_id && put_id(data, "goal_id", turn->goal_id) < 0) ||
+        put_id(data, "turn_id", turn->id) < 0 ||
         snag_json_set_new(data, "turn_number", json_integer((json_int_t)turn->number)) < 0 ||
         snag_json_set_new(data, "input_kind", json_string(turn_origins[turn->origin])) < 0 ||
         put_text(data, turn->workspace ? "workspace" : "cwd", turn->cwd) < 0 ||

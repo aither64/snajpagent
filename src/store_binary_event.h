@@ -372,6 +372,8 @@ struct snag_binary_turn_config {
 struct snag_binary_turn_start {
     unsigned char id[16];
     unsigned char queue_id[16];
+    unsigned char goal_id[16];
+    bool has_goal_id;
     uint64_t number;
     uint64_t queue_seq;
     uint64_t received_ms;

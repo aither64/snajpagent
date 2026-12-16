@@ -383,6 +383,7 @@ encode_state(const struct snag_session *s)
     JSON_FIELD(active_instructions); JSON_FIELD(response_public); JSON_FIELD(download_queue);
     if (s->irc_conversations) JSON_FIELD(irc_conversations);
     if (s->irc_activity) JSON_FIELD(irc_activity);
+    if (s->active_goal_id[0]) PUT("active_goal_id", json_string(s->active_goal_id));
     if (json_object_size(s->goals)) JSON_FIELD(goals);
     if (json_object_size(s->timers)) JSON_FIELD(timers);
     if (s->active_skills) JSON_FIELD(active_skills);
@@ -602,6 +603,11 @@ decode_state(const json_t *data, struct snag_session *s)
     s->service_tier = snag_json_string(s->strings, "service_tier");
     if (json_object_get(s->strings, "service_tier") &&
         !snag_string_in(s->service_tier, "priority default ultrafast")) return -1;
+    const char *active_goal_id = snag_json_string(data, "active_goal_id");
+    if (json_object_get(data, "active_goal_id") &&
+        (!s->active_turn || !s->active_goal || !active_goal_id ||
+            !snag_hex_is_lower(active_goal_id, SNAG_ID_HEX_LEN) ||
+            !snag_strcpy(s->active_goal_id, sizeof(s->active_goal_id), active_goal_id))) return -1;
     s->retry_auto = snag_json_string(s->strings, "retry_auto");
     if (json_object_get(s->strings, "retry_auto") &&
         !snag_string_in(s->retry_auto, "on off")) return -1;
