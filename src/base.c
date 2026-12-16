@@ -266,10 +266,24 @@ snag_path_join(const char *left, const char *right)
     path = malloc(need);
     if (path) {
         memcpy(path, left, a);
-        if (a != 1u || left[0] != '/') path[a++] = '/';
+        bool root_slash = a && left[a - 1u] == '/' &&
+            (a == 1u || snag_path_root_len(left) == a);
+        if (!root_slash) path[a++] = '/';
         memcpy(path + a, right, b + 1u);
     }
     return path;
+}
+
+bool
+snag_path_ascend(char *path)
+{
+    size_t root = snag_path_root_len(path), end = strlen(path);
+    if (!root || end <= root) return false;
+    while (end > root && path[end - 1u] == '/') --end;
+    while (end > root && path[end - 1u] != '/') --end;
+    while (end > root && path[end - 1u] == '/') --end;
+    path[end] = '\0';
+    return true;
 }
 
 int

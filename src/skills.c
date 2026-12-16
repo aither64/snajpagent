@@ -917,10 +917,7 @@ project_skills(struct skill_scan *scan, const char *cwd, char *error, size_t siz
             rc = path ? scan_root(scan, path, NULL, false, error, size) : -1;
             free(path);
         }
-        if (rc < 0 || !strcmp(current, root)) break;
-        char *slash = strrchr(current, '/');
-        if (!slash || slash == current) current[1] = '\0';
-        else *slash = '\0';
+        if (rc < 0 || !strcmp(current, root) || !snag_path_ascend(current)) break;
     }
     free(root);
     free(current);

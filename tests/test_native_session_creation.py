@@ -60,15 +60,20 @@ class NativeCreation(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
             try:
+                # The working directory is outside a Git project, so discovery must
+                # terminate at the actual filesystem root (including drive roots).
                 with subprocess.Popen([*args, '-e', '--', 'create fixture'], cwd=root, env=env,
-                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as first:
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE) as first:
                     try:
                         for _ in range(100):
                             if server.arrived.wait(.1) or first.poll() is not None:
                                 break
                         if first.poll() is not None:
                             self.fail(first.communicate())
-                        self.assertTrue(server.arrived.is_set(), 'first provider turn did not start')
+                        if not server.arrived.is_set():
+                            first.kill()
+                            self.fail(f'first provider turn did not start: {first.communicate()!r}')
                         sessions = state / 'sessions'
                         session, = (p for p in sessions.iterdir()
                                     if re.fullmatch('[0-9a-f]{32}', p.name))

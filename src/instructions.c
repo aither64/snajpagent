@@ -253,14 +253,7 @@ snag_instructions_project_root(const char *cwd, char **root, char *error, size_t
             return -1;
         }
         free(git);
-        if (strcmp(current, "/") == 0) break;
-        {
-            char *slash = strrchr(current, '/');
-            if (!slash || slash == current)
-                current[1] = '\0';
-            else
-                *slash = '\0';
-        }
+        if (!snag_path_ascend(current)) break;
     }
     free(current);
     *root = snag_strdup_checked(cwd, SNAG_PATH_MAX_BYTES);
@@ -276,7 +269,8 @@ walk_project_chain(struct snag_instruction_set *set, const char *root, const cha
     int rc = -1;
 
     if (!current) return -1;
-    if (strncmp(root, cwd, end) != 0 || (strcmp(root, "/") && cwd[end] && cwd[end] != '/')) {
+    if (!end || strncmp(root, cwd, end) != 0 ||
+        (root[end - 1u] != '/' && cwd[end] && cwd[end] != '/')) {
         (void)snag_fail(error, error_size, EINVAL, "project root is not an ancestor of cwd");
         goto out;
     }

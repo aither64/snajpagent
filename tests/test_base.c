@@ -4715,11 +4715,25 @@ test_path_join(void)
     assert(snag_path_root_len("///server/share") == 0u);
     assert(snag_path_root_len("\\\\?\\C:\\file") == 0u);
     assert(snag_path_root_len("\\\\.\\pipe\\name") == 0u);
+    char drive[] = "C:/one/two";
+    assert(snag_path_ascend(drive) && !strcmp(drive, "C:/one"));
+    assert(snag_path_ascend(drive) && !strcmp(drive, "C:/"));
+    assert(!snag_path_ascend(drive) && !strcmp(drive, "C:/"));
+    char unc[] = "//server/share/one";
+    assert(snag_path_ascend(unc) && !strcmp(unc, "//server/share/"));
+    assert(!snag_path_ascend(unc));
+    char *drive_file = snag_path_join(drive, "file");
+    assert(drive_file && !strcmp(drive_file, "C:/file"));
+    free(drive_file);
 #else
     assert(snag_path_root_len("/") == 1u);
     assert(snag_path_root_len("/directory/file") == 1u);
     assert(snag_path_root_len("//directory/file") == 1u);
     assert(snag_path_root_len("C:/file") == 0u);
+    char path_to_root[] = "/one/two";
+    assert(snag_path_ascend(path_to_root) && !strcmp(path_to_root, "/one"));
+    assert(snag_path_ascend(path_to_root) && !strcmp(path_to_root, "/"));
+    assert(!snag_path_ascend(path_to_root));
 #endif
     const char *left[] = {"/", "/work", "/work/", ""};
     const char *expected[] = {"/file", "/work/file", "/work//file", "/file"};

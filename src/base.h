@@ -202,6 +202,8 @@ struct snag_file_privacy {
 int snag_fd_privacy(int fd, struct snag_file_privacy *out);
 char *snag_strdup_checked(const char *s, size_t max);
 char *snag_path_join(const char *left, const char *right);
+/* Move a slash-normalized absolute path to its parent, stopping at its root. */
+bool snag_path_ascend(char *path);
 size_t snag_path_root_len(const char *path);
 char *snag_realpath(const char *path);
 int snag_mkdir_private(const char *path);
