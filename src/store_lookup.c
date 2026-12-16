@@ -594,7 +594,8 @@ list_irc_event(void *opaque, const struct snag_session *state, uint64_t seq, con
         char reference[96];
         (void)snprintf(reference, sizeof(reference), "[IRC update id=%s:%llu ", event.stream,
             (unsigned long long)event.sequence);
-        if (!irc->prompt_found && snag_irc_event_model_visible(&event) && event.stream[0] &&
+        if (!irc->prompt_found && snag_irc_event_model_visible(&event) &&
+            !snag_irc_event_private_query(&event) && event.stream[0] &&
             strstr(irc->prompt, reference) &&
             (!irc->wants_message || event.kind == SNAG_IRC_MESSAGE ||
                 event.kind == SNAG_IRC_NOTICE)) {

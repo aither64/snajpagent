@@ -433,23 +433,83 @@ exact_token_count = false
                                  {"type": "irc_read", "status": "unavailable"})
             release.set()
             self.completed(owner, held["seq"])
+        attempts = len(view.fixture_provider.requests)
+        unsupported = "synthetic private input with a selectable login"
+        opened = member[0].result(member[0].command("/query fresh_agent"))
+        self.assertEqual(opened["status"], "completed")
+        sent = member[0].result(member[0].submit(unsupported, route=opened["selection"]))
+        self.assertEqual(sent["status"], "committed")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            received = [row for row in read_events(host[1]) if row["type"] == "irc_event_v2" and
+                        row["data"]["text"] == unsupported]
+            if received:
+                self.assertFalse(any(row["data"]["input"] for row in received))
+                break
+            time.sleep(.02)
+        else:
+            self.fail("unsupported-profile query did not reach its native journal")
+        time.sleep(.15)
+        self.assertEqual(len(view.fixture_provider.requests), attempts)
         for (_, _, ctl, creds, ids, *_), side, transfer in peers:
             self.command(ctl, ids, creds, RELEASE, side, transfer, RELEASED)
         self.stop_managed(view)
 
     def test_supervised_room_admits_only_addressed_chat(self):
-        private = "synthetic private admission"
+        private = "synthetic private admission irc-ui-secret"
+        private_chunk = "synthetic second private chunk"
+        canceled = "synthetic private cancellation"
+        private_reply = "synthetic private reply <redacted:secret>"
+        reverse_text = "synthetic reply from the other operator"
+        reverse_reply = "synthetic reply to the other operator"
+        agent_text = "synthetic direct input from the agent socket"
+        agent_reply = "synthetic reply to an agent"
+        invalid_text = "synthetic invalid private replies"
+        after_invalid = "synthetic private request after failed reply"
+        after_invalid_reply = "synthetic reply after invalid output"
+        followup_text = "public after replacement"
+        tool_ids = {"private-state-check", "private-history-check"}
         busy, release = threading.Event(), threading.Event()
-        self.addCleanup(release.set)
 
-        def reply_to_member(provider, wire, sequence):
-            if private in provider.latest_user(wire):
+        def private_reply_only(provider, wire, sequence):
+            if [tool.get("name") for tool in wire["tools"]] != ["irc_send"]:
+                outputs = [item for item in wire["input"]
+                           if item.get("type") == "function_call_output" and
+                           item.get("call_id") in tool_ids]
+                if outputs:
+                    assert {item["call_id"] for item in outputs} == tool_ids
+                    content = json.dumps(outputs)
+                    assert "IRC room snapshot" in content and "[session history id=" in content
+                    assert all(marker not in content for marker in
+                               (private, private_chunk, private_reply, canceled, reverse_text,
+                                reverse_reply, agent_text, agent_reply))
+                elif any(item.get("content") == followup_text for item in wire["input"]):
+                    return provider.functions_body(sequence, [
+                        ("private-state-check", "irc_state", {}),
+                        ("private-history-check", "read_session_history",
+                         {"event_types": ["irc_event_v2"], "limit": 50, "detail_bytes": 2048}),
+                    ])
+                return provider.response_body(sequence, "synthetic completion")
+            latest = provider.latest_user(wire)
+            line = latest.rstrip("\n").rsplit("\n", 1)[-1]
+            if canceled in line:
                 busy.set()
                 assert release.wait(8), "fixture did not release its response"
-            return provider.response_body(sequence, "synthetic completion")
+            if invalid_text in line:
+                # IRC formatting must not join literal fragments after masking.
+                return provider.function_body(sequence, "unsafe-private-reply", "irc_send",
+                                              {"text": "irc-ui-secr\x02et"})
+            reply = "synthetic private reply irc-ui-secret"
+            if reverse_text in latest:
+                reply = reverse_reply
+            if agent_text in latest:
+                reply = agent_reply
+            if after_invalid in line:
+                reply = after_invalid_reply
+            return provider.function_body(sequence, "one-private-reply", "irc_send", {"text": reply})
 
-        lead = self.launch("lead", steering_all=True)
-        member = self.launch("member", respond_with=reply_to_member, steering_all=True)
+        lead = self.launch("lead", respond_with=private_reply_only, steering_all=True)
+        member = self.launch("member", respond_with=private_reply_only, steering_all=True)
         self.addCleanup(release.set)
         writers = (lead, member)
         initial = {}
@@ -465,6 +525,7 @@ exact_token_count = false
                 self.offer(control, ids, credentials, side, transfer, (agent[side], operator[side]))
             for side, (_, _, control, credentials, ids, *_) in enumerate(writers):
                 self.command(control, ids, credentials, ACTIVATE, side, transfer, ACTIVATED)
+            return agent[1]
 
         def withdraw(transfer):
             for side, (_, _, control, credentials, ids, *_) in enumerate(writers):
@@ -479,13 +540,15 @@ exact_token_count = false
                     calls.append(list(provider.requests))
             return calls
 
-        def chat_records(journal, text):
+        def chat_records(journal, text, notice=False):
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 events = [row for row in read_events(journal)
                           if row["type"] == "irc_event_v2" and row["data"]["text"] == text]
                 if any(row["data"]["routing"]["direction"] == "incoming" or
-                       row["data"]["routing"]["state"] == "acknowledged" for row in events):
+                       row["data"]["routing"]["state"] == "acknowledged" or
+                       (notice and row["data"]["routing"]["state"] == "written")
+                       for row in events):
                     return events
                 time.sleep(.02)
             self.fail("missing room message or its correlated delivery")
@@ -559,50 +622,214 @@ exact_token_count = false
         self.assertEqual(opened["status"], "completed")
         query = opened["selection"]
         self.assertEqual((query["identity"], query["peer"]), ("operator", "member_agent"))
-        send(owner, private, query)
+        coding_hold = peer.result(peer.submit("synthetic busy release"))
+        self.assertEqual(coding_hold["status"], "committed")
+        self.assertTrue(member[7].wait(8))
+        send(owner, private + "\n" + private_chunk, query)
+        assert_passive(private)
+        assert_passive(private_chunk)
+        self.assertEqual(list(map(len, requests())), [2, 2])
+        member[8].set()
+        self.completed(peer, coding_hold["seq"])
+        deadline = time.monotonic() + 5
+        while list(map(len, requests())) == [2, 2] and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertEqual(list(map(len, requests())), [2, 3])
+        for _, journal_path, *_ in writers:
+            replies = chat_records(journal_path, private_reply, notice=True)
+            self.assertTrue(all(row["data"]["kind"] == "notice" and
+                                row["data"]["routing"]["conversation_kind"] == "query"
+                                for row in replies))
+        captured = requests()
+        self.assertEqual(list(map(len, captured)), [2, 3])
+        body = captured[1][-1]["body"]
+        self.assertEqual([(item["type"], item["role"]) for item in body["input"]],
+                         [("message", "developer"), ("message", "user")])
+        self.assertTrue(all(type(item["content"]) is str for item in body["input"]))
+        reply_tool, = body["tools"]
+        self.assertEqual((reply_tool["type"], reply_tool["name"], reply_tool["strict"]),
+                         ("function", "irc_send", True))
+        self.assertEqual(reply_tool["parameters"], {
+            "type": "object", "properties": {"text": {"type": "string"}},
+            "required": ["text"], "additionalProperties": False})
+        self.assertEqual(body["reasoning"]["effort"], "medium")
+        self.assertEqual(body["model"], "host-model")
+        self.assertFalse(any(key in body for key in ("previous_response_id", "prompt_cache_key")))
+        self.assertEqual(captured[1][-1]["latest"].count(private), 1)
+        self.assertEqual(captured[1][-1]["latest"].count(private_chunk), 1)
+        self.assertFalse(any(text in json.dumps(body["input"]) for text in
+                             (member[6], chat, *passive)))
+
+        reverse = peer.result(peer.command("/query lead_agent"))["selection"]
+        send(peer, reverse_text, reverse)
+        for _, journal_path, *_ in writers:
+            replies = chat_records(journal_path, reverse_reply, notice=True)
+            self.assertTrue(all(row["data"]["kind"] == "notice" and
+                                row["data"]["routing"]["conversation_kind"] == "query"
+                                for row in replies))
+        self.assertEqual(list(map(len, requests())), [3, 3])
+
+        send(owner, canceled, query)
         self.assertTrue(busy.wait(8))
-        admitted = self.wait_event(member[1], "irc_admitted", after=baseline[1])
-        sources = chat_records(member[1], private)
-        self.assertEqual(admitted["data"]["sequences"],
-                         [row["seq"] for row in sources if row["data"]["input"]])
-        self.assertEqual(len(admitted["data"]["sequences"]), 1)
+        assert_passive(canceled)
         observer = View(member[1].parent)
         self.addCleanup(observer.close)
-        state = observer.until("state", lambda row: row["state"]["active"] and
-                               row["state"]["seq"] > admitted["seq"])["state"]
-        observed_query, = (row["route"] for row in state["queries"]
-                           if row["route"]["peer"] == "lead_operator")
-        scope, private_page = self.read_chat(observer, state, observed_query)
-        self.assertEqual([row["text"] for row in private_page["rows"]], [private])
-        during_turn = "synthetic room line during an active turn"
+        state = observer.until("state", lambda row: row["state"]["seq"] ==
+                               read_boundary(member[1])["seq"])["state"]
+        self.assertIsNone(state["active_turn_id"])
+        self.assertFalse(any(row["route"]["identity"] == "agent" for row in state["queries"]))
+        source = chat_records(member[1], private)[-1]["data"]["routing"]
+        forged = {"identity": "agent", "connection": source["connection_id"],
+                  "conversation": source["conversation_id"], "generation": source["generation"],
+                  "peer": source["peer"]}
+        observer.send(type="irc_read", retained=1, **self.chat_scope(observer, state, forged))
+        self.assertEqual(observer.until("irc_read"), {"type": "irc_read", "status": "unavailable"})
+        during_turn = "synthetic room line during a private request"
         send(owner, during_turn, joined[0][1])
         assert_passive(during_turn)
+        public_overlap = "member_agent: synthetic public overlap"
+        after = read_boundary(member[1])["seq"]
+        send(owner, public_overlap, joined[0][1])
+        self.completed(peer, after)
+        self.assertFalse(release.is_set())
         withdraw(1)
-        observer.send(type="irc_read", **scope)
-        self.assertEqual(observer.until("irc_read"), {"type": "irc_read", "status": "unavailable"})
         release.set()
-        self.completed(peer, admitted["seq"])
-        private_history = self.protected_turns(peer, member[1], initial[peer], member[5])
-        self.assertEqual(private_history, {"type": "coverage_hold", "reason": "unsupported",
-                                          "rows": []})
+        self.assertIn("irc_private_v1", owner.capabilities["features"])
+        saved = View(lead[1].parent)
+        self.addCleanup(saved.close)
+        state = saved.until("state", lambda row: row["state"]["seq"] ==
+                            read_boundary(lead[1])["seq"])["state"]
+        self.assertFalse(next(row["connected"]["operator"] for row in state["queries"]
+                              if row["route"] == query))
+        scope = self.chat_scope(saved, state, query)
+        saved.send(type="irc_read", **scope)
+        self.assertEqual(saved.until("irc_read"), {"type": "irc_read", "status": "unavailable"})
+        saved.send(type="irc_read", retained=1, **scope)
+        private_page = saved.until("irc_read")
+        self.assertEqual((private_page["status"], private_page["retained"]), ("ok", 1))
+        self.assertTrue(any(row["text"] == private_reply for row in private_page["rows"]))
+        self.assertTrue(any(row["text"] == private.replace("irc-ui-secret", "<redacted:secret>")
+                            for row in private_page["rows"]))
+        self.assertFalse(any("irc-ui-secret" in row["text"] for row in private_page["rows"]))
+        self.assertEqual(sum(row["text"] == private_reply for row in private_page["rows"]), 1)
 
-        attach(2)
+        for writer in writers:
+            protected = self.protected_turns(writer[0], writer[1], initial[writer[0]], writer[5])
+            self.assertEqual(protected["type"], "protected_turns_page")
+        after = read_boundary(member[1])["seq"]
+        direct = peer.result(peer.submit("public after private"))
+        self.assertEqual(direct["status"], "committed")
+        self.completed(peer, after)
+        private_history = self.protected_turns(peer, member[1], initial[peer], member[5])
+        self.assertEqual(private_history["type"], "protected_turns_page")
+        self.assertEqual(private_history["rows"][-1]["text"], "synthetic completion")
+        self.assertFalse(any(marker in json.dumps(private_history["rows"]) for marker in
+                             (private, private_reply, canceled, reverse_text, reverse_reply)))
+
+        agent_wire = attach(2)
         retained = [[row for row in rows if row["text"] in passive] for rows in pages()]
         self.assertEqual(retained, before_reconnect)
-        for writer, mark, addressed, calls in zip(writers, baseline, (chat, private), requests()):
-            self.assertEqual(len(calls), 2)
-            self.assertEqual(calls[-1]["latest"].count(addressed), 1)
-            self.assertFalse(calls[-1]["corrected"])
-            for text in (*passive, during_turn):
-                self.assertNotIn(text, json.dumps(calls[-1]["body"]["input"]))
+
+        # Send through the fixture's already registered agent stream. The
+        # shared irc_send tool has no permission to initiate this query.
+        agent_wire.sendall(f"PRIVMSG lead_agent :{agent_text}\r\n".encode())
+        agent_answers = [chat_records(writer[1], agent_reply, notice=True) for writer in writers]
+        self.assertTrue(any(row["data"]["routing"]["direction"] == "incoming" and
+                            row["data"]["routing"]["identity"] == "agent"
+                            for row in agent_answers[1]))
+        self.assertTrue(all(row["data"]["kind"] == "notice" and
+                            row["data"]["routing"]["conversation_kind"] == "query"
+                            for rows in agent_answers for row in rows))
+        invalid = owner.result(owner.command("/query member_agent"))["selection"]
+        send(owner, invalid_text, invalid)
+        assert_passive(invalid_text)
+        deadline = time.monotonic() + 5
+        while list(map(len, requests())) == [4, 6] and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertEqual(list(map(len, requests())), [4, 7])
+        send(owner, after_invalid, invalid)
+        chat_records(lead[1], after_invalid_reply, notice=True)
+        chat_records(member[1], after_invalid_reply, notice=True)
+        calls_by_writer = requests()
+        self.assertEqual(list(map(len, calls_by_writer)), [4, 8])
+        self.assertEqual(calls_by_writer[1][-1]["latest"].count(invalid_text), 1)
+        for writer, mark, calls in zip(writers, baseline, calls_by_writer):
+            coding = [call for call in calls[1:] if len(call["body"]["tools"]) != 1]
+            self.assertEqual(len(coding), 1 if writer == lead else 3)
+            for call in coding:
+                self.assertFalse(call["corrected"])
+                for text in (*passive, during_turn, private, private_chunk, private_reply, canceled,
+                             reverse_text, reverse_reply, agent_text, agent_reply):
+                    self.assertFalse(text in json.dumps(call["body"]["input"]))
             delta = [row["type"] for row in read_events(writer[1]) if row["seq"] > mark]
-            for kind in ("irc_admitted", "turn_started", "response_started", "turn_completed"):
-                self.assertEqual(delta.count(kind), 1, (writer[1].name, kind))
+            for kind in ("turn_started", "response_started", "turn_completed"):
+                self.assertEqual(delta.count(kind), len(coding), kind)
+            self.assertEqual(delta.count("irc_admitted"), 1)
             self.assertNotIn("steering_added", delta)
             self.assertNotIn("irc_reply_reminder", delta)
         withdraw(2)
-        for view, *_ in writers:
-            self.stop_managed(view)
+        for _, journal_path, *_ in writers:
+            self.assertFalse(any(row["type"] == "irc_event_v2" and
+                                 row["data"]["kind"] == "notice" and
+                                 row["data"]["text"] == "irc-ui-secret"
+                                 for row in read_events(journal_path)))
+        self.stop_managed(peer)
+
+        # A fresh owner uses the original participant directory and the
+        # controller's closed cut. It never reconnects or replays private work.
+        bound, original = read_boundary(journal), journal.read_bytes()
+        _, args = self.sealed_resume(owner, journal, initial[owner], request, bound, original)
+        control, inherited = self.pair(socket.SOCK_SEQPACKET)
+        for endpoint in (control, inherited):
+            endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        fd_layout = "import os,sys; os.dup2(4,5); os.close(4); os.execv(sys.argv[1],sys.argv[1:])"
+        sid, front, master = self.managed_new_frontend(
+            journal.parents[3], ["-c", fd_layout, str(BINARY), *args, "--irc-control-v1"],
+            binary=sys.executable, auxiliary_fd=inherited.fileno())
+        inherited.close()
+        self.assertEqual(sid, journal.parent.name)
+        replacement = self.managed_new_observer(journal.parent, front)
+        state = replacement.until("state")["state"]
+        self.assertEqual({key: state[key] for key in bound}, bound)
+        self.assertNotEqual(owner.capabilities["instance"], replacement.capabilities["instance"])
+        creds = CREDS.unpack(replacement.peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        self.assertEqual(self.reply(control, creds), (1, REGISTER, 0, sid.encode(),
+            replacement.capabilities["instance"].encode(), 0, bytes(256), 0, 0, 0, 0))
+        replacement.send(type="irc_read", retained=1,
+                         **self.chat_scope(replacement, state, query))
+        restored = replacement.until("irc_read")
+        self.assertEqual((restored["status"], restored["retained"]), ("ok", 1))
+        self.assertEqual(restored["rows"], private_page["rows"])
+
+        self.wait_terminal(master.fileno(), b"READY>")
+        os.write(master.fileno(), f"/query query:{query['conversation']}\r".encode())
+        self.wait_terminal(master.fileno(), b"CHAT>")
+        os.write(master.fileno(), b"/history 20\r")
+        terminal = self.wait_terminal(master.fileno(), b"selected conversation records.")
+        self.assertTrue(private_reply.encode() in terminal)
+        self.assertFalse(b"irc-ui-secret" in terminal)
+        self.assertEqual(read_boundary(journal), bound)
+        self.assertEqual(len(owner.fixture_provider.requests), 4)
+        master.close()
+        front.wait(timeout=8)
+        resumed = View(journal.parent)
+        self.addCleanup(resumed.close)
+        resumed.bind()
+        followup = resumed.direct_request(followup_text, bound)
+        resumed.send(**followup)
+        receipt = resumed.result(followup["id"])
+        self.assertEqual(receipt["status"], "committed")
+        self.completed(resumed, receipt["seq"])
+        restored_public = self.protected_turns(resumed, journal, initial[owner], request,
+                                               sealed=bound)
+        self.assertEqual(restored_public["type"], "protected_turns_page")
+        self.assertEqual(restored_public["rows"][-1]["text"], "synthetic completion")
+        self.assertEqual(len(owner.fixture_provider.requests), 6)
+        coding = owner.fixture_provider.requests[-1]["body"]["input"]
+        self.assertFalse(any(text in json.dumps(coding) for text in
+                             (private, private_reply, canceled, reverse_text, reverse_reply,
+                              agent_text, agent_reply)))
+        self.stop_managed(resumed)
 
     def host_definition(self, name="record_result"):
         return json.dumps({"v": 1, "type": "host_tool", "instructions":

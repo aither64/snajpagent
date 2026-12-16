@@ -244,7 +244,7 @@ prepare_native_compaction(struct app_state *app, struct snag_json_document *requ
     if (!responses_v2)
         return snag_json_document_measure(request, SNAG_CONTEXT_MAX_COMPACT);
     if (snag_context_native_compact_parameters(request->value, app->config, &app->session,
-            app->turn_provider, effort, snag_mcp_tools(app->mcp)) < 0 ||
+            app->turn_provider, effort, snag_mcp_tools(app->mcp), app->irc_supervised) < 0 ||
         (codex && snag_context_codex_compact_request(request->value) < 0))
         return -1;
     return snag_json_document_measure(request, SNAG_CONTEXT_MAX_COMPACT);

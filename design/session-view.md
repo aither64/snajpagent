@@ -838,7 +838,9 @@ from capabilities and the `seq`, `end` and `sha256` watermark and exact channel
 or query route from the same state. Use integer zero for `before` to start at
 the watermark, or an exclusive journal sequence to continue. A channel covers
 both local roles in that room at the admitted endpoint. A query covers only its
-connection, conversation and local identity.
+connection, conversation and local identity. Supervised owners publish only
+operator queries in the `queries` catalog. The catalog pairs each route with
+its recorded endpoint.
 
 A successful `irc_read` reply carries `status: "ok"`, echoes the session,
 instance, watermark and route, and includes `rows`, `next_before` and `more`.
@@ -852,11 +854,21 @@ has no rows. The reverse scan advances by examined records, up to 100 records
 or the 4 MiB journal scan budget. The reply limit is 512 KiB and the scan and
 masking share a five-second deadline.
 
-The original live managed writer uses the complete retained credential
+An owner advertising `irc_private_v1` also accepts an explicit integer
+`retained: 1` on an operator query. The owner checks the exact query and
+journal watermark before and after the read and echoes `retained: 1` on
+success. Use the original local operator route from the current catalog,
+including on a disconnected owner. The default live request still requires
+live access. A retained request cannot open a query, send, acquire control
+or change the draft. A verified fixed-gateway Resume can serve the restored
+catalog from its own journal with fresh owner scope and the original masks.
+
+The managed writer uses the complete retained credential
 snapshots from a key-only launch. Eligibility ends at the first configuration
-reload attempt. Mixed authentication, malformed or stale evidence, an inactive
-stream pair, unresolved credentials, an unsettled or replaced journal, or a
-failed or oversized scan return `{"type":"irc_read","status":"unavailable"}`.
+reload attempt. The owner returns `{"type":"irc_read","status":"unavailable"}`
+for mixed authentication, incomplete masks, malformed or stale scope, an
+unsettled or replaced journal, or a failed or oversized scan. A live read
+also requires an active stream pair.
 The owner closes an in-progress reply if its state changes during transmission.
 Accept only a complete reply with all four matching scope fields. The protocol
 defines no persisted IRC proof or raw history fallback.

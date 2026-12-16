@@ -212,6 +212,7 @@ snag_app_shutdown(struct app_state *app)
     int signal_number = atomic_load(&pending_shutdown_signal);
 
     if (!signal_number) return false;
+    snag_app_irc_private_fence(app);
     if (!app->shutdown_signal) app->shutdown_signal = (int)signal_number;
 #if SNAJPAGENT_VM
     revoke_direct_tail(app);
@@ -296,6 +297,9 @@ history_warning(struct app_state *app)
 static void
 remember_input(struct app_state *app, const char *text)
 {
+    if (snag_irc_private_input(text, app->ui.input_view == SNAG_RENDER_CHAT ?
+            &app->ui.input_conversation : NULL, app->irc_supervised))
+        return;
     (void)snag_ui_history_add(&app->ui, text);
     history_warning(app);
 }
@@ -1062,6 +1066,7 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     bool private_chat = !strcmp(type, "irc_event_v2") && conversation &&
                         !strcmp(conversation, "query") && kind &&
                         snag_string_in(kind, "message notice");
+    bool private_irc = snag_irc_private_record(type, data);
     if (!direct && (private_chat ||
             snag_string_in(type, "goal_started control_requested future_turn_queued input_received "
                                  "irc_admitted voice_event")) &&
@@ -1152,7 +1157,7 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
         memcpy(completed_route.effort, dispatch->effort, sizeof(completed_route.effort));
         completed_route.fallback = app->session.turn_fallback_active;
     }
-    json_t *voice_event = app->voice ? json_incref(data) : NULL;
+    json_t *voice_event = app->voice && !private_irc ? json_incref(data) : NULL;
     json_t *accounting =
         snag_string_in(type, "response_started response_completed") ? json_incref(data) : NULL;
     bool goal_work_attributed = app->session.goal_work_enabled && app->session.active_goal;
@@ -1374,7 +1379,7 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     if (snag_string_in(type, "steering_added future_turn_queued future_turn_edited"))
         ++app->input_generation;
     /* Chunk durability must not insert debug notices inside the public text. */
-    if (!strcmp(type, "response_output")) return 0;
+    if (private_irc || !strcmp(type, "response_output")) return 0;
     if (present_committed_event(app, type, seq, error, error_size) < 0) return -1;
     /* Accounting and its display projection are adopted before repainting. */
     if (app->ui.opened &&
@@ -1391,6 +1396,17 @@ snag_app_commit_event(
     struct app_state *app, const char *type, json_t *data, char *error, size_t error_size)
 {
     return commit_event_with_request(app, type, data, NULL, 0u, NULL, error, error_size);
+}
+
+int
+snag_app_commit_private_irc(struct app_state *app, const struct snag_irc_event *event,
+    uint64_t *sequence)
+{
+    struct snag_app_admission admission = {0};
+    int rc = commit_event_with_request(app, "irc_event_v2", snag_irc_event_data(event), NULL,
+        0u, &admission, NULL, 0u);
+    *sequence = admission.sequence;
+    return rc;
 }
 #define commit_event snag_app_commit_event
 
@@ -1689,6 +1705,7 @@ context_preview(struct app_state *app, const struct snag_provider_config *provid
 {
     struct snag_context_projection projection = {0};
     struct snag_context_control control = {.preview = true,
+        .irc_supervised = app->irc_supervised,
         .history_orientation = app->history_orientation,
         .goal_recovery_rebase = app->history_recovery_rebase,
         .mcp_tools = snag_mcp_tools(app->mcp)};
@@ -3941,7 +3958,10 @@ merge_file_network(struct app_state *app, struct snag_config *candidate)
 static int
 reload_config(struct app_state *app, char *error, size_t error_size)
 {
-    if (app->irc_supervised) app->irc_history_sources_changed = true;
+    if (app->irc_supervised) {
+        app->irc_history_sources_changed = true;
+        snag_app_irc_private_close(app);
+    }
     struct snag_config candidate;
     struct snag_config previous;
     struct snag_mcp *mcp_candidate = NULL;
@@ -4521,6 +4541,11 @@ send_operator_conversation(
         return result;
     }
     if (rc < 0) {
+        if (target->kind == SNAG_IRC_QUERY && snag_irc_stream_endpoint_valid(target->endpoint)) {
+            snag_buf_free(&report);
+            return snag_ui_irc_private_text(&app->ui, SNAG_UI_ERROR, "IRC query send failed",
+                target);
+        }
         if (snag_buf_printf(&report, "%s", error[0] ? error : "conversation send failed") < 0 ||
             snag_buf_terminate(&report) < 0 || app_error(app, (const char *)report.data) < 0)
             goto fail;
@@ -5133,6 +5158,10 @@ handle_common_command(
             if (target->kind == SNAG_IRC_CHANNEL ? !target->endpoint[0] :
                     !target->connection[0] || !target->conversation[0])
                 return app_error(app, "select an IRC conversation first");
+#if defined(__linux__) && SNAJPAGENT_VM
+            if (target->kind == SNAG_IRC_QUERY && snag_irc_stream_endpoint_valid(target->endpoint))
+                return snag_app_irc_saved_history(app, target, count);
+#endif
             /* The classic pager collects before display. Private controllers
              * retain through UI publication so live frontends receive it too. */
             if (app->command_report && !app->ui.command_report)
@@ -5395,7 +5424,10 @@ input_commands(struct app_state *app, const char *source,
         revoke_direct_tail(app);
 #endif
     bool echoed = app->ui.input_echoed;
-    if (!echoed && snag_ui_submitted(&app->ui, app->ui.label, source, true) < 0) return -1;
+    if (!echoed && !snag_irc_private_input(source, app->ui.input_view == SNAG_RENDER_CHAT ?
+            &app->ui.input_conversation : NULL, app->irc_supervised) &&
+        snag_ui_submitted(&app->ui, app->ui.label, source, true) < 0)
+        return -1;
     if (commands->error) return app_error(app, commands->error);
     app->ui.input_echoed = true;
     bool previous_error = app->ui.command_error;
@@ -5526,9 +5558,10 @@ view_command_complete(struct app_state *app, const char *id, const char *line,
     const struct snag_buf *report, bool failed, bool terminal, json_t *snapshot,
     json_t *selection, int verbosity)
 {
-    json_t *saved = snapshot ? json_incref(snapshot) : view_command_report(app, line, report);
+    json_t *saved = snapshot ? json_incref(snapshot) :
+        line ? view_command_report(app, line, report) : NULL;
     char error[256] = "";
-    if (!saved)
+    if (!saved && line)
         (void)snprintf(error, sizeof(error), "cannot retain command report: %s", strerror(errno));
     json_t *result = json_pack("{s:s,s:s,s:I,s:s,s:O,s:s,s:b}", "id", id, "status", "completed",
         "seq", (json_int_t)(app->session.next_seq - 1u), "outcome", failed ? "error" : "ok",
@@ -5536,7 +5569,7 @@ view_command_complete(struct app_state *app, const char *id, const char *line,
     json_decref(saved);
     int rc = result ? 0 : -1;
     if (!rc && selection) rc = json_object_set(result, "selection", selection);
-    if (!rc && verbosity >= 0 && (!failed || snag_command_chained(line, strlen(line))))
+    if (!rc && verbosity >= 0 && (!failed || (line && snag_command_chained(line, strlen(line)))))
         rc = json_object_set_new(result, "verbosity", json_integer(verbosity));
     if (!rc) rc = snag_ui_command_result(&app->ui, result);
     json_decref(result);
@@ -5587,6 +5620,8 @@ view_input_command(
     *handled = true;
     *prompt_ready = false;
     bool terminal = app->ui.input_terminal_command;
+    bool private = snag_irc_private_input(line, app->ui.input_view == SNAG_RENDER_CHAT ?
+        &app->ui.input_conversation : NULL, app->irc_supervised);
     bool native = true, finite = false;
     size_t offset = 0u;
     for (size_t i = 0u; i < commands->count; ++i) {
@@ -5607,13 +5642,13 @@ view_input_command(
         return rc;
     }
     struct snag_buf report = {.max = SIZE_MAX};
-    int rc = snag_term_append_safe(&report, line, strlen(line));
-    if (!rc) rc = snag_buf_putc(&report, '\n');
+    int rc = private ? 0 : snag_term_append_safe(&report, line, strlen(line));
+    if (!rc && !private) rc = snag_buf_putc(&report, '\n');
     if (rc < 0) {
         snag_buf_free(&report);
         return snag_ui_view_result(&app->ui, id, "rejected", 0u, "cannot retain command");
     }
-    finite &= terminal;
+    finite &= terminal && !private;
     if (finite) {
         if (app->view_terminal) {
             snag_buf_free(&report);
@@ -5659,7 +5694,7 @@ view_input_command(
         int completed = view_terminal_finish(app);
         return rc < 0 ? rc : completed;
     }
-    int published = view_command_complete(app, id, line, &report, failed, false,
+    int published = view_command_complete(app, id, private ? NULL : line, &report, failed, false,
         capture.snapshot, capture.selection, capture.verbosity);
     json_decref(capture.selection);
     json_decref(capture.snapshot);
@@ -5934,6 +5969,7 @@ again:;
         return snag_app_audio_action(app, action);
     }
     if (action == SNAG_TERM_EXIT) {
+        snag_app_irc_private_fence(app);
         snag_app_audio_close(app);
         app->input_closed = true;
         app->interrupt_requested = SNAG_INTERRUPT_REQUESTED;
@@ -5943,6 +5979,7 @@ again:;
     if (action == SNAG_TERM_CANCEL || (action == SNAG_TERM_INTERRUPT && app->queue_edit_id[0]))
         return cancel_queue_edit(app, true);
     if (action == SNAG_TERM_INTERRUPT) {
+        snag_app_irc_private_fence(app);
         if (app->session.active_turn &&
             commit_event(app, "turn_cancel_requested",
                 json_pack("{s:s}", "turn_id", app->session.active_turn_id), error,
@@ -10137,7 +10174,8 @@ static int
 idle_poll_timeout(const struct app_state *app)
 {
     int timeout =
-        app->pager || app->audio || app->voice || app->networked || app->irc_background.len ? 25
+        app->pager || app->audio || app->voice || app->networked || app->irc_background.len ||
+            snag_app_irc_private_busy(app) ? 25
                                                                                             : -1;
     if (snag_tools_pinned_busy() && (timeout < 0 || timeout > 25)) timeout = 25;
     if (app->transfer && (timeout < 0 || timeout > 50)) timeout = 50;
@@ -10470,7 +10508,7 @@ owner_idle(const struct app_state *app, bool allow_automatic_hold)
             !session->pending_queue_count && !app->interrupt_requested) &&
         !(session->timer_id[0] && session->timer_due_ms &&
             snag_time_ms() >= session->timer_due_ms && !app->interrupt_requested) &&
-        !app->irc_urgent.len &&
+        !app->irc_urgent.len && !snag_app_irc_private_busy(app) &&
         !(app->irc_background.len && goal != SNAG_GOAL_PAUSED && goal != SNAG_GOAL_BLOCKED);
 }
 
@@ -11723,6 +11761,7 @@ interactive_loop(struct app_state *app, const char *initial)
                 }
                 continue;
             }
+            snag_app_irc_private_service(app, next_provider(app));
             /* A recovered policy/goal stop can retain a turn without a running
              * provider. Keep empty-draft Ctrl-C distinct from draft clearing. */
             if (app->ui.active != app->session.active_turn &&
@@ -11889,6 +11928,7 @@ interactive_loop(struct app_state *app, const char *initial)
                 break;
             }
             if (action == SNAG_TERM_CANCEL || action == SNAG_TERM_INTERRUPT) {
+                if (action == SNAG_TERM_INTERRUPT) snag_app_irc_private_fence(app);
                 char error[256] = {0};
                 if (action == SNAG_TERM_INTERRUPT && app->interrupt_requested)
                     app->interrupt_requested = SNAG_INTERRUPT_REQUESTED;
@@ -12938,6 +12978,7 @@ out:
         app.pager_report = NULL;
         (void)snag_ui_external(&app.ui, false, error, sizeof(error));
     }
+    snag_app_irc_private_close(&app);
     snag_app_irc_summary_close(&app);
     snag_app_audio_close(&app);
     snag_provider_transport_close(&app.provider_transport);

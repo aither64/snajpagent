@@ -243,6 +243,100 @@ snag_irc_event_model_visible(const struct snag_irc_event *event)
            (event->route.kind == SNAG_IRC_QUERY && event->route.identity == SNAG_IRC_AGENT);
 }
 
+bool
+snag_irc_stream_endpoint_valid(const char *endpoint)
+{
+    size_t len;
+    size_t namespace_len;
+
+    if (!endpoint) return false;
+    len = strlen(endpoint);
+    if (len <= SNAG_ID_HEX_LEN + 1u || len > SNAG_CONFIG_IRC_ENDPOINT_MAX)
+        return false;
+    namespace_len = len - SNAG_ID_HEX_LEN - 1u;
+    if (endpoint[namespace_len] != '/' ||
+        !snag_hex_is_lower(endpoint + namespace_len + 1u, SNAG_ID_HEX_LEN))
+        return false;
+    for (size_t i = 0u; i < namespace_len; ++i) {
+        unsigned char c = (unsigned char)endpoint[i];
+
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
+            return false;
+    }
+    return true;
+}
+
+bool
+snag_irc_event_private_query(const struct snag_irc_event *event)
+{
+    return event->routed && event->route.kind == SNAG_IRC_QUERY &&
+        snag_irc_stream_endpoint_valid(event->endpoint);
+}
+
+bool
+snag_irc_private_record(const char *type, const json_t *data)
+{
+    const json_t *route = json_object_get(data, "routing");
+    return type && !strcmp(type, "irc_event_v2") &&
+        snag_string_in(snag_json_string(route, "conversation_kind"), "query") &&
+        snag_irc_stream_endpoint_valid(snag_json_string(data, "endpoint"));
+}
+
+static bool
+private_command(const char *line)
+{
+    size_t verb = strcspn(line, " \t\r\n");
+    return (verb == 6u && !strncmp(line, "/query", verb)) ||
+        (verb == 4u && !strncmp(line, "/msg", verb)) ||
+        (verb == 7u && !strncmp(line, "/notice", verb)) ||
+        (verb == 3u && !strncmp(line, "/me", verb));
+}
+
+bool
+snag_irc_private_input(const char *line, const struct snag_irc_conversation_target *target,
+    bool supervised)
+{
+    if (target && target->kind == SNAG_IRC_QUERY &&
+        (supervised || snag_irc_stream_endpoint_valid(target->endpoint)))
+        return true;
+    if (!supervised || !line) return false;
+    line += strspn(line, " \t\r\n");
+    if (private_command(line)) return true;
+    size_t length = strlen(line);
+    if (line[0] != '/' || !snag_command_chained(line, length)) return false;
+    struct snag_command_line commands;
+    bool found = snag_command_line_parse(line, length, '/', &commands) < 0;
+    size_t offset = 0u;
+    for (size_t i = 0u; !found && i < commands.count; ++i) {
+        const char *part = (const char *)commands.parts.data + offset;
+        found = private_command(part);
+        offset += strlen(part) + 1u;
+    }
+    snag_buf_free(&commands.parts);
+    return found;
+}
+
+bool
+snag_irc_saved_query(const json_t *directory, struct snag_irc_conversation_target *target)
+{
+    if (target->kind != SNAG_IRC_QUERY || target->identity != SNAG_IRC_OPERATOR)
+        return false;
+    const json_t *connection = json_object_get(directory, target->connection);
+    const json_t *entry = json_object_get(json_object_get(connection, "conversations"),
+        target->conversation);
+    struct snag_irc_event event;
+    if (snag_irc_event_record_read("irc_event_v2", json_object_get(entry, "data"), &event) < 0 ||
+        !snag_irc_event_private_query(&event) || event.route.identity != target->identity ||
+        strcmp(event.route.connection, target->connection) ||
+        strcmp(event.route.conversation, target->conversation) ||
+        event.route.generation != target->generation || strcmp(event.route.peer, target->peer) ||
+        (target->endpoint[0] && strcmp(event.endpoint, target->endpoint))) {
+        return false;
+    }
+    return snag_strcpy(target->endpoint, sizeof(target->endpoint), event.endpoint);
+}
+
 static int
 route_read(const json_t *data, struct snag_irc_event *event)
 {

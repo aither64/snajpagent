@@ -108,7 +108,7 @@ allowed_tools(const struct app_state *app, const json_t *skill)
     json_t *result = json_array();
     if (!hint || !*hint) return result;
     json_t *catalog = snag_context_tool_catalog(app->config, &app->session,
-        app->session.active_turn_provider, snag_mcp_tools(app->mcp));
+        app->session.active_turn_provider, snag_mcp_tools(app->mcp), app->irc_supervised);
     char *copy = strdup(hint);
     if (!copy || !catalog || !result) goto fail;
     char *save = NULL;

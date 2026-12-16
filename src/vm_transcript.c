@@ -371,6 +371,7 @@ event_block(struct transcript *view, uint64_t seq, const char *type,
         return rc;
     }
     else if (snag_string_in(type, "irc_event irc_event_v2")) {
+        if (snag_irc_private_record(type, source)) return 0;
         const char *endpoint = snag_json_string(data, "endpoint");
         const char *room = snag_json_string(data, "room");
         const char *nick = snag_json_string(data, "nick");

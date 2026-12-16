@@ -854,9 +854,28 @@ accepted agent nick and case mapping to recognize a live message mention.
 Passive room chat keeps its journal record, room history, display and send
 receipt with input, urgent and reply clear. It stays out of automatic input,
 steering, sleep counts and later input batches. Local agent deliveries still
-settle reply tracking. Eligible incoming agent queries retain their urgency
-and exact reply targets. Ordinary TCP sessions keep their configured room
+settle reply tracking. Ordinary TCP sessions keep their configured room
 admission and steering.
+
+Each supervised writer records its own half of a query as ordinary routed
+IRC events with input, urgent and reply clear. A live incoming agent PRIVMSG
+can schedule one reply-only provider request at an engine boundary. The owner
+uses the frozen key-only gateway, a fresh context and a bounded journal scan
+of the exact query. The only tool is `irc_send` with a text argument. A
+completed call can send a masked NOTICE to the captured peer. NOTICE delivery
+does not schedule another request. Shared work uses the room or assignments.
+
+Release, custody loss or interruption discards pending query work and cancels
+the private request. The engine joins it before an idle-only activation or
+shutdown preparation can succeed. An empty public turn ID can coexist with
+private work. Reconnecting does not reconstruct pending requests.
+
+The operator can reopen the original operator query, including after a
+disconnect. The exact local role, endpoint, connection, generation,
+conversation and peer constrain each read. A saved read leaves the connection
+and composer alone. The shared coding context and generic outputs omit
+supervised query records. The journal and local owner sockets remain accessible
+to processes running as the same account.
 
 Release repeats the exact transfer, side and endpoint with no rights.
 It works during a turn. While a pair is active, release is the only next
