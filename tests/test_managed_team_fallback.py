@@ -1,0 +1,602 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Qualify managed Teams with the production binary and disposable providers."""
+
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import select
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+
+from store_history import journal_frames
+from test_history_helper import ProtectedHistoryTests
+from test_managed_irc import RELEASE, RELEASED
+from test_managed_team_irc import CLIENT, HOST, RUN, RUNNING, ManagedTeamIRCTests, command
+from test_provider_https import response, tool_response
+from test_session_view import BINARY, View
+
+
+CODEX_BASE = "https://chatgpt.com/backend-api/codex"
+CODEX_PATH = "/backend-api/codex"
+GATEWAY_PATH = "/v1/responses"
+FALLBACK_MODEL = "gpt-6-luna"
+GATEWAY_KEY = "fixture-native-team-gateway-key"
+CODEX_KEY = "fixture-native-team-subscription-key"
+RENEWED_KEY = "fixture-native-team-renewed-key"
+REFRESH_KEY = "fixture-native-team-refresh-key"
+OAUTH_PATH = "/oauth/token"
+ACCOUNT = "fixture-native-team-account"
+REVISION = "3" * 32
+WATERMARK = ("seq", "end", "sha256")
+
+
+class Provider(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(5)
+
+    def reply(self, body, status=200):
+        content_type = "text/event-stream"
+        if isinstance(body, dict):
+            body = json.dumps(body).encode()
+            content_type = "application/json"
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        try:
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # The cancellation fixture closes its in-flight request.
+            pass
+
+    def do_CONNECT(self):
+        if (self.path not in ("chatgpt.com:443", "auth.openai.com:443") or
+                isinstance(self.connection, ssl.SSLSocket)):
+            self.send_error(403)
+            return
+        self.send_response(200, "Connection established")
+        self.end_headers()
+        self.wfile.flush()
+        with self.server.tls.wrap_socket(self.connection, server_side=True) as tunnel:
+            type(self)(tunnel, self.client_address, self.server)
+
+    def record(self, body=None):
+        with self.server.lock:
+            self.server.calls.append((self.path, body))
+            return sum(path == GATEWAY_PATH for path, _ in self.server.calls)
+
+    def credential(self, subscription):
+        wanted = self.server.codex_key if subscription else GATEWAY_KEY
+        account = ACCOUNT if subscription else None
+        return (self.headers.get("Authorization") == "Bearer " + wanted and
+                self.headers.get("ChatGPT-Account-Id") == account and
+                isinstance(self.connection, ssl.SSLSocket) == subscription and
+                (not subscription or self.headers.get("Host") == "chatgpt.com"))
+
+    def do_GET(self):
+        self.record()
+        if not self.path.startswith(CODEX_PATH + "/models?client_version=") or not self.credential(
+                subscription=True):
+            self.send_error(403)
+            return
+        self.server.catalog_seen.set()
+        if not self.server.catalog_release.wait(12):
+            return self.reply({"error": {"code": "fixture_timeout"}}, 500)
+        self.reply({"models": [{
+            "slug": FALLBACK_MODEL,
+            "visibility": "list",
+            "priority": 0,
+            "context_window": 120000,
+            "default_reasoning_level": "low",
+            "supported_reasoning_levels": [{"effort": "low", "description": "fixture"}],
+            "available_access_programs": {"cyber": self.server.catalog_programs},
+        }]})
+
+    def do_POST(self):
+        packet = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == OAUTH_PATH:
+            self.record()
+            if (not self.server.renew or not isinstance(self.connection, ssl.SSLSocket) or
+                    self.headers.get("Host") != "auth.openai.com" or
+                    self.headers.get("Authorization") is not None or
+                    packet.get("grant_type") != "refresh_token" or
+                    packet.get("refresh_token") != REFRESH_KEY):
+                self.send_error(403)
+                return
+            self.server.codex_key = RENEWED_KEY
+            self.reply({"access_token": RENEWED_KEY, "expires_in": 3600})
+            return
+        count = self.record(packet)
+        if self.path == GATEWAY_PATH and self.credential(subscription=False):
+            if self.server.renew and count == 1:
+                return self.reply(tool_response(10, name="irc_state", arguments={}))
+            if count == (2 if self.server.renew else 1):
+                self.server.gateway_seen.set()
+                if not self.server.gateway_release.wait(8):
+                    return self.reply({"error": {"code": "fixture_timeout"}}, 500)
+                return self.reply({"error": {"code": self.server.failure}}, 503)
+            answer = f"answer {CODEX_KEY} and {RENEWED_KEY}" if self.server.renew else None
+            return self.reply(response(text=answer) if answer else response())
+        if self.path == CODEX_PATH + "/responses" and self.credential(subscription=True):
+            return self.reply(tool_response(11, name="irc_state", arguments={}))
+        self.send_error(404)
+
+
+class ManagedTeamFallback(ManagedTeamIRCTests):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory(prefix="sjfallback-")
+        self.addCleanup(root.cleanup)
+        self.root = Path(root.name)
+        cert, key = self.root / "cert.pem", self.root / "key.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                        "-subj", "/CN=chatgpt.com", "-addext",
+                        "subjectAltName=DNS:chatgpt.com,DNS:auth.openai.com",
+                        "-keyout", str(key), "-out", str(cert)],
+                       check=True, capture_output=True, timeout=5)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+        self.server.daemon_threads = False
+        self.server.tls = tls
+        self.server.lock = threading.Lock()
+        self.server.calls = []
+        self.server.failure = "service_unavailable"
+        self.server.renew = False
+        self.server.codex_key = CODEX_KEY
+        self.server.gateway_seen = threading.Event()
+        self.server.gateway_release = threading.Event()
+        self.server.gateway_release.set()
+        self.server.catalog_seen = threading.Event()
+        self.server.catalog_release = threading.Event()
+        self.server.catalog_release.set()
+        self.server.catalog_programs = ["standard", "daybreak_red", "daybreak_blue"]
+        thread = threading.Thread(target=self.server.serve_forever)
+        thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.server.gateway_release.set)
+        self.addCleanup(self.server.catalog_release.set)
+        self.endpoint = f"http://127.0.0.1:{self.server.server_port}"
+        self.environment = {"SSL_CERT_FILE": str(cert), "HTTPS_PROXY": self.endpoint,
+                            "https_proxy": self.endpoint, "ALL_PROXY": self.endpoint}
+        self.auth = self.root / "auth"
+        self.auth.mkdir(mode=0o700)
+        self.write_credential(3600)
+
+    def write_credential(self, expires_seconds):
+        credential = self.auth / "codex.chatgpt.json"
+        credential.write_text(json.dumps({
+            "kind": "chatgpt", "base_url": CODEX_BASE, "access_token": CODEX_KEY,
+            "refresh_token": REFRESH_KEY, "account_id": ACCOUNT,
+            "expires_at_ms": int(time.time() * 1000) + expires_seconds * 1000,
+        }))
+        credential.chmod(0o600)
+        os.setxattr(credential, "user.snajpagent.auth-revision", REVISION.encode())
+
+    def owner(self, name, peer=False):
+        root = self.root / name
+        root.mkdir(mode=0o700)
+        (root / "state").mkdir(mode=0o700)
+        gateway = root / "key"
+        gateway.write_text(GATEWAY_KEY + "\n")
+        gateway.chmod(0o600)
+        config = root / "frozen.ini"
+        config.write_text(f"""[agent]
+provider = codex-lb
+model = gpt-6.2-sol
+reasoning_effort = high
+fallback_model = codex/{FALLBACK_MODEL}/low
+retry_auto = false
+auto_update = false
+read_agents_md = false
+[provider codex-lb]
+auth = api_key
+base_url = {self.endpoint}/v1
+api_key = {gateway}
+exact_token_count = false
+[provider codex]
+auth = chatgpt
+base_url = {CODEX_BASE}
+exact_token_count = false
+fallback_daybreak = true
+[model-limit codex/{FALLBACK_MODEL}]
+reasoning_efforts = ["low"]
+[irc]
+room_name = team
+model_nick = {name}
+operator_nick = operator_{name}
+""")
+        config.chmod(0o600)
+        return self.launch(name, peer=peer, root=root, auth_dir=self.auth,
+                           prompt=f"fixture Team input {GATEWAY_KEY} then {CODEX_KEY}",
+                           environment=self.environment)
+
+    @staticmethod
+    def watermark(state):
+        return {key: state[key] for key in WATERMARK}
+
+    def protected(self, owner, bound, anchor, *, sealed=None):
+        view, journal, *_ = owner
+        identify = ProtectedHistoryTests.file_identity
+        # A sealed-only reader is distinct from the original journal producer.
+        instance = uuid.uuid4().hex if sealed is not None else view.capabilities["instance"]
+        request = dict(instance=instance, watermark=bound,
+                       through=bound["seq"], before=0, turns=1,
+                       directory=identify(journal.parent), journal=identify(journal), **anchor)
+        if sealed is not None:
+            request["sealed"] = sealed
+        root = journal.parents[3]
+        helper = subprocess.run(
+            [str(BINARY), "--internal-history-v1", str(root / "state"), journal.parent.name,
+             "protected"], input=json.dumps(request).encode() + b"\n", capture_output=True,
+            timeout=10, cwd=root, env={"HOME": str(root)})
+        self.assertEqual(helper.returncode, 0)
+        self.assert_masked(helper.stdout.decode())
+        ready, page = map(json.loads, helper.stdout.splitlines())
+        self.assertEqual(ready, {"type": "protected_ready", "session": journal.parent.name})
+        return page
+
+    def assert_masked(self, value):
+        for literal in (GATEWAY_KEY, CODEX_KEY, RENEWED_KEY, REFRESH_KEY, ACCOUNT):
+            self.assertFalse(literal in value, "credential in protected readback")
+
+    def start_team(self):
+        lead, peer = self.owner("lead"), self.owner("peer", peer=True)
+        for owner in (lead, peer):
+            self.assertEqual(owner[0].states[-1]["managed_new_off_v1"], 1)
+        receipt = lead[0].result(lead[0].submit(lead[6], request=lead[5]))
+        self.assertEqual((receipt["status"], receipt["event"]), ("committed", "input_received"))
+        self.attach(lead, peer, 1, 1)
+        route = self.joined_room(lead)
+        self.assertEqual(self.server.calls, [])
+        command(self, peer, RUN, CLIENT, 0, RUNNING)
+        command(self, lead, RUN, HOST, 0, RUNNING)
+        return lead, peer, receipt["seq"], route
+
+    def assert_exchange(self, lead, initial):
+        view = lead[0]
+        tail = view.until("state", lambda envelope:
+            not envelope["state"]["active"] and
+            envelope["state"].get("last_completed_response", {}).get("seq", 0) > initial)["state"]
+        self.assertEqual(tail["provider"], "codex-lb")
+        model_requests = [(path, body) for path, body in self.server.calls if body is not None]
+        expected_paths = [GATEWAY_PATH, CODEX_PATH + "/responses", GATEWAY_PATH]
+        expected_models = ["gpt-6.2-sol", FALLBACK_MODEL, "gpt-6.2-sol"]
+        if self.server.renew:
+            expected_paths.insert(0, GATEWAY_PATH)
+            expected_models.insert(0, "gpt-6.2-sol")
+        self.assertEqual([path for path, _ in model_requests], expected_paths)
+        self.assertEqual(len([path for path, _ in self.server.calls
+                              if path.startswith(CODEX_PATH + "/models?")]), 1)
+        primary, fallback, continuation = [body for _, body in model_requests[-3:]]
+        self.assertEqual([body["model"] for _, body in model_requests], expected_models)
+        self.assertNotIn("access_programs", primary)
+        self.assertEqual(fallback["access_programs"], {"cyber": "daybreak_blue"})
+        self.assertEqual(fallback["reasoning"]["effort"], "low")
+        self.assertNotIn("access_programs", continuation)
+        for _, body in model_requests:
+            self.assertEqual(sum(row.get("role") == "developer" and
+                                 row.get("content") == "Scope for fixture role lead."
+                                 for row in body["input"]), 1)
+        def assert_tool_result(body, call):
+            results = [row for row in body["input"] if
+                       row.get("type") == "function_call_output" and row.get("call_id") == call]
+            self.assertEqual(len(results), 1)
+            self.assertIn("IRC room snapshot", json.dumps(results[0]))
+
+        assert_tool_result(continuation, "call-11")
+        if self.server.renew:
+            for body in (primary, fallback, continuation):
+                assert_tool_result(body, "call-10")
+        return tail
+
+    def release_team(self, lead, peer):
+        command(self, lead, RELEASE, HOST, 0, RELEASED)
+        command(self, peer, RELEASE, CLIENT, 0, RELEASED)
+
+    def seal(self, owner):
+        old_view, journal, *transport = owner
+        old_view.close()
+        view = View(journal.parent)
+        self.addCleanup(view.close)
+        idle_state = view.until("state")["state"]
+        self.assertFalse(idle_state["active"])
+        view.bind()
+        cut = self.watermark(idle_state)
+        proof = self.prepare_resume(view, journal, cut)
+        self.assertEqual(proof["status"], "prepared", proof)
+        old_view.fixture_frontend.close()
+        self.assertTrue(select.select([old_view.fixture_pidfd], [], [], 5)[0])
+        return (view, journal, *transport), cut, proof, idle_state
+
+    def test_exact_fallback_then_gateway_and_covered_peer_cut(self):
+        lead, peer, initial, route = self.start_team()
+        tail = self.assert_exchange(lead, initial)
+        lead_anchor = {"initial": {"seq": initial, "id": lead[5]}}
+        lead_page = self.protected(lead, self.watermark(tail), lead_anchor)
+        self.assertEqual(lead_page["type"], "protected_turns_page", lead_page.get("reason"))
+        self.assertEqual([row["text"] for row in lead_page["rows"]],
+                         ["fixture Team input <redacted:secret> then <redacted:secret>",
+                          "Tool started", "Tool finished", "HTTPS answer once"])
+        invalid = {"initial": {"seq": initial, "id": "0" * 32}}
+        self.assertEqual(self.protected(lead, self.watermark(tail), invalid)["type"],
+                         "coverage_hold")
+
+        raw_secrets = f"{GATEWAY_KEY} and {CODEX_KEY}"
+        masked_secrets = "<redacted:secret> and <redacted:secret>"
+        old_room = f"passive fixture Team chat {masked_secrets}"
+        self.send_room(lead, f"passive fixture Team chat {raw_secrets}", route)
+        old = self.room_message(peer, old_room)
+        self.assertEqual(old["nick"], "operator_lead")
+
+        peer_view = peer[0]
+        opened = peer_view.result(peer_view.command("/query operator_lead"))
+        self.assertEqual(opened["status"], "completed")
+        query = opened["selection"]
+        self.assertEqual((query["identity"], query["peer"]), ("operator", "operator_lead"))
+        query_message = f"operator query {masked_secrets}"
+        receipt = peer_view.result(peer_view.submit(f"operator query {raw_secrets}", route=query))
+        self.assertEqual((receipt["status"], receipt["event"]), ("committed", "irc_event_v2"))
+        self.assertEqual(self.server.calls[-1][0], GATEWAY_PATH)
+        self.assertEqual(len(self.server.calls), 4)
+
+        self.release_team(lead, peer)
+        stopped_peer, peer_bound, proof, idle_state = self.seal(peer)
+        peer_view, peer_journal, *_ = stopped_peer
+        startup = idle_state["startup"]
+        self.assertIs(proof["direct_covered"], True)
+        self.assertEqual(proof["startup"], startup)
+        self.assertNotIn("initial_seq", proof)
+        self.assertTrue(proof["auth_revision"].startswith(REVISION + "."))
+        page = self.protected(stopped_peer, peer_bound, {"startup": startup}, sealed=peer_bound)
+        self.assertEqual((page["type"], page["rows"], page["proofs"], page["more"]),
+                         ("protected_turns_page", [], [], False))
+
+        stored = b"".join(frame for _, _, frame in journal_frames(peer_journal))
+        self.assertTrue(old_room.encode() in stored, "missing masked room body in journal")
+        self.assertTrue(query_message.encode() in stored, "missing masked query body in journal")
+        self.assert_masked(stored.decode(errors="replace"))
+
+        files = [path.stat() for path in
+                 (peer_journal.parent, peer_journal.with_name("lock"), peer_journal)]
+        prefix = ":".join(str(value) for info in files for value in (info.st_dev, info.st_ino))
+        cut = (prefix + ":{seq}:{end}:{sha256}".format(**peer_bound) +
+               ":peer:{end}:{sha256}:{context_sha256}".format(**startup))
+        root = peer_journal.parents[3]
+        for invalid in (cut, cut + ":" + proof["auth_revision"].replace(REVISION, "4" * 32)):
+            self.launch("peer", root=root, resume=(peer_journal.parent.name, invalid),
+                        refused=True, environment=self.environment, auth_dir=self.auth)
+        resumed = self.launch("peer", root=root,
+                              resume=(peer_journal.parent.name, cut + ":" + proof["auth_revision"]),
+                              environment=self.environment, auth_dir=self.auth)
+        self.assertEqual(resumed[0].states[-1]["startup"], startup)
+        self.assertNotEqual(resumed[0].capabilities["instance"], peer_view.capabilities["instance"])
+
+        with closing(View(resumed[1].parent)) as reader:
+            scope = self.chat_scope(reader, reader.until("state")["state"], query)
+            reader.send(type="irc_read", retained=1, **scope)
+            page = reader.until("irc_read")
+            self.assertEqual((page["status"], page["retained"]), ("ok", 1))
+            self.assert_masked(json.dumps(page))
+            self.assertTrue(any(row["text"] == query_message for row in page["rows"]))
+            for wrong in ({**query, "peer": "operator_other"}, {**query, "identity": "agent"}):
+                reader.send(type="irc_read", retained=1, **{**scope, "route": wrong})
+                self.assertEqual(reader.until("irc_read")["status"], "unavailable")
+
+        self.attach(lead, resumed, 2, 1)
+        route = self.joined_room(lead)
+        command(self, resumed, RUN, CLIENT, 0, RUNNING)
+        command(self, lead, RUN, HOST, 0, RUNNING)
+        self.send_room(lead, f"passive chat after Resume {raw_secrets}", route)
+        fresh = self.room_message(resumed, f"passive chat after Resume {masked_secrets}")
+        self.assertEqual(fresh["nick"], "operator_lead")
+        self.assertLessEqual(old["seq"], peer_bound["seq"])
+        self.assertGreater(fresh["seq"], peer_bound["seq"])
+        with closing(View(resumed[1].parent)) as reader:
+            state, route = self.room_state(reader, fresh["seq"] - 1)
+            reader.send(type="irc_read", **self.chat_scope(reader, state, route))
+            latest = reader.until("irc_read")
+            reader.send(type="irc_read",
+                        **self.chat_scope(reader, state, route, peer_bound["seq"] + 1))
+            older = reader.until("irc_read")
+        self.assertEqual((latest["status"], older["status"]), ("ok", "ok"))
+        self.assert_masked(json.dumps([latest, older]))
+        # Rejoining can append an IRC history copy of the same stream message.
+        retained = [row for row in latest["rows"] if row["text"] == old_room]
+        self.assertEqual(len(retained), 1)
+        self.assertEqual((retained[0]["stream"], retained[0]["sequence"], retained[0]["nick"]),
+                         (old["stream"], old["sequence"], old["nick"]))
+        self.assertEqual([row for row in latest["rows"] if row["text"] == fresh["text"]],
+                         [fresh])
+        self.assertIn(old, older["rows"])
+        self.assertTrue(all(row["seq"] <= peer_bound["seq"] for row in older["rows"]))
+        self.assertEqual(len(self.server.calls), 4)
+        self.release_team(lead, resumed)
+
+    def test_shared_renewal_retains_masked_chat_and_cold_proofs(self):
+        self.write_credential(45)
+        self.server.renew = True
+        lead, peer, initial, route = self.start_team()
+        self.assert_exchange(lead, initial)
+        self.assertEqual([path for path, _ in self.server.calls].count(OAUTH_PATH), 1)
+        self.assertNotEqual(os.getxattr(self.auth / "codex.chatgpt.json",
+                                      "user.snajpagent.auth-revision"), REVISION.encode())
+        self.send_room(lead, f"room after renewal {CODEX_KEY}", route)
+        text = "room after renewal <redacted:secret>"
+        self.assertEqual(self.room_message(peer, text)["nick"], "operator_lead")
+        with closing(View(lead[1].parent)) as reader:
+            state = reader.until("state")["state"]
+            reader.send(type="irc_read", **self.chat_scope(reader, state, route))
+            page = reader.until("irc_read")
+        self.assertEqual(page["status"], "ok")
+        self.assert_masked(json.dumps(page))
+        # The sender's page also contains its pending and delivered send receipts.
+        self.assertTrue(any(row["nick"] == "operator_lead" and row["text"] == text
+                            for row in page["rows"]))
+        self.assertEqual(len(self.server.calls), 6)
+
+        self.release_team(lead, peer)
+        stopped_lead, lead_bound, lead_proof, _ = self.seal(lead)
+        stopped_peer, peer_bound, peer_proof, idle_state = self.seal(peer)
+        for proof in (lead_proof, peer_proof):
+            self.assertIs(proof["direct_covered"], False)
+            self.assertNotIn("auth_revision", proof)
+        self.assertEqual((lead_proof["initial_seq"], lead_proof["initial_request_id"]),
+                         (initial, lead[5]))
+        self.assertEqual(peer_proof["startup"], idle_state["startup"])
+        lead_anchor = {"initial": {"seq": initial, "id": lead[5]}}
+        lead_page = self.protected(stopped_lead, lead_bound, lead_anchor, sealed=lead_bound)
+        self.assertEqual(lead_page["type"], "protected_turns_page", lead_page.get("reason"))
+        self.assertEqual(lead_page["rows"][-1]["text"],
+                         "answer <redacted:secret> and <redacted:secret>")
+        peer_page = self.protected(stopped_peer, peer_bound, {"startup": idle_state["startup"]},
+                                   sealed=peer_bound)
+        self.assertEqual((peer_page["type"], peer_page["rows"], peer_page["proofs"],
+                          peer_page["more"]), ("protected_turns_page", [], [], False))
+
+    def assert_no_fallback(self, *, cancel=False):
+        self.server.gateway_release.clear()
+        lead, _, initial, _ = self.start_team()
+        view = lead[0]
+        self.assertTrue(self.server.gateway_seen.wait(8))
+        active = view.until("state", lambda envelope: envelope["state"]["active"])["state"]
+        self.assertGreater(active["seq"], initial)
+        if cancel:
+            view.send(type="cancel", generation=view.generation)
+            view.until("control")
+        self.server.gateway_release.set()
+        view.until("state", lambda envelope: not envelope["state"]["active"] and
+                   envelope["state"]["seq"] > active["seq"])
+        self.assertEqual([path for path, _ in self.server.calls], [GATEWAY_PATH])
+
+    def test_denial_never_uses_subscription(self):
+        self.server.failure = "content_filter"
+        self.assert_no_fallback()
+
+    def test_cancel_never_uses_subscription(self):
+        self.assert_no_fallback(cancel=True)
+
+    def finish_catalog_lookup(self, *, cancel):
+        self.server.catalog_release.clear()
+        lead, peer, initial, _ = self.start_team()
+        view = lead[0]
+        self.assertTrue(self.server.catalog_seen.wait(8), "missing authenticated fallback catalog")
+        active = view.until("state", lambda envelope: envelope["state"]["active"] and
+                            envelope["state"]["seq"] > initial and
+                            envelope["state"].get("fallback_daybreak", {}).get("status") ==
+                            "checking")["state"]
+        if cancel:
+            request_id = uuid.uuid4().hex
+            view.send(type="cancel_turn", generation=view.generation, id=request_id,
+                      turn_id=active["active_turn_id"])
+            proof = view.result(request_id)
+            self.assertEqual((proof["status"], proof["event"]),
+                             ("committed", "turn_cancel_requested"))
+        else:
+            self.server.catalog_release.set()
+        settled = view.until("state", lambda envelope: not envelope["state"]["active"] and
+                             envelope["state"]["seq"] > active["seq"])["state"]
+        self.server.catalog_release.set()
+        daybreak = settled["fallback_daybreak"]
+        self.assertEqual((daybreak["turn_id"], daybreak["status"]),
+                         (active["active_turn_id"], "interrupted" if cancel else "unavailable"))
+        return lead, peer, initial, active, settled
+
+    def assert_catalog_calls(self):
+        with self.server.lock:
+            paths = [path.split("?", 1)[0] for path, _ in self.server.calls]
+        self.assertEqual(paths, [GATEWAY_PATH, CODEX_PATH + "/models"])
+
+    def assert_catalog_exit(self, *, cancel):
+        lead, peer, initial, active, settled = self.finish_catalog_lookup(cancel=cancel)
+        anchor = {"initial": {"seq": initial, "id": lead[5]}}
+        masked_input = "fixture Team input <redacted:secret> then <redacted:secret>"
+        with self.subTest(stage="live History"):
+            page = self.protected(lead, self.watermark(settled), anchor)
+            self.assertEqual(page["type"], "protected_turns_page", page.get("reason"))
+            turn, = page["proofs"]
+            self.assertEqual((turn["v"], turn["turn"], turn["outcome"]),
+                             (4, active["active_turn_id"], "turn_interrupted"))
+            self.assertEqual([row["text"] for row in page["rows"] if row["role"] == "user"],
+                             [masked_input])
+        self.release_team(lead, peer)
+        with self.subTest(stage="Prepare and sealed History"):
+            stopped, bound, proof, _ = self.seal(lead)
+            self.assertIs(proof["direct_covered"], True)
+            self.assertEqual((proof["initial_seq"], proof["initial_request_id"]),
+                             (initial, lead[5]))
+            sealed = self.protected(stopped, bound, anchor, sealed=bound)
+            self.assertEqual(sealed["type"], "protected_turns_page", sealed.get("reason"))
+            self.assertEqual((sealed["rows"], sealed["proofs"]), (page["rows"], page["proofs"]))
+            journal = lead[1]
+            request = {"turn_id": active["active_turn_id"], "from": self.watermark(active),
+                       "through": bound}
+            for name, path in (("directory", journal.parent), ("journal", journal)):
+                info = path.stat()
+                request[name] = {"device": info.st_dev, "inode": info.st_ino}
+            result = subprocess.run(
+                [str(BINARY), "--internal-stop-evidence-v1", str(journal.parents[2]),
+                 journal.parent.name], input=json.dumps(request).encode(),
+                capture_output=True, timeout=8, env={"HOME": str(journal.parents[3])})
+            evidence = json.loads(result.stdout)
+            self.assertEqual((result.returncode, evidence["type"]), (0, "verified"), evidence)
+            self.assertEqual(evidence["terminal"], {
+                "turn_id": active["active_turn_id"], "kind": "turn_interrupted",
+                "sequence": turn["close"]["seq"], "origin": "user" if cancel else "recovery",
+                "reason": "cancelled",
+            })
+        self.assert_catalog_calls()
+
+    def test_cancel_during_fallback_catalog_preserves_history(self):
+        self.assert_catalog_exit(cancel=True)
+
+    def test_missing_daybreak_entitlement_never_sends_response(self):
+        self.server.catalog_programs = ["standard"]
+        self.assert_catalog_exit(cancel=False)
+
+    def test_malformed_daybreak_advertisement_cannot_prove_withdrawal(self):
+        self.server.catalog_programs = "standard"
+        lead, peer, initial, _, settled = self.finish_catalog_lookup(cancel=False)
+        anchor = {"initial": {"seq": initial, "id": lead[5]}}
+        with self.subTest(stage="live History"):
+            page = self.protected(lead, self.watermark(settled), anchor)
+            self.assertEqual(page["type"], "coverage_hold")
+        self.release_team(lead, peer)
+        old_view, journal, *_ = lead
+        old_view.close()
+        with closing(View(journal.parent)) as view:
+            idle_state = view.until("state")["state"]
+            view.bind()
+            proof = self.prepare_resume(view, journal, self.watermark(idle_state))
+            self.assertEqual(proof["status"], "rejected", proof)
+        self.assert_catalog_calls()
+
+
+if __name__ == "__main__":
+    suite = unittest.TestSuite(ManagedTeamFallback(name) for name in (
+        "test_exact_fallback_then_gateway_and_covered_peer_cut",
+        "test_shared_renewal_retains_masked_chat_and_cold_proofs",
+        "test_denial_never_uses_subscription",
+        "test_cancel_never_uses_subscription",
+        "test_cancel_during_fallback_catalog_preserves_history",
+        "test_missing_daybreak_entitlement_never_sends_response",
+        "test_malformed_daybreak_advertisement_cannot_prove_withdrawal",
+    ))
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    if result.wasSuccessful():
+        print("managed Team fallback: ok")
+    raise SystemExit(not result.wasSuccessful())

@@ -33,7 +33,8 @@ active_reason(const char *reason)
 static void
 compaction_started_protection_lost(struct app_state *app)
 {
-    if (app->managed_subscription_primary) managed_subscription_protection_lost(app);
+    if (app->managed_subscription_primary && !app->managed_team_fallback)
+        managed_subscription_protection_lost(app);
 }
 
 #ifdef SNAJPAGENT_TEST_TRANSPORT_ENDPOINTS
@@ -515,7 +516,7 @@ run_compaction_attempt(struct app_state *app, const char *reason, bool active_pr
                 goto out;
             started = true;
 #if SNAJPAGENT_VM && defined(SNAJPAGENT_TEST_TRANSPORT_ENDPOINTS)
-            if (app->managed_subscription_primary) {
+            if (app->managed_subscription_primary && !app->managed_team_fallback) {
                 const struct snag_secret_set *retained = &app->managed_subscription_secrets;
 
                 if (!app->direct_history.ineligible ||

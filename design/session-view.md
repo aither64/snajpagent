@@ -537,7 +537,8 @@ the protected history check.
 Admission first returns a scoped `pending` result. A successful terminal result
 has `status: "prepared"`, `operation: "prepare_shutdown"`, the original
 `expected` object, `draft_cleared: 0`, the prepared `watermark`,
-`direct_covered`, `initial_seq`, and `initial_request_id`. A selectable mixed
+`direct_covered`, `initial_seq`, and `initial_request_id`. A fixed IRC peer
+supplies `startup` in place of the two initial-input fields. A mixed
 subscription owner also includes `auth_revision` when `direct_covered` is true.
 The presenter installs this
 preallocated result and seals the relay in one step. The seal rejects new
@@ -1143,6 +1144,44 @@ covered turn can follow passive IRC records and begin with a verified IRC
 admission. To resume, retain the first nine cut fields and append
 `:peer:<end>:<sha256>:<context_sha256>`. Pass the same context on FD 4 and
 wait for authenticated RUN on the successor's newly joined FD 5 custody.
+
+A fixed v2 IRC owner can use a gateway with one subscription fallback.
+Supply the API-key gateway first and the canonical `codex` ChatGPT profile
+second. Freeze the literal fallback model and effort in `fallback_model`
+with `fallback_daybreak=true` on `codex`. Include the exact
+`[model-limit PROVIDER/MODEL]` effort, disable exact token counting on both
+profiles, and use developer items on both. The owner retains
+`managed_new_off_v1` and the supervisor keeps the original startup suffix.
+The attached terminal can inspect the frozen fallback with `/fallback`.
+
+A shared call can switch only after a structured availability failure
+with HTTP 502, 503 or 504 and a clean response boundary. The owner checks
+the bound subscription account and the catalog's Daybreak option before
+sending the fallback request. It preserves the turn and completed tool
+results. The next shared call uses the gateway again. Private IRC jobs
+stay on the gateway with their separate request and reply route.
+
+The typed turn proof matches the failed gateway response, fallback
+transition, subscription response and any later gateway continuation.
+If the user cancels during catalog lookup, the protected turn closes
+without a subscription response. If the authenticated catalog lacks the
+requested entitlement, the owner reports Daybreak as unavailable and
+withdraws the pending fallback. Both closes preserve masked History when
+the gateway failure and pending fallback are proved.
+The original live writer retains credentials used by the transports for
+masking. It masks the local copy of IRC messages and notices before
+recording them and checks current sources and routes around each IRC read.
+Covered shutdown verifies the original reconstructible sources and the
+displayed text through the sealed watermark. A settled owner with a
+complete masked typed prefix can also prepare a shutdown without a resume
+proof when the credential revision changes.
+On covered shutdown the mixed lead and peer include `auth_revision`.
+Append that revision to the lead's original-input cut and after the
+context hash in a peer's cut. A peer can prove an unused journal through
+its existing startup anchor. The successor checks the credential revision
+and continuation scopes before READY. Covered IRC pages include sealed
+chat for the current routes and saved participant queries. Private reply
+jobs use only records after the cut.
 
 With the optional final argument, the launcher supplies exactly two profiles.
 They are either two API-key profiles, or an initial API-key profile followed by

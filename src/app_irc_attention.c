@@ -199,7 +199,7 @@ struct private_source {
 struct private_scan {
     const struct private_source *sources;
     size_t count, matched, bytes;
-    uint64_t deadline;
+    uint64_t after, deadline;
     json_t *lines, *sends;
 };
 
@@ -215,11 +215,22 @@ private_target_matches(const struct snag_irc_event *event,
 }
 
 static bool
+private_profile(const struct app_state *app)
+{
+#if SNAJPAGENT_VM
+    if (app->managed_team_fallback) {
+        return app->protected_turn.enabled && !app->irc_history_sources_changed;
+    }
+#endif
+    return snag_app_irc_key_only(app);
+}
+
+static bool
 private_available(const struct app_state *app, const struct snag_irc_query_target *target,
     const char *endpoint)
 {
     if (!snag_app_irc_admitting(app) || app->input_closed || snag_ui_leaving(&app->ui) ||
-        !snag_app_irc_key_only(app) ||
+        !private_profile(app) ||
         app->managed_initial_sha256 || !snag_app_model_enabled(app))
         return false;
     const json_t *directory = app->session.irc_conversations;
@@ -244,7 +255,8 @@ snag_app_irc_private_enqueue(struct app_state *app, const struct snag_irc_event 
     struct private_source source = {.sequence = sequence};
     struct snag_buf *pending = &app->irc_private_pending;
     pending->max = PRIVATE_PENDING_MAX * sizeof(source);
-    if (!sequence || !snag_irc_event_query_target(app->irc, event, &source.target) ||
+    if (!private_profile(app) || !sequence ||
+        !snag_irc_event_query_target(app->irc, event, &source.target) ||
         !snag_strcpy(source.endpoint, sizeof(source.endpoint), event->endpoint))
         return;
     /* Overflow leaves the actual chat in its journal. It cannot become coding input. */
@@ -288,6 +300,7 @@ private_scan_line(void *opaque, const struct snag_session *state, uint64_t seq, 
     (void)error;
     (void)size;
     struct private_scan *scan = opaque;
+    if (seq <= scan->after) return SNAG_JOURNAL_STOP_AFTER;
     if (private_scan_expired(scan)) return snag_errno(ETIMEDOUT);
     if (strcmp(type, "irc_event_v2")) return 0;
     struct snag_irc_event event;
@@ -324,10 +337,11 @@ private_scan_line(void *opaque, const struct snag_session *state, uint64_t seq, 
 
 static int
 private_read_chat(struct snag_session *session, const struct private_source *sources, size_t count,
-    struct snag_buf *chat)
+    uint64_t after, struct snag_buf *chat)
 {
     struct private_scan scan = {.sources = sources, .count = count,
-        .deadline = snag_monotonic_ms() + 1000u, .lines = json_array(), .sends = json_object()};
+        .after = after, .deadline = snag_monotonic_ms() + 1000u,
+        .lines = json_array(), .sends = json_object()};
     int rc = -1;
     if (!scan.lines || !scan.sends || session->pending_log || session->append_rollback_pending)
         goto out;
@@ -361,7 +375,7 @@ out:
 }
 
 static json_t *
-private_request(const char *model, const char *effort, const char *chat, unsigned int output)
+private_request(const char *model, const char *effort, json_t *chat, unsigned int output)
 {
     static const char instruction[] =
         "You are answering a private IRC conversation. Only the original sender can receive "
@@ -375,7 +389,7 @@ private_request(const char *model, const char *effort, const char *chat, unsigne
         "\"parameters\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},"
         "\"required\":[\"text\"],\"additionalProperties\":false}}]";
     json_t *request = json_pack(
-        "{s:s,s:{s:s},s:b,s:b,s:b,s:s,s:i,s:[{s:s,s:s,s:s},{s:s,s:s,s:s}]}",
+        "{s:s,s:{s:s},s:b,s:b,s:b,s:s,s:i,s:[{s:s,s:s,s:s},{s:s,s:s,s:O}]}",
         "model", model, "reasoning", "effort", effort,
         "store", 0, "stream", 1, "parallel_tool_calls", 0, "tool_choice", "auto",
         "max_output_tokens", (int)output, "input", "type", "message", "role", "developer",
@@ -397,6 +411,9 @@ private_start(struct app_state *app, const struct snag_provider_config *provider
         !provider->api_key.snapshot || provider->fallback_daybreak || !effort ||
         !private_available(app, &sources[0].target, sources[0].endpoint))
         return;
+#if SNAJPAGENT_VM
+    if (app->managed_team_fallback && strcmp(provider->name, app->config->provider)) return;
+#endif
     struct app_irc_job *job = calloc(1u, sizeof(*job));
     if (!job) return;
     app->irc_private = job;
@@ -414,20 +431,46 @@ private_start(struct app_state *app, const struct snag_provider_config *provider
     if (limits && limits->max_output_tokens && limits->max_output_tokens < output)
         output = (unsigned int)limits->max_output_tokens;
     struct snag_buf chat = {.max = SNAG_MAX_STEERING_TEXT + 1u};
+    json_t *message = NULL;
+    uint64_t after = 0u;
+    uint64_t deadline = snag_monotonic_ms() + 1000u;
     if (snag_random_id(job->session_id) < 0 ||
         snag_auth_read(app->store.root_fd, provider, false, NULL, &job->credential,
-            NULL, NULL, job->error, sizeof(job->error)) < 0 ||
-        snag_secret_set_build_retained_until(&job->secrets, app->config, &job->credential,
-            snag_monotonic_ms() + 1000u, job->error, sizeof(job->error)) < 0 ||
-        job->secrets.unresolved_sources || !job->secrets.checked_config ||
-        private_read_chat(&app->session, sources, count, &chat) < 0)
+            NULL, NULL, job->error, sizeof(job->error)) < 0) {
         goto out;
+    }
+#if SNAJPAGENT_VM
+    if (app->managed_team_fallback) {
+        after = app->managed_team_fallback_raw_after;
+        if (strcmp(job->credential.value, provider->api_key.snapshot) ||
+            !snag_app_team_fallback_masks(app, &job->secrets, deadline, NULL)) {
+            goto out;
+        }
+    } else
+#endif
+    if (snag_secret_set_build_retained_until(&job->secrets, app->config, &job->credential,
+            deadline, job->error, sizeof(job->error)) < 0 ||
+        job->secrets.unresolved_sources || !job->secrets.checked_config) {
+        goto out;
+    }
+    if (private_read_chat(&app->session, sources, count, after, &chat) < 0) goto out;
+    message = json_stringn((const char *)chat.data, chat.len);
+    if (!message) goto out;
+#if SNAJPAGENT_VM
+    if (app->managed_team_fallback &&
+        snag_wire_value_redact(&message, &job->secrets.wire, SNAG_WIRE_BODY_MAX,
+            job->error, sizeof(job->error)) < 0) {
+        goto out;
+    }
+#endif
     job->request = private_request(snag_config_model_upstream(provider, model), effort,
-        (const char *)chat.data, output);
+        message, output);
     if (job->request && private_available(app, &job->reply, job->endpoint) &&
         pthread_create(&job->thread, NULL, irc_provider_owner, job) == 0)
         job->started = true;
 out:
+    json_decref(message);
+    snag_secret_clear(chat.data, chat.len);
     snag_buf_free(&chat);
     if (!job->started) provider_job_close(&app->irc_private);
 }
@@ -454,6 +497,16 @@ private_answer(struct app_state *app, struct app_irc_job *job)
             (*p == 0xc2u && p[1] >= 0x80u && p[1] <= 0x9fu))
             return;
     }
+#if SNAJPAGENT_VM
+    if (app->managed_team_fallback) {
+        struct snag_secret_set current = {0};
+        uint64_t deadline = snag_monotonic_ms() + 1000u;
+        bool covered = snag_app_team_fallback_masks(app, &current, deadline, NULL) &&
+            snag_secret_set_merge_until(&job->secrets, &current, deadline, NULL, 0u) == 0;
+        snag_secret_set_free(&current);
+        if (!covered) return;
+    }
+#endif
     json_t *result = json_pack("{s:s}", "model_text", text);
     if (result && !snag_secret_set_merge(&job->secrets, &job->transport_secrets, NULL, 0u) &&
         !snag_secret_result(&job->secrets, result, NULL, 0u) &&

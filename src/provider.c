@@ -1228,11 +1228,22 @@ append_model(json_t *out, const json_t *source, bool codex, struct daybreak_cata
             }
         if (!supported) goto fail;
     }
-    if (check && !strcmp(check->model, id) && catalog_has_string(efforts, check->effort)) {
-        const json_t *programs = json_object_get(
-            json_object_get(source, "available_access_programs"), "cyber");
-        if (catalog_has_string(programs, "daybreak_blue")) check->program = "daybreak_blue";
-        else if (catalog_has_string(programs, "daybreak_red")) check->program = "daybreak_red";
+    if (check && !strcmp(check->model, id)) {
+        const json_t *access = json_object_get(source, "available_access_programs");
+        const json_t *programs = json_object_get(access, "cyber");
+        /* Missing metadata is allowed. Only a valid advertisement can prove no entitlement. */
+        if ((access && !json_is_object(access)) || (programs && !json_is_array(programs))) {
+            goto fail;
+        }
+        size_t index;
+        json_t *program;
+        json_array_foreach(programs, index, program) {
+            if (!json_is_string(program)) goto fail;
+        }
+        if (catalog_has_string(efforts, check->effort)) {
+            if (catalog_has_string(programs, "daybreak_blue")) check->program = "daybreak_blue";
+            else if (catalog_has_string(programs, "daybreak_red")) check->program = "daybreak_red";
+        }
     }
     entry = json_pack("{s:s?,s:O,s:s,s:O}", "default_effort", default_effort, "efforts", efforts,
         "id", id, "limits", limits);
@@ -1949,9 +1960,11 @@ snag_provider_daybreak_program(const struct snag_provider_connection *connection
     if (rc < 0)
         return snag_errorf(error, error_size, "Could not verify the subscription catalog");
     if (rc > 0) return rc;
-    if (!check.program)
-        return snag_fail(error, error_size, EACCES,
+    if (!check.program) {
+        (void)snag_errorf(error, error_size,
             "The subscription catalog does not offer Daybreak for the selected model and effort");
+        return SNAG_PROVIDER_UNSUPPORTED;
+    }
     *program = check.program;
     return 0;
 }

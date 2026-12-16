@@ -35,7 +35,8 @@ class ManagedStartupTests(unittest.TestCase):
     terminate_fixture_owner = staticmethod(history.ProtectedHistoryTests.terminate_fixture_owner)
 
     def launch(self, name, *, peer=False, root=None, resume=None, context=None, refused=False,
-               provider_options=""):
+               provider_options="", prompt="actual fixture user task", environment=None,
+               auth_dir=None):
         provider = None
         if root is None:
             temporary = tempfile.TemporaryDirectory(prefix="sjstartup-")
@@ -67,7 +68,6 @@ operator_nick = operator_{name}
             (root / "frozen.ini").chmod(0o600)
         config = root / "frozen.ini"
         request = uuid.uuid4().hex
-        prompt = "actual fixture user task"
         session = ["--name", name]
         if resume:
             session = ["--resume", resume[0]]
@@ -85,11 +85,11 @@ operator_nick = operator_{name}
             endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         context_tx.sendall(context)
         args = ["--internal-managed-new-v1", "--dotdir", str(root / "state"),
-                "--config", str(config), "--auth-dir", str(root / "auth"), *session,
+                "--config", str(config), "--auth-dir", str(auth_dir or root / "auth"), *session,
                 "--config-sha256", sha256(config.read_bytes()), *startup,
                 "--host-context-v1", sha256(context), "--irc-control-v2"]
         launched = self.managed_new_frontend(root, args, auxiliary_fd=context_rx.fileno(),
-            irc_fd=child_control.fileno(), expected_failure=refused)
+            irc_fd=child_control.fileno(), expected_failure=refused, environment=environment)
         context_rx.close()
         child_control.close()
         if refused:

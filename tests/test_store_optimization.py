@@ -15,34 +15,11 @@ import tempfile
 import unittest
 import shutil
 
-from store_history import create_legacy, read_events, READER
+from store_history import create_legacy, journal_frames, read_events, READER
 from test_session_listing import canonical
 from tmux_terminal import FakeResponses, write_irc_config
 
 BINARY = Path(sys.argv.pop(1)).resolve()
-
-
-def frames(path):
-    """Decode just the fixed-block wire envelope, independently of the C reader."""
-    data = path.read_bytes()
-    assert data[:8] == b"SNAGJNL\0"
-    offset = 96
-    while offset < len(data):
-        end = data.index(0, offset)
-        wire = data[offset:end]
-        decoded = bytearray()
-        for block in range(0, len(wire), 255):
-            chunk = wire[block:block + 255]
-            at = 0
-            while at < len(chunk):
-                count = chunk[at]
-                decoded.extend(chunk[at + 1:at + count])
-                at += count
-                if at < len(chunk):
-                    decoded.append(0)
-        assert decoded[:8] == b"SNAGBAT\0"
-        yield offset, end + 1, decoded
-        offset = end + 1
 
 
 def storage_records(path):
@@ -100,7 +77,7 @@ class Optimization(unittest.TestCase):
                          original)
         self.assertFalse(archive.with_suffix("").exists())
         self.assertEqual(sum(e["type"] == "rule_log" for e in read_events(native)), 70)
-        sizes = [len(frame) for _, _, frame in frames(native)]
+        sizes = [len(frame) for _, _, frame in journal_frames(native)]
         self.assertTrue(all(size < 10000 for size in sizes), sizes)
         files_after = sum(p.stat().st_size for p in source.parent.rglob("*") if p.is_file())
         self.assertLess(files_after, files_before // 10)
@@ -154,12 +131,13 @@ class Optimization(unittest.TestCase):
         self.run_command()
         packed = native.read_bytes()
         self.assertTrue(storage_records(native).startswith(original_records))
-        self.assertTrue(any(struct.unpack_from("<Q", frame, 72)[0] for _, _, frame in frames(native)))
+        self.assertTrue(any(struct.unpack_from("<Q", frame, 72)[0]
+                            for _, _, frame in journal_frames(native)))
         result = subprocess.run(prefix + ["--resume", native.parent.name, "-e", "--", "resumed input"],
                                 cwd=self.root, env=env, capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(native.read_bytes()[:len(packed)], packed)
-        appended = [frame for start, _, frame in frames(native) if start >= len(packed)]
+        appended = [frame for start, _, frame in journal_frames(native) if start >= len(packed)]
         self.assertTrue(appended)
         self.assertTrue(all(not struct.unpack_from("<Q", frame, 72)[0] for frame in appended))
         records = storage_records(native)
