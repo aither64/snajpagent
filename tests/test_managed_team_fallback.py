@@ -96,10 +96,23 @@ class Provider(BaseHTTPRequestHandler):
             pass
 
     def reply_held_prefix(self):
-        position = {"item_id": "message", "output_index": 0, "content_index": 0}
-        prefix = response(partial=True).replace(
-            event("response.output_text.delta", **position, delta="partial answer"),
-            event("response.output_text.delta", **position, delta=f"Pending {CODEX_KEY[:7]}"))
+        prefix = event("response.created",
+                       response={"id": "response", "status": "in_progress", "output": []})
+        for ordinal in range(self.server.held_prefix_items):
+            last = ordinal + 1 == self.server.held_prefix_items
+            item = {"id": f"prefix-{ordinal}", "type": "message", "status": "in_progress",
+                    "role": "assistant", "phase": "final_answer" if last else "commentary",
+                    "content": []}
+            position = {"item_id": item["id"], "output_index": ordinal, "content_index": 0}
+            text = f"Pending {CODEX_KEY[:7]}" if last else "Earlier provisional item"
+            part = {"type": "output_text", "text": text, "annotations": []}
+            prefix += event("response.output_item.added", output_index=ordinal, item=item)
+            prefix += event("response.content_part.added", **position, part=dict(part, text=""))
+            prefix += event("response.output_text.delta", **position, delta=text)
+            if not last:
+                prefix += event("response.output_text.done", **position, text=text)
+                prefix += event("response.output_item.done", output_index=ordinal,
+                                item=dict(item, status="completed", content=[part]))
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Connection", "close")
@@ -244,6 +257,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.direct = False
         self.server.long_tools = False
         self.server.long_action = None
+        self.server.held_prefix_items = 1
         self.server.direct_tool = "irc_state"
         self.server.direct_goal_objective = None
         self.server.direct_partial = False
@@ -850,8 +864,12 @@ operator_nick = operator_{name}
     def test_public_display_reads_earlier_page_after_provider_failure(self):
         self.assert_public_display_retains_history(failed=True)
 
-    def assert_public_display_retains_history(self, *, failed):
+    def test_public_display_reads_frozen_page_after_overflow_and_cancel(self):
+        self.assert_public_display_retains_history(failed=False, preview_items=101)
+
+    def assert_public_display_retains_history(self, *, failed, preview_items=1):
         self.server.long_tools = True
+        self.server.held_prefix_items = preview_items
         self.server.gateway_release.clear()
         login = self.auth / "codex.chatgpt.json"
         stat = login.stat()
@@ -957,11 +975,20 @@ operator_nick = operator_{name}
             self.assertTrue(self.server.gateway_seen.wait(7))
             ProtectedHistoryTests.wait_event(self, journal, "response_output_correction", after=seq)
             prefix = ProtectedHistoryTests.wait_event(self, journal, "response_output", after=seq)
+            last = prefix if preview_items == 1 else ProtectedHistoryTests.wait_event(
+                self, journal, "response_output", after=prefix["seq"] + preview_items - 2)
+            self.assertEqual(last["data"]["index"], preview_items - 1)
+            self.assertEqual(last["data"]["response_id"], prefix["data"]["response_id"])
             active = view.until("state", lambda row: row["state"]["active"] and
-                                row["state"]["seq"] >= prefix["seq"])["state"]
+                                row["state"]["seq"] >= last["seq"])["state"]
             preview = display(self.watermark(active))
             self.assertEqual(preview["type"], "protected_public_page", preview)
-            self.assertEqual(preview["rows"][-1]["text"], "Pending <redacted:secret>")
+            if preview_items == 1:
+                self.assertEqual(preview["rows"][-1]["text"], "Pending <redacted:secret>")
+            else:
+                self.assertEqual(preview["rows"][:-1], latest["rows"])
+                self.assertEqual(preview["rows"][-1], {
+                    "id": f"event/{seq}/input_received", "role": "user", "text": ""})
             self.assertEqual(preview["final_id"], latest["final_id"])
             view.send(type="cancel", generation=view.generation)
             view.until("control")
@@ -971,14 +998,15 @@ operator_nick = operator_{name}
                           row["state"]["seq"] >= close["seq"])["state"]
         self.server.gateway_release.set()
         after_close = self.watermark(idle)
+        older = display(after_close, frozen=bound, before=bound["seq"])
+        self.assertEqual(older["type"], "protected_public_page", older)
+        self.assertEqual((older["rows"], older["final_id"]), (closed["rows"], closed["final_id"]))
         newest = display(after_close)
         self.assertEqual(newest["type"], "protected_public_page", newest)
         self.assertEqual(newest["rows"][:-1], latest["rows"])
         self.assertEqual(newest["rows"][-1], {
             "id": f"event/{seq}/input_received", "role": "user", "text": ""})
         self.assertEqual(newest["final_id"], latest["final_id"])
-        older = display(after_close, frozen=bound, before=bound["seq"])
-        self.assertEqual((older["rows"], older["final_id"]), (closed["rows"], closed["final_id"]))
 
         key = root / "key"
         key.write_text("changed-fixture-key\n")
@@ -1373,6 +1401,7 @@ if __name__ == "__main__":
         "test_legacy_enrollment_gets_one_revision_on_fresh_lead",
         "test_public_display_reads_active_and_closed_long_turn",
         "test_public_display_reads_earlier_page_after_provider_failure",
+        "test_public_display_reads_frozen_page_after_overflow_and_cancel",
         "test_shared_renewal_retains_masked_chat_and_cold_proofs",
         "test_denial_never_uses_subscription",
         "test_cancel_never_uses_subscription",
