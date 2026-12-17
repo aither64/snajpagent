@@ -484,8 +484,10 @@ def check_capacity_recovery(binary, native, mode, switch=False, reject_all=False
             assert not any(e['type'] == 'turn_fallback_started' for e in events), events[-6:]
             assert all(r['model'] == model for r in ordinary), [r['model'] for r in ordinary]
             completed = [e for e in events if e['type'] == 'compaction_completed']
-            if switch and not native:
-                assert not completed, 'portable summary needlessly rebuilt'
+            if switch and mode == 'estimated':
+                assert not completed, 'soft threshold needlessly replaced a checkpoint'
+                if native:
+                    assert 'fixture answer 89:' in json.dumps(ordinary[0]['input'])
             elif mode == 'estimated':
                 first = next(e['seq'] for e in events if e['type'] == 'response_started')
                 before_first = sum(e['seq'] < first for e in completed)
