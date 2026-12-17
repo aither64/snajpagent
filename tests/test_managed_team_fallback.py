@@ -95,6 +95,20 @@ class Provider(BaseHTTPRequestHandler):
             # The cancellation fixture closes its in-flight request.
             pass
 
+    def reply_held_prefix(self):
+        position = {"item_id": "message", "output_index": 0, "content_index": 0}
+        prefix = response(partial=True).replace(
+            event("response.output_text.delta", **position, delta="partial answer"),
+            event("response.output_text.delta", **position, delta=f"Pending {CODEX_KEY[:7]}"))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(prefix)
+        self.wfile.flush()
+        self.server.gateway_seen.set()
+        self.server.gateway_release.wait(8)
+
     def do_CONNECT(self):
         if (self.path not in ("chatgpt.com:443", "auth.openai.com:443") or
                 isinstance(self.connection, ssl.SSLSocket)):
@@ -157,6 +171,15 @@ class Provider(BaseHTTPRequestHandler):
             if self.server.long_tools:
                 if count == 1:
                     return self.reply(long_tool_response())
+                if self.server.long_action == "cancel":
+                    return self.reply_held_prefix()
+                if self.server.long_action == "fail":
+                    return self.reply({"error": {"code": "invalid_request_error",
+                                                  "message": f"private diagnostic {REFRESH_KEY}"}},
+                                      400)
+                if self.server.long_action == "correct_then_cancel":
+                    self.server.long_action = "cancel"
+                    return self.reply(response(text=""))
                 self.server.gateway_seen.set()
                 if not self.server.gateway_release.wait(8):
                     return self.send_error(500)
@@ -220,6 +243,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.renew = False
         self.server.direct = False
         self.server.long_tools = False
+        self.server.long_action = None
         self.server.direct_tool = "irc_state"
         self.server.direct_goal_objective = None
         self.server.direct_partial = False
@@ -821,10 +845,19 @@ operator_nick = operator_{name}
         self.assertEqual(older["rows"], first_page["rows"])
 
     def test_public_display_reads_active_and_closed_long_turn(self):
+        self.assert_public_display_retains_history(failed=False)
+
+    def test_public_display_reads_earlier_page_after_provider_failure(self):
+        self.assert_public_display_retains_history(failed=True)
+
+    def assert_public_display_retains_history(self, *, failed):
         self.server.long_tools = True
         self.server.gateway_release.clear()
-        time.sleep(0.02)
-        owner_start = time.time_ns() // 1_000_000
+        login = self.auth / "codex.chatgpt.json"
+        stat = login.stat()
+        sec, nanos = divmod(stat.st_ctime_ns, 1_000_000_000)
+        revision = f"{REVISION}.{stat.st_dev}.{stat.st_ino}.{sec}.{nanos}"
+        login_witness = hashlib.sha256(revision.encode()).hexdigest()
         lead, _, initial, _ = self.start_team()
         view, journal, *_ = lead
         identify = ProtectedHistoryTests.file_identity
@@ -833,16 +866,17 @@ operator_nick = operator_{name}
         setup = dict(config=str(configuration),
                      config_sha256=hashlib.sha256(configuration.read_bytes()).hexdigest(),
                      auth_dir=str(self.auth), auth_directory=identify(self.auth),
-                     owner_start_ms=owner_start, initial_seq=initial)
+                     auth_revision_sha256=login_witness, initial_seq=initial)
 
         text_sha = hashlib.sha256(lead[6].encode()).hexdigest()
         inputs = [f"{initial}:{text_sha}\n"]
 
-        def display(bound, *, valid_inputs=True):
+        def display(bound, *, frozen=None, before=0, valid_inputs=True):
             input_sha = hashlib.sha256("".join(inputs).encode()).hexdigest() if valid_inputs else (
                 "0" * 64)
+            frozen = frozen or bound
             request = dict(watermark=bound, directory=identify(journal.parent),
-                           journal=identify(journal), through=bound["seq"], before=0,
+                           journal=identify(journal), through=frozen["seq"], before=before,
                            input_sha256=input_sha)
             helper = subprocess.run(
                 [str(BINARY), "--internal-history-v1", str(root / "state"), journal.parent.name,
@@ -856,8 +890,17 @@ operator_nick = operator_{name}
             ready, page = reply
             self.assertEqual(ready, {"type": "display_ready", "session": journal.parent.name})
             if page["type"] == "protected_public_page":
-                self.assertEqual((page["request"], page["page_watermark"]), (request, bound))
+                self.assertEqual((page["request"], page["page_watermark"]), (request, frozen))
             return page
+
+        def send_after(bound, text):
+            send = view.direct_request(text, bound)
+            view.send(**send)
+            receipt = view.result(send["id"])
+            self.assertEqual(receipt["status"], "committed", receipt)
+            seq = receipt["seq"]
+            text_sha = hashlib.sha256(send["text"].encode()).hexdigest()
+            return seq, f"{seq}:{bound['end']}:{bound['sha256']}:{text_sha}\n"
 
         self.assertTrue(self.server.gateway_seen.wait(7))
         active = view.until("state", lambda row: row["state"]["active"] and
@@ -882,19 +925,20 @@ operator_nick = operator_{name}
         markers = [record for record in read_events(journal)
                    if record["type"] in ("tool_started", "tool_finished")]
         self.assertEqual(len(markers), 100)
+        strict = self.protected(lead, bound, {"initial": {"seq": initial, "id": lead[5]}})
+        if strict["type"] == "coverage_hold":
+            self.assertEqual(strict, {"type": "coverage_hold", "reason": "unsupported", "rows": []})
+        else:
+            self.assertEqual(strict["type"], "protected_turns_page")
+            self.assertEqual(len(strict["proofs"]), 1)
 
-        followup = view.direct_request("Next public request", bound)
-        view.send(**followup)
-        receipt = view.result(followup["id"])
-        self.assertEqual(receipt["status"], "committed")
+        seq, witness = send_after(bound, "Next public request")
         idle = view.until("state", lambda row: not row["state"]["active"] and
                           row["state"].get("last_completed_response", {}).get("seq", 0) >
-                          receipt["seq"])["state"]
+                          seq)["state"]
         followed = self.watermark(idle)
         self.assertEqual(display(followed)["type"], "coverage_hold")
-        text_sha = hashlib.sha256(followup["text"].encode()).hexdigest()
-        seq = receipt["seq"]
-        inputs.append(f"{seq}:{bound['end']}:{bound['sha256']}:{text_sha}\n")
+        inputs.append(witness)
         latest = display(followed)
         self.assertEqual(latest["type"], "protected_public_page", latest)
         self.assertEqual(latest["rows"][:3], closed["rows"])
@@ -904,13 +948,49 @@ operator_nick = operator_{name}
         self.assertEqual(latest["final_id"], latest["rows"][-1]["id"])
         self.assertEqual(display(followed, valid_inputs=False)["type"], "coverage_hold")
 
+        self.server.long_action = "fail" if failed else "correct_then_cancel"
+        self.server.gateway_seen.clear()
+        self.server.gateway_release.clear()
+        seq, witness = send_after(followed, "Unsuccessful public request")
+        inputs.append(witness)
+        if not failed:
+            self.assertTrue(self.server.gateway_seen.wait(7))
+            ProtectedHistoryTests.wait_event(self, journal, "response_output_correction", after=seq)
+            prefix = ProtectedHistoryTests.wait_event(self, journal, "response_output", after=seq)
+            active = view.until("state", lambda row: row["state"]["active"] and
+                                row["state"]["seq"] >= prefix["seq"])["state"]
+            preview = display(self.watermark(active))
+            self.assertEqual(preview["type"], "protected_public_page", preview)
+            self.assertEqual(preview["rows"][-1]["text"], "Pending <redacted:secret>")
+            self.assertEqual(preview["final_id"], latest["final_id"])
+            view.send(type="cancel", generation=view.generation)
+            view.until("control")
+        close = ProtectedHistoryTests.wait_event(
+            self, journal, "turn_failed" if failed else "turn_interrupted", after=seq)
+        idle = view.until("state", lambda row: not row["state"]["active"] and
+                          row["state"]["seq"] >= close["seq"])["state"]
+        self.server.gateway_release.set()
+        after_close = self.watermark(idle)
+        newest = display(after_close)
+        self.assertEqual(newest["type"], "protected_public_page", newest)
+        self.assertEqual(newest["rows"][:-1], latest["rows"])
+        self.assertEqual(newest["rows"][-1], {
+            "id": f"event/{seq}/input_received", "role": "user", "text": ""})
+        self.assertEqual(newest["final_id"], latest["final_id"])
+        older = display(after_close, frozen=bound, before=bound["seq"])
+        self.assertEqual((older["rows"], older["final_id"]), (closed["rows"], closed["final_id"]))
+
         key = root / "key"
         key.write_text("changed-fixture-key\n")
-        self.assertEqual(display(followed)["type"], "coverage_hold")
+        self.assertEqual(display(after_close)["type"], "coverage_hold")
         key.write_text(GATEWAY_KEY + "\n")
-        self.assertEqual(display(followed)["type"], "protected_public_page")
-        os.setxattr(self.auth / "codex.chatgpt.json", "user.snajpagent.auth-revision", b"4" * 32)
-        self.assertEqual(display(followed), {"type": "error", "code": "unavailable"})
+        self.assertEqual(display(after_close)["type"], "protected_public_page")
+        del setup["auth_revision_sha256"]
+        self.assertEqual(display(after_close), {"type": "error", "code": "unavailable"})
+        setup["auth_revision_sha256"] = login_witness
+        login.unlink()
+        self.write_credential(3600, access=RENEWED_KEY, revision="4" * 32)
+        self.assertEqual(display(after_close), {"type": "error", "code": "unavailable"})
 
     def test_direct_solo(self):
         self.server.direct = True
@@ -1292,6 +1372,7 @@ if __name__ == "__main__":
         "test_exact_fallback_then_gateway_and_covered_peer_cut",
         "test_legacy_enrollment_gets_one_revision_on_fresh_lead",
         "test_public_display_reads_active_and_closed_long_turn",
+        "test_public_display_reads_earlier_page_after_provider_failure",
         "test_shared_renewal_retains_masked_chat_and_cold_proofs",
         "test_denial_never_uses_subscription",
         "test_cancel_never_uses_subscription",
