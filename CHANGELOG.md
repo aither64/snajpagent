@@ -108,6 +108,9 @@
 
 - Include verified event times in protected History pages for the supervisor.
 
+- Allow supervisors to change the model and reasoning effort of a qualified
+  managed Team lead within its original provider profile.
+
 - Managed leads with a fixed provider can resume after an immediate file
   message when Snajpagent can verify the original references and restore
   the masks.

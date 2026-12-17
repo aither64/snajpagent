@@ -36,7 +36,7 @@ class ManagedStartupTests(unittest.TestCase):
 
     def launch(self, name, *, peer=False, root=None, resume=None, context=None, refused=False,
                provider_options="", prompt="actual fixture user task", environment=None,
-               auth_dir=None, goal_policy=False, irc_v2=True):
+               auth_dir=None, goal_policy=False, irc_v2=True, fixed_primary=False):
         provider = None
         if root is None:
             temporary = tempfile.TemporaryDirectory(prefix="sjstartup-")
@@ -87,6 +87,8 @@ operator_nick = operator_{name}
         args = ["--internal-managed-new-v1", "--dotdir", str(root / "state"),
                 "--config", str(config), "--auth-dir", str(auth_dir or root / "auth"), *session,
                 "--config-sha256", sha256(config.read_bytes()), *startup]
+        if fixed_primary:
+            args.append("--allow-fixed-primary-selection")
         if goal_policy:
             args.append("--goal-policy-v1")
         if irc_v2:
