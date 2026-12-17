@@ -3,6 +3,8 @@
 """Qualify managed Teams with the production binary and disposable providers."""
 
 from contextlib import closing
+import errno
+import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -740,6 +742,81 @@ operator_nick = operator_{name}
                             for _, body in requests))
         self.assertEqual(tail["last_completed_response"]["provider"], "codex")
 
+    def test_legacy_enrollment_gets_one_revision_on_fresh_lead(self):
+        tag = "user.snajpagent.auth-revision"
+        login = self.auth / "codex.chatgpt.json"
+        legacy = self.auth / "codex.json"
+        login.rename(legacy)
+        self.write_credential(3600)
+        os.removexattr(login, tag)
+        original = login.read_bytes()
+        before = login.stat()
+
+        fd = os.open(self.auth, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            probe = subprocess.run(
+                [sys.executable, "-c",
+                 "import os,sys; os.dup2(int(sys.argv[1]),3); os.execv(sys.argv[2],sys.argv[2:])",
+                 str(fd), str(BINARY), "--internal-codex-enrollment-v1"], pass_fds=(fd,),
+                env={"HOME": str(self.root), "LC_ALL": "C"}, capture_output=True, timeout=5)
+        finally:
+            os.close(fd)
+        self.assertEqual((probe.returncode, probe.stdout), (0, b"enrollment-v1 valid\n"))
+        self.assertEqual(login.stat().st_ctime_ns, before.st_ctime_ns)
+
+        self.owner("missinglock", refused=True)
+        lock = self.auth / "codex.lock"
+        self.assertFalse(lock.exists())
+        lock.touch(mode=0o600)
+        directory = self.auth.stat()
+
+        self.owner("peer", peer=True, refused=True)
+        with lock.open("r+") as writer:
+            fcntl.lockf(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.owner("busy", refused=True)
+        with self.assertRaises(OSError) as missing:
+            os.getxattr(login, tag)
+        self.assertEqual(missing.exception.errno, errno.ENODATA)
+        self.assertEqual(login.stat().st_ctime_ns, before.st_ctime_ns)
+
+        os.setxattr(login, tag, b"broken")
+        self.owner("malformed", refused=True)
+        self.assertEqual(os.getxattr(login, tag), b"broken")
+        os.removexattr(login, tag)
+
+        self.owner("first")
+        revision = os.getxattr(login, tag)
+        self.assertRegex(revision, rb"^[0-9a-f]{32}$")
+        updated = login.stat()
+        self.assertEqual((updated.st_dev, updated.st_ino, updated.st_mtime_ns),
+                         (before.st_dev, before.st_ino, before.st_mtime_ns))
+        self.assertEqual(login.read_bytes(), original)
+        self.assertEqual(os.getxattr(legacy, tag), REVISION.encode())
+        with lock.open("r+") as writer:
+            fcntl.lockf(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.owner("repeat")
+        self.assertEqual(os.getxattr(login, tag), revision)
+        self.assertEqual(login.stat().st_ctime_ns, updated.st_ctime_ns)
+        self.assertEqual(self.auth.stat().st_ctime_ns, directory.st_ctime_ns)
+        self.assertEqual(self.server.calls, [])
+
+    def test_direct_start_with_legacy_enrollment(self):
+        tag = "user.snajpagent.auth-revision"
+        login = self.auth / "codex.chatgpt.json"
+        legacy = self.auth / "codex.json"
+        os.removexattr(login, tag)
+        login.rename(legacy)
+        (self.auth / "codex.lock").touch(mode=0o600)
+        self.server.direct = True
+        owner = self.owner("lead", direct=False)
+        self.assertRegex(os.getxattr(legacy, tag), rb"^[0-9a-f]{32}$")
+        self.assertFalse(login.exists())
+        self.assertEqual(owner[0].states[-1]["provider"], "codex")
+        self.assertEqual(len(self.server.calls), 1)
+        path, body = self.server.calls[0]
+        self.assertTrue(path.startswith(CODEX_PATH + "/models?"))
+        self.assertIsNone(body)
+
     def test_direct_missing_program(self):
         self.server.catalog_programs = ["standard"]
         self.owner("lead", direct=True, refused=True)
@@ -756,6 +833,9 @@ operator_nick = operator_{name}
 
     def test_direct_withdrawn_program_after_tool_preserves_resume(self):
         self.assert_direct_unsent_recovery(rotate=False, after_tool=True)
+
+    def test_direct_resume_cannot_initialize_missing_revision(self):
+        self.assert_direct_unsent_recovery(rotate=False, remove_revision=True)
 
     def test_direct_withdrawal_with_running_process_stays_held(self):
         self.server.direct = True
@@ -783,7 +863,7 @@ operator_nick = operator_{name}
             self.assertTrue(select.select([view.fixture_pidfd], [], [], 5)[0])
             self.assertEqual(self.protected(solo, bound, anchor)["type"], "coverage_hold")
 
-    def assert_direct_unsent_recovery(self, *, rotate, after_tool=False):
+    def assert_direct_unsent_recovery(self, *, rotate, after_tool=False, remove_revision=False):
         self.server.direct = True
         solo = self.owner("solo", direct=True, irc_v2=False)
         self.server.withdraw_after_tool = after_tool
@@ -836,6 +916,17 @@ operator_nick = operator_{name}
         identities = ":".join(str(value) for info in files for value in (info.st_dev, info.st_ino))
         resume_cut = (identities + ":{seq}:{end}:{sha256}".format(**cut) +
                       f":{receipt['seq']}:{solo[5]}:{proof['auth_revision']}")
+        if remove_revision:
+            login = self.auth / "codex.chatgpt.json"
+            tag = "user.snajpagent.auth-revision"
+            (self.auth / "codex.lock").touch(mode=0o600)
+            os.removexattr(login, tag)
+            ctime = login.stat().st_ctime_ns
+            self.launch("solo", root=journal.parents[3],
+                        resume=(journal.parent.name, resume_cut), auth_dir=self.auth,
+                        environment=self.environment, irc_v2=False, refused=True)
+            self.assertEqual(login.stat().st_ctime_ns, ctime)
+            return
         restored = self.launch("solo", root=journal.parents[3],
                                resume=(journal.parent.name, resume_cut), auth_dir=self.auth,
                                environment=self.environment, irc_v2=False)
@@ -994,9 +1085,11 @@ operator_nick = operator_{name}
 if __name__ == "__main__":
     direct = sys.argv[1:] == ["direct"]
     cases = ("test_direct_standard", "test_direct_daybreak", "test_direct_solo",
-             "test_direct_missing_program", "test_direct_rotation_during_catalog_holds_dispatch",
+             "test_direct_missing_program", "test_direct_start_with_legacy_enrollment",
+             "test_direct_rotation_during_catalog_holds_dispatch",
              "test_direct_withdrawn_program_preserves_resume",
              "test_direct_withdrawn_program_after_tool_preserves_resume",
+             "test_direct_resume_cannot_initialize_missing_revision",
              "test_direct_withdrawal_after_goal_requires_pause",
              "test_direct_withdrawal_with_running_process_stays_held",
              "test_direct_irc_compaction_is_unavailable",
@@ -1004,6 +1097,7 @@ if __name__ == "__main__":
              "test_direct_changed_account_stays_held", "test_direct_partial_response_stays_held"
              ) if direct else (
         "test_exact_fallback_then_gateway_and_covered_peer_cut",
+        "test_legacy_enrollment_gets_one_revision_on_fresh_lead",
         "test_shared_renewal_retains_masked_chat_and_cold_proofs",
         "test_denial_never_uses_subscription",
         "test_cancel_never_uses_subscription",
