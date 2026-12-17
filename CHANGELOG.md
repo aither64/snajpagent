@@ -6,7 +6,10 @@
 
 - Start fixed managed sessions on a Codex subscription with optional Daybreak.
   The owner verifies the model and reasoning effort against the current
-  account before inference.
+  account before inference. If the catalog check stops an unsent turn,
+  History retains the masked input. Pause any active goal before sending a
+  new message when access returns. Fixed subscription sessions decline
+  terminal `/ro` and IRC compaction.
 
 - Manage goals through the lead of a supervised IRC team. Supervisors can
   opt in to automatic goal maintenance from direct requests to the lead.

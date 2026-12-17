@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shlex
 import ssl
 import subprocess
 import sys
@@ -138,8 +139,21 @@ class Provider(BaseHTTPRequestHandler):
             return self.reply(response(text=answer) if answer else response())
         if self.path == CODEX_PATH + "/responses" and self.credential(subscription=True):
             if self.server.direct:
+                if self.server.direct_partial:
+                    return self.reply(response(partial=True))
                 if sum(path == self.path for path, _ in self.server.calls) == 1:
-                    return self.reply(tool_response(11, name="irc_state", arguments={}))
+                    if self.server.withdraw_after_tool:
+                        self.server.catalog_programs = ["standard"]
+                    if self.server.direct_goal_objective:
+                        return self.reply(tool_response(11, name="create_goal",
+                            arguments={"objective": self.server.direct_goal_objective}))
+                    arguments = {"after_updates": 1} if self.server.direct_tool == "irc_compact" else {}
+                    if self.server.direct_tool == "exec_command":
+                        process = ('import time; from pathlib import Path; '
+                                   'Path("process-started").write_text("started\\n"); time.sleep(30)')
+                        arguments = {"cmd": f"exec {shlex.quote(sys.executable)} -c {shlex.quote(process)}",
+                                     "yield_time_ms": 200}
+                    return self.reply(tool_response(11, name=self.server.direct_tool, arguments=arguments))
                 return self.reply(response(text=f"direct answer {GATEWAY_KEY} then {CODEX_KEY}"))
             return self.reply(tool_response(11, name="irc_state", arguments={}))
         self.send_error(404)
@@ -166,6 +180,10 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.failure = "service_unavailable"
         self.server.renew = False
         self.server.direct = False
+        self.server.direct_tool = "irc_state"
+        self.server.direct_goal_objective = None
+        self.server.direct_partial = False
+        self.server.withdraw_after_tool = False
         self.server.codex_key = CODEX_KEY
         self.server.gateway_seen = threading.Event()
         self.server.gateway_release = threading.Event()
@@ -188,17 +206,19 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.auth.mkdir(mode=0o700)
         self.write_credential(3600)
 
-    def write_credential(self, expires_seconds, *, access=CODEX_KEY, revision=REVISION):
+    def write_credential(self, expires_seconds, *, access=CODEX_KEY, revision=REVISION,
+                         account=ACCOUNT):
         credential = self.auth / "codex.chatgpt.json"
         credential.write_text(json.dumps({
             "kind": "chatgpt", "base_url": CODEX_BASE, "access_token": access,
-            "refresh_token": REFRESH_KEY, "account_id": ACCOUNT,
+            "refresh_token": REFRESH_KEY, "account_id": account,
             "expires_at_ms": int(time.time() * 1000) + expires_seconds * 1000,
         }))
         credential.chmod(0o600)
         os.setxattr(credential, "user.snajpagent.auth-revision", revision.encode())
 
-    def owner(self, name, peer=False, *, direct=None, refused=False, irc_v2=True, goal_policy=False):
+    def owner(self, name, peer=False, *, direct=None, refused=False, irc_v2=True, goal_policy=False,
+              prompt=f"fixture Team input {GATEWAY_KEY} then {CODEX_KEY}"):
         root = self.root / name
         root.mkdir(mode=0o700)
         (root / "state").mkdir(mode=0o700)
@@ -239,7 +259,7 @@ operator_nick = operator_{name}
 """)
         config.chmod(0o600)
         return self.launch(name, peer=peer, root=root, auth_dir=self.auth,
-                           prompt=f"fixture Team input {GATEWAY_KEY} then {CODEX_KEY}",
+                           prompt=prompt,
                            environment=self.environment, refused=refused, irc_v2=irc_v2,
                            goal_policy=goal_policy)
 
@@ -729,26 +749,259 @@ operator_nick = operator_{name}
         self.assertIsNone(body)
 
     def test_direct_rotation_during_catalog_holds_dispatch(self):
+        self.assert_direct_unsent_recovery(rotate=True)
+
+    def test_direct_withdrawn_program_preserves_resume(self):
+        self.assert_direct_unsent_recovery(rotate=False, after_tool=False)
+
+    def test_direct_withdrawn_program_after_tool_preserves_resume(self):
+        self.assert_direct_unsent_recovery(rotate=False, after_tool=True)
+
+    def test_direct_withdrawal_with_running_process_stays_held(self):
+        self.server.direct = True
+        self.server.direct_tool = "exec_command"
+        self.server.withdraw_after_tool = True
+        solo = self.owner("solo", direct=True, irc_v2=False)
+        view, journal, *_ = solo
+        receipt = view.result(view.submit(solo[6], request=solo[5]))
+        self.assertEqual(receipt["status"], "committed")
+        self.completed(view, receipt["seq"])
+        self.assertEqual((journal.parents[3] / "process-started").read_text(), "started\n")
+        self.assertEqual([path.split("?", 1)[0] for path, _ in self.server.calls],
+                         [CODEX_PATH + "/models", CODEX_PATH + "/models",
+                          CODEX_PATH + "/responses", CODEX_PATH + "/models"])
+        bound = self.watermark(view.states[-1])
+        anchor = {"initial": {"seq": receipt["seq"], "id": solo[5]}}
+        with self.subTest(stage="live History"):
+            self.assertEqual(self.protected(solo, bound, anchor)["type"], "coverage_hold")
+        with self.subTest(stage="covered shutdown"):
+            proof = self.prepare_resume(view, journal, bound)
+            self.assertEqual(proof["status"], "rejected", proof)
+            self.assertNotIn("auth_revision", proof)
+        with self.subTest(stage="stopped History"):
+            view.fixture_frontend.close()
+            self.assertTrue(select.select([view.fixture_pidfd], [], [], 5)[0])
+            self.assertEqual(self.protected(solo, bound, anchor)["type"], "coverage_hold")
+
+    def assert_direct_unsent_recovery(self, *, rotate, after_tool=False):
         self.server.direct = True
         solo = self.owner("solo", direct=True, irc_v2=False)
+        self.server.withdraw_after_tool = after_tool
         self.server.catalog_seen.clear()
         self.server.catalog_release.clear()
         view = solo[0]
         receipt = view.result(view.submit(solo[6], request=solo[5]))
         self.assertEqual(receipt["status"], "committed")
         self.assertTrue(self.server.catalog_seen.wait(5))
-        self.write_credential(3600, access=RENEWED_KEY, revision="4" * 32)
+        if rotate:
+            self.write_credential(3600, access=RENEWED_KEY, revision="4" * 32)
+        elif not after_tool:
+            self.server.catalog_programs = ["standard"]
         self.server.catalog_release.set()
         self.completed(view, receipt["seq"])
-        self.assertEqual(len(self.server.calls), 2)
-        self.assertTrue(all(path.startswith(CODEX_PATH + "/models?") and body is None
-                            for path, body in self.server.calls))
+        requests = [path for path, body in self.server.calls if body is not None]
+        self.assertEqual(requests, [CODEX_PATH + "/responses"] if after_tool else [])
+        self.assertEqual(len(self.server.calls), 4 if after_tool else 2)
+        interrupted = view.states[-1]
+        bound = self.watermark(interrupted)
+        anchor = {"initial": {"seq": receipt["seq"], "id": solo[5]}}
+        page = self.protected(solo, bound, anchor)
+        self.assertEqual(page["type"], "protected_turns_page")
+        self.assertEqual([row["role"] for row in page["rows"]],
+                         ["user", "tool", "tool"] if after_tool else ["user"])
+        self.assertEqual(page["proofs"][0]["outcome"], "turn_interrupted")
+        self.server.codex_key = RENEWED_KEY if rotate else CODEX_KEY
+        self.server.catalog_programs = ["standard", "daybreak_blue"]
+        send = view.direct_request(f"Explicit new work {self.server.codex_key}", bound)
+        view.send(**send)
+        second = view.result(send["id"])
+        self.assertEqual(second["status"], "committed", second)
+        view.until("state", lambda envelope:
+            not envelope["state"]["active"] and
+            envelope["state"].get("last_completed_response", {}).get("seq", 0) > second["seq"])
+        responses = [body for path, body in self.server.calls if path == CODEX_PATH + "/responses"]
+        self.assertEqual(len(responses), 2)
+        sealed, cut, proof, _ = self.seal(solo)
+        self.assertEqual(proof["direct_covered"], not rotate)
+        self.assertEqual("auth_revision" in proof, not rotate)
+        cold = self.protected(sealed, cut, anchor, sealed=cut)
+        self.assertEqual(cold["type"], "protected_turns_page")
+        self.assertEqual({group["outcome"] for group in cold["proofs"]},
+                         {"turn_completed", "turn_interrupted"})
+        if rotate:
+            return
+        self.assertTrue(proof["auth_revision"].startswith(REVISION + "."))
+        journal = solo[1]
+        files = [path.stat() for path in (journal.parent, journal.with_name("lock"), journal)]
+        identities = ":".join(str(value) for info in files for value in (info.st_dev, info.st_ino))
+        resume_cut = (identities + ":{seq}:{end}:{sha256}".format(**cut) +
+                      f":{receipt['seq']}:{solo[5]}:{proof['auth_revision']}")
+        restored = self.launch("solo", root=journal.parents[3],
+                               resume=(journal.parent.name, resume_cut), auth_dir=self.auth,
+                               environment=self.environment, irc_v2=False)
+        self.assertEqual(restored[0].states[-1]["provider"], "codex")
+        self.assertEqual(sum(body is not None for _, body in self.server.calls), 2)
+
+    def test_direct_irc_compaction_is_unavailable(self):
+        self.server.direct = True
+        self.server.direct_tool = "irc_compact"
+        solo = self.owner("solo", direct=False, irc_v2=False)
+        view = solo[0]
+        receipt = view.result(view.submit(solo[6], request=solo[5]))
+        self.assertEqual(receipt["status"], "committed")
+        self.completed(view, receipt["seq"])
+        requests = [body for path, body in self.server.calls if path == CODEX_PATH + "/responses"]
+        self.assertTrue(requests)
+        self.assertTrue(all(tool.get("name") != "irc_compact"
+                            for body in requests for tool in body["tools"]))
+        self.assertEqual(len(requests), 2)
+        self.assertIn("IRC compaction is unavailable when you start on Codex subscription.",
+                      json.dumps(requests[1]["input"]))
+
+    def test_direct_withdrawal_after_goal_requires_pause(self):
+        self.server.direct = True
+        prompt = "Verify that the build succeeds."
+        self.server.direct_goal_objective = prompt
+        self.server.withdraw_after_tool = True
+        lead = self.owner("lead", direct=True, goal_policy=True, prompt=prompt)
+        peer = self.owner("peer", peer=True, direct=True)
+        view, journal, *_ = lead
+        self.enable_goal_policy(view)
+        receipt = view.result(view.submit(prompt, request=lead[5]))
+        self.assertEqual(receipt["status"], "committed")
+        self.attach(lead, peer, 1, 1)
+        self.joined_room(lead)
+        view.close()
+        terminal = ProtectedHistoryTests.managed_attach(self, journal.parents[3] / "frozen.ini",
+                                                        journal)
+        terminal.until("›".encode(), 8)
+        command(self, peer, RUN, CLIENT, 0, RUNNING)
+        command(self, lead, RUN, HOST, 0, RUNNING)
+        terminal.until(b"The subscription request was not sent. "
+                       b"Pause any active goal before sending a new message when access returns.", 4)
+        terminal.close()
+
+        with closing(View(journal.parent)) as controller:
+            self.completed(controller, receipt["seq"])
+            interrupted = controller.states[-1]
+            self.assertEqual(interrupted["active_goal_count"], 1)
+            bound = self.watermark(interrupted)
+            anchor = {"initial": {"seq": receipt["seq"], "id": lead[5]}}
+            page = self.protected(lead, bound, anchor)
+            self.assertEqual(page["type"], "protected_turns_page")
+            self.assertEqual(page["proofs"][0]["outcome"], "turn_interrupted")
+            controller.bind()
+            send = controller.direct_request("Check the recovery path.", bound)
+            controller.send(**send)
+            denied = controller.result(send["id"])
+            self.assertEqual((denied["status"], denied["event"]), ("rejected", "owner is busy"))
+            scope = controller.goal_scope(interrupted)
+            goal, = controller.goal_page(scope)["goals"]
+            pause = uuid.uuid4().hex
+            controller.send(type="goal_mutate", action="pause", id=pause, goal_id=goal["id"],
+                            generation=controller.generation, policy_generation=1, **scope)
+            paused = controller.result(pause)
+            self.assertEqual((paused["status"], paused["event"]), ("committed", "goal_paused"))
+            settled = controller.until("state", lambda message:
+                message["state"]["seq"] >= paused["seq"] and
+                not message["state"]["active_goal_count"])["state"]
+            goal_after, = controller.goal_page(controller.goal_scope(settled))["goals"]
+            self.assertEqual((goal_after["id"], goal_after["status"]), (goal["id"], "paused"))
+            self.assertEqual([path for path, body in self.server.calls if body is not None],
+                             [CODEX_PATH + "/responses"])
+            self.server.catalog_programs = ["standard", "daybreak_blue"]
+            send = controller.direct_request("Check the recovery path.", self.watermark(settled))
+            controller.send(**send)
+            second = controller.result(send["id"])
+            self.assertEqual(second["status"], "committed")
+            self.completed(controller, second["seq"])
+        self.assertEqual([path for path, body in self.server.calls if body is not None],
+                         [CODEX_PATH + "/responses"] * 2)
+        self.release_team(lead, peer)
+        sealed, cut, proof, _ = self.seal(lead)
+        self.assertTrue(proof["direct_covered"])
+        cold = self.protected(sealed, cut, anchor, sealed=cut)
+        self.assertEqual(cold["type"], "protected_turns_page")
+        self.assertEqual({group["outcome"] for group in cold["proofs"]},
+                         {"turn_completed", "turn_interrupted"})
+
+    def test_direct_terminal_readonly_preserves_history(self):
+        self.server.direct = True
+        solo = self.owner("solo", direct=False, irc_v2=False)
+        view, journal, *_ = solo
+        receipt = view.result(view.submit(solo[6], request=solo[5]))
+        self.assertEqual(receipt["status"], "committed")
+        self.completed(view, receipt["seq"])
+        view.close()
+        terminal = ProtectedHistoryTests.managed_attach(self, journal.parents[3] / "frozen.ini",
+                                                        journal)
+        terminal.until("›".encode(), 8)
+        before = journal.read_bytes()
+        calls = len(self.server.calls)
+        refusal = b"Read-only prompts are unavailable when you start on Codex subscription."
+        for line in (b"/ro unsupported fixture query\r", b"/q /ro unsupported fixture query\r"):
+            with self.subTest(line=line):
+                terminal.output.clear()
+                os.write(terminal.master, line)
+                terminal.until(refusal, 4)
+                self.assertEqual(journal.read_bytes(), before)
+                self.assertEqual(len(self.server.calls), calls)
+
+        os.write(terminal.master, b"/q ordinary fixture task\r")
+        terminal.until(b"queued (/next or /q c)", 4)
+        os.write(terminal.master, b"/q 1e\r")
+        terminal.until("edit 1 ›".encode(), 4)
+        before = journal.read_bytes()
+        terminal.output.clear()
+        os.write(terminal.master, b"\x15/ro unsupported fixture replacement\r")
+        terminal.until(refusal, 4)
+        self.assertEqual(journal.read_bytes(), before)
+        self.assertEqual(len(self.server.calls), calls)
+
+    def test_direct_changed_account_stays_held(self):
+        self.server.direct = True
+        solo = self.owner("solo", direct=True, irc_v2=False)
+        view = solo[0]
+        self.server.catalog_seen.clear()
+        self.server.catalog_release.clear()
+        receipt = view.result(view.submit(solo[6], request=solo[5]))
+        self.assertEqual(receipt["status"], "committed")
+        self.assertTrue(self.server.catalog_seen.wait(5))
+        self.write_credential(3600, access=RENEWED_KEY, revision="4" * 32,
+                              account="another-fixture-account")
+        self.server.catalog_release.set()
+        self.completed(view, receipt["seq"])
+        self.assertFalse(any(body is not None for _, body in self.server.calls))
+        bound = self.watermark(view.states[-1])
+        anchor = {"initial": {"seq": receipt["seq"], "id": solo[5]}}
+        self.assertEqual(self.protected(solo, bound, anchor)["type"], "coverage_hold")
+
+    def test_direct_partial_response_stays_held(self):
+        self.server.direct = True
+        self.server.direct_partial = True
+        solo = self.owner("solo", direct=True, irc_v2=False)
+        view = solo[0]
+        receipt = view.result(view.submit(solo[6], request=solo[5]))
+        self.assertEqual(receipt["status"], "committed")
+        self.completed(view, receipt["seq"])
+        self.assertEqual([path for path, body in self.server.calls if body is not None],
+                         [CODEX_PATH + "/responses"])
+        bound = self.watermark(view.states[-1])
+        anchor = {"initial": {"seq": receipt["seq"], "id": solo[5]}}
+        self.assertEqual(self.protected(solo, bound, anchor)["type"], "coverage_hold")
 
 
 if __name__ == "__main__":
     direct = sys.argv[1:] == ["direct"]
     cases = ("test_direct_standard", "test_direct_daybreak", "test_direct_solo",
-             "test_direct_missing_program", "test_direct_rotation_during_catalog_holds_dispatch"
+             "test_direct_missing_program", "test_direct_rotation_during_catalog_holds_dispatch",
+             "test_direct_withdrawn_program_preserves_resume",
+             "test_direct_withdrawn_program_after_tool_preserves_resume",
+             "test_direct_withdrawal_after_goal_requires_pause",
+             "test_direct_withdrawal_with_running_process_stays_held",
+             "test_direct_irc_compaction_is_unavailable",
+             "test_direct_terminal_readonly_preserves_history",
+             "test_direct_changed_account_stays_held", "test_direct_partial_response_stays_held"
              ) if direct else (
         "test_exact_fallback_then_gateway_and_covered_peer_cut",
         "test_shared_renewal_retains_masked_chat_and_cold_proofs",

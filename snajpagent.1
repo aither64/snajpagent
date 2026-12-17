@@ -3160,6 +3160,11 @@ effort before the first request. The supervisor can opt in to Daybreak for
 that primary. Every request checks that choice with the current login.
 Private IRC replies use the configured gateway when it offers the same model
 and effort.
+If the catalog check stops an unsent turn, History retains the masked input.
+Pause any active goal before sending a new message when access returns.
+Fixed subscription sessions decline terminal
+.B /ro
+and IRC compaction.
 .PP
 In a managed session with two selectable profiles, an SV/1 client can require
 the owner to check protected history before accepting input. Copy
@@ -7463,6 +7468,7 @@ summary after that many additional admitted IRC updates, including history and
 membership events. One requests a summary at the next eligible response boundary.
 The instruction supplies optional summary guidance, up to 262144 UTF-8 bytes.
 Settings survive resume. The feature starts disabled.
+Fixed subscription sessions omit this tool.
 .PP
 Each summary request branches from the current request's complete context,
 using the same endpoint, model, reasoning effort and service tier. It runs

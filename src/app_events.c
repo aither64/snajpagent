@@ -1366,6 +1366,7 @@ snag_app_request_build(struct app_state *app, const json_t *steering, unsigned i
     struct snag_context_control control = {.cancelled = snag_app_context_cancelled,
         .opaque = app,
         .irc_supervised = app->irc_supervised,
+        .irc_compaction_disabled = snag_app_irc_compaction_disabled(app),
         .history_orientation = fallback_history_only ? SNAG_HISTORY_ORIENTATION_RECOVERY
                                                      : app->history_orientation,
         .goal_recovery_rebase = fallback_history_only || app->history_recovery_rebase,
