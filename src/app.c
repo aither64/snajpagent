@@ -6515,6 +6515,12 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 goto steered_before_response;
             }
             if (compact_rc == 2 && app->interrupt_requested) goto user_interrupted;
+            /* A soft threshold need not discard restored history. Let the
+             * selected model try it, and recover only on actual overflow. */
+            if (compact_rc == SNAG_APP_COMPACT_REBASE && !over_hard && !repeated_rejection) {
+                skip_proactive_compaction = true;
+                compact_rc = 0;
+            }
             if (compact_rc == SNAG_APP_COMPACT_REBASE ||
                 (compaction_unavailable(compact_rc) && (over_hard || repeated_rejection))) {
                 if (compaction_unavailable(compact_rc)) {

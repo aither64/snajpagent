@@ -4740,8 +4740,9 @@ session history. This bounds verbatim context carried between compactions, inclu
 IRC updates and host context. A model, endpoint or account change rebuilds earlier
 history when the encrypted result cannot be reused and the history fits.
 The request labels restored history, which can increase its input size.
-If automatic compaction would move the checkpoint back into the archive, the
-session continues from durable history instead. Completed tool results remain
+If automatic fitting for a capacity or request-size limit would move the
+checkpoint backward, the session continues from durable history. A soft
+threshold leaves the checkpoint in place and tries the restored request. Completed tool results remain
 history rather than instructions to execute again. API providers use the separate
 Responses compact endpoint. Set
 .B native_compaction=false
@@ -5544,7 +5545,8 @@ durable history is retained. Normal same-model compaction remains available,
 and a provider/model/account switch retains a portable plaintext summary where
 it fits. When an encrypted checkpoint cannot be reused, the new binding can restore
 archived history that fits. If fitting would move the checkpoint backward, the
-session uses history-oriented recovery and keeps earlier work available through
+session uses history-oriented recovery for an actual capacity or request-size
+limit. Earlier work remains available through
 .BR read_session_history .
 .TP
 .B native_compaction
