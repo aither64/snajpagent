@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import select
+import socket
 import stat
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import uuid
 from pathlib import Path
 
 import test_history_helper as history
+import test_managed_irc as managed_irc
 from store_history import read_boundary, read_events
 from test_provider_https import event
 from test_session_view import BINARY
@@ -52,8 +54,20 @@ class SnapshotTests(unittest.TestCase):
     managed_attach = history.ProtectedHistoryTests.managed_attach
     stop_managed = history.ProtectedHistoryTests.stop_managed
 
+    def file_frontend(self, args):
+        packet = managed_irc.ManagedIRCTests.host_definition(self)
+        parent, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        self.addCleanup(parent.close)
+        with child:
+            for endpoint in (parent, child):
+                endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            parent.sendall(packet)
+            return self.managed_new_frontend(self.root, [
+                *args, "--host-tool-v1", hashlib.sha256(packet).hexdigest(),
+            ], auxiliary_fd=child.fileno())
+
     def exchange(self, prompt=PROMPT, answer=ANSWER, refusal=False, annotation=None, policy=False,
-                 selectable=False):
+                 selectable=False, file_lane=False):
         scratch = tempfile.TemporaryDirectory(prefix="snag-snapshot-")
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name).resolve()
@@ -122,17 +136,24 @@ exact_token_count = false
         commitment = request + digest(prompt)
         if annotation:
             commitment += private_digest(annotation)
-        sid, front, master = self.managed_new_frontend(self.root, [
+        args = [
             "--internal-managed-new-v1", "--dotdir", str(self.dotdir), "--config",
             str(configuration), "--auth-dir", str(authdir), "--name", "Snapshot fixture",
             "--config-sha256", digest(text), "--initial-sha256", digest(commitment),
             *(["--allow-primary-selection"] if selectable else []),
             *(["--goal-policy-v1"] if policy else []),
-        ])
+        ]
+        if file_lane:
+            sid, front, master = self.file_frontend(args)
+        else:
+            sid, front, master = self.managed_new_frontend(self.root, args)
         self.session = sid
         directory = self.dotdir / "sessions" / sid
         self.journal = directory / "journal.bin"
         observer = self.managed_new_observer(directory, front)
+        if file_lane:
+            self.file_front = front
+            self.file_observer = observer
         self.wait_terminal(master.fileno(), b"READY>")
         master.close()
         front.wait(timeout=8)
@@ -155,7 +176,7 @@ exact_token_count = false
         result = owner.result(owner.submit(prompt, request=request, **options))
         self.assertEqual((result["status"], result["event"]), ("committed", "input_received"))
         self.closed = self.wait_event(self.journal, "turn_completed")
-        expected_seq = self.closed["seq"] + bool(annotation)
+        expected_seq = self.closed["seq"] + bool(annotation or file_lane)
         state = owner.until("state", lambda message: not message["state"]["active"] and
                             message["state"]["seq"] == expected_seq)["state"]
         if annotation:
@@ -1250,6 +1271,219 @@ exact_token_count = false
         self.assertEqual(len(self.provider.requests), 2)
         self.assertEqual(self.provider.catalog_requests, [])
         self.stop_managed(self.owner)
+
+    def test_rejected_file_input_leaves_history_and_resume_unannotated(self):
+        self.exchange(file_lane=True)
+        owner, journal = self.owner, self.journal
+        path = self.root / "rejected-attachment.txt"
+        path.write_text("synthetic rejected attachment")
+        suffix = "Attached local files:\n" + json.dumps([
+            {"name": path.name, "size": path.stat().st_size, "path": str(path)},
+        ], indent=2)
+        annotation = {"visible_bytes": 0, "literals": [str(path)]}
+        measured = "Measure an ordinary turn"
+        at_threshold = "Close at the checkpoint threshold"
+        after_resume = "Continue without attachments"
+
+        def respond(handler, request, sequence):
+            prompt = self.provider.latest_user(request)
+            self.assertIn(prompt, (measured, at_threshold, after_resume))
+            self.assertNotIn(suffix, [row.get("content") for row in request["input"]])
+            answer = str(path) if prompt == after_resume else "Ordinary fixture answer"
+            body = history.ProtectedHistoryTests.snapshot_response(sequence, answer, "plain")
+            self.provider.reply(handler, body, close_header=True)
+
+        self.provider.runtime_handler = respond
+
+        def plain_turn(controller, prompt):
+            request = controller.direct_request(prompt, read_boundary(journal))
+            controller.send(**request)
+            receipt = controller.result(request["id"])
+            self.assertEqual(receipt["status"], "committed", receipt)
+            self.assertNotIn("private_input_sha256", receipt["expected"])
+            close = self.wait_event(journal, "turn_completed", after=receipt["seq"])
+            controller.until("state", lambda message: not message["state"]["active"] and
+                             message["state"]["seq"] == close["seq"] + 1)
+            return read_boundary(journal)
+
+        starting = self.scope["watermark"]["seq"]
+        completed = plain_turn(owner, measured)["seq"]
+        span = completed - starting
+        checkpoint = history.ProtectedHistoryTests.checkpoint_sequence(journal)
+        threshold = checkpoint + 128
+        self.assertLess(completed, threshold - span)
+        for seq in range(completed, threshold - span):
+            renamed = owner.result(owner.command(f"/session name Fixture {seq}"))
+            self.assertEqual((renamed["status"], renamed["outcome"]), ("completed", "ok"))
+        bound = plain_turn(owner, at_threshold)
+        self.assertEqual(bound["seq"], threshold)
+        self.assertEqual(history.ProtectedHistoryTests.checkpoint_sequence(journal), checkpoint)
+
+        events = read_events(journal)
+        attempt = owner.direct_request(suffix, bound, private_input=annotation)
+        owner.send(**attempt)
+        refused = owner.result(attempt["id"])
+        self.assertEqual((refused["status"], refused["seq"], refused["draft_cleared"]),
+                         ("rejected", 0, 0), refused)
+        cut = read_boundary(journal)
+        self.assertEqual(cut["seq"], threshold + 1)
+        self.assertEqual(history.ProtectedHistoryTests.checkpoint_sequence(journal), cut["seq"])
+        self.assertEqual(read_events(journal), events)
+        self.assertEqual(len(self.provider.requests), 3)
+
+        shown = owner.result(owner.command("/history 1"))
+        self.assertEqual((shown["status"], shown["outcome"]), ("completed", "ok"), shown)
+        operation = uuid.uuid4().hex
+        owner.send(type="prepare_shutdown", id=operation, generation=owner.generation,
+                   session=self.session, instance=owner.capabilities["instance"], watermark=cut)
+        prepared = owner.result(operation)
+        self.assertEqual((prepared["status"], prepared["direct_covered"]), ("prepared", True))
+        self.file_front.close()
+        self.assertTrue(select.select([self.file_observer.fixture_pidfd], [], [], 5)[0])
+        original = journal.read_bytes()
+
+        identities = [item.stat() for item in (journal.parent, journal.with_name("lock"), journal)]
+        token = ":".join(str(n) for item in identities for n in (item.st_dev, item.st_ino))
+        token += ":{seq}:{end}:{sha256}".format(**cut)
+        token += ":{seq}:{id}".format(**self.scope["initial"])
+        sid, front, master = self.file_frontend([
+            "--internal-managed-new-v1", "--dotdir", str(self.dotdir),
+            "--config", str(self.configuration), "--auth-dir", str(self.authdir),
+            "--resume", self.session, "--config-sha256", digest(self.configuration_text),
+            "--resume-cut", token,
+        ])
+        self.assertEqual(sid, self.session)
+        self.wait_terminal(master.fileno(), b"READY>")
+        master.close()
+        front.wait(timeout=8)
+        self.assertEqual(journal.read_bytes(), original)
+        resumed = history.View(journal.parent)
+        self.addCleanup(resumed.close)
+        resumed.bind()
+        self.assertEqual(len(self.provider.requests), 3)
+        final = plain_turn(resumed, after_resume)
+        frame = history.ProtectedHistoryTests.pair_request(self.scope, final)
+        frame.update(turns=1, sealed=cut, instance=resumed.capabilities["instance"])
+        page, = self.replies(frame)
+        self.assertEqual(page["type"], "protected_turns_page", page)
+        self.assertEqual([row["text"] for row in page["rows"][-2:]], [after_resume, str(path)])
+        self.assertNotIn("private_input_sha256", page["proofs"][-1]["input"])
+        self.assertEqual(len(self.provider.requests), 4)
+        self.stop_managed(resumed)
+
+    def test_files_survive_managed_shutdown_and_repeated_restore(self):
+        self.exchange(file_lane=True)
+        owner = self.owner
+        front, observer = self.file_front, self.file_observer
+        journal = self.journal
+        attachment = self.root / 'fixture-"attachment".txt'
+        attachment.write_text("synthetic retained file bytes")
+        escaped = json.dumps(str(attachment), ensure_ascii=False)[1:-1]
+        entry = {"name": attachment.name, "size": attachment.stat().st_size,
+                 "path": str(attachment)}
+        suffix = "Attached local files:\n" + json.dumps([entry], ensure_ascii=False, indent=2)
+        second = self.root / "fixture-second.txt"
+        second.write_text("second synthetic retained file")
+        another = {"name": second.name, "size": second.stat().st_size, "path": str(second)}
+        caption = "Continue with these files"
+        followup = caption + "\u00a0\n\nAttached local files:\n"
+        followup += json.dumps([entry, another], ensure_ascii=False, indent=2)
+        annotation = {"visible_bytes": 0, "literals": [str(attachment), escaped]}
+        repeated = {"visible_bytes": len(caption.encode()),
+                    "literals": [str(attachment), escaped, str(second)]}
+
+        def reply(handler, request, sequence):
+            latest = self.provider.latest_user(request)
+            if sequence == 2:
+                self.assertEqual(latest, suffix)
+                body = self.provider.function_body(
+                    sequence, "read-attachment", "read_file",
+                    {"path": str(attachment), "start_line": None, "end_line": None}).encode()
+            else:
+                self.assertIn(suffix, [row.get("content") for row in request["input"]])
+                if sequence == 3:
+                    self.assertIn("synthetic retained file bytes", json.dumps(request["input"]))
+                else:
+                    self.assertEqual(latest, followup)
+                answer = "Read " + str(attachment) + " and " + escaped
+                if sequence == 4:
+                    answer += " and " + str(second)
+                body = history.ProtectedHistoryTests.snapshot_response(sequence, answer, "plain")
+            self.provider.reply(handler, body, close_header=True)
+
+        self.provider.runtime_handler = reply
+
+        def send(text, *, private_input=None):
+            options = {"private_input": private_input} if private_input else {}
+            request = owner.direct_request(text, read_boundary(journal), **options)
+            owner.send(**request)
+            receipt = owner.result(request["id"])
+            self.assertEqual(receipt["status"], "committed", receipt)
+            owner.until("state", lambda envelope:
+                        not envelope["state"]["active"] and
+                        envelope["state"].get("last_completed_response", {}).get("seq", 0) >
+                        receipt["seq"])
+            return receipt
+
+        sent = send(suffix, private_input=annotation)
+        self.assertEqual(sent["expected"]["private_input_sha256"], private_digest(annotation))
+        initial = self.scope["initial"]
+        sealed = None
+        for expected_requests in (3, 4):
+            cut = read_boundary(journal)
+            original = journal.read_bytes()
+            operation = uuid.uuid4().hex
+            owner.send(type="prepare_shutdown", id=operation, generation=owner.generation,
+                       session=self.session, instance=owner.capabilities["instance"], watermark=cut)
+            proof = owner.result(operation)
+            self.assertEqual(proof["status"], "prepared", proof)
+            self.assertIs(proof["direct_covered"], True)
+            self.assertEqual((proof["initial_seq"], proof["initial_request_id"]),
+                             (initial["seq"], initial["id"]))
+            page_request = history.ProtectedHistoryTests.pair_request(self.scope, cut)
+            page_request.update(turns=1)
+            if sealed:
+                page_request.update(sealed=sealed, instance=owner.capabilities["instance"])
+            page, = self.replies(page_request)
+            self.assertEqual(page["type"], "protected_turns_page")
+            self.assertEqual(page["proofs"][1]["input"]["private_input_sha256"],
+                             private_digest(annotation))
+            visible = [row["text"] for row in page["rows"] if row["role"] == "user"]
+            self.assertEqual(visible, [PROMPT, ""] if not sealed else [PROMPT, "", caption])
+            encoded = json.dumps(page)
+            for private in (str(attachment), escaped, str(second), "Attached local files"):
+                self.assertNotIn(private, encoded)
+            front.close()
+            self.assertTrue(select.select([observer.fixture_pidfd], [], [], 5)[0])
+            self.assertEqual(journal.read_bytes(), original)
+            identities = [path.stat() for path in
+                          (journal.parent, journal.with_name("lock"), journal)]
+            token = ":".join(str(n) for item in identities for n in (item.st_dev, item.st_ino))
+            token += ":{seq}:{end}:{sha256}".format(**cut)
+            token += f":{initial['seq']}:{initial['id']}"
+            sid, front, master = self.file_frontend([
+                "--internal-managed-new-v1", "--dotdir", str(self.dotdir),
+                "--config", str(self.configuration), "--auth-dir", str(self.authdir),
+                "--resume", self.session, "--config-sha256", digest(self.configuration_text),
+                "--resume-cut", token,
+            ])
+            self.assertEqual(sid, self.session)
+            observer = self.managed_new_observer(journal.parent, front)
+            terminal = self.wait_terminal(master.fileno(), b"READY>")
+            self.assertNotIn(str(attachment).encode(), terminal)
+            master.close()
+            front.wait(timeout=8)
+            owner.close()
+            owner = history.View(journal.parent)
+            self.addCleanup(owner.close)
+            owner.bind()
+            self.assertEqual(read_boundary(journal), cut)
+            self.assertEqual(len(self.provider.requests), expected_requests)
+            if expected_requests == 3:
+                follow = send(followup, private_input=repeated)
+                self.assertEqual(follow["expected"]["private_input_sha256"], private_digest(repeated))
+            sealed = cut
+        self.stop_managed(owner)
 
     def test_negotiated_turns_continue_from_captured_compaction(self):
         self.exchange()
