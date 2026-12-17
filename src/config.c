@@ -980,6 +980,7 @@ parse_setting(struct parse_state *state, const char *key, const char *value)
             3600000},
         {SECTION_PROVIDER, "native_compaction", SET_BOOL, &provider->native_compaction, 0, 0},
         {SECTION_PROVIDER, "fallback_daybreak", SET_BOOL, &provider->fallback_daybreak, 0, 0},
+        {SECTION_PROVIDER, "primary_daybreak", SET_BOOL, &provider->primary_daybreak, 0, 0},
         {SECTION_PROVIDER, "leading_instructions", SET_BOOL, &provider->leading_instructions, 0, 0},
         {SECTION_PROVIDER, "openrouter_referer", SET_HEADER, provider->openrouter_referer, 0,
             sizeof(provider->openrouter_referer)},
@@ -1565,12 +1566,20 @@ config_has_literals(const struct snag_config *config)
 }
 
 static int
-validate_config(struct snag_config *config, bool private_file, char *error, size_t error_size)
+validate_config(struct snag_config *config, bool private_file, bool managed,
+    char *error, size_t error_size)
 {
     if (config_has_literals(config) && !private_file)
         return snag_fail(error, error_size, EACCES,
             "literal secrets require an owner-private configuration file (0600)");
     for (size_t i = 0; i < config->provider_count; ++i) {
+        const struct snag_provider_config *provider = &config->providers[i];
+        if (provider->primary_daybreak && (!managed || provider->auth != SNAG_AUTH_CHATGPT ||
+                strcmp(provider->name, "codex") || strcmp(provider->name, config->provider) ||
+                provider->fallback_daybreak || config->fallback_model[0])) {
+            return snag_fail(error, error_size, EINVAL,
+                "primary_daybreak requires a fixed managed Codex primary");
+        }
         if (config->providers[i].fallback_daybreak &&
             config->providers[i].auth != SNAG_AUTH_CHATGPT)
             return snag_fail(error, error_size, EINVAL,
@@ -1680,7 +1689,7 @@ load_config_file(struct snag_config *config, const char *explicit_path, const ch
         }
     }
     if (read_rc == 0 && parse_file(config, (char *)text.data, error, error_size) < 0) goto out;
-    rc = validate_config(config, read_rc != 0 || private_file, error, error_size);
+    rc = validate_config(config, read_rc != 0 || private_file, sha256 != NULL, error, error_size);
     if (rc == 0 && dotdir) {
         for (size_t i = 0u; i < config->provider_count; ++i) {
             struct snag_provider_config *provider = &config->providers[i];
@@ -1741,7 +1750,7 @@ validate_config_text(const struct snag_buf *text, const char *path, bool private
         goto out;
     }
     if (parse_file(&candidate, copy, error, error_size) < 0) goto out;
-    rc = validate_config(&candidate, private_file, error, error_size);
+    rc = validate_config(&candidate, private_file, false, error, error_size);
 out:
     snag_config_free(&candidate);
     snag_secret_clear(copy, text->len);

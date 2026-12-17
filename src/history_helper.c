@@ -2319,7 +2319,7 @@ protected_restore_record(void *opaque, const struct snag_binary_record *record, 
     const char *type, json_t *data)
 {
     struct protected_restore *restore = opaque;
-    bool mixed = restore->pager->turn.mixed;
+    bool bound = restore->pager->turn.mixed || restore->pager->turn.direct_subscription;
     if (restore->chat_masks && snag_string_in(type, "irc_event irc_event_v2") &&
         !protected_chat_record(restore, type, data)) {
         return snag_errno(ENOTSUP);
@@ -2330,28 +2330,28 @@ protected_restore_record(void *opaque, const struct snag_binary_record *record, 
             !snag_strcpy(restore->model, sizeof(restore->model), snag_json_string(data, "model"))) {
             return snag_errno(ENOTSUP);
         }
-        if (mixed && (!protected_restore_selection(restore, data) ||
+        if (bound && (!protected_restore_selection(restore, data) ||
                 !snag_strcpy(restore->effort, sizeof(restore->effort),
                     snag_json_string(data, "effort")))) {
             return snag_errno(ENOTSUP);
         }
-    } else if (mixed && type && !strcmp(type, "turn_started")) {
+    } else if (bound && type && !strcmp(type, "turn_started")) {
         if (!protected_restore_selection(restore, json_object_get(data, "config"))) {
             return snag_errno(ENOTSUP);
         }
-    } else if (mixed && type && !strcmp(type, "turn_fallback_started")) {
+    } else if (bound && type && !strcmp(type, "turn_fallback_started")) {
         if (!protected_restore_selection(restore, data)) return snag_errno(ENOTSUP);
     } else if (type && !strcmp(type, "response_completed")) {
         const char *scope = snag_json_string(data, "continuation_scope");
-        if ((mixed && !scope) || !restore->scope(restore->opaque, restore->provider,
-                restore->model, mixed ? restore->effort : NULL, scope)) {
+        if ((bound && !scope) || !restore->scope(restore->opaque, restore->provider,
+                restore->model, bound ? restore->effort : NULL, scope)) {
             return snag_errno(ENOTSUP);
         }
         restore->completed = true;
     } else if (type && !strcmp(type, "compaction_started")) {
         const char *model = snag_json_string(data, "compaction_model");
         const char *scope = snag_json_string(data, "continuation_scope");
-        if ((mixed && !scope) || !restore->scope(restore->opaque, NULL, model, NULL, scope)) {
+        if ((bound && !scope) || !restore->scope(restore->opaque, NULL, model, NULL, scope)) {
             return snag_errno(ENOTSUP);
         }
     }
@@ -2372,7 +2372,8 @@ writer_at_cut(const struct snag_session *writer, const struct snag_journal_curso
 int
 snag_history_restore_protected_turns(struct snag_store *store, struct snag_session *writer,
     const struct snag_journal_cursor *cut, uint64_t original, const char *request,
-    const json_t *startup, bool mixed, const struct snag_wire_secrets *chat_masks,
+    const json_t *startup, bool mixed, bool direct_subscription,
+    const struct snag_wire_secrets *chat_masks,
     snag_protected_scope_fn scope, void *opaque, struct snag_protected_turn *restored)
 {
     snag_file_info directory, journal;
@@ -2391,7 +2392,9 @@ snag_history_restore_protected_turns(struct snag_store *store, struct snag_sessi
         &input, NULL, NULL, startup, true);
     if (!pager) return -1;
     pager->turn.mixed = mixed;
-    if (mixed) pager->clean_possible = false;
+    pager->turn.direct_subscription = direct_subscription;
+    bool bound = mixed || direct_subscription;
+    if (bound) pager->clean_possible = false;
     pager->read.restoring = true;
     pager->read.deadline = snag_monotonic_ms() + 5000u;
     pager->read.last = cut->next_seq - 1u;
@@ -2408,7 +2411,7 @@ snag_history_restore_protected_turns(struct snag_store *store, struct snag_sessi
         if (!rc) break;
     }
     bool empty = startup && pager->startup_verified && pager->startup_passive && !pager->count;
-    bool closed = rc == 0 && (empty || ((mixed || restore.completed) && pager->count)) &&
+    bool closed = rc == 0 && (empty || ((bound || restore.completed) && pager->count)) &&
         pager->turn_possible && !pager->turn_close &&
         !pager->turn.start && !pager->turn.input && !pager->turn.compact[0] &&
         pager->count == writer->turn_count && checked == cut->next_seq - 1u &&

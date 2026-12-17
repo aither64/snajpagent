@@ -3151,8 +3151,15 @@ Policy and authorization failures stop the attempt. The next request uses
 the selected primary again.
 .B fallback_daybreak
 requires the subscription catalog to confirm access to the requested
-model, effort and Daybreak program. Selecting the subscription as the
-primary leaves fallback and Daybreak off.
+model, effort and Daybreak program. Switching a selectable session to the
+subscription leaves fallback and Daybreak off.
+.PP
+A supervisor can start a fixed managed session on the Codex subscription.
+The owner's current subscription catalog must offer its model and reasoning
+effort before the first request. The supervisor can opt in to Daybreak for
+that primary. Every request checks that choice with the current login.
+Private IRC replies use the configured gateway when it offers the same model
+and effort.
 .PP
 In a managed session with two selectable profiles, an SV/1 client can require
 the owner to check protected history before accepting input. Copy
@@ -5668,6 +5675,15 @@ If the catalog cannot confirm access or the provider rejects the fallback,
 the turn reports the error and stops the automatic attempt.
 An accepted response confirms that the request completed with the option set.
 The provider controls which treatment serves the response.
+.TP
+.B primary_daybreak
+Boolean. Default: false. A supervisor can set this on the fixed managed
+.B codex
+primary with
+.BR auth=chatgpt .
+The account must advertise a Daybreak program for the selected model and
+reasoning effort. Snajpagent prefers Blue when both programs are available.
+If the catalog cannot confirm access, the request stops before inference.
 .TP
 .B connect_timeout_ms
 Connect timeout, 1000 through 120000.  Default: 30000.

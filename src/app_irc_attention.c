@@ -218,7 +218,7 @@ static bool
 private_profile(const struct app_state *app)
 {
 #if SNAJPAGENT_VM
-    if (app->managed_team_fallback) {
+    if (snag_app_typed_subscription(app)) {
         return app->protected_turn.enabled && !app->irc_history_sources_changed;
     }
 #endif
@@ -407,6 +407,16 @@ private_start(struct app_state *app, const struct snag_provider_config *provider
 {
     const char *model = app->session.default_model;
     const char *effort = snag_app_resolve_effort(app->session.default_effort);
+#if SNAJPAGENT_VM
+    if (app->managed_direct) {
+        provider = &app->config->providers[0];
+        if (!effort || strcmp(snag_config_model_upstream(provider, model), model) ||
+            !snag_model_primary_allowed(NULL, app->config, provider,
+                snag_provider_catalog_protocol(provider), model, effort)) {
+            return;
+        }
+    }
+#endif
     if (!provider || provider->auth != SNAG_AUTH_API_KEY || !provider->api_key.retained ||
         !provider->api_key.snapshot || provider->fallback_daybreak || !effort ||
         !private_available(app, &sources[0].target, sources[0].endpoint))
@@ -440,10 +450,10 @@ private_start(struct app_state *app, const struct snag_provider_config *provider
         goto out;
     }
 #if SNAJPAGENT_VM
-    if (app->managed_team_fallback) {
-        after = app->managed_team_fallback_raw_after;
+    if (snag_app_typed_subscription(app)) {
+        after = app->managed_private_after;
         if (strcmp(job->credential.value, provider->api_key.snapshot) ||
-            !snag_app_team_fallback_masks(app, &job->secrets, deadline, NULL)) {
+            !snag_app_managed_chat_masks(app, &job->secrets, deadline, NULL)) {
             goto out;
         }
     } else
@@ -457,7 +467,7 @@ private_start(struct app_state *app, const struct snag_provider_config *provider
     message = json_stringn((const char *)chat.data, chat.len);
     if (!message) goto out;
 #if SNAJPAGENT_VM
-    if (app->managed_team_fallback &&
+    if (snag_app_typed_subscription(app) &&
         snag_wire_value_redact(&message, &job->secrets.wire, SNAG_WIRE_BODY_MAX,
             job->error, sizeof(job->error)) < 0) {
         goto out;
@@ -498,10 +508,10 @@ private_answer(struct app_state *app, struct app_irc_job *job)
             return;
     }
 #if SNAJPAGENT_VM
-    if (app->managed_team_fallback) {
+    if (snag_app_typed_subscription(app)) {
         struct snag_secret_set current = {0};
         uint64_t deadline = snag_monotonic_ms() + 1000u;
-        bool covered = snag_app_team_fallback_masks(app, &current, deadline, NULL) &&
+        bool covered = snag_app_managed_chat_masks(app, &current, deadline, NULL) &&
             snag_secret_set_merge_until(&job->secrets, &current, deadline, NULL, 0u) == 0;
         snag_secret_set_free(&current);
         if (!covered) return;
@@ -556,6 +566,10 @@ void
 snag_app_irc_summary_start(struct app_state *app, const struct snag_context_projection *projection,
                           const struct snag_credential *credential)
 {
+#if SNAJPAGENT_VM
+    /* Direct subscription inference requires a current catalog and dispatch proof. */
+    if (app->managed_direct) return;
+#endif
     static const char instruction[] =
         "IRC context compaction branch. Return only a concise summary of the IRC updates "
         "and any previous IRC context summary in this context. The other conversation and "
