@@ -51,6 +51,7 @@ const char *snag_view_conversation_name(const json_t *);
 
 /* Validate a present private annotation against the submitted UTF-8 bytes. */
 int snag_view_private_input_digest(const json_t *, const char *text, char *digest);
+json_t *snag_view_restore_file_input(const char *text, const char *digest, size_t *visible);
 
 struct snag_view_server;
 struct snag_view_callbacks {

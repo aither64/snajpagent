@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- Managed leads with a fixed provider can resume after an immediate file
+  message when Snajpagent can verify the original references and restore
+  the masks.
+
 - Keep long turns available in protected History and Resume when tool markers
   would otherwise fill the turn.
 

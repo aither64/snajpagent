@@ -5,7 +5,9 @@
 #include "irc.h"
 #include "json.h"
 #include "protected_turn.h"
+#include "secret.h"
 #include "secret_source.h"
+#include "session_view.h"
 #include "store.h"
 #include "store_binary_legacy.h"
 #include "store_internal.h"
@@ -1508,6 +1510,8 @@ struct protected_pager {
     struct protected_pair *pairs;
     size_t count, capacity;
     struct snag_protected_turn turn;
+    const struct snag_secret_set *base_masks;
+    struct snag_secret_set *file_masks;
     uint64_t turn_close;
     bool fork_seen, negotiated_turns, clean_possible, turn_possible;
     bool startup_verified, startup_passive;
@@ -1824,7 +1828,8 @@ turn_input_matches(struct protected_pager *pager, const json_t *input, const cha
         return !turn->input_irc &&
             snag_json_exact_keys(input, private_digest ?
                 "seq source request private_input_sha256" : "seq source request") &&
-            (!private_digest || (!pager->read.restoring && digest &&
+            (!private_digest || ((!pager->read.restoring || (pager->file_masks && !first)) &&
+                digest &&
                 strlen(digest) == SNAG_SHA256_HEX_LEN &&
                 snag_hex_is_lower(digest, SNAG_SHA256_HEX_LEN))) &&
             request && (first ? !strcmp(pager->request, request) : strcmp(pager->request, request));
@@ -1845,6 +1850,40 @@ turn_instance_matches(struct protected_pager *pager, const char *instance,
         read->sealed_verified = true;
     }
     return true;
+}
+
+static bool
+restore_file_rows(struct protected_pager *pager, const json_t *input, const json_t *rows)
+{
+    if (!pager->read.restoring) return true;
+    const char *digest = snag_json_string(input, "private_input_sha256");
+    struct snag_secret_set *masks = pager->file_masks;
+    size_t visible;
+    uint64_t deadline = pager->read.deadline;
+
+    if (digest) {
+        const char *text = snag_json_string(pager->turn.input, "text");
+        json_t *annotation = snag_view_restore_file_input(text, digest, &visible);
+        bool valid = annotation && masks;
+        if (valid && !masks->checked_config) {
+            masks->checked_config = pager->base_masks->checked_config;
+            valid = snag_secret_set_limit(masks, SNAG_WIRE_BODY_MAX) == 0 &&
+                snag_secret_set_merge_until(masks, pager->base_masks, deadline, NULL, 0u) == 0;
+        }
+        if (valid) {
+            valid = snag_secret_set_retain_literals(masks,
+                json_object_get(annotation, "literals"), deadline) == 0;
+        }
+        json_decref(annotation);
+        if (!valid) return false;
+    }
+    if (!masks || !masks->checked_config) return true;
+
+    json_t *projected = snag_protected_turn_rows(&pager->turn, &masks->wire,
+        digest ? &visible : NULL, deadline);
+    bool exact = projected && json_equal(projected, rows);
+    json_decref(projected);
+    return exact;
 }
 
 static int
@@ -1878,7 +1917,8 @@ protected_turn_receipt(struct protected_pager *pager, const struct snag_binary_r
         turn_input_matches(pager, input, turn->kind, turn->start) &&
         snag_protected_turn_rows_match(turn, rows,
             json_object_get(input, "private_input_sha256") != NULL) &&
-        turn_instance_matches(pager, instance, turn->start, sequence, after);
+        turn_instance_matches(pager, instance, turn->start, sequence, after) &&
+        restore_file_rows(pager, input, rows);
     const char *response;
     json_t *seen;
     json_object_foreach(turn->responses, response, seen) {
@@ -2373,11 +2413,13 @@ int
 snag_history_restore_protected_turns(struct snag_store *store, struct snag_session *writer,
     const struct snag_journal_cursor *cut, uint64_t original, const char *request,
     const json_t *startup, bool mixed, bool direct_subscription,
-    const struct snag_wire_secrets *chat_masks,
-    snag_protected_scope_fn scope, void *opaque, struct snag_protected_turn *restored)
+    const struct snag_wire_secrets *chat_masks, const struct snag_secret_set *base_masks,
+    struct snag_secret_set *restored_masks, snag_protected_scope_fn scope, void *opaque,
+    struct snag_protected_turn *restored)
 {
     snag_file_info directory, journal;
     if (!writer_at_cut(writer, cut) || !scope || (startup && !startup_valid(startup, cut)) ||
+        (restored_masks && (!base_masks || !base_masks->checked_config || startup)) ||
         snag_fstat(writer->dir_fd, &directory) < 0 ||
         snag_fstat(writer->log_fd, &journal) < 0 || journal.st_size != cut->offset)
         return snag_errno(ESTALE);
@@ -2396,6 +2438,8 @@ snag_history_restore_protected_turns(struct snag_store *store, struct snag_sessi
     bool bound = mixed || direct_subscription;
     if (bound) pager->clean_possible = false;
     pager->read.restoring = true;
+    pager->base_masks = base_masks;
+    pager->file_masks = restored_masks;
     pager->read.deadline = snag_monotonic_ms() + 5000u;
     pager->read.last = cut->next_seq - 1u;
     struct protected_restore restore = {

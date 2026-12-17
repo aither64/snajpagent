@@ -1078,6 +1078,103 @@ snag_view_private_input_digest(const json_t *private_input, const char *text, ch
     return 0;
 }
 
+/* Match the whitespace trimming used by the attachment wire producer. */
+static size_t
+file_caption_bytes(const char *text, size_t length)
+{
+    size_t visible = 0u;
+    for (size_t offset = 0u; offset < length;) {
+        uint32_t cp;
+        size_t bytes = snag_utf8_decode((const unsigned char *)text + offset, length - offset, &cp);
+        if (!bytes) return length;
+        offset += bytes;
+        if (!(cp == ' ' || (cp >= 9u && cp <= 13u) || cp == 0x85u || cp == 0xa0u ||
+                cp == 0x1680u || (cp >= 0x2000u && cp <= 0x200au) || cp == 0x2028u ||
+                cp == 0x2029u || cp == 0x202fu || cp == 0x205fu || cp == 0x3000u))
+            visible = offset;
+    }
+    return visible;
+}
+
+static int
+append_file_literal(json_t *literals, json_t *spelling)
+{
+    size_t i;
+    json_t *item;
+    if (!spelling) return -1;
+    json_array_foreach(literals, i, item)
+        if (json_equal(item, spelling)) return 0;
+    return json_array_size(literals) < 100u ? json_array_append(literals, spelling) : -1;
+}
+
+/* The digest binds the suffix to the original annotation. Use the original
+ * spelling of each escaped path so the commitment can be reproduced. */
+json_t *
+snag_view_restore_file_input(const char *text, const char *digest, size_t *visible)
+{
+    static const char path_field[] = "\n    \"path\": \"";
+    const char *suffix = NULL;
+    if (!snag_text_valid(text, 1u, SNAG_MAX_DIRECT_PROMPT)) return NULL;
+    for (const char *next = text; (next = strstr(next, "\n[\n")) != NULL; ++next)
+        suffix = next + 1;
+    if (!suffix) return NULL;
+    const char *heading = suffix - 1;
+    while (heading > text && heading[-1] != '\n') --heading;
+    if (heading == suffix - 1 || (heading != text &&
+            (heading - text < 2 || heading[-2] != '\n')))
+        return NULL;
+    *visible = heading == text ? 0u : file_caption_bytes(text, (size_t)(heading - text - 2));
+
+    json_t *files = json_loads(suffix, JSON_REJECT_DUPLICATES, NULL);
+    json_t *literals = json_array();
+    json_t *annotation = NULL;
+    size_t count = json_array_size(files);
+    if (!literals || !count || count > 100u) goto done;
+    const char *cursor = suffix;
+    for (size_t i = 0u; i < count; ++i) {
+        json_t *file = json_array_get(files, i);
+        json_t *path = json_object_get(file, "path");
+        const char *raw = snag_json_bounded_string(path, SNAG_WIRE_SECRET_MAX);
+        const char *name = snag_json_bounded_string(json_object_get(file, "name"),
+            SNAG_MAX_DIRECT_PROMPT);
+        uint64_t size;
+        const char *field = strstr(cursor, path_field);
+        if (!snag_json_exact_keys(file, "name size path") || !raw || raw[0] != '/' ||
+            !name || !*name || snag_json_integer_u64(file, "size", &size) < 0 || !field)
+            goto done;
+        const char *begin = field + sizeof(path_field) - 1u;
+        const char *end = begin;
+        while (*end && *end != '"') {
+            if (*end++ == '\\' && *end) ++end;
+        }
+        if (!*end || end[1] != '\n' || (size_t)(end - begin) > SNAG_WIRE_SECRET_MAX)
+            goto done;
+        json_t *decoded = json_loadb(begin - 1, (size_t)(end - begin) + 2u,
+            JSON_DECODE_ANY, NULL);
+        bool exact = json_equal(decoded, path);
+        json_decref(decoded);
+        if (!exact || append_file_literal(literals, path) < 0) goto done;
+        json_t *escaped = json_stringn(begin, (size_t)(end - begin));
+        int appended = append_file_literal(literals, escaped);
+        json_decref(escaped);
+        if (appended < 0) goto done;
+        cursor = end + 1;
+    }
+    if (strstr(cursor, path_field)) goto done;
+    annotation = json_pack(
+        "{s:I,s:O}", "visible_bytes", (json_int_t)*visible, "literals", literals);
+    char actual[SNAG_SHA256_HEX_LEN + 1u];
+    if (!annotation || snag_view_private_input_digest(annotation, text, actual) < 0 ||
+        strcmp(actual, digest)) {
+        json_decref(annotation);
+        annotation = NULL;
+    }
+done:
+    json_decref(literals);
+    json_decref(files);
+    return annotation;
+}
+
 static int
 submit(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
 {

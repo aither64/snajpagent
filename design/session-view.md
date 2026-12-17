@@ -409,9 +409,10 @@ continue the verified owner while idle work stays held.
 A selectable lead still uses the protected direct-pair proof when its IRC
 descriptor is inert. Mixed providers also require the original login
 revision, the unchanged gateway key, and a proved gateway completion.
-Both paths check their exact prefix through the sealed watermark and
-withhold Resume if fields were privately annotated or a source cannot be
-verified.
+Both paths check their exact prefix through the sealed watermark. A fixed
+lead on the typed path can restore a later immediate file submission by
+verifying the original annotation and masked turn. Other private annotations
+require their existing coverage and remain held when it is unavailable.
 
 ### Managed queue admission
 
@@ -625,8 +626,16 @@ markers at the existing row limit. It retains the earliest markers that fit and
 validates each tool's start and result before allocating a marker. The writer
 and strict readers derive the same row order and retain the same event
 identities. Earlier readers hold long turns that exceed their reducer limit.
-The scan rebuilds transient protection state but persists no new secret
-or digest. A resumed owner starts idle with automatic work held. It publishes
+
+For a later immediate file input on a fixed typed lead, the scan extracts the
+ordered path spellings and trimmed caption boundary from the committed
+structured suffix. The original annotation digest and masked turn rows must
+match. The scan rebuilds transient protection state. It accumulates the literals
+separately from credential identity and uses them to protect later turns and
+subsequent Resume. Existing private annotations without that evidence still
+hold. The client owns the original file claims and file contents.
+
+A resumed owner starts idle with automatic work held. It publishes
 the current input guard only after the scan succeeds and accepts one guarded
 explicit input before releasing the hold.
 

@@ -549,8 +549,15 @@ service_attachment(struct app_state *app, bool external)
     int rc = 0;
     if (!external && app->attachment_history_pending) {
         app->attachment_history_pending = false;
-        rc = snag_ui_attachment_history(&app->ui, &app->session,
-            app->config->resume_history_turns);
+#if SNAJPAGENT_VM
+        if (app->protected_turn.annotated) {
+            rc = snag_ui_text(&app->ui, SNAG_UI_HOST, "Use protected History for this session.");
+        } else
+#endif
+        {
+            rc = snag_ui_attachment_history(&app->ui, &app->session,
+                app->config->resume_history_turns);
+        }
         if (!rc && app->stream_item_active)
             rc = snag_ui_public_continue(&app->ui, app->execute ? STDERR_FILENO : STDOUT_FILENO);
     }
@@ -1039,32 +1046,25 @@ protected_turn_hold(struct app_state *app)
 
 /* Called while the exact submitting controller is still leased. */
 static bool
-retain_private_input(struct app_state *app, const json_t *annotation, const char *text,
-    char *digest)
+stage_private_input(const struct app_state *app, const json_t *annotation, const char *text,
+    struct snag_secret_set *staged, size_t *visible, char *digest)
 {
     if (!app->protected_turn.enabled ||
         snag_view_private_input_digest(annotation, text, digest) < 0)
         return false;
-    struct snag_secret_set *current = &app->protected_turn.secrets;
-    struct snag_secret_set merged = {.checked_config = current->checked_config};
+    const struct snag_secret_set *current = &app->protected_turn.secrets;
+    staged->checked_config = current->checked_config;
     uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
-    size_t visible = (size_t)json_integer_value(json_object_get(annotation, "visible_bytes"));
+    *visible = (size_t)json_integer_value(json_object_get(annotation, "visible_bytes"));
     struct snag_buf caption = {.max = SNAG_VM_PREVIEW_BYTES};
-    bool retained = snag_secret_set_limit(&merged, SNAG_WIRE_BODY_MAX) == 0 &&
-        snag_secret_set_merge_until(&merged, current, deadline, NULL, 0u) == 0 &&
-        snag_secret_set_retain_literals(&merged, json_object_get(annotation, "literals"),
+    bool valid = snag_secret_set_limit(staged, SNAG_WIRE_BODY_MAX) == 0 &&
+        snag_secret_set_merge_until(staged, current, deadline, NULL, 0u) == 0 &&
+        snag_secret_set_retain_literals(staged, json_object_get(annotation, "literals"),
             deadline) == 0 &&
-        snag_vm_private_caption(&caption, text, strlen(text), visible, &merged.wire, deadline) == 0;
+        snag_vm_private_caption(&caption, text, strlen(text), *visible, &staged->wire,
+            deadline) == 0;
     snag_buf_free(&caption);
-    if (!retained) {
-        snag_secret_set_free(&merged);
-        return false;
-    }
-    snag_secret_set_free(current);
-    *current = merged;
-    app->protected_turn.caption_bytes = visible;
-    app->protected_turn.annotated = true;
-    return true;
+    return valid;
 }
 
 static json_t *
@@ -1235,6 +1235,8 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     const json_t *private_input = managed_first || direct ?
         json_object_get(app->ui.frontend_message, "private_input") : NULL;
     char private_digest[SNAG_SHA256_HEX_LEN + 1u] = "";
+    struct snag_secret_set private_masks = {0};
+    size_t private_caption = 0u;
     bool private_bound = false;
     bool turn_close = app->protected_turn.enabled &&
         snag_string_in(type, "turn_completed turn_completed_silent turn_interrupted");
@@ -1294,8 +1296,8 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
         if (!refusal && private_input) {
             private_bound = generation_lease && app->managed_owner &&
                 (managed_first || submit_origin) &&
-                retain_private_input(app, private_input, snag_json_string(data, "text"),
-                    private_digest);
+                stage_private_input(app, private_input, snag_json_string(data, "text"),
+                    &private_masks, &private_caption, private_digest);
             if (!private_bound) refusal = "private input protection unavailable";
         }
 #endif
@@ -1342,6 +1344,14 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
         }
         if (!committed && starts_managed_goal) app->managed_goal_turn_generation = generation;
 #if SNAJPAGENT_VM
+        /* Only the committed input can supply masks that Resume can recover. */
+        if (!committed && private_bound) {
+            snag_secret_set_free(&app->protected_turn.secrets);
+            app->protected_turn.secrets = private_masks;
+            private_masks = (struct snag_secret_set){0};
+            app->protected_turn.caption_bytes = private_caption;
+            app->protected_turn.annotated = true;
+        }
         tail_lost = tail_gap || app->session.write_failures != writes_failed ||
             app->session.append_rollback_pending || private_bound;
         /* Close the passive read while the append admission still excludes a
@@ -1354,6 +1364,7 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     if (finish_clock || committed < 0) app->goal_work_clock = 0u;
     else if (start_clock || measured) app->goal_work_clock = clock;
 #if SNAJPAGENT_VM
+    snag_secret_set_free(&private_masks);
     if (submit_lease) snag_ui_view_admission_release(&app->ui);
     if (committed < 0 && (!direct || (admission && admission->attempted)))
         managed_subscription_protection_lost(app);
@@ -5314,6 +5325,10 @@ handle_common_command(
             snag_buf_free(&text);
             return rc;
         }
+#if SNAJPAGENT_VM
+        if (app->protected_turn.annotated)
+            return app_error(app, "Use protected History for this session.");
+#endif
         return app->command_report ?
             snag_ui_history_report(&app->ui, &app->session, count, app->command_report, NULL) :
             snag_ui_history(&app->ui, &app->session, count);
@@ -7905,7 +7920,8 @@ member_resume_sources(struct app_state *app, const struct snag_secret_set *masks
 
 static bool
 member_typed_prefix(struct app_state *app, const struct managed_resume *resume,
-    const struct snag_wire_secrets *chat_masks, struct snag_protected_turn *restored)
+    const struct snag_wire_secrets *chat_masks, const struct snag_secret_set *base_masks,
+    struct snag_secret_set *file_masks, struct snag_protected_turn *restored)
 {
     struct snag_journal_cursor cut = {
         .offset = (int64_t)resume->cut.end, .next_seq = resume->cut.seq + 1u,
@@ -7913,36 +7929,42 @@ member_typed_prefix(struct app_state *app, const struct managed_resume *resume,
     memcpy(cut.prev_sha256, resume->cut.sha256, sizeof(cut.prev_sha256));
     return snag_history_restore_protected_turns(&app->store, &app->session, &cut,
         resume->initial_seq, resume->initial_request, app->ui.managed_peer_startup,
-        app->managed_team_fallback, app->managed_direct, chat_masks, member_resume_scope,
-        app, restored) == 0;
+        app->managed_team_fallback, app->managed_direct, chat_masks, base_masks,
+        app->ui.managed_peer_startup ? NULL : file_masks, member_resume_scope, app, restored) == 0;
 }
 
 static bool
 member_resume_prefix(struct app_state *app, const struct managed_resume *resume,
-    const struct snag_secret_set *masks, struct snag_protected_turn *restored)
+    const struct snag_secret_set *masks, struct snag_secret_set *file_masks,
+    struct snag_protected_turn *restored)
 {
-    return member_resume_sources(app, masks) && member_typed_prefix(app, resume, NULL, restored) &&
+    return member_resume_sources(app, masks) &&
+        member_typed_prefix(app, resume, NULL, masks, file_masks, restored) &&
         member_resume_sources(app, masks);
 }
 
 static bool
 member_resume_restore(struct app_state *app, const struct managed_resume *resume)
 {
-    struct snag_secret_set masks = {0};
+    struct snag_secret_set masks = {0}, file_masks = {0};
     struct snag_protected_turn restored = {0};
     uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
     bool retained = snag_app_typed_subscription(app) ? managed_protected_masks(app, &masks) :
         snag_secret_set_limit(&masks, SNAG_WIRE_BODY_MAX) == 0 &&
         snag_secret_set_build_retained_until(&masks, app->config, NULL,
             deadline, NULL, 0u) == 0;
-    bool verified = retained &&
-        member_resume_prefix(app, resume, &masks, &restored);
-    if (!verified) {
+    if (!retained || !member_resume_prefix(app, resume, &masks, &file_masks, &restored)) {
         snag_protected_turn_close(&restored);
         snag_secret_set_free(&masks);
+        snag_secret_set_free(&file_masks);
         return false;
     }
     app->protected_turn.turn = restored;
+    app->protected_turn.annotated = file_masks.checked_config;
+    if (file_masks.checked_config) {
+        snag_secret_set_free(&masks);
+        masks = file_masks;
+    }
     app->protected_turn.secrets = masks;
     app->protected_turn.enabled = true;
     app->protected_turn.rich = true;
@@ -10985,7 +11007,6 @@ prepare_shutdown_prefix_covered(struct app_state *app, const struct snag_wire_se
     memcpy(resume.initial_request, app->managed_original_input_request,
         sizeof(resume.initial_request));
 
-    if (app->protected_turn.annotated) return false;
     if (managed_typed_resume_lane(app)) {
         if (session->fork || !app->protected_turn.enabled ||
             (!app->protected_turn.covered_turns && !app->ui.managed_peer_startup) ||
@@ -10993,14 +11014,25 @@ prepare_shutdown_prefix_covered(struct app_state *app, const struct snag_wire_se
             app->protected_turn.turn.compact[0])
             return false;
         struct snag_protected_turn restored = {0};
-        bool covered = snag_app_typed_subscription(app) ?
-            member_typed_prefix(app, &resume, chat_masks, &restored) :
-            member_resume_prefix(app, &resume, &app->protected_turn.secrets, &restored);
+        struct snag_secret_set base_masks = {0}, file_masks = {0};
+        bool annotated = app->protected_turn.annotated;
+        bool covered = !annotated || managed_protected_masks(app, &base_masks);
+        const struct snag_secret_set *masks = annotated ? &base_masks :
+            &app->protected_turn.secrets;
+        if (covered) {
+            covered = snag_app_typed_subscription(app) ?
+                member_typed_prefix(app, &resume, chat_masks, masks,
+                    annotated ? &file_masks : NULL, &restored) :
+                member_resume_prefix(app, &resume, masks,
+                    annotated ? &file_masks : NULL, &restored);
+        }
         snag_protected_turn_close(&restored);
+        snag_secret_set_free(&base_masks);
+        snag_secret_set_free(&file_masks);
         return covered;
     }
-    if (!app->direct_history.armed || app->direct_history.ineligible ||
-        app->direct_history.covered_turns != session->turn_count)
+    if (app->protected_turn.annotated || !app->direct_history.armed ||
+        app->direct_history.ineligible || app->direct_history.covered_turns != session->turn_count)
         return false;
     struct managed_resume_scan scan = {0};
     struct snag_secret_set masks = {0};
@@ -13673,8 +13705,13 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     if (snag_app_skills_refresh(&app, error, sizeof(error)) < 0) goto fail;
     (void)snag_ui_history_open(&app.ui, dotdir, app.session.dir_path);
     history_warning(&app);
+    bool replay_history = cli->resume || app.session.fork;
+#if SNAJPAGENT_VM
+    /* Protected history already owns the caption and masked rows for this cut. */
+    replay_history = replay_history && !app.protected_turn.annotated;
+#endif
     if (snag_ui_orientation(&app.ui, &app.session, cli->resume) < 0 ||
-        ((cli->resume || app.session.fork) &&
+        (replay_history &&
             snag_ui_history(&app.ui, &app.session, config.resume_history_turns) < 0) ||
         (cli->resume && snag_goals_status(&app.session) != SNAG_GOAL_NONE &&
             snag_app_goal_command(&app, "/goal", false) < 0) ||

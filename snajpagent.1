@@ -3213,6 +3213,13 @@ When a managed session restarts from a verified direct history, the owner
 rebuilds the credential masks for protected goal fields, queue text and
 new private inputs. The existing scope and admission checks still apply.
 .PP
+Use protected History to read messages with attachments. A managed lead
+with a fixed provider and verified protected turn history can resume after
+an immediate file message if the saved attachment references match the
+original private input digest. On resume, Snajpagent restores the masks
+and keeps the protected captions. The client must verify the original
+file claims before restoring access.
+.PP
 A supervisor can start a separate managed session from one verified
 prompt and final answer. Check
 .B snapshot_ready
