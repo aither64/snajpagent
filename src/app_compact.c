@@ -339,6 +339,13 @@ run_compaction_attempt(struct app_state *app, const char *reason, bool active_pr
             if (errno == EOVERFLOW) goto reduce_source;
             goto out;
         }
+        /* An incompatible opaque checkpoint can force a walk from the start.
+         * Do not turn automatic fitting into a migration of the whole archive. */
+        if (active_prefix && strcmp(reason, "manual") &&
+            projection.source_seq < app->session.compact_seq) {
+            rc = SNAG_APP_COMPACT_REBASE;
+            goto out;
+        }
         if (projection.model_input.bytes == 0u ||
             projection.model_input.bytes > (size_t)INT64_MAX) {
             (void)snag_fail(error, error_size, EINVAL, "compact source has invalid bounds");

@@ -328,7 +328,8 @@ enum {
     SNAG_APP_COUNT_SKIPPED = 3,
     /* Failed request yielded to new input; do not pause armed future turns. */
     SNAG_APP_INPUT_READY = 7,
-    SNAG_APP_COMPACT_DEFERRED = 8
+    SNAG_APP_COMPACT_DEFERRED = 8,
+    SNAG_APP_COMPACT_REBASE = 9
 };
 
 void snag_app_hold_work(struct app_state *);

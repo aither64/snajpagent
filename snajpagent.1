@@ -4738,8 +4738,10 @@ carries recent complete user messages, up to 256,000 encoded bytes. Older or ove
 messages are represented by the encrypted summary; their original text remains in
 session history. This bounds verbatim context carried between compactions, including
 IRC updates and host context. A model, endpoint or account change rebuilds earlier
-history when the encrypted result cannot be reused. The request explicitly labels
-that restoration, which can increase its input size. Completed tool results remain
+history when the encrypted result cannot be reused and the history fits.
+The request labels restored history, which can increase its input size.
+If automatic compaction would move the checkpoint back into the archive, the
+session continues from durable history instead. Completed tool results remain
 history rather than instructions to execute again. API providers use the separate
 Responses compact endpoint. Set
 .B native_compaction=false
@@ -5540,8 +5542,10 @@ native compaction is busy or unavailable. Later compactions recognize the covere
 its start leaves the retained checkpoint overlap. Irreducible current input fails clearly; the
 durable history is retained. Normal same-model compaction remains available,
 and a provider/model/account switch retains a portable plaintext summary where
-it fits. A summary containing encrypted state requires rebuilding its covered
-history under the new binding.
+it fits. When an encrypted checkpoint cannot be reused, the new binding can restore
+archived history that fits. If fitting would move the checkpoint backward, the
+session uses history-oriented recovery and keeps earlier work available through
+.BR read_session_history .
 .TP
 .B native_compaction
 Use the provider's native compaction protocol. Direct ChatGPT/Codex uses an

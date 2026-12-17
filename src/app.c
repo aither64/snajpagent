@@ -6003,6 +6003,12 @@ compaction_unavailable(int rc)
     return rc == SNAG_PROVIDER_COMPACT_BUSY || rc == SNAG_PROVIDER_UNSUPPORTED;
 }
 
+static bool
+compaction_use_history(int rc)
+{
+    return rc == SNAG_APP_COMPACT_REBASE || compaction_unavailable(rc);
+}
+
 static const char *
 next_ready_goal(const struct snag_session *session)
 {
@@ -6316,7 +6322,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                             "native compaction unavailable; recovering from durable history") < 0)
                         goto output_fail;
                 }
-                if (compact_rc != 0 && !compaction_unavailable(compact_rc)) {
+                if (compact_rc != 0 && !compaction_use_history(compact_rc)) {
                     if (app->compaction_bounded) retry->stop_retries = true;
                     result = finish_turn_failure(app, retry, turn_id, NULL, "context",
                         error[0] ? error : "capacity recovery compaction failed",
@@ -6384,7 +6390,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                             "native compaction unavailable; recovering from durable history") < 0)
                         goto output_fail;
                 }
-                if (compact_rc == 0 || compaction_unavailable(compact_rc)) {
+                if (compact_rc == 0 || compaction_use_history(compact_rc)) {
                     if (compacted) {
                         compacted_before_response = true;
                     } else {
@@ -6432,7 +6438,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                             "native compaction unavailable; recovering from durable history") < 0)
                         goto output_fail;
                 }
-                if (compact_rc != 0 && !compaction_unavailable(compact_rc)) {
+                if (compact_rc != 0 && !compaction_use_history(compact_rc)) {
                     if (app->compaction_bounded) retry->stop_retries = true;
                     result = finish_turn_failure(app, retry, turn_id, NULL, "context",
                         error[0] ? error : "input-token count recovery compaction failed",
@@ -6509,11 +6515,14 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 goto steered_before_response;
             }
             if (compact_rc == 2 && app->interrupt_requested) goto user_interrupted;
-            if (compaction_unavailable(compact_rc) && (over_hard || repeated_rejection)) {
-                skip_proactive_compaction = true;
-                if (app_warning(app,
-                        "native compaction unavailable; recovering from durable history") < 0)
-                    goto output_fail;
+            if (compact_rc == SNAG_APP_COMPACT_REBASE ||
+                (compaction_unavailable(compact_rc) && (over_hard || repeated_rejection))) {
+                if (compaction_unavailable(compact_rc)) {
+                    skip_proactive_compaction = true;
+                    if (app_warning(app,
+                            "native compaction unavailable; recovering from durable history") < 0)
+                        goto output_fail;
+                }
                 app->history_orientation = SNAG_HISTORY_ORIENTATION_RECOVERY;
                 app->history_recovery_rebase = true;
                 goto rebuild_request;
