@@ -515,6 +515,18 @@ class ModelFallbackTests(unittest.TestCase):
                                 close_header=True)
 
         self.assert_policy_stop(respond, ['host-model'], code)
+        self.command('/retry', 'The policy-stopped turn cannot be retried.')
+        self.owner.finish(self.owner.initial, b'/exit')
+        resumed = self.owner.start(['--resume', self.owner.sid])
+        self.addCleanup(lambda: self.owner.finish(resumed, b'/exit')
+                        if resumed.process.poll() is None else None)
+        os.write(resumed.master, b'/retry\r')
+        resumed.until(b'The policy-stopped turn cannot be retried.')
+        self.assertEqual(self.models(), ['host-model'])
+        os.write(resumed.master, b'Write a separate fixture worksheet.\r')
+        self.completed()
+        self.assertEqual(self.models(), ['host-model', 'host-model'])
+        self.owner.finish(resumed, b'/exit')
 
     def overload(self, handler):
         body = self.provider.event('response.failed', {'response': {'error': {
