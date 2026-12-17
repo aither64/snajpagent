@@ -319,8 +319,9 @@ snag_voice_instructions(bool native)
             "\nAn active_turn_id identifies unfinished retained work, not proof it is running. "
             "Use the current working_model goal_status and policy_stop when reporting its status. "
             "goal_status describes automatic continuation; fresh user work can run while a goal "
-            "stays paused. A policy stop requires task clarification. Inspect current state "
-            "rather than promise results from held work or repeat historical running commentary. "
+            "stays paused. A provider policy stop closes the affected turn. "
+            "Do not retry or rephrase the refused action. Help with independent work. "
+            "Inspect current state before reporting progress. "
             "\n\n%s to interact with the working model.",
             native ? "Delegate to the client to instruct the existing working model "
                         "in this session"

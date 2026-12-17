@@ -3135,8 +3135,8 @@ cache discovery before the first
 work item preserve lazy session creation.  Repeated
 requests for the same pending control coalesce.  Delete still requires explicit
 confirmation. Commands typed while another foreground control runs are
-considered after it returns. A policy-stopped turn remains parked
-while commands run; provider continuation still requires task clarification.
+considered after it returns. A policy refusal closes the affected turn.
+Submit independent work as a fresh request.
 Presentation, steering and tool yield act on current work.  Text received at an
 idle rollout prompt just before work starts retains its future-turn meaning;
 following commands remain responsive.
@@ -3926,7 +3926,8 @@ Startup and live state include the goal's status and any provider-policy stop.
 A retained unfinished turn can remain idle while its goal is paused or blocked;
 its identity alone does not establish that work is running. Fresh user input can
 request work without resuming automatic goal continuation. Voice status reads
-preserve those holds. Continuing policy-stopped work requires task clarification.
+preserve those holds. A policy refusal closes the affected turn. Voice can
+accept fresh independent work without reopening a refused action.
 Public Realtime exposes inspect_session, read_voice_history, read_working_history,
 submit_input and interrupt_turn. The session owner answers these reads without
 queuing work, steering an active turn or invoking another model. Native voice
