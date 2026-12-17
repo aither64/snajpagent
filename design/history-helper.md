@@ -429,6 +429,42 @@ An earlier cursor keeps the same boundary as the writer appends and closes
 later groups. A verified first page can be empty before any eligible group.
 A missing required receipt at the current close still holds the read.
 
+### Authenticated fixed gateway display
+
+On Linux, `--internal-history-v1 ABS_DOTDIR FULL_NATIVE_ID display` is a
+separate read-only reader for a retained fixed gateway lead with an original
+subscription fallback. The supervisor must authenticate the original
+writer and ordinary input issuances, including the absence of private input
+and additional masking sources, through publication.
+
+The private setup has `config`, `config_sha256`, `auth_dir`, `auth_directory`,
+`owner_start_ms` and `initial_seq`. The start is the authenticated conservative
+host realtime bound for the original owner. The named auth directory and
+selected login must predate that bound. The reader samples privately and
+verifies the gateway value against every checked gateway completion scope,
+including at least one such completion. It rechecks the original sources
+and named journal before returning rows. Secrets stay inside the reader.
+The response to setup is `display_ready` with the native `session`.
+
+Request `watermark`, `directory`, `journal`, `through`, `before` and
+`input_sha256`. The last field hashes the ordered issuance lines through
+the current watermark. The original New line concatenates the decimal input
+sequence and the lowercase SHA-256 of its exact UTF-8 text with a colon.
+Each later line uses sequence, previous byte end, previous journal SHA-256
+and text SHA-256 in that order. Each line ends with a newline.
+
+The `protected_public_page` response echoes the request and identifies the
+exact `page_watermark` at the frozen `through` ancestor. Rows have stable
+native IDs and masked public assistant or refusal text. User rows carry
+only the input event ID and empty text. The supervisor can supply the
+independently verified accepted caption. Older pages keep the frozen cut
+and use `next_before` as an exclusive event boundary. A non-null `final_id`
+identifies an included masked row whose response and item match the latest
+proved turn close at the frozen cut. This display selection supplies no
+turn receipt, shutdown coverage or mutation grant.
+
+### Fixed mixed coding turns
+
 A fixed mixed managed writer uses coding-turn receipts throughout. A fallback
 dispatch follows the same turn's clean failed gateway response and the
 writer's adjacent fallback admission. The subscription dispatch matches the

@@ -5,6 +5,7 @@
 from contextlib import closing
 import errno
 import fcntl
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -20,11 +21,11 @@ import time
 import unittest
 import uuid
 
-from store_history import journal_frames
+from store_history import journal_frames, read_events
 from test_history_helper import ProtectedHistoryTests
 from test_managed_irc import RELEASE, RELEASED
 from test_managed_team_irc import CLIENT, HOST, RUN, RUNNING, ManagedTeamIRCTests, command
-from test_provider_https import response, tool_response
+from test_provider_https import event, response, tool_response
 from test_session_view import BINARY, View
 
 
@@ -40,6 +41,35 @@ OAUTH_PATH = "/oauth/token"
 ACCOUNT = "fixture-native-team-account"
 REVISION = "3" * 32
 WATERMARK = ("seq", "end", "sha256")
+
+
+def long_tool_response():
+    identifier = "fixture-many-tools"
+    text = f"Public commentary {GATEWAY_KEY} then {CODEX_KEY}"
+    part = {"type": "output_text", "text": text, "annotations": []}
+    message = {"id": "public-comment", "type": "message", "role": "assistant",
+               "phase": "commentary", "status": "in_progress", "content": []}
+    position = {"item_id": message["id"], "output_index": 0, "content_index": 0}
+    body = event("response.created", response={"id": identifier, "status": "in_progress",
+                                             "output": []})
+    body += event("response.output_item.added", output_index=0, item=message)
+    body += event("response.content_part.added", **position, part=dict(part, text=""))
+    body += event("response.output_text.delta", **position, delta=text)
+    body += event("response.output_text.done", **position, text=text)
+    message = dict(message, status="completed", content=[part])
+    body += event("response.output_item.done", output_index=0, item=message)
+    items = [message]
+    for ordinal in range(1, 51):
+        item = {"id": f"tool-{ordinal}", "type": "function_call", "status": "completed",
+                "call_id": f"call-{ordinal}", "name": "irc_state", "arguments": "{}"}
+        items.append(item)
+        body += event("response.output_item.added", output_index=ordinal,
+                      item=dict(item, status="in_progress", arguments=""))
+        body += event("response.function_call_arguments.done", output_index=ordinal,
+                      item_id=item["id"], arguments=item["arguments"])
+        body += event("response.output_item.done", output_index=ordinal, item=item)
+    return body + event("response.completed", response={"id": identifier, "status": "completed",
+        "output": items, "usage": {"input_tokens": 1, "output_tokens": 3, "total_tokens": 4}})
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -124,6 +154,13 @@ class Provider(BaseHTTPRequestHandler):
             return
         count = self.record(packet)
         if self.path == GATEWAY_PATH and self.credential(subscription=False):
+            if self.server.long_tools:
+                if count == 1:
+                    return self.reply(long_tool_response())
+                self.server.gateway_seen.set()
+                if not self.server.gateway_release.wait(8):
+                    return self.send_error(500)
+                return self.reply(response(text=f"Public final {CODEX_KEY} then {GATEWAY_KEY}"))
             if self.server.direct:
                 tools = [tool.get("name") for tool in packet.get("tools", [])]
                 if tools != ["irc_send"]:
@@ -182,6 +219,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.failure = "service_unavailable"
         self.server.renew = False
         self.server.direct = False
+        self.server.long_tools = False
         self.server.direct_tool = "irc_state"
         self.server.direct_goal_objective = None
         self.server.direct_partial = False
@@ -782,6 +820,98 @@ operator_nick = operator_{name}
         self.assertEqual(older["proofs"], first_page["proofs"])
         self.assertEqual(older["rows"], first_page["rows"])
 
+    def test_public_display_reads_active_and_closed_long_turn(self):
+        self.server.long_tools = True
+        self.server.gateway_release.clear()
+        time.sleep(0.02)
+        owner_start = time.time_ns() // 1_000_000
+        lead, _, initial, _ = self.start_team()
+        view, journal, *_ = lead
+        identify = ProtectedHistoryTests.file_identity
+        root = journal.parents[3]
+        configuration = root / "frozen.ini"
+        setup = dict(config=str(configuration),
+                     config_sha256=hashlib.sha256(configuration.read_bytes()).hexdigest(),
+                     auth_dir=str(self.auth), auth_directory=identify(self.auth),
+                     owner_start_ms=owner_start, initial_seq=initial)
+
+        text_sha = hashlib.sha256(lead[6].encode()).hexdigest()
+        inputs = [f"{initial}:{text_sha}\n"]
+
+        def display(bound, *, valid_inputs=True):
+            input_sha = hashlib.sha256("".join(inputs).encode()).hexdigest() if valid_inputs else (
+                "0" * 64)
+            request = dict(watermark=bound, directory=identify(journal.parent),
+                           journal=identify(journal), through=bound["seq"], before=0,
+                           input_sha256=input_sha)
+            helper = subprocess.run(
+                [str(BINARY), "--internal-history-v1", str(root / "state"), journal.parent.name,
+                 "display"], input=(json.dumps(setup) + "\n" + json.dumps(request) + "\n").encode(),
+                capture_output=True, timeout=10, cwd=root, env={"HOME": str(root)})
+            self.assertEqual(helper.returncode, 0)
+            self.assert_masked(helper.stdout.decode())
+            reply = [json.loads(line) for line in helper.stdout.splitlines()]
+            if reply == [{"type": "error", "code": "unavailable"}]:
+                return reply[0]
+            ready, page = reply
+            self.assertEqual(ready, {"type": "display_ready", "session": journal.parent.name})
+            if page["type"] == "protected_public_page":
+                self.assertEqual((page["request"], page["page_watermark"]), (request, bound))
+            return page
+
+        self.assertTrue(self.server.gateway_seen.wait(7))
+        active = view.until("state", lambda row: row["state"]["active"] and
+                            row["state"].get("last_completed_response", {}).get("seq", 0) > initial)
+        working = display(self.watermark(active["state"]))
+        self.assertEqual(working["type"], "protected_public_page", working)
+        self.assertEqual(working["rows"][0], {
+            "id": f"event/{initial}/input_received", "role": "user", "text": ""})
+        self.assertIsNone(working["final_id"])
+        self.assertEqual([row["text"] for row in working["rows"][1:]],
+                         ["Public commentary <redacted:secret> then <redacted:secret>"])
+        self.server.gateway_release.set()
+        idle = view.until("state", lambda row:
+            not row["state"]["active"] and row["state"]["seq"] > active["state"]["seq"])["state"]
+        bound = self.watermark(idle)
+        closed = display(bound)
+        self.assertEqual(closed["type"], "protected_public_page", closed)
+        self.assertEqual(closed["rows"][:2], working["rows"])
+        self.assertEqual([row["text"] for row in closed["rows"][2:]],
+                         ["Public final <redacted:secret> then <redacted:secret>"])
+        self.assertEqual(closed["final_id"], closed["rows"][-1]["id"])
+        markers = [record for record in read_events(journal)
+                   if record["type"] in ("tool_started", "tool_finished")]
+        self.assertEqual(len(markers), 100)
+
+        followup = view.direct_request("Next public request", bound)
+        view.send(**followup)
+        receipt = view.result(followup["id"])
+        self.assertEqual(receipt["status"], "committed")
+        idle = view.until("state", lambda row: not row["state"]["active"] and
+                          row["state"].get("last_completed_response", {}).get("seq", 0) >
+                          receipt["seq"])["state"]
+        followed = self.watermark(idle)
+        self.assertEqual(display(followed)["type"], "coverage_hold")
+        text_sha = hashlib.sha256(followup["text"].encode()).hexdigest()
+        seq = receipt["seq"]
+        inputs.append(f"{seq}:{bound['end']}:{bound['sha256']}:{text_sha}\n")
+        latest = display(followed)
+        self.assertEqual(latest["type"], "protected_public_page", latest)
+        self.assertEqual(latest["rows"][:3], closed["rows"])
+        self.assertEqual(latest["rows"][3], {
+            "id": f"event/{seq}/input_received", "role": "user", "text": ""})
+        self.assertEqual(len({row["id"] for row in latest["rows"]}), 5)
+        self.assertEqual(latest["final_id"], latest["rows"][-1]["id"])
+        self.assertEqual(display(followed, valid_inputs=False)["type"], "coverage_hold")
+
+        key = root / "key"
+        key.write_text("changed-fixture-key\n")
+        self.assertEqual(display(followed)["type"], "coverage_hold")
+        key.write_text(GATEWAY_KEY + "\n")
+        self.assertEqual(display(followed)["type"], "protected_public_page")
+        os.setxattr(self.auth / "codex.chatgpt.json", "user.snajpagent.auth-revision", b"4" * 32)
+        self.assertEqual(display(followed), {"type": "error", "code": "unavailable"})
+
     def test_direct_solo(self):
         self.server.direct = True
         self.server.renew = True
@@ -1161,6 +1291,7 @@ if __name__ == "__main__":
              ) if direct else (
         "test_exact_fallback_then_gateway_and_covered_peer_cut",
         "test_legacy_enrollment_gets_one_revision_on_fresh_lead",
+        "test_public_display_reads_active_and_closed_long_turn",
         "test_shared_renewal_retains_masked_chat_and_cold_proofs",
         "test_denial_never_uses_subscription",
         "test_cancel_never_uses_subscription",
