@@ -7073,9 +7073,8 @@ def run_nested_command_cases(binary, root, modes=("nested", "nested-resume", "po
                 terminal.exit()
             elif mode == "policy":
                 terminal.submit("inspect local file")
-                terminal.wait("clarify the task to continue")
-                terminal.send_key("C-c")
-                wait_event_count(state, "turn_interrupted", 1)
+                terminal.wait("Provider policy stopped this turn")
+                wait_event_count(state, "turn_failed", 1)
                 terminal.wait("host-model/medium   ?% ›")
                 before = len(seen)
                 terminal.submit("/model cache")
