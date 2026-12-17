@@ -32,6 +32,7 @@ CODEX_BASE = "https://chatgpt.com/backend-api/codex"
 CODEX_PATH = "/backend-api/codex"
 GATEWAY_PATH = "/v1/responses"
 FALLBACK_MODEL = "gpt-6-luna"
+OTHER_MODEL = "fixture-other-model"
 GATEWAY_KEY = "fixture-native-team-gateway-key"
 CODEX_KEY = "fixture-native-team-subscription-key"
 RENEWED_KEY = "fixture-native-team-renewed-key"
@@ -119,7 +120,7 @@ class Provider(BaseHTTPRequestHandler):
         self.server.catalog_seen.set()
         if not self.server.catalog_release.wait(12):
             return self.reply({"error": {"code": "fixture_timeout"}}, 500)
-        self.reply({"models": [{
+        models = [{
             "slug": FALLBACK_MODEL,
             "visibility": "list",
             "priority": 0,
@@ -127,7 +128,14 @@ class Provider(BaseHTTPRequestHandler):
             "default_reasoning_level": "low",
             "supported_reasoning_levels": [{"effort": "low", "description": "fixture"}],
             "available_access_programs": {"cyber": self.server.catalog_programs},
-        }]})
+        }]
+        if self.server.fixed_primary:
+            models.append(dict(models[0], slug=OTHER_MODEL, priority=1,
+                               default_reasoning_level="high",
+                               supported_reasoning_levels=[
+                                   {"effort": "high", "description": "fixture"}],
+                               available_access_programs={"cyber": self.server.other_programs}))
+        self.reply({"models": models})
 
     def do_POST(self):
         packet = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -214,6 +222,8 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.fill_with_messages = False
         self.server.renew = False
         self.server.direct = False
+        self.server.fixed_primary = False
+        self.server.other_programs = ["standard", "daybreak_blue"]
         self.server.direct_tool = "irc_state"
         self.server.direct_goal_objective = None
         self.server.direct_partial = False
@@ -252,6 +262,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         os.setxattr(credential, "user.snajpagent.auth-revision", revision.encode())
 
     def owner(self, name, peer=False, *, direct=None, refused=False, irc_v2=True, goal_policy=False,
+              fixed_primary=False,
               prompt=f"fixture Team input {GATEWAY_KEY} then {CODEX_KEY}"):
         root = self.root / name
         root.mkdir(mode=0o700)
@@ -268,6 +279,9 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
                     "primary_daybreak = true\n" if direct else "")
         private_pair = (f'[model-limit codex-lb/{FALLBACK_MODEL}]\nreasoning_efforts = ["low"]\n'
                         if direct is not None else "")
+        other_pairs = (f'[model-limit codex-lb/{OTHER_MODEL}]\nreasoning_efforts = ["high"]\n'
+                       f'[model-limit codex/{OTHER_MODEL}]\nreasoning_efforts = ["high"]\n'
+                       if fixed_primary else "")
         config.write_text(f"""[agent]
 provider = {primary}
 model = {model}
@@ -286,7 +300,7 @@ base_url = {CODEX_BASE}
 exact_token_count = false
 {daybreak}[model-limit codex/{FALLBACK_MODEL}]
 reasoning_efforts = ["low"]
-{private_pair}[irc]
+{private_pair}{other_pairs}[irc]
 room_name = team
 model_nick = {name}
 operator_nick = operator_{name}
@@ -295,7 +309,7 @@ operator_nick = operator_{name}
         return self.launch(name, peer=peer, root=root, auth_dir=self.auth,
                            prompt=prompt,
                            environment=self.environment, refused=refused, irc_v2=irc_v2,
-                           goal_policy=goal_policy)
+                           goal_policy=goal_policy, fixed_primary=fixed_primary)
 
     @staticmethod
     def watermark(state):
@@ -833,6 +847,169 @@ operator_nick = operator_{name}
     def test_direct_daybreak(self):
         self.assert_direct_team(True)
 
+    def start_fixed_primary(self, direct):
+        self.server.direct = bool(direct)
+        self.server.fixed_primary = True
+        lead = self.owner("lead", direct=direct, fixed_primary=True, goal_policy=True)
+        peer = self.owner("peer", peer=True, direct=direct)
+        view = lead[0]
+        receipt = view.result(view.submit(lead[6], request=lead[5]))
+        initial = receipt["seq"]
+        self.attach(lead, peer, 1, 1)
+        self.joined_room(lead)
+        command(self, peer, RUN, CLIENT, 0, RUNNING)
+        command(self, lead, RUN, HOST, 0, RUNNING)
+        state = view.until("state", lambda envelope:
+            not envelope["state"]["active"] and
+            envelope["state"].get("last_completed_response", {}).get("seq", 0) > initial)["state"]
+        return lead, peer, initial, state
+
+    @staticmethod
+    def send_primary_selection(view, target, model, effort, revision):
+        operation = uuid.uuid4().hex
+        view.send(type="select_primary", id=operation, generation=view.generation,
+                  session=view.capabilities["session"], instance=view.capabilities["instance"],
+                  expected_settings_revision=revision, provider=target, model=model, effort=effort)
+        return operation
+
+    def assert_fixed_primary_selection(self, direct):
+        lead, peer, initial, state = self.start_fixed_primary(direct)
+        view, journal, *_ = lead
+        config = journal.parents[3] / "frozen.ini"
+        original_config = config.read_bytes()
+        original_peer = tuple(peer[0].states[-1][key] for key in ("provider", "model", "effort"))
+        provider = "codex" if direct else "codex-lb"
+
+        def select_pair(target, model, effort, revision):
+            operation = self.send_primary_selection(view, target, model, effort, revision)
+            return view.result(operation)
+
+        revision = state["settings_revision"]
+        other_provider = "codex-lb" if direct else "codex"
+        self.assertEqual(select_pair(other_provider, OTHER_MODEL, "high", revision)["status"],
+                         "rejected")
+        self.assertEqual(select_pair(provider, OTHER_MODEL, "low", revision)["status"], "rejected")
+        if direct:
+            self.server.other_programs = ["standard"]
+            rejected = select_pair(provider, OTHER_MODEL, "high", revision)
+            self.assertEqual(rejected["status"], "rejected")
+            self.server.other_programs = ["standard", "daybreak_blue"]
+        selected = select_pair(provider, OTHER_MODEL, "high", revision)
+        self.assertEqual((selected["status"], selected["event"]),
+                         ("committed", "model_selection_changed"), selected)
+        self.assertEqual(select_pair(provider, OTHER_MODEL, "high", revision)["status"], "rejected")
+        self.assertEqual(config.read_bytes(), original_config)
+
+        next_input = view.result(view.submit("fixture selected primary"))
+        self.assertEqual(next_input["status"], "committed")
+        view.until("state", lambda envelope:
+            not envelope["state"]["active"] and
+            envelope["state"].get("last_completed_response", {}).get("seq", 0) > next_input["seq"])
+        path, wire = self.server.calls[-1]
+        self.assertEqual(path, CODEX_PATH + "/responses" if direct else GATEWAY_PATH)
+        self.assertEqual((wire["model"], wire["reasoning"]["effort"]), (OTHER_MODEL, "high"))
+        self.assertNotIn("previous_response_id", wire)
+        self.assertEqual(tuple(peer[0].states[-1][key] for key in ("provider", "model", "effort")),
+                         original_peer)
+
+        self.release_team(lead, peer)
+        _, cut, proof, _ = self.seal(lead)
+        self.assertTrue(proof["direct_covered"])
+        paths = (journal.parent, journal.with_name("lock"), journal)
+        identities = ":".join(str(value) for path in paths
+                              for value in (path.stat().st_dev, path.stat().st_ino))
+        resume_cut = (identities + ":{seq}:{end}:{sha256}".format(**cut) +
+                      f":{initial}:{lead[5]}:{proof['auth_revision']}")
+        restored, *_ = self.launch("lead", root=journal.parents[3],
+                                   resume=(journal.parent.name, resume_cut), auth_dir=self.auth,
+                                   environment=self.environment, goal_policy=True,
+                                   fixed_primary=True)
+        self.assertEqual(tuple(restored.states[-1][key] for key in ("provider", "model", "effort")),
+                         (provider, OTHER_MODEL, "high"))
+
+    def test_fixed_gateway_primary_selection(self):
+        self.assert_fixed_primary_selection(None)
+
+    def test_fixed_daybreak_primary_selection(self):
+        self.assert_fixed_primary_selection(True)
+
+    def test_fixed_primary_expired_login_refuses_without_renewal(self):
+        self.write_credential(7)
+        lead, _, _, state = self.start_fixed_primary(True)
+        view, journal, *_ = lead
+        login = self.auth / "codex.chatgpt.json"
+        before = login.read_bytes()
+        revision = login.stat().st_ctime_ns
+        expires = json.loads(before)["expires_at_ms"] / 1000
+        self.assertLess(time.time(), expires)
+        time.sleep(max(0, expires - time.time()) + .02)
+        self.server.renew = True
+        calls = len(self.server.calls)
+        journal_size = journal.stat().st_size
+        operation = self.send_primary_selection(view, "codex", OTHER_MODEL, "high",
+                                                state["settings_revision"])
+        result = view.result(operation)
+        self.assertEqual(len(self.server.calls), calls, "Settings attempted catalog or OAuth")
+        self.assertEqual(login.stat().st_ctime_ns, revision)
+        self.assertEqual(login.read_bytes(), before)
+        self.assertEqual((result["status"], result["seq"]), ("rejected", 0))
+        self.assertEqual(journal.stat().st_size, journal_size)
+
+    def test_fixed_primary_catalog_allows_detach_and_rebind(self):
+        lead, _, _, state = self.start_fixed_primary(True)
+        view, journal, *_ = lead
+        journal_size = journal.stat().st_size
+        self.server.catalog_seen.clear()
+        self.server.catalog_release.clear()
+        try:
+            operation = self.send_primary_selection(view, "codex", OTHER_MODEL, "high",
+                                                    state["settings_revision"])
+            self.assertTrue(self.server.catalog_seen.wait(3))
+            view.peer.settimeout(2)
+            view.send(type="detach", generation=view.generation)
+            view.until("detached")
+            successor = View(journal.parent)
+            self.addCleanup(successor.close)
+            successor.bind()
+            self.assertNotEqual(view.generation, successor.generation)
+        finally:
+            self.server.catalog_release.set()
+        deadline = time.monotonic() + 3
+        while True:
+            result = successor.receipt(operation)
+            if result["status"] != "pending" or time.monotonic() >= deadline:
+                break
+            time.sleep(.02)
+        self.assertEqual((result["status"], result["seq"]), ("rejected", 0))
+        unchanged = successor.states[-1] if successor.states else successor.until("state")["state"]
+        self.assertEqual(unchanged["settings_revision"], state["settings_revision"])
+        self.assertEqual(journal.stat().st_size, journal_size)
+
+    def test_fixed_primary_refuses_login_expiry_during_catalog(self):
+        self.write_credential(7)
+        lead, _, _, state = self.start_fixed_primary(True)
+        view, journal, *_ = lead
+        login = self.auth / "codex.chatgpt.json"
+        revision = login.stat().st_ctime_ns
+        expires = json.loads(login.read_bytes())["expires_at_ms"] / 1000
+        calls = len(self.server.calls)
+        journal_size = journal.stat().st_size
+        self.server.catalog_seen.clear()
+        self.server.catalog_release.clear()
+        try:
+            operation = self.send_primary_selection(view, "codex", OTHER_MODEL, "high",
+                                                    state["settings_revision"])
+            self.assertTrue(self.server.catalog_seen.wait(3))
+            self.assertLess(time.time(), expires)
+            time.sleep(max(0, expires - time.time()) + .02)
+        finally:
+            self.server.catalog_release.set()
+        result = view.result(operation)
+        self.assertEqual((result["status"], result["seq"]), ("rejected", 0))
+        self.assertEqual(len(self.server.calls), calls + 1)
+        self.assertEqual(login.stat().st_ctime_ns, revision)
+        self.assertEqual(journal.stat().st_size, journal_size)
+
     def test_direct_solo(self):
         self.server.direct = True
         self.server.renew = True
@@ -1197,7 +1374,13 @@ operator_nick = operator_{name}
 
 if __name__ == "__main__":
     direct = sys.argv[1:] == ["direct"]
-    cases = ("test_direct_standard", "test_direct_daybreak", "test_direct_solo",
+    fixed_primary = sys.argv[1:] == ["fixed-primary"]
+    cases = ("test_fixed_gateway_primary_selection", "test_fixed_daybreak_primary_selection",
+             "test_fixed_primary_expired_login_refuses_without_renewal",
+             "test_fixed_primary_catalog_allows_detach_and_rebind",
+             "test_fixed_primary_refuses_login_expiry_during_catalog",
+             ) if fixed_primary else (
+             "test_direct_standard", "test_direct_daybreak", "test_direct_solo",
              "test_direct_missing_program", "test_direct_start_with_legacy_enrollment",
              "test_direct_rotation_during_catalog_holds_dispatch",
              "test_direct_withdrawn_program_preserves_resume",
@@ -1207,7 +1390,11 @@ if __name__ == "__main__":
              "test_direct_withdrawal_with_running_process_stays_held",
              "test_direct_irc_compaction_is_unavailable",
              "test_direct_terminal_readonly_preserves_history",
-             "test_direct_changed_account_stays_held", "test_direct_partial_response_stays_held"
+             "test_direct_changed_account_stays_held", "test_direct_partial_response_stays_held",
+             "test_fixed_daybreak_primary_selection",
+             "test_fixed_primary_expired_login_refuses_without_renewal",
+             "test_fixed_primary_catalog_allows_detach_and_rebind",
+             "test_fixed_primary_refuses_login_expiry_during_catalog",
              ) if direct else (
         "test_exact_fallback_then_gateway_and_covered_peer_cut",
         "test_long_tool_turn_keeps_history_fallback_and_resume",
@@ -1219,9 +1406,13 @@ if __name__ == "__main__":
         "test_cancel_during_fallback_catalog_preserves_history",
         "test_missing_daybreak_entitlement_never_sends_response",
         "test_malformed_daybreak_advertisement_cannot_prove_withdrawal",
+        "test_fixed_gateway_primary_selection",
     )
     suite = unittest.TestSuite(ManagedTeamFallback(name) for name in cases)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if result.wasSuccessful() and not result.skipped:
-        print("managed direct subscription package proof passed" if direct else "managed Team fallback: ok")
+        if fixed_primary:
+            print("managed Team fixed primary selection package proof passed")
+        else:
+            print("managed direct subscription package proof passed" if direct else "managed Team fallback: ok")
     raise SystemExit(not result.wasSuccessful() or bool(result.skipped))

@@ -94,6 +94,8 @@ static bool managed_subscription_sources_current(const struct app_state *, char 
 static bool managed_typed_subscription_current(struct app_state *);
 static bool managed_direct_credential_current(const struct app_state *,
     const struct snag_credential *, char *);
+static bool managed_direct_selection_available(struct app_state *, const char *, const char *,
+    char *, char *, size_t);
 static bool managed_direct_unsent_masks(struct app_state *, const struct snag_credential *);
 static int managed_subscription_protection_open(struct app_state *, char *, size_t);
 
@@ -127,6 +129,8 @@ static int managed_primary_command(
     struct app_state *, const char *, const char *, bool *, bool *);
 static bool managed_fixed_fallback(const struct snag_config *,
     struct snag_model_selection *);
+static bool managed_fixed_primary_pair(const struct app_state *,
+    const struct snag_provider_config *, const char *, const char *);
 static const char *direct_input_refusal(struct app_state *, bool);
 #if SNAJPAGENT_VM
 static void refresh_protected_direct(struct app_state *);
@@ -7886,6 +7890,13 @@ member_resume_scope(void *opaque, const char *provider, const char *model, const
 {
     struct app_state *app = opaque;
     const char *gateway = app->config->provider;
+    if (app->managed_fixed_primary_selection &&
+        (!provider || !strcmp(provider, gateway))) {
+        const struct snag_provider_config *primary = snag_config_provider(app->config, gateway);
+        /* The chronological restore check binds model-only compaction to the current pair. */
+        return model && (!provider || managed_fixed_primary_pair(app, primary, model, effort)) &&
+            (scope ? managed_resume_scope(app, gateway, model, scope) : provider != NULL);
+    }
     if (app->managed_direct) {
         const char *primary_effort = snag_app_resolve_effort(app->config->reasoning_effort);
         return model && !strcmp(model, app->config->model) &&
@@ -7930,7 +7941,9 @@ member_typed_prefix(struct app_state *app, const struct managed_resume *resume,
     return snag_history_restore_protected_turns(&app->store, &app->session, &cut,
         resume->initial_seq, resume->initial_request, app->ui.managed_peer_startup,
         app->managed_team_fallback, app->managed_direct, chat_masks, base_masks,
-        app->ui.managed_peer_startup ? NULL : file_masks, member_resume_scope, app, restored) == 0;
+        app->ui.managed_peer_startup ? NULL : file_masks,
+        app->managed_fixed_primary_selection ? app->config : NULL, member_resume_scope,
+        app, restored) == 0;
 }
 
 static bool
@@ -11564,28 +11577,33 @@ struct primary_selection_result {
 /* The caller holds the originating attachment through the final idle check and
  * append. A failed append can close the local passive-read flag under that
  * lease; notification waits until the caller releases it. */
-static void
-primary_selection_apply(struct app_state *app, const char *provider_name, const char *model,
+static bool
+primary_selection_admitted(struct app_state *app, const char *provider_name, const char *model,
     const char *effort, struct primary_selection_result *result)
 {
-    struct snag_session *session = &app->session;
     const struct snag_provider_config *provider = snag_config_provider(app->config, provider_name);
     const struct snag_model_cache *capacity_cache =
         app->settings_catalog_current ? &app->model_cache : NULL;
     const struct snag_model_cache *allowed_cache =
-        app->managed_primary_selection ? NULL : capacity_cache;
-    struct snag_context_choice choice = {session->context_mode, session->context_tokens};
+        app->managed_primary_selection || app->managed_fixed_primary_selection ?
+        NULL : capacity_cache;
+    struct snag_context_choice choice = {app->session.context_mode, app->session.context_tokens};
     struct snag_model_capacity capacity;
 
     *result = (struct primary_selection_result){.status = "rejected"};
-    if (app->managed_config_sha256 && !app->managed_primary_selection) {
+    if (app->managed_config_sha256 && !app->managed_primary_selection &&
+        !app->managed_fixed_primary_selection) {
         result->detail = "managed provider settings are fixed";
     } else if (app->managed_initial_sha256) {
         result->detail = "initial input is held";
     } else if (app->settings_write_uncertain) {
         result->detail = "previous primary selection requires fresh recovery";
-    } else if (!primary_selection_idle(app)) {
+    } else if (!primary_selection_idle(app) ||
+        (app->managed_fixed_primary_selection && app->managed_startup_held)) {
         result->detail = "owner is busy";
+    } else if (app->managed_fixed_primary_selection &&
+        !managed_fixed_primary_pair(app, provider, model, effort)) {
+        result->detail = "primary selection target unavailable";
     } else if (!provider ||
         (app->managed_primary_selection && provider_model_is_alias(provider, model)) ||
         !snag_model_primary_allowed(allowed_cache, app->config, provider,
@@ -11599,12 +11617,23 @@ primary_selection_apply(struct app_state *app, const char *provider_name, const 
         !managed_subscription_account_valid(
             app, provider, result->error, sizeof(result->error))) {
         result->detail = result->error;
+    } else if (app->managed_fixed_primary_selection && !managed_typed_subscription_current(app)) {
+        result->detail = "subscription enrollment is unavailable or changed";
 #endif
     } else if (snag_model_capacity_resolve(capacity_cache, app->config, provider, model,
             snag_provider_catalog_protocol(provider), &choice, &capacity, result->error,
             sizeof(result->error)) < 0) {
         result->detail = result->error;
-    } else if (model_selection_matches(session, provider_name, model, effort)) {
+    }
+    return result->detail == NULL;
+}
+
+static void
+primary_selection_commit(struct app_state *app, const char *provider_name, const char *model,
+    const char *effort, struct primary_selection_result *result)
+{
+    struct snag_session *session = &app->session;
+    if (model_selection_matches(session, provider_name, model, effort)) {
         result->accepted = true;
     } else {
         json_t *data = model_selection_event(session, provider_name, model, effort);
@@ -11643,6 +11672,17 @@ primary_selection_present(struct app_state *app, uint64_t seq)
     return set_input_prompt(app, false);
 }
 
+static bool
+primary_selection_request_current(const struct snag_ui *ui, const struct snag_session *session,
+    const json_t *request)
+{
+    char revision[SNAG_SHA256_HEX_LEN + 1u];
+    snag_ui_settings_revision(ui, session, revision);
+    return !strcmp(snag_json_string(request, "session"), session->id) &&
+        !strcmp(snag_json_string(request, "instance"), ui->view_instance) &&
+        !strcmp(snag_json_string(request, "expected_settings_revision"), revision);
+}
+
 static int
 select_primary(struct app_state *app)
 {
@@ -11652,22 +11692,45 @@ select_primary(struct app_state *app)
     const char *provider_name = snag_json_string(request, "provider");
     const char *model = snag_json_string(request, "model");
     const char *effort = snag_json_string(request, "effort");
-    if (snag_ui_view_admission_acquire(ui, ui->input_attachment) < 0) {
+    uint64_t generation = ui->input_attachment;
+    if (snag_ui_view_admission_acquire(ui, generation) < 0) {
         return snag_ui_view_result(
             ui, ui->view_request, "rejected", 0u, "originating controller detached");
     }
 
-    char revision[SNAG_SHA256_HEX_LEN + 1u];
-    snag_ui_settings_revision(ui, session, revision);
     struct primary_selection_result result = {.status = "rejected"};
     json_t *proof = NULL;
-    if (strcmp(snag_json_string(request, "session"), session->id) ||
-        strcmp(snag_json_string(request, "instance"), ui->view_instance) ||
-        strcmp(snag_json_string(request, "expected_settings_revision"), revision)) {
+    if (!primary_selection_request_current(ui, session, request)) {
         result.detail = "stale primary settings observation";
-    } else {
-        primary_selection_apply(app, provider_name, model, effort, &result);
-        if (result.accepted) proof = primary_selection_proof(ui, session, result.seq);
+    } else if (primary_selection_admitted(app, provider_name, model, effort, &result)) {
+#if SNAJPAGENT_VM
+        if (app->managed_fixed_primary_selection && app->managed_direct &&
+            !model_selection_matches(session, provider_name, model, effort)) {
+            char enrollment[SNAG_AUTH_REVISION_MAX + 1u];
+            char current[SNAG_AUTH_REVISION_MAX + 1u];
+            /* Catalog I/O must let the original controller detach or rebind. */
+            snag_ui_view_admission_release(ui);
+            bool offered = managed_direct_selection_available(app, model, effort, enrollment,
+                result.error, sizeof(result.error));
+            if (snag_ui_view_admission_acquire(ui, generation) < 0) {
+                return snag_ui_view_result(
+                    ui, ui->view_request, "rejected", 0u, "originating controller detached");
+            }
+            if (!offered) {
+                result.detail = result.error;
+            } else if (!primary_selection_request_current(ui, session, request)) {
+                result.detail = "stale primary settings observation";
+            } else if (primary_selection_admitted(app, provider_name, model, effort, &result) &&
+                (!managed_direct_credential_current(app, NULL, current) ||
+                    strcmp(enrollment, current))) {
+                result.detail = "subscription enrollment is unavailable or changed";
+            }
+        }
+#endif
+        if (!result.detail) {
+            primary_selection_commit(app, provider_name, model, effort, &result);
+            if (result.accepted) proof = primary_selection_proof(ui, session, result.seq);
+        }
     }
     snag_ui_view_admission_release(ui);
 #if SNAJPAGENT_VM
@@ -11725,7 +11788,9 @@ managed_primary_command(
         return app_error(app, "originating controller detached");
     }
     struct primary_selection_result result;
-    primary_selection_apply(app, parts[0], parts[1], parts[2], &result);
+    if (primary_selection_admitted(app, parts[0], parts[1], parts[2], &result)) {
+        primary_selection_commit(app, parts[0], parts[1], parts[2], &result);
+    }
     snag_ui_view_admission_release(&app->ui);
 #if SNAJPAGENT_VM
     if (result.revoke_tail) {
@@ -12548,7 +12613,7 @@ struct managed_new {
     const char *context_sha256;
     const struct managed_resume *resume;
     const json_t *fork;
-    bool allow_primary_selection, goal_policy, peer, irc_v2;
+    bool allow_primary_selection, allow_fixed_primary_selection, goal_policy, peer, irc_v2;
     int *irc_control;
 #if defined(__linux__) && SNAJPAGENT_VM
     struct snag_host_tool *host_tool;
@@ -12642,6 +12707,27 @@ managed_fixed_fallback(const struct snag_config *config, struct snag_model_selec
             snag_provider_catalog_protocol(selection->provider), selection->model,
             selection->effort))
         return false;
+    return true;
+}
+
+static bool
+managed_fixed_primary_pair(const struct app_state *app, const struct snag_provider_config *provider,
+    const char *model, const char *effort)
+{
+    const struct snag_config *config = app->config;
+    if (!provider || !model || !effort || strcmp(provider->name, config->provider) ||
+        provider_model_is_alias(provider, model) ||
+        !snag_model_primary_allowed(NULL, config, provider,
+            snag_provider_catalog_protocol(provider), model, effort))
+        return false;
+#if SNAJPAGENT_VM
+    if (app->managed_direct) {
+        const struct snag_provider_config *gateway = &config->providers[0];
+        return !provider_model_is_alias(gateway, model) &&
+            snag_model_primary_allowed(NULL, config, gateway,
+                snag_provider_catalog_protocol(gateway), model, effort);
+    }
+#endif
     return true;
 }
 
@@ -12823,6 +12909,41 @@ managed_direct_credential_current(const struct app_state *app,
 }
 
 static bool
+managed_settings_catalog_retry(const void *opaque)
+{
+    (void)opaque;
+    return false;
+}
+
+static bool
+managed_direct_selection_available(struct app_state *app, const char *model, const char *effort,
+    char *revision, char *error, size_t error_size)
+{
+    struct snag_auth_tokens tokens = {0};
+    bool current = managed_subscription_sample(app, &tokens, revision) &&
+        !strcmp(revision, app->managed_subscription_auth_revision) &&
+        tokens.expires_at_ms > snag_time_ms();
+    if (!current) {
+        snag_auth_clear(&tokens);
+        (void)snag_errorf(error, error_size, "subscription enrollment is unavailable or changed");
+        return false;
+    }
+
+    /* A settings read uses only this credential and cannot refresh it on a 401. */
+    tokens.credential.root_fd = -1;
+    const struct snag_provider_config *provider = &app->config->providers[1];
+    const struct snag_provider_connection connection = {
+        .config = app->config, .provider = provider, .credential = &tokens.credential,
+        .retry_allowed = managed_settings_catalog_retry,
+    };
+    const char *program;
+    int rc = snag_provider_subscription_selection(&connection, model, effort,
+        provider->primary_daybreak, NULL, &program, error, error_size);
+    snag_auth_clear(&tokens);
+    return rc == 0;
+}
+
+static bool
 managed_direct_dispatch_current(void *opaque, const struct snag_credential *credential)
 {
     const struct app_state *app = opaque;
@@ -12842,7 +12963,9 @@ snag_app_managed_direct_qualify(struct app_state *app, const struct snag_provide
     struct snag_auth_tokens tokens;
     snag_credential_clear(credential);
     if (provider != &app->config->providers[1] || !model || !effort ||
-        strcmp(model, app->config->model) || strcmp(effort, app->config->reasoning_effort)) {
+        (app->managed_fixed_primary_selection ?
+            !managed_fixed_primary_pair(app, provider, model, effort) :
+            strcmp(model, app->config->model) || strcmp(effort, app->config->reasoning_effort))) {
         return snag_errorf(error, error_size, "subscription selection changed");
     }
     if (!managed_subscription_sample(app, &tokens, revision)) {
@@ -12888,9 +13011,11 @@ managed_direct_start(struct app_state *app, char *error, size_t error_size)
     struct snag_credential credential;
     const char *access;
     app->turn_provider = &config->providers[1];
-    int rc = snag_app_managed_direct_qualify(app, app->turn_provider, config->model,
-        config->reasoning_effort, &credential, app->managed_direct_start_revision, &access,
-        NULL, error, error_size);
+    bool use_retained = app->managed_resume && app->managed_fixed_primary_selection;
+    const char *model = use_retained ? app->session.default_model : config->model;
+    const char *effort = use_retained ? app->session.default_effort : config->reasoning_effort;
+    int rc = snag_app_managed_direct_qualify(app, app->turn_provider, model, effort, &credential,
+        app->managed_direct_start_revision, &access, NULL, error, error_size);
     snag_credential_clear(&credential);
     if (rc != 0) return rc;
     if (strcmp(app->managed_direct_start_revision, app->managed_subscription_auth_revision)) {
@@ -13203,6 +13328,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
 #endif
         app.managed_resume = managed->resume != NULL;
         app.managed_primary_selection = managed->allow_primary_selection;
+        app.managed_fixed_primary_selection = managed->allow_fixed_primary_selection;
     }
     app.auth_directory.fd = -1;
     app.metrics_started_ms = snag_monotonic_ms();
@@ -13318,6 +13444,8 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
             goto invalid;
         if (managed->irc_v2 &&
             snag_config_provider(&config, config.provider)->leading_instructions)
+            goto invalid;
+        if (app.managed_fixed_primary_selection && !team_fallback && !direct_primary)
             goto invalid;
         config.auto_update = false;
         config.allow_model_change = false;
@@ -13526,7 +13654,11 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
                 goto invalid;
             }
 #if SNAJPAGENT_VM
-            if (snag_app_typed_subscription(&app) &&
+            if (app.managed_fixed_primary_selection) {
+                if (!managed_fixed_primary_pair(&app, resume_provider, resume_model,
+                        resume_effort) || app.session.fallback_model[0])
+                    goto invalid;
+            } else if (snag_app_typed_subscription(&app) &&
                 (resume_provider != snag_config_provider(&config, config.provider) ||
                     strcmp(resume_model, config.model) ||
                     strcmp(resume_effort, snag_app_resolve_effort(config.reasoning_effort)) ||
@@ -14397,10 +14529,12 @@ snag_app_managed_new_main(int argc, char **argv)
         --argc;
     }
     bool selection = argc == 15 && !strcmp(argv[14], "--allow-primary-selection");
-    bool resuming = (argc == 14 || selection) && !strcmp(argv[8], "--resume") &&
+    bool fixed_selection = argc == 15 && irc_v2 &&
+        !strcmp(argv[14], "--allow-fixed-primary-selection");
+    bool resuming = (argc == 14 || selection || fixed_selection) && !strcmp(argv[8], "--resume") &&
         !strcmp(argv[12], "--resume-cut") && snag_hex_is_lower(argv[9], SNAG_ID_HEX_LEN) &&
         managed_resume_parse(argv[13], &resume);
-    bool creating = (argc == 14 || selection) && !strcmp(argv[8], "--name") &&
+    bool creating = (argc == 14 || selection || fixed_selection) && !strcmp(argv[8], "--name") &&
         !strcmp(argv[12], "--initial-sha256") && snag_session_name_valid(argv[9]) &&
         snag_hex_is_lower(argv[13], SNAG_SHA256_HEX_LEN);
     bool peer = argc == 13 && !strcmp(argv[8], "--name") &&
@@ -14455,6 +14589,7 @@ snag_app_managed_new_main(int argc, char **argv)
                 .context_sha256 = context_sha256, .peer = peer, .irc_v2 = irc_v2,
                 .resume = resuming ? &resume : NULL, .fork = fork,
                 .allow_primary_selection = selection, .goal_policy = goal_policy,
+                .allow_fixed_primary_selection = fixed_selection,
                 .irc_control = supervised_irc ? &irc_control : NULL,
                 .host_tool = (host_definition || context_sha256) ? &host_tool : NULL};
             struct snag_session_process process;
