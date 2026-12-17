@@ -530,15 +530,24 @@ shared mask set and the same private context and reply limits.
 The authenticated catalog verifies each writer's exact subscription selection
 at startup. For IRC v2 the owner holds RUN to that verified enrollment.
 Each inference checks the selection again and uses the same credential as
-the catalog lookup. A changed enrollment during the lookup or before send
-holds the attempt. The standard path omits access programs. The Daybreak path
-injects only a supported program and prefers Blue when both are offered.
+the catalog lookup. If the lookup cannot qualify the credential before a
+turn's first response or after settled tool results, the owner can close
+the turn as a recovery interruption while the next request is still unsent.
+The protected receipt preserves the masked input and any earlier tool rows.
+An explicit new Submit requalifies the same account and selection.
+The standard path omits access programs. The Daybreak path uses an offered
+program and prefers Blue when both are offered.
 
 Protected turns bind the fixed subscription tuple and completed response
 scope. Fallback events are invalid on this path. Stop shares the original
 auth revision suffix and safe chat cut proof with mixed Team. A covered
 Resume checks the exact cut and its original enrollment before requalification.
 Passive History uses the masked receipt and makes no catalog request.
+Covered shutdown requires the original credential revision and the complete
+protected prefix. Same-account rotation can allow a fresh Submit while the
+stopped history remains readable without a covered Resume cut. A supplied
+Resume cut stays bound to its recorded revision. Fixed subscription owners
+refuse terminal `/ro` and omit the IRC compaction tool from their catalog.
 
 ### Private Submit annotation
 
@@ -581,8 +590,8 @@ Admission first returns a scoped `pending` result. A successful terminal result
 has `status: "prepared"`, `operation: "prepare_shutdown"`, the original
 `expected` object, `draft_cleared: 0`, the prepared `watermark`,
 `direct_covered`, `initial_seq`, and `initial_request_id`. A fixed IRC peer
-supplies `startup` in place of the two initial-input fields. A mixed
-subscription owner also includes `auth_revision` when `direct_covered` is true.
+supplies `startup` in place of the two initial-input fields. Mixed and fixed
+subscription owners include `auth_revision` when `direct_covered` is true.
 The presenter installs this
 preallocated result and seals the relay in one step. The seal rejects new
 controllers, terminal attachments, direct input, independent input, commands,
@@ -599,7 +608,8 @@ The private managed restart replaces the fresh-name arguments with:
 
 `ID` is the full native session ID. `CUT` is
 `Ddev:Dino:Ldev:Lino:Jdev:Jino:seq:end:sha256:initial_seq:initial_request_id`,
-with an additional final `auth_revision` field for the mixed subscription form.
+with an additional final `auth_revision` field for mixed and fixed
+subscription owners.
 The numeric fields use canonical unsigned decimal strings. The hash and IDs use
 lowercase hexadecimal. The owner opens only the existing directory, lock, and
 binary journal, matches all three file identities, takes the writer lock, and
@@ -1218,7 +1228,8 @@ Covered shutdown verifies the original reconstructible sources and the
 displayed text through the sealed watermark. A settled owner with a
 complete masked typed prefix can also prepare a shutdown without a resume
 proof when the credential revision changes.
-On covered shutdown the mixed lead and peer include `auth_revision`.
+On covered shutdown a mixed or fixed subscription lead and peer include
+`auth_revision`.
 Append that revision to the lead's original-input cut and after the
 context hash in a peer's cut. A peer can prove an unused journal through
 its existing startup anchor. The successor checks the credential revision

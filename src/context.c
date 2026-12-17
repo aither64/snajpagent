@@ -2971,7 +2971,7 @@ image_tool_schema(void)
 
 static json_t *
 tool_schemas(const struct snag_config *config, const struct snag_session *session, const char *provider_name,
-    bool irc_supervised)
+    bool irc_supervised, bool irc_compaction_disabled)
 {
     json_t *tools = json_array();
     const char *search_type =
@@ -3376,8 +3376,9 @@ tool_schemas(const struct snag_config *config, const struct snag_session *sessio
                     "integer", "minimum", (json_int_t)0, "maximum", (json_int_t)UINT32_MAX,
                     "description", "Milliseconds to hold IRC; 0 wakes.", "wake_after_messages",
                     "type", "integer", "minimum", (json_int_t)1, "maximum", (json_int_t)UINT32_MAX,
-                    "description", "New chat messages before waking."))) < 0 ||
-        json_array_append_new(tools,
+                    "description", "New chat messages before waking."))) < 0)
+        goto fail;
+    if (!irc_compaction_disabled && json_array_append_new(tools,
             tool_schema("irc_compact", "after_updates",
                 "Configure asynchronous IRC-only context compaction. After this many admitted IRC "
                 "updates (including history and membership), fork the same model and current "
@@ -3493,9 +3494,10 @@ snag_context_codex_request(json_t *request)
 
 json_t *
 snag_context_tool_catalog(const struct snag_config *config, const struct snag_session *session,
-    const char *provider, const json_t *mcp_tools, bool irc_supervised)
+    const char *provider, const json_t *mcp_tools, bool irc_supervised,
+    bool irc_compaction_disabled)
 {
-    json_t *tools = tool_schemas(config, session, provider, irc_supervised);
+    json_t *tools = tool_schemas(config, session, provider, irc_supervised, irc_compaction_disabled);
     if (tools && mcp_tools && json_array_extend(tools, (json_t *)mcp_tools) < 0) {
         json_decref(tools);
         tools = NULL;
@@ -3506,10 +3508,10 @@ snag_context_tool_catalog(const struct snag_config *config, const struct snag_se
 int
 snag_context_native_compact_parameters(json_t *request, const struct snag_config *config,
     const struct snag_session *session, const struct snag_provider_config *provider,
-    const char *effort, const json_t *mcp_tools, bool irc_supervised)
+    const char *effort, const json_t *mcp_tools, bool irc_supervised, bool irc_compaction_disabled)
 {
     if (!request || !config || !session || !provider || !effort) return snag_errno(EINVAL);
-    json_t *tools = tool_schemas(config, session, provider->name, irc_supervised);
+    json_t *tools = tool_schemas(config, session, provider->name, irc_supervised, irc_compaction_disabled);
     int rc = -1;
     if (!tools || (mcp_tools && json_array_extend(tools, (json_t *)mcp_tools) < 0) ||
         json_object_set(request, "tools", tools) < 0 ||
@@ -4619,7 +4621,8 @@ snag_context_build(struct snag_session *session, const char *model, const char *
     }
     const char *provider_name =
         session->active_turn ? session->active_turn_provider : session->default_provider;
-    builder.tools = wrapup ? json_array() : tool_schemas(config, session, provider_name, control && control->irc_supervised);
+    builder.tools = wrapup ? json_array() : tool_schemas(config, session, provider_name, control && control->irc_supervised,
+        control && control->irc_compaction_disabled);
     if (!wrapup && control && control->mcp_tools && builder.tools &&
         json_array_extend(builder.tools, (json_t *)control->mcp_tools) < 0) goto out;
     if (!wrapup && control && control->host_tool && !session->active_read_only && builder.tools &&

@@ -19,9 +19,10 @@ int snag_context_codex_request(json_t *request);
 int snag_context_codex_compact_request(json_t *request);
 int snag_context_native_compact_parameters(json_t *request, const struct snag_config *config,
     const struct snag_session *session, const struct snag_provider_config *provider,
-    const char *effort, const json_t *mcp_tools, bool irc_supervised);
+    const char *effort, const json_t *mcp_tools, bool irc_supervised, bool irc_compaction_disabled);
 json_t *snag_context_tool_catalog(const struct snag_config *, const struct snag_session *,
-    const char *provider, const json_t *mcp_tools, bool irc_supervised);
+    const char *provider, const json_t *mcp_tools, bool irc_supervised,
+    bool irc_compaction_disabled);
 /* Shared native file/history-reading schemas; NULL outside this capability. */
 json_t *snag_context_read_tool_schema(const char *name);
 struct snag_credential;
@@ -48,6 +49,7 @@ struct snag_context_control {
     bool goal_budget_wrapup;
     bool managed_goal_maintenance;
     bool irc_supervised;
+    bool irc_compaction_disabled;
     const char *irc_replies;
     const json_t *mcp_tools; /* Borrowed, immutable active-turn catalog. */
     bool omit_service_tier; /* The bound model does not offer the requested tier. */

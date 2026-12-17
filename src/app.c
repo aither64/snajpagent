@@ -94,6 +94,7 @@ static bool managed_subscription_sources_current(const struct app_state *, char 
 static bool managed_typed_subscription_current(struct app_state *);
 static bool managed_direct_credential_current(const struct app_state *,
     const struct snag_credential *, char *);
+static bool managed_direct_unsent_masks(struct app_state *, const struct snag_credential *);
 static int managed_subscription_protection_open(struct app_state *, char *, size_t);
 
 struct app_view_command {
@@ -1027,8 +1028,9 @@ static json_t *
 protected_turn_stage(struct app_state *app, const char *type, const json_t *data)
 {
     struct snag_protected_turn *turn = &app->protected_turn.turn;
+    bool unsent = app->managed_direct && !turn->sampled;
     if (snag_protected_turn_event(turn, app->session.next_seq, type, data) < 0 ||
-        !app->protected_turn.checked_dispatches ||
+        (!app->protected_turn.checked_dispatches && !unsent) ||
         (!strcmp(turn->kind, "direct") && !app->protected_turn.input)) {
         protected_turn_hold(app);
         return NULL;
@@ -1789,6 +1791,7 @@ context_preview(struct app_state *app, const struct snag_provider_config *provid
     struct snag_context_projection projection = {0};
     struct snag_context_control control = {.preview = true,
         .irc_supervised = app->irc_supervised,
+        .irc_compaction_disabled = snag_app_irc_compaction_disabled(app),
         .history_orientation = app->history_orientation,
         .goal_recovery_rebase = app->history_recovery_rebase,
         .mcp_tools = snag_mcp_tools(app->mcp)};
@@ -2179,6 +2182,19 @@ begin_queue_edit(struct app_state *app, size_t number, bool active, char *error,
     return 0;
 }
 
+static const char *
+read_only_refusal(const struct app_state *app, bool read_only)
+{
+#if SNAJPAGENT_VM
+    if (app->managed_direct && read_only)
+        return "Read-only prompts are unavailable when you start on Codex subscription.";
+#else
+    (void)app;
+    (void)read_only;
+#endif
+    return NULL;
+}
+
 static int
 finish_queue_edit(
     struct app_state *app, const char *text, bool active, char *error, size_t error_size)
@@ -2201,9 +2217,12 @@ finish_queue_edit(
         rc = 1;
         goto clear;
     }
-    if (!len || len > SNAG_MAX_QUEUED_TEXT ||
-        !snag_utf8_valid((const unsigned char *)text, len, true)) {
-        snag_errorf(error, error_size, "queued text must be nonempty valid UTF-8 within 256 KiB");
+    const char *refusal = read_only_refusal(app, read_only);
+    if (!refusal && (!len || len > SNAG_MAX_QUEUED_TEXT ||
+            !snag_utf8_valid((const unsigned char *)text, len, true)))
+        refusal = "queued text must be nonempty valid UTF-8 within 256 KiB";
+    if (refusal) {
+        snag_errorf(error, error_size, "%s", refusal);
         (void)snag_ui_text(&app->ui, SNAG_UI_ERROR, error);
         error[0] = '\0';
         if (set_input_prompt(app, active) < 0 || snag_ui_restore_input(&app->ui, original) < 0)
@@ -2374,7 +2393,12 @@ queue_future_turn(struct app_state *app, const char *text, bool arm, uint64_t ge
     char queue_id[SNAG_ID_HEX_LEN + 1u];
     bool read_only;
     const char *queued_text = snag_prompt_parse(text, &read_only);
+    const char *refusal = read_only_refusal(app, read_only);
     size_t len;
+    if (refusal) {
+        (void)snag_fail(error, error_size, EINVAL, "%s", refusal);
+        return 1;
+    }
     if (text[0] == '/' && !read_only) {
         if (text[1] != '/') {
             (void)snag_fail(error, error_size, EINVAL,
@@ -5487,6 +5511,11 @@ input_single_command(
     char error[256] = {0};
     bool read_only;
     (void)snag_prompt_parse(line, &read_only);
+    const char *refusal = read_only_refusal(app, read_only);
+    if (refusal) {
+        *handled = true;
+        return app_error(app, refusal);
+    }
     if (active && read_only) {
         *handled = true;
         *prompt_ready = false;
@@ -8426,7 +8455,12 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         /* Recovery must apply /model and /configure before checking credentials;
          * the old provider's failed snapshot must not prevent either remedy. */
         bool initial_auth = credential.len == 0u;
-        if (initial_auth || settings_changed) {
+        bool read_snapshot = initial_auth || settings_changed;
+#if SNAJPAGENT_VM
+        /* Direct qualification samples the named credential itself. */
+        read_snapshot = read_snapshot && !app->managed_direct;
+#endif
+        if (read_snapshot) {
             snag_credential_clear(&credential);
             if (snag_auth_read(app->store.root_fd, app->turn_provider, false, NULL, &credential,
                     snag_app_active_input_pump, app, error, sizeof(error)) < 0) {
@@ -8455,9 +8489,29 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             if (provider_rc == 1) goto steered_before_response;
             if (provider_rc != 0) {
                 retry->stop_retries = true;
-                result = snag_app_finish_turn_failure(app, retry, turn_id, NULL, "provider",
-                    error[0] ? error : "Subscription selection is unavailable",
-                    error, sizeof(error));
+                const struct snag_protected_turn *turn = &app->protected_turn.turn;
+                if (app->protected_turn.enabled &&
+                    !app->session.process_count &&
+                    app->protected_turn.checked_dispatches == turn->cycle &&
+                    snag_protected_turn_can_withdraw_subscription(turn) &&
+                    managed_direct_unsent_masks(app, &credential)) {
+                    if (error[0]) (void)app_error(app, error);
+                    result = interrupt_turn(app, turn_id, "provider_failure", false,
+                        "recovery", "cancelled", error, sizeof(error)) < 0 ? 3 : 4;
+                    if (result == 4) {
+                        /* Keep the committed goal eligible for an explicit pause. */
+                        app->goal_armed = false;
+                        app->managed_scoped_goal_arm = false;
+                        app->managed_goal_generation = 0u;
+                        (void)app_error(app, "The subscription request was not sent. "
+                            "Pause any active goal before sending a new message when access "
+                            "returns.");
+                    }
+                } else {
+                    result = snag_app_finish_turn_failure(app, retry, turn_id, NULL, "provider",
+                        error[0] ? error : "Subscription selection is unavailable",
+                        error, sizeof(error));
+                }
                 goto out;
             }
             memcpy(app->managed_direct_dispatch_revision, primary_revision,
@@ -12559,7 +12613,9 @@ snag_app_managed_direct_qualify(struct app_state *app, const struct snag_provide
         provider->primary_daybreak, &protection, program, error, error_size);
     if (!rc && (!managed_direct_credential_current(app, credential, current) ||
             strcmp(current, revision) || !managed_subscription_capture(app, credential,
-                &protection) || app->managed_subscription_protection_failed)) {
+                &protection) || app->managed_subscription_protection_failed ||
+            !managed_direct_credential_current(app, credential, current) ||
+            strcmp(current, revision))) {
         rc = snag_errorf(error, error_size, "subscription enrollment is unavailable or changed");
     }
     snag_secret_set_free(&protection);
@@ -12724,6 +12780,21 @@ snag_app_managed_chat_secrets(struct app_state *app, uint64_t deadline)
         if (!retained) return NULL;
     }
     return live->wire.count && checked_direct_literals(live, deadline) ? &live->wire : NULL;
+}
+
+static bool
+managed_direct_unsent_masks(struct app_state *app, const struct snag_credential *credential)
+{
+    uint64_t started = snag_monotonic_ms();
+    uint64_t deadline = managed_subscription_deadline(app);
+    struct snag_secret_set *live = &app->managed_subscription_secrets;
+    struct snag_secret_set *turn = &app->protected_turn.secrets;
+    return snag_app_managed_chat_secrets(app, deadline) &&
+        (!credential->len ||
+            (!strcmp(credential->account_id, app->managed_subscription_account) &&
+                snag_secret_set_build_until(live, NULL, credential, deadline, NULL, 0u) == 0)) &&
+        snag_secret_set_merge_until(turn, live, deadline, NULL, 0u) == 0 &&
+        checked_direct_literals(turn, deadline) && managed_subscription_charge(app, started);
 }
 
 bool

@@ -324,6 +324,17 @@ snag_app_typed_subscription(const struct app_state *app)
 }
 #endif
 
+static inline bool
+snag_app_irc_compaction_disabled(const struct app_state *app)
+{
+#if SNAJPAGENT_VM
+    return app->managed_direct;
+#else
+    (void)app;
+    return false;
+#endif
+}
+
 int snag_app_audio_command(struct app_state *, const char *, bool *);
 int snag_app_audio_service(struct app_state *);
 int snag_app_audio_action(struct app_state *, enum snag_term_action);

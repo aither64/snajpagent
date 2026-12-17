@@ -161,8 +161,9 @@ begin_turn(struct snag_protected_turn *turn, uint64_t seq, const json_t *data)
     const char *kind = snag_json_string(data, "input_kind");
     if (turn->start || !id || !plain_source(data)) return snag_errno(ENOTSUP);
     json_t *primary = json_object_get(data, "config");
-    if (selection_valid(primary) &&
-        same(primary, "provider", "codex") == turn->direct_subscription) {
+    bool subscription = same(primary, "provider", "codex");
+    if (selection_valid(primary) && (!turn->mixed || !subscription) &&
+        (!turn->direct_subscription || subscription)) {
         turn->primary = json_incref(primary);
     } else if (turn->mixed || turn->direct_subscription) {
         return snag_errno(ENOTSUP);
@@ -402,6 +403,10 @@ end_response(struct snag_protected_turn *turn, uint64_t seq, const char *type, c
     json_decref(turn->fragments);
     turn->fragments = NULL;
     turn->response_open = false;
+    if (!partial && turn->primary_response && !turn->final[0] &&
+        json_object_size(turn->calls)) {
+        ++turn->completed_tool_cycles;
+    }
     return 0;
 }
 
@@ -421,6 +426,8 @@ tool_event(struct snag_protected_turn *turn, uint64_t seq, const char *type, con
         if ((!json_is_true(call) && !same(result, "status", "not_run")) ||
             same(result, "status", "outcome_unknown") || json_object_del(turn->calls, id) < 0)
             return snag_errno(EBADMSG);
+        /* A yielded process outlives its call. This reducer does not track its handle. */
+        if (same(result, "status", "running")) turn->unsettled_process = true;
     }
     json_t *label = json_string(start ? "Tool started" : "Tool finished");
     int rc = label ? add_event_row(turn, seq, seq, type, "tool", label) : -1;
@@ -534,18 +541,34 @@ compact_event(struct snag_protected_turn *turn, uint64_t seq, const char *type, 
     return 0;
 }
 
+bool
+snag_protected_turn_can_withdraw_subscription(const struct snag_protected_turn *turn)
+{
+    /* A new response advances cycle before it can count as a settled tool cycle. */
+    return turn->input && turn->start && !turn->cancelled && !turn->fallback &&
+        !turn->response_open && !turn->compact[0] && !turn->final[0] &&
+        !turn->unsettled_process &&
+        !json_object_size(turn->calls) && turn->cycle == turn->completed_tool_cycles &&
+        same(turn->primary, "provider", "codex");
+}
+
 static int
 close_turn(struct snag_protected_turn *turn, uint64_t seq, const char *type, const json_t *data)
 {
-    if (!turn->start || !turn->sampled || turn->response_open || turn->compact[0] ||
+    if (!turn->start || turn->response_open || turn->compact[0] ||
         json_object_size(turn->calls) || !same(data, "turn_id", turn->turn))
         return snag_errno(ENOTSUP);
     bool pending_fallback = turn->fallback && !turn->fallback_dispatched;
+    bool unsent = !strcmp(type, "turn_interrupted") &&
+        snag_json_exact_keys(data, "origin reason turn_id") &&
+        same(data, "origin", "recovery") && same(data, "reason", "cancelled") &&
+        snag_protected_turn_can_withdraw_subscription(turn);
+    if (!turn->sampled && !unsent) return snag_errno(ENOTSUP);
     if (!strcmp(type, "turn_interrupted")) {
         /* Missing entitlement can withdraw a qualified fallback before it sends a response. */
         bool user = turn->cancelled && same(data, "origin", "user");
         bool withdrawn = pending_fallback && !turn->cancelled && same(data, "origin", "recovery");
-        if (!(user || withdrawn) || !same(data, "reason", "cancelled"))
+        if (!(user || withdrawn || unsent) || !same(data, "reason", "cancelled"))
             return snag_errno(ENOTSUP);
         turn->outcome = "turn_interrupted";
     } else if (turn->mixed && pending_fallback) {
@@ -619,6 +642,11 @@ snag_protected_turn_event(struct snag_protected_turn *turn, uint64_t seq, const 
         return empty_failed_response(turn, seq, type, data);
     if (snag_string_in(type, "tool_started tool_finished"))
         return tool_event(turn, seq, type, data);
+    if (!strcmp(type, "process_closed")) {
+        if (same(json_object_get(data, "result"), "status", "outcome_unknown"))
+            turn->unsettled_process = true;
+        return 0;
+    }
     if (!strcmp(type, "turn_cancel_requested") && turn->start && !turn->cancelled &&
         same(data, "turn_id", turn->turn)) {
         turn->cancelled = true;
@@ -635,7 +663,7 @@ snag_protected_turn_event(struct snag_protected_turn *turn, uint64_t seq, const 
             "goal_started goal_replaced goal_reworded goal_lock_changed goal_paused goal_blocked "
             "goal_completed goal_resumed goal_cancelled goal_blocked_wait_for retry_auto_changed "
             "turn_yield_requested turn_recovery process_output "
-            "process_closed irc_snapshot irc_admitted irc_sleep_set irc_sleep_woke rule_log "
+            "irc_snapshot irc_admitted irc_sleep_set irc_sleep_woke rule_log "
             "rule_transform"))
         return 0;
     return snag_errno(ENOTSUP);
