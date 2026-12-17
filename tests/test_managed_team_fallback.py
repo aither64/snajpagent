@@ -926,7 +926,8 @@ operator_nick = operator_{name}
         working = display(self.watermark(active["state"]))
         self.assertEqual(working["type"], "protected_public_page", working)
         self.assertEqual(working["rows"][0], {
-            "id": f"event/{initial}/input_received", "role": "user", "text": ""})
+            "id": f"event/{initial}/input_received", "role": "user",
+            "text": "fixture Team input <redacted:secret> then <redacted:secret>"})
         self.assertIsNone(working["final_id"])
         self.assertEqual([row["text"] for row in working["rows"][1:]],
                          ["Public commentary <redacted:secret> then <redacted:secret>"])
@@ -950,7 +951,7 @@ operator_nick = operator_{name}
             self.assertEqual(strict["type"], "protected_turns_page")
             self.assertEqual(len(strict["proofs"]), 1)
 
-        seq, witness = send_after(bound, "Next public request")
+        seq, witness = send_after(bound, f"Next public request {CODEX_KEY} then {GATEWAY_KEY}")
         idle = view.until("state", lambda row: not row["state"]["active"] and
                           row["state"].get("last_completed_response", {}).get("seq", 0) >
                           seq)["state"]
@@ -961,7 +962,8 @@ operator_nick = operator_{name}
         self.assertEqual(latest["type"], "protected_public_page", latest)
         self.assertEqual(latest["rows"][:3], closed["rows"])
         self.assertEqual(latest["rows"][3], {
-            "id": f"event/{seq}/input_received", "role": "user", "text": ""})
+            "id": f"event/{seq}/input_received", "role": "user",
+            "text": "Next public request <redacted:secret> then <redacted:secret>"})
         self.assertEqual(len({row["id"] for row in latest["rows"]}), 5)
         self.assertEqual(latest["final_id"], latest["rows"][-1]["id"])
         self.assertEqual(display(followed, valid_inputs=False)["type"], "coverage_hold")
@@ -988,7 +990,8 @@ operator_nick = operator_{name}
             else:
                 self.assertEqual(preview["rows"][:-1], latest["rows"])
                 self.assertEqual(preview["rows"][-1], {
-                    "id": f"event/{seq}/input_received", "role": "user", "text": ""})
+                    "id": f"event/{seq}/input_received", "role": "user",
+                    "text": "Unsuccessful public request"})
             self.assertEqual(preview["final_id"], latest["final_id"])
             view.send(type="cancel", generation=view.generation)
             view.until("control")
@@ -1005,7 +1008,8 @@ operator_nick = operator_{name}
         self.assertEqual(newest["type"], "protected_public_page", newest)
         self.assertEqual(newest["rows"][:-1], latest["rows"])
         self.assertEqual(newest["rows"][-1], {
-            "id": f"event/{seq}/input_received", "role": "user", "text": ""})
+            "id": f"event/{seq}/input_received", "role": "user",
+            "text": "Unsuccessful public request"})
         self.assertEqual(newest["final_id"], latest["final_id"])
 
         key = root / "key"
