@@ -388,6 +388,17 @@ next_provider(const struct app_state *app)
         app->config, app->session.default_provider[0] ? app->session.default_provider : NULL);
 }
 
+const char *
+snag_app_service_tier(const struct app_state *app, const struct snag_provider_config *provider,
+    const char *model)
+{
+    const char *tier = app->session.service_tier;
+    if (snag_string_in(tier, "ultrafast") && json_is_false(json_object_get(
+            snag_model_metadata(&app->model_cache, provider, model), "ultrafast")))
+        return NULL;
+    return tier;
+}
+
 static void
 provider_capacity_source_sha256(const struct snag_provider_config *provider, const char *model,
     char digest[SNAG_SHA256_HEX_LEN + 1u])
@@ -1725,7 +1736,9 @@ render_status(struct app_state *app)
             app->session.active_turn ? "active" : "idle",
             app->session.active_read_only ? "read-only query" : "normal",
             provider->name, model, effort,
-            snag_string_in(app->session.service_tier, "ultrafast") ? "ULTRA (ultrafast requested)"
+            snag_string_in(app->session.service_tier, "ultrafast")
+                ? (snag_app_service_tier(app, provider, model) ? "ULTRA (ultrafast requested)"
+                                                            : "ULTRA requested, not available")
             : snag_string_in(app->session.service_tier, "priority") ? "ON (priority requested)"
             : app->session.service_tier                             ? "OFF (standard requested)"
                                                                     : "OFF (provider default)",
@@ -1988,7 +2001,8 @@ show_setting(struct app_state *app, const char *name, const char *value)
     return app_reportf(app, "%s for next turn: %s (until changed)", name, value);
 }
 static int
-refresh_model_cache(struct app_state *app, char *error, size_t error_size)
+refresh_model_cache(struct app_state *app, const struct snag_provider_config *only,
+    char *error, size_t error_size)
 {
     json_t *providers = json_array();
     bool applying = app->applying_controls;
@@ -2007,6 +2021,7 @@ refresh_model_cache(struct app_state *app, char *error, size_t error_size)
         json_t *entry = NULL;
         char detail[256] = {0};
 
+        if (only && provider != only) continue;
         if (snag_app_provider_activity(app, true) < 0) goto out;
         int model_rc = snag_app_provider_models(app, provider, &models, detail, sizeof(detail));
         if (snag_app_provider_activity(app, false) < 0) {
@@ -2030,7 +2045,7 @@ refresh_model_cache(struct app_state *app, char *error, size_t error_size)
             goto out;
         }
     }
-    if (snag_model_cache_replace(
+    if ((only ? snag_model_cache_update : snag_model_cache_replace)(
             &app->store, providers, snag_time_ms(), &app->model_cache, error, error_size) < 0)
         goto out;
     app->capacity_cache_error[0] = '\0';
@@ -2045,7 +2060,7 @@ static int
 load_model_cache(struct app_state *app, bool refresh, char *error, size_t error_size)
 {
     int rc;
-    if (refresh) return refresh_model_cache(app, error, error_size);
+    if (refresh) return refresh_model_cache(app, NULL, error, error_size);
     rc = snag_model_cache_reload_if_changed(&app->store, &app->model_cache, error, error_size);
     if (rc == 0) app->capacity_cache_error[0] = '\0';
     if (rc == 1) {
@@ -2455,16 +2470,40 @@ change_fast(struct app_state *app, const char *argument)
         else if (!strcmp(argument, "off")) tier = "default";
         else return app_error(app, "usage: /fast [on|ultra|off|status]");
     }
+    const struct snag_provider_config *provider = next_provider(app);
+    const char *model = app->session.default_model;
+    const json_t *ultra = NULL;
+    if (snag_string_in(tier, "ultrafast")) {
+        char error[256] = {0};
+        (void)load_model_cache(app, false, error, sizeof(error));
+        ultra = json_object_get(
+            snag_model_metadata(&app->model_cache, provider, model), "ultrafast");
+        if (!ultra && provider && snag_string_in(argument, "ultra") && !app->session.active_turn &&
+            refresh_model_cache(app, provider, error, sizeof(error)) == 0)
+            ultra = json_object_get(
+                snag_model_metadata(&app->model_cache, provider, model), "ultrafast");
+        if (json_is_false(ultra)) {
+            if (!snag_string_in(argument, "ultra"))
+                return app_textf(app, SNAG_UI_HOST,
+                    "Fast mode: ULTRA requested, not available for %s/%s", provider->name, model);
+            char message[SNAG_CONFIG_PROVIDER_NAME_MAX + SNAG_CONFIG_MODEL_MAX + 160u];
+            (void)snprintf(message, sizeof(message), "Ultrafast is not available for %s/%s; "
+                "use /fast on for regular Fast or select an Ultrafast-capable model",
+                provider->name, model);
+            return app_error(app, message);
+        }
+    }
     if (tier && (!current || strcmp(current, tier))) {
         char error[256] = {0};
         if (commit_event(app, "service_tier_changed", json_pack("{s:s}", "value", tier), error,
                 sizeof(error)) < 0)
             return app_error(app, error), -1;
     }
-    const char *mode = snag_string_in(tier, "ultrafast") ? "ULTRA"
-        : snag_string_in(tier, "priority")               ? "ON"
-                                                         : "OFF";
-    return app_textf(app, SNAG_UI_HOST, "Fast mode: %s", mode);
+    if (snag_string_in(tier, "ultrafast"))
+        return app_textf(app, SNAG_UI_HOST, ultra ? "Fast mode: ULTRA (requested)"
+                                              : "Fast mode: ULTRA requested (catalog unverified)");
+    return app_textf(app, SNAG_UI_HOST, "Fast mode: %s",
+        snag_string_in(tier, "priority") ? "ON" : "OFF");
 }
 
 static int
@@ -2900,7 +2939,7 @@ snag_app_select_model_tool(struct app_state *app, const struct snag_response_ite
     if (!strcmp(selector, "cache")) {
         struct snag_buf listing = {.max = 64u * 1024u};
 
-        if (refresh_model_cache(app, error, error_size) < 0) {
+        if (refresh_model_cache(app, NULL, error, error_size) < 0) {
             *result =
                 snag_tool_result_terminal(false, error[0] ? error : "model cache refresh failed");
             return *result ? 0 : -1;
@@ -6564,9 +6603,10 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         }
         const char *request_tier =
             snag_json_string(projection.create_request.value, "service_tier");
+        const char *effective_tier =
+            snag_app_service_tier(app, app->turn_provider, app->turn_model);
         if (app->control_requested ||
-            strcmp(request_tier ? request_tier : "",
-                app->session.service_tier ? app->session.service_tier : ""))
+            strcmp(request_tier ? request_tier : "", effective_tier ? effective_tier : ""))
             goto rebuild_request;
         if (app->history_recovery_rebase && !fallback_call &&
             commit_event(app, "context_rebased",
@@ -8398,7 +8438,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     app.mcp = snag_mcp_open(app.store.root_fd, &config);
     if (!app.mcp) goto fail;
     if (cli->update_model_cache) {
-        if (refresh_model_cache(&app, error, sizeof(error)) < 0) goto fail;
+        if (refresh_model_cache(&app, NULL, error, sizeof(error)) < 0) goto fail;
     } else {
         (void)snag_model_cache_load(&app.store, &app.model_cache, app.capacity_cache_error,
             sizeof(app.capacity_cache_error));

@@ -123,11 +123,12 @@ model_valid(const json_t *model, bool cached)
             cached ? "count_capability default_effort efforts id limits "
                      "observed_hard_input_tokens observed_input_tokens observed_input_bytes"
                    : "default_effort efforts id limits",
-            cached ? "token_calibration" : "", NULL, 0u) ||
+            cached ? "token_calibration ultrafast" : "ultrafast", NULL, 0u) ||
         !snag_json_bounded_string(json_object_get(model, "id"), SNAG_CONFIG_MODEL_MAX - 1u) ||
         !snag_model_limits_valid(json_object_get(model, "limits")))
         return false;
-    if (cached && !accounting_valid(model)) return false;
+    json_t *ultra = json_object_get(model, "ultrafast");
+    if ((ultra && !json_is_boolean(ultra)) || (cached && !accounting_valid(model))) return false;
     fallback = json_object_get(model, "default_effort");
     if (!json_is_null(fallback) && !snag_json_bounded_string(fallback, SNAG_CONFIG_EFFORT_MAX - 1u))
         return false;
@@ -420,9 +421,9 @@ prepare_accounting(json_t *model, const json_t *old)
         old ? json_incref(json_object_get(old, "observed_hard_input_tokens")) : json_integer(0));
 }
 
-int
-snag_model_cache_replace(struct snag_store *store, const json_t *providers, uint64_t updated_at_ms,
-    struct snag_model_cache *cache, char *error, size_t error_size)
+static int
+replace_providers(struct snag_store *store, const json_t *providers, uint64_t updated_at_ms,
+    struct snag_model_cache *cache, bool keep_other_providers, char *error, size_t error_size)
 {
     struct snag_model_cache previous = {0};
     json_t *prepared = NULL;
@@ -464,6 +465,16 @@ snag_model_cache_replace(struct snag_store *store, const json_t *providers, uint
             }
         }
     }
+    if (keep_other_providers) {
+        for (size_t i = 0; i < json_array_size(previous.providers); ++i) {
+            json_t *entry = json_array_get(previous.providers, i);
+            if (!provider_entry(prepared, snag_json_string(entry, "name")) &&
+                json_array_append(prepared, entry) < 0) {
+                (void)snag_fail(error, error_size, ENOMEM, "cannot preserve provider cache");
+                goto out;
+            }
+        }
+    }
     if (error_size) error[0] = '\0';
     rc = write_cache(store, prepared, updated_at_ms, cache, error, error_size);
 out:
@@ -471,6 +482,20 @@ out:
     snag_model_cache_free(&previous);
     (void)close(lock_fd);
     return rc;
+}
+
+int
+snag_model_cache_replace(struct snag_store *store, const json_t *providers, uint64_t updated_at_ms,
+    struct snag_model_cache *cache, char *error, size_t error_size)
+{
+    return replace_providers(store, providers, updated_at_ms, cache, false, error, error_size);
+}
+
+int
+snag_model_cache_update(struct snag_store *store, const json_t *providers, uint64_t updated_at_ms,
+    struct snag_model_cache *cache, char *error, size_t error_size)
+{
+    return replace_providers(store, providers, updated_at_ms, cache, true, error, error_size);
 }
 
 static json_t *

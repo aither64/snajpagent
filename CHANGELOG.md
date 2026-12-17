@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- Check model catalog support for Ultrafast instead of confirming it for a model
+  that does not advertise it. Retain the selection across model switches without
+  sending Ultrafast to a model known not to support it.
+
 - Continue from durable history when the provider rejects a fitted request
   again without establishing a tighter input limit. This also applies after
   resuming a session with a recorded rejection.

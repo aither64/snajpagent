@@ -63,6 +63,9 @@ int snag_model_cache_reload_if_changed(
     struct snag_store *store, struct snag_model_cache *cache, char *error, size_t error_size);
 int snag_model_cache_replace(struct snag_store *store, const json_t *providers,
     uint64_t updated_at_ms, struct snag_model_cache *cache, char *error, size_t error_size);
+/* Update discovered providers without discarding unrelated cached providers. */
+int snag_model_cache_update(struct snag_store *store, const json_t *providers,
+    uint64_t updated_at_ms, struct snag_model_cache *cache, char *error, size_t error_size);
 int snag_model_cache_record(struct snag_store *store, struct snag_model_cache *cache,
     const struct snag_provider_config *provider, const char *protocol, const char *model,
     enum snag_count_capability capability, uint64_t hard_input_tokens, char *error,

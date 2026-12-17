@@ -1034,7 +1034,8 @@ snag_app_request_build(struct app_state *app, const json_t *steering, unsigned i
         .opaque = app,
         .history_orientation = fallback_history_only ? SNAG_HISTORY_ORIENTATION_RECOVERY
                                                      : app->history_orientation,
-        .goal_recovery_rebase = fallback_history_only || app->history_recovery_rebase};
+        .goal_recovery_rebase = fallback_history_only || app->history_recovery_rebase,
+        .omit_service_tier = !snag_app_service_tier(app, app->turn_provider, app->turn_model)};
 
     if (snag_app_skills_refresh(app, error, error_size) < 0) return -1;
     if (snag_mcp_prepare(app->mcp, &app->session,

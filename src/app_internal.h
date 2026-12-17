@@ -355,6 +355,8 @@ int snag_app_skills_tool(struct app_state *, const struct snag_response_item *, 
 int snag_app_commit_event(
     struct app_state *app, const char *type, json_t *data, char *error, size_t error_size);
 bool snag_app_measured_input(struct app_state *app, uint64_t *tokens);
+const char *snag_app_service_tier(const struct app_state *app,
+    const struct snag_provider_config *provider, const char *model);
 int snag_app_capacity_resolve(struct app_state *app, const struct snag_provider_config *provider,
     const char *model, struct snag_model_capacity *capacity, char *error, size_t error_size);
 /* Tool-free summary request shared by working and interface context maintenance. */

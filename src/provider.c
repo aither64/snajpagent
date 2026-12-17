@@ -1102,6 +1102,7 @@ append_model(json_t *out, const json_t *source, bool codex)
     json_t *entry = NULL;
     json_t *efforts = NULL;
     json_t *limits = NULL;
+    json_t *tiers;
 
     if (!json_is_object(source) ||
         !(id = snag_json_bounded_string(
@@ -1141,6 +1142,20 @@ append_model(json_t *out, const json_t *source, bool codex)
     }
     entry = json_pack("{s:s?,s:O,s:s,s:O}", "default_effort", default_effort, "efforts", efforts,
         "id", id, "limits", limits);
+    tiers = json_object_get(source, "service_tiers");
+    if (!json_is_array(tiers)) tiers = json_object_get(metadata, "service_tiers");
+    if (entry && json_is_array(tiers)) {
+        bool ultra = false;
+        json_t *tier;
+        size_t i;
+        json_array_foreach(tiers, i, tier) {
+            if (snag_string_in(snag_json_string(tier, "id"), "ultrafast")) ultra = true;
+        }
+        if (json_object_set_new(entry, "ultrafast", json_boolean(ultra)) < 0) {
+            json_decref(entry);
+            goto fail;
+        }
+    }
     json_decref(limits);
     json_decref(efforts);
     return json_array_append_new(out, entry);

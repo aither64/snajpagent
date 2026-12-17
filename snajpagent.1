@@ -3483,8 +3483,14 @@ flight continues with its admitted tier.
 .sp
 Until this command sets a tier, requests retain the provider's default behavior.
 Fast service availability and pricing depend on the provider and model; a
-provider can refuse or downgrade the request. The confirmation reports the
-requested mode. Use
+provider can refuse or downgrade the request. An explicit Ultrafast command
+checks the selected provider's catalog when support is not cached and no turn
+is active. A model whose catalog lists other tiers but not Ultrafast cannot
+activate it. If an existing Ultrafast selection is carried over to a model
+known not to support it, requests use the provider default without clearing
+the selection or switching models. A provider with no tier metadata is
+reported as unverified. Confirmation reports the requested mode, not the tier
+served by the provider. Use
 .B /status
 to inspect it. Sessions that have used this command require a reader with
 service-tier support when resumed. Sessions that have requested Ultrafast
