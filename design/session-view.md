@@ -620,7 +620,12 @@ input, or start automatic work.
 Before READY, the owner scans protected history from the original Submit
 through the supplied boundary. Every completed direct turn needs its adjacent
 masked projection and close, matching serving credentials and continuation
-scope. The scan rebuilds transient protection state but persists no new secret
+scope. The v4 reducer gives user and assistant rows priority over fixed tool
+markers at the existing row limit. It retains the earliest markers that fit and
+validates each tool's start and result before allocating a marker. The writer
+and strict readers derive the same row order and retain the same event
+identities. Earlier readers hold long turns that exceed their reducer limit.
+The scan rebuilds transient protection state but persists no new secret
 or digest. A resumed owner starts idle with automatic work held. It publishes
 the current input guard only after the scan succeeds and accepts one guarded
 explicit input before releasing the hold.

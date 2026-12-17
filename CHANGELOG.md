@@ -110,6 +110,9 @@
 
 - Include verified event times in protected History pages for the supervisor.
 
+- Keep long turns available in protected History and Resume when tool markers
+  would otherwise fill the turn.
+
 - On Linux, new managed sessions can reuse an older Codex login for subscription
   access or fallback when the original login lock is available.
 
