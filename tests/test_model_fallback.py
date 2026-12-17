@@ -497,6 +497,7 @@ class ModelFallbackTests(unittest.TestCase):
 
     def test_fallback_failure_stops_without_switching_again(self):
         self.command('/fallback fake/two-model/high')
+        self.command('/retry auto off', 'Automatic retry: OFF')
         self.provider.runtime_handler = lambda handler, request, sequence: self.deny(handler, sequence)
         os.write(self.owner.initial.master, b'failed fallback fixture\r')
         self.owner.wait_event('turn_failed')
@@ -659,6 +660,7 @@ class ModelFallbackTests(unittest.TestCase):
         self.assertIn('fallback_model = off', self.owner.config.read_text())
         self.release.set()
         self.completed()
+        self.command('/retry auto off', 'Automatic retry: OFF')
         os.write(self.owner.initial.master, b'next turn with fallback off\r')
         self.owner.wait_event('turn_failed')
         self.assertEqual(self.models(), ['host-model', 'two-model', 'host-model'])
