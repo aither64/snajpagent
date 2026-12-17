@@ -646,13 +646,20 @@ and matching serving credentials. The replacement accepts a fresh explicit
 direct submission at the verified frontier through the ordinary controller
 and goal-policy checks. An error hold does not authorize that submission.
 
-On Linux, mixed subscription restart also requires the exact stored-login
+On Linux, mixed and fixed subscription restart require the exact stored-login
 revision sampled with the credential. Native ChatGPT writes set
 `user.snajpagent.auth-revision` on the temporary credential inode before its
 atomic rename. The private revision combines that random tag with the file
-device, inode, and ctime. Missing attribute support, a legacy writer, tag loss,
-or a replacement login leaves ordinary authentication usable but prevents this
-mixed restart.
+device, inode, and ctime. Tag loss, a replacement login, and storage without
+attribute support prevent covered restart.
+
+A fresh fixed subscription owner or mixed IRC lead with a committed initial
+input can initialize a missing tag on a valid login. This requires the
+existing private provider lock and a stable selection in the named private
+auth directory. Startup syncs the new attribute and samples the resulting
+ctime on the same inode. The credential bytes and directory pin are preserved.
+Enrollment observation and retained-owner checks remain read-only. Covered
+restart still requires the exact revision in its original cut.
 
 Repeated protected pages can add one `sealed` watermark. The helper verifies
 that it names an exact closed prefix. Each group in that prefix retains its

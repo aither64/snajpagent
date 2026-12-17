@@ -12989,6 +12989,31 @@ managed_typed_subscription_current(struct app_state *app)
     return managed_subscription_auth_current(app, revision);
 }
 
+#ifdef __linux__
+static bool
+managed_subscription_revision_admitted(void *opaque)
+{
+    const struct app_state *app = opaque;
+    return !atomic_load(&pending_shutdown_signal) && !snag_ui_leaving(&app->ui) &&
+        managed_team_auth_directory_current(app);
+}
+
+static bool
+managed_subscription_initialize_revision(struct app_state *app)
+{
+    const struct snag_provider_config *codex = &app->config->providers[1];
+    uint64_t started = snag_monotonic_ms();
+    uint64_t deadline = managed_subscription_deadline(app);
+    struct snag_auth_tokens attached = {0};
+    bool initialized = snag_auth_load(app->store.root_fd, codex, &attached, NULL, 0u) == 0 &&
+        snag_auth_initialize_revision(codex, &attached, deadline,
+            managed_subscription_revision_admitted, app,
+            app->managed_subscription_auth_revision) == 0;
+    snag_auth_clear(&attached);
+    return initialized && managed_subscription_charge(app, started);
+}
+#endif
+
 const struct snag_wire_secrets *
 snag_app_managed_chat_secrets(struct app_state *app, uint64_t deadline)
 {
@@ -13303,6 +13328,15 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     if (app.managed_subscription_primary &&
         managed_subscription_protection_open(&app, error, sizeof(error)) < 0)
         goto invalid;
+#ifdef __linux__
+    if (managed && managed->initial_sha256 && !managed->peer && !managed->resume &&
+        !managed->fork && snag_app_typed_subscription(&app) &&
+        !app.managed_subscription_auth_revision[0] &&
+        !managed_subscription_initialize_revision(&app)) {
+        invalid_message = "Could not add a revision tag to the saved Codex login.";
+        goto invalid;
+    }
+#endif
     if (snag_app_typed_subscription(&app) && !managed_typed_subscription_current(&app))
         goto invalid;
     if (managed && managed->fork && !managed_fork_fields_safe(&config, managed->fork)) {
