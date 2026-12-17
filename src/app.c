@@ -611,8 +611,9 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     if (strcmp(type, "turn_failed") == 0 && snag_goals_status(&app->session) != SNAG_GOAL_ACTIVE)
         return app_warning(app, app->session.goal_policy_handoff
             ? "Goal held after a provider policy stop; see /goal for status."
-            : app->session.policy_stopped ? "Provider policy stopped this turn; it cannot be retried."
-                                          : "turn failed; try /retry to continue");
+            : app->session.policy_stopped
+                ? "Provider policy stopped this turn; it cannot be retried."
+                : "turn failed; try /retry to continue");
     return 0;
 }
 int
@@ -7066,7 +7067,8 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         }
         if (app->networked && !app->session.active_read_only && !app->session.steering_deferred &&
             snag_app_irc_replies_pending(app) && !app->session.irc_reply_reminded &&
-            (decision.outcome == SNAG_GRAPH_NONPRODUCTIVE || decision.outcome == SNAG_GRAPH_FINAL)) {
+            (decision.outcome == SNAG_GRAPH_NONPRODUCTIVE ||
+                decision.outcome == SNAG_GRAPH_FINAL)) {
             char steering_id[SNAG_ID_HEX_LEN + 1u];
 
             if (snag_random_id(steering_id) < 0 ||
