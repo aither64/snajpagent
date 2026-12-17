@@ -6739,8 +6739,8 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             json_t *partial;
             if (!app->stream_failed && classification.policy) {
                 (void)snprintf(failure, sizeof(failure),
-                    "%s The request was not retried or sent to another model. Review it before "
-                    "trying again.%s%s",
+                    "%s The request was not retried or sent to another model. "
+                    "The refused turn is closed.%s%s",
                     classification.refusal ? classification.refusal
                                            : "The provider refused this request under its policy.",
                     error[0] ? " Provider detail: " : "", error[0] ? error : "");
