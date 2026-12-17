@@ -2162,12 +2162,17 @@ protected_group_size(const json_t *proof, const json_t *rows, size_t *wire, size
 
 static int
 protected_pairs_json(struct protected_pager *pager, const json_t *request,
-    uint64_t through, uint64_t before, struct snag_buf *reply)
+    uint64_t through, uint64_t before, bool live, struct snag_buf *reply)
 {
     size_t stop = protected_pair_before(pager, through + 1u);
+    /* A group that closed after this frozen live cut still belongs to a later
+     * page, even though its input already existed when the cut was published. */
+    if (live && stop && (pager->pairs[stop - 1u].close > through ||
+                           pager->pairs[stop - 1u].receipt > through))
+        --stop;
     size_t end = before ? protected_pair_before(pager, before) : stop;
     bool empty = !stop && !before && !pager->count &&
-        pager->startup_verified && pager->startup_passive;
+        (live || (pager->startup_verified && pager->startup_passive));
     if ((!stop && !empty) || (stop && pager->pairs[stop - 1u].close > through) ||
         (before && (end >= stop || pager->pairs[end].input != before || !end)))
         return snag_errno(EBADMSG);
@@ -2441,17 +2446,19 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
     bool has_sealed = sealed_bound != NULL, has_fork = fork != NULL;
     bool turns = json_object_get(request, "turns") != NULL;
     bool final = json_object_get(request, "final") != NULL;
+    bool live = json_object_get(request, "live") != NULL;
     bool fork_goals = protected_fork_goals(fork);
     const char *fork_digest = snag_json_bounded_string(
         json_object_get(fork, fork_goals ? "seed_sha256" : "snapshot_sha256"), SNAG_SHA256_HEX_LEN);
     const char *fields = has_fork ? "watermark instance fork directory journal through before" :
         startup ? "watermark instance startup directory journal through before" :
                   "watermark instance initial directory journal through before";
-    const char *optional = has_sealed ? "sealed turns final" : "turns final";
+    const char *optional = has_sealed ? "sealed turns final live" : "turns final live";
     if (startup) initial.seq = 1u;
     if (!snag_json_arg_keys(request, fields, optional, NULL, 0u) ||
         (turns && !number_is(request, "turns", 1u)) ||
         (final && (!turns || !number_is(request, "final", 1u))) ||
+        (live && (!turns || final || !number_is(request, "live", 1u))) ||
         !instance || !read_watermark(bound, &watermark) ||
         (has_sealed && !read_watermark(sealed_bound, &sealed)) ||
         json_string_length(json_object_get(bound, "sha256")) != SNAG_SHA256_HEX_LEN ||
@@ -2546,13 +2553,20 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
         if (!closed && pager->negotiated_turns)
             closed = pager->turn_possible && !pager->turn_close && !pager->turn.start &&
                 !pager->turn.input && !pager->turn.compact[0];
-        bool empty = pager->startup_verified && pager->startup_passive;
-        if ((!pager->count && !empty) || !closed || (has_fork && !pager->fork_seen) ||
+        /* Prove the open prefix without turning its unreceipted work into
+         * rows or treating a close awaiting its required receipt as proved. */
+        bool live_prefix = live && pager->turn_possible && !pager->turn_close &&
+            !pager->terminal && (pager->count || pager->startup_verified ||
+                (!pager->turn.input_irc && pager->turn.input_seq == initial.seq));
+        bool empty = (pager->startup_verified && pager->startup_passive) ||
+            (live_prefix && !before);
+        if ((!pager->count && !empty) || (!closed && !live_prefix) ||
+            (has_fork && !pager->fork_seen) ||
             (has_sealed && !pager->read.sealed_verified)) {
             hold = "unsupported";
             goto done;
         }
-        rc = protected_pairs_json(pager, request, through, before, &reply);
+        rc = protected_pairs_json(pager, request, through, before, live, &reply);
         if (rc < 0 && errno != ECANCELED) {
             if (errno == E2BIG || errno == EOVERFLOW) hold = "limit";
             goto done;

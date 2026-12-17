@@ -421,6 +421,14 @@ exclusive `before` selector and `next_before` refer to group starts. The
 helper checks the typed events and anchors before it returns the stored masked
 text. An unproved response, source or cut leaves an empty hold.
 
+For scoped read-only history, include integer `live: 1` with `turns: 1`
+and omit `final`. The current watermark can include a verified open prefix.
+The page echoes the request and its frozen `through` ancestor, keeping only
+whole groups whose close and public receipt are at or before that ancestor.
+An earlier cursor keeps the same boundary as the writer appends and closes
+later groups. A verified first page can be empty before any eligible group.
+A missing required receipt at the current close still holds the read.
+
 A fixed mixed managed writer uses coding-turn receipts throughout. A fallback
 dispatch follows the same turn's clean failed gateway response and the
 writer's adjacent fallback admission. The subscription dispatch matches the
