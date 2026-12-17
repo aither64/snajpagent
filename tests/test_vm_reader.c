@@ -1640,7 +1640,7 @@ channel_history_test(struct snag_store *store, const char *root)
     json_t *route = snag_irc_conversation_route(&target);
     assert(route);
     struct snag_irc_conversation_target decoded;
-    assert(snag_view_conversation_read(route, &decoded) == 0);
+    assert(snag_irc_conversation_read(route, &decoded) == 0);
     assert(decoded.kind == SNAG_IRC_CHANNEL && !strcmp(decoded.room, target.room));
     projection_record(&source, "irc_event_v2", snag_irc_event_data(&event));
     event.route.identity = SNAG_IRC_AGENT;
@@ -1703,11 +1703,11 @@ channel_history_test(struct snag_store *store, const char *root)
     assert(!page->error_number && page->found);
     snag_vm_read_result_free(page);
     assert(json_object_del(route, "membership") == 0);
-    assert(snag_view_conversation_read(route, &decoded) < 0);
+    assert(snag_irc_conversation_read(route, &decoded) < 0);
     json_decref(route);
     target.kind = SNAG_IRC_CONNECTION_EVENTS;
     route = snag_irc_conversation_route(&target);
-    assert(route && snag_view_conversation_read(route, &decoded) == 0);
+    assert(route && snag_irc_conversation_read(route, &decoded) == 0);
     assert(decoded.kind == SNAG_IRC_CONNECTION_EVENTS && !decoded.peer[0] && !decoded.room[0]);
     assert(!strcmp(decoded.endpoint, target.endpoint));
     request.route = route;
@@ -1720,7 +1720,7 @@ channel_history_test(struct snag_store *store, const char *root)
     assert(!page->error_number && !page->found);
     snag_vm_read_result_free(page);
     assert(json_object_set_new(route, "peer", json_string("ambiguous")) == 0);
-    assert(snag_view_conversation_read(route, &decoded) < 0);
+    assert(snag_irc_conversation_read(route, &decoded) < 0);
     json_decref(route);
     snag_vm_reader_close(reader);
     char prefix[9];

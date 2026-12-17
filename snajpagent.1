@@ -8207,6 +8207,18 @@ Nix app derivations set \fBdontConfigure\fR and take their modality values from
 the tracked config.mk, so no sandbox probe runs.  The \fBmake WITH_*=0/1\fR
 options below remain explicit overrides.
 .TP
+.B ./configure --minimal
+Build the classic terminal and core session and provider features with
+.BR make .
+This profile omits the Vim workspace, linked audio/video and PDF, local audio
+devices, resident voice, and both Office backends. It needs the C toolchain,
+GNU make, pkg-config, and development files for libcurl, Jansson, libyaml,
+zlib, and Zstandard. Options after
+.B --minimal
+can re-enable individual features. Use
+.B ./configure --without-av
+to omit linked FFmpeg and probe the other features as usual.
+.TP
 .B make WITH_VM=0
 Omit the optional Vim workspace components. Standalone IRC conversations,
 command history and shared Unicode editing remain available.
@@ -8346,7 +8358,7 @@ stages both paths without installing on the host.
 Use GNU make for this Makefile. On the BSDs, install GNU make
 and use gmake for every make invocation in this manual; the base BSD make does
 not parse this Makefile. Install a compiler, pkg-config and development files for
-libcurl, Jansson, libyaml and Zstandard through your platform's package tools.
+libcurl, Jansson, libyaml, zlib, and Zstandard through your platform's package tools.
 Vim mode also needs the patched snajpagent-vterm library; DEPENDENCIES.md describes
 its separate native build. Configure rejects incompatible terminal headers.
 For non-default prefixes, set the matching dependency CFLAGS/LIBS variables;

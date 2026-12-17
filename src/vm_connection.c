@@ -24,7 +24,7 @@ valid_route(const json_t *route)
         return json_string_length(route) == 7u && !strcmp(json_string_value(route), "rollout");
     }
     struct snag_irc_conversation_target target;
-    return snag_view_conversation_read(route, &target) == 0;
+    return snag_irc_conversation_read(route, &target) == 0;
 }
 
 static bool

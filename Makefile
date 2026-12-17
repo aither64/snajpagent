@@ -423,6 +423,7 @@ tests/test_session_draft: $(PLATFORM_SRC) src/json.c src/media.c src/turn.c src/
 		-o $@ $(filter-out src/session_view.c,$(filter %.c,$^)) $(LDLIBS)
 
 tests/test_session_direct: $(PLATFORM_SRC) src/json.c src/media.c src/turn.c src/session_view.c src/vm_text.c src/unicode.c tests/test_session_direct.c $(HEADERS)
+tests/test_session_draft tests/test_session_direct: src/irc_event.c
 
 tests/snajpagent-direct: $(COMMON_OBJ) tests/direct_session.c $(HEADERS)
 	$(CC) $(CPPFLAGS) $(JANSSON_CFLAGS) $(CFLAGS) -Isrc \
@@ -689,7 +690,7 @@ nixcheck:
 	python3 ./tools/check_nix_derivations.py
 
 leancheck:
-	sh ./tests/test_lean_build.sh
+	MAKE="$(MAKE_COMMAND)" sh ./tests/test_lean_build.sh
 
 depclosurecheck: $(BIN)
 	python3 ./tests/test_dependency_closure.py

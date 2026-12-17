@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Add `./configure --minimal` for a text-first source build and fix linking
+  when the Vim workspace is disabled.
+
 - Fix native session creation on Windows. The session journal is published
   under its final ID before the first provider turn. Skills discovery checks
   state-directory permissions and stops at the drive root outside Git projects.

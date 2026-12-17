@@ -1170,7 +1170,7 @@ view_draft_history(void *opaque, const json_t *route, const char *text, size_t c
     bool selected = !display->conversation && display->main_draft == &display->rollout_draft;
     if (!json_is_string(route)) {
         struct snag_irc_conversation_target target;
-        if (snag_view_conversation_read(route, &target) < 0) return -1;
+        if (snag_irc_conversation_read(route, &target) < 0) return -1;
         struct ui_conversation_tab *tab = display->conversations;
         while (tab && (strcmp(tab->target.conversation, target.conversation) ||
                 strcmp(tab->target.connection, target.connection) ||
@@ -1299,7 +1299,7 @@ display_drafts(struct snag_ui_display *display, bool history)
                 &term->edits : &display->rollout_draft.edits;
             if (!json_is_string(route)) {
                 struct snag_irc_conversation_target target;
-                if (snag_view_conversation_read(route, &target) < 0) {
+                if (snag_irc_conversation_read(route, &target) < 0) {
                     json_decref(snapshot);
                     return NULL;
                 }
@@ -1461,7 +1461,7 @@ capture_conversation_read(const json_t *value, struct snag_irc_conversation_targ
         destination > UINT32_MAX ||
         snag_json_integer_u64(value, "casemapping", &mapping) < 0 ||
         mapping > SNAG_IRC_CASE_UNKNOWN || !endpoint ||
-        snag_view_conversation_read(json_object_get(value, "route"), target) < 0)
+        snag_irc_conversation_read(json_object_get(value, "route"), target) < 0)
         return snag_errno(EINVAL);
     target->destination = (uint32_t)destination;
     target->casemapping = (enum snag_irc_casemapping)mapping;
@@ -1606,7 +1606,7 @@ view_submit(void *opaque, const char *id, const char *text, const json_t *route,
         if (!equal) goto stale;
     } else if (json_is_object(route)) {
         struct snag_irc_conversation_target target;
-        if (terminal || snag_view_conversation_read(route, &target) < 0 ||
+        if (terminal || snag_irc_conversation_read(route, &target) < 0 ||
             target.identity != SNAG_IRC_OPERATOR)
             goto stale;
         struct ui_conversation_tab *tab;
@@ -2178,7 +2178,7 @@ frontend_conversations(struct snag_ui_display *display, const json_t *state)
             struct snag_irc_conversation_target target;
             const char *endpoint = snag_json_bounded_string(json_object_get(row, "endpoint"),
                 sizeof(target.endpoint) - 1u);
-            if (!endpoint || snag_view_conversation_read(json_object_get(row, "route"),
+            if (!endpoint || snag_irc_conversation_read(json_object_get(row, "route"),
                     &target) < 0) return snag_errno(EINVAL);
             struct snag_irc_event event = {.kind = SNAG_IRC_HISTORY_READY, .routed = true};
             event.route.kind = target.kind;
@@ -2231,7 +2231,7 @@ snag_ui_input_capture_forward(json_t *capture, const json_t *state, const char *
         const json_t *rows = json_object_get(state, catalogs[i]);
         for (size_t j = 0u; j < json_array_size(rows); ++j) {
             struct snag_irc_conversation_target target;
-            if (snag_view_conversation_read(json_object_get(json_array_get(rows, j), "route"),
+            if (snag_irc_conversation_read(json_object_get(json_array_get(rows, j), "route"),
                 &target) < 0 || !capture_address_matches(&address, &target)) continue;
             for (size_t k = 0u; k < scopes.count; ++k) {
                 const struct snag_irc_scope *scope = &scopes.items[k];
@@ -2494,7 +2494,7 @@ apply_message(struct snag_ui_display *display, struct snag_ui_command *command, 
         if (command->route && command->data.value && term->draft.len) return 0;
         struct snag_irc_conversation_target target;
         if (command->route) {
-            if (snag_view_conversation_read(command->route, &target) < 0) return -1;
+            if (snag_irc_conversation_read(command->route, &target) < 0) return -1;
         } else target = *command->data.conversation;
         for (struct ui_conversation_tab *tab = display->conversations; tab; tab = tab->next) {
             if (strcmp(tab->target.conversation, target.conversation))

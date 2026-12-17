@@ -43,6 +43,8 @@ usage: ./configure [options]
   --cxx=CXX               C++ compiler (default $CXX or c++; src/pdf.cpp needs it)
   --host=TRIPLE           cross target; uses TRIPLE-cc when available
   --debug                 debug build (DEBUG=1, default 0)
+  --minimal               disable the workspace, media, PDF, audio and Office;
+                          following options can re-enable individual features
   --with-vm               include Vim workspace components (default)
   --without-vm            omit Vim workspace components
   --office-root=DIR       installed LibreOffice root (default /usr/lib/libreoffice)
@@ -98,6 +100,9 @@ for arg in "$@"; do
 		--cxx=*) CXX=${arg#*=} ;;
 		--host=*) HOST=${arg#*=} ;;
 		--debug) DEBUG=1 ;;
+		--minimal)
+			WITH_VM=0; want_av=off; want_pdf=off; want_audio=off
+			want_office=off; want_commands=off ;;
 		--with-vm) WITH_VM=1 ;;
 		--without-vm) WITH_VM=0 ;;
 		--office-root=*) OFFICE_ROOT=${arg#*=}; office_root_given=yes ;;
@@ -368,10 +373,10 @@ fi
 
 # --- record the detected values in config.mk ----------------------------
 set_key() {
-	awk -v k="$1" -v v="$2" '
+	awk -v k="$1" -v v="$2" -v op="${3:-}" '
 		BEGIN { seen = 0 }
-		$0 ~ "^" k " \\?= " { print k " ?= " v; seen = 1; next }
-		$0 ~ "^" k " = " { print k " = " v; seen = 1; next }
+		$0 ~ "^" k " \\?= " { print k " " (op ? op : "?=") " " v; seen = 1; next }
+		$0 ~ "^" k " = " { print k " " (op ? op : "=") " " v; seen = 1; next }
 		{ print }
 		END { if (!seen) exit 1 }
 	' config.mk > "$tmpd/config.mk" || die "config.mk has no $1 line to set"
@@ -388,6 +393,12 @@ set_key WITH_PDF "$WITH_PDF"
 set_key HAVE_POPPLER_NEW_API "$HAVE_POPPLER_NEW_API"
 set_key HAVE_POPPLER_SUBSTREAM_UNIQUE_PTR "$HAVE_POPPLER_SUBSTREAM_UNIQUE_PTR"
 set_key WITH_AUDIO_DEVICE "$WITH_AUDIO_DEVICE"
+if [ "$WITH_AUDIO_DEVICE" = 1 ]; then
+	set_key WITH_RESIDENT_VOICE 0 '?='
+else
+	# Ignore inherited build-shell voice defaults when there is no device backend.
+	set_key WITH_RESIDENT_VOICE 0 '='
+fi
 set_key WITH_OFFICE "$WITH_OFFICE"
 set_key WITH_OFFICE_COMMANDS "$WITH_OFFICE_COMMANDS"
 [ "$manprefix_given" = yes ] && set_key MANPREFIX "$MANPREFIX"

@@ -789,7 +789,7 @@ state_restore(struct vm *vm, const json_t *state, char *error, size_t size)
             json_t *route = json_object_get(saved, "route");
             if (version >= 8 && !json_is_null(route)) {
                 struct snag_irc_conversation_target target;
-                if (snag_view_conversation_read(route, &target) < 0) goto invalid;
+                if (snag_irc_conversation_read(route, &target) < 0) goto invalid;
                 window->route = json_incref(route);
             }
             window->load = !window->follow && window->anchor_seq ? LOAD_ANCHOR : LOAD_LAST;
@@ -1640,7 +1640,7 @@ buffer_address(const struct snag_vm_buffer *buffer)
             buffer->endpoint : snag_json_string(buffer->route, "connection"));
         if (address.kind == SNAG_IRC_CONVERSATION)
             (void)snag_strcpy(address.target, sizeof(address.target),
-                snag_view_conversation_name(buffer->route));
+                snag_irc_conversation_name(buffer->route));
     }
     return snag_irc_address_format(&address);
 }
@@ -1728,7 +1728,7 @@ buffer_catalog(struct vm *vm)
             if (json_is_string(b->route)) memcpy(digest, c->session, sizeof(c->session));
             const char *name = snag_json_string(c->state, "name");
             const char *label = buffer_rank(b->route) < 0 ? name && *name ? name : "session" :
-                snag_view_conversation_name(b->route);
+                snag_irc_conversation_name(b->route);
             struct snag_vm_activity activity;
             snag_vm_buffer_activity(b, &activity);
             json_t *row = json_pack("{s:s,s:s,s:s,s:O,s:b,s:b,s:s,s:s,s:s,s:b,s:O,s:O,"
@@ -1861,8 +1861,8 @@ buffer_select(struct vm *vm, const char *text)
                             (json_object_get(route, "room") ? snag_irc_name_equal(
                                 (enum snag_irc_casemapping)json_integer_value(
                                     json_object_get(route, "casemapping")),
-                                address.target, snag_view_conversation_name(route)) :
-                                !strcmp(address.target, snag_view_conversation_name(route)));
+                                address.target, snag_irc_conversation_name(route)) :
+                                !strcmp(address.target, snag_irc_conversation_name(route)));
                     if (same) { match = row; ++matches; }
                 }
             }
@@ -5614,7 +5614,7 @@ window_prompt(struct vm *vm, struct vm_window *window, struct snag_vm_connection
                 if (other && strcmp(endpoint, other)) multiple = true;
             }
             snag_term_conversation_label(NULL, multiple ? endpoint : "",
-                snag_view_conversation_name(window->route), false,
+                snag_irc_conversation_name(window->route), false,
                 destination, sizeof(destination));
         }
     }

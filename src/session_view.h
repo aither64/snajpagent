@@ -38,15 +38,6 @@ int snag_view_channel_send(struct snag_view_channel *, const json_t *);
 int snag_view_channel_write(struct snag_view_channel *);
 int snag_view_channel_read(struct snag_view_channel *, json_t **);
 
-struct snag_irc_query_target;
-/* Query routes retain the exact local identity, connection epoch and recipient.
- * Destination numbers are UI selectors and are resolved only by the owner. */
-json_t *snag_view_query_route(const struct snag_irc_query_target *);
-int snag_view_query_read(const json_t *, struct snag_irc_query_target *);
-struct snag_irc_conversation_target;
-int snag_view_conversation_read(const json_t *, struct snag_irc_conversation_target *);
-const char *snag_view_conversation_name(const json_t *);
-
 struct snag_view_server;
 struct snag_view_callbacks {
     /* All callbacks run on the presentation owner, never on the engine. */

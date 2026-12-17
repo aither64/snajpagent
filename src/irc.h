@@ -136,6 +136,8 @@ struct snag_irc_conversation_target {
     char endpoint[SNAG_CONFIG_IRC_ENDPOINT_MAX + 1u];
 };
 json_t *snag_irc_conversation_route(const struct snag_irc_conversation_target *);
+int snag_irc_conversation_read(const json_t *, struct snag_irc_conversation_target *);
+const char *snag_irc_conversation_name(const json_t *);
 /* Returns an owned array, empty when the captured destination is stale. */
 json_t *snag_irc_completion_names(
     const json_t *, const struct snag_irc_conversation_target *, enum snag_irc_casemapping *);

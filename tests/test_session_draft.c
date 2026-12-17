@@ -353,14 +353,15 @@ test_admission_edit_order(void)
     assert_draft(server, &peer, generation, revision, "typed while command works");
     assert(engine.submissions == 4u);
 
-    struct snag_irc_query_target query = {.generation = 7u, .identity = SNAG_IRC_OPERATOR};
+    struct snag_irc_conversation_target query = {
+        .kind = SNAG_IRC_QUERY, .generation = 7u, .identity = SNAG_IRC_OPERATOR};
     (void)snag_strcpy(query.connection, sizeof(query.connection), first);
     (void)snag_strcpy(query.conversation, sizeof(query.conversation), second);
     (void)snag_strcpy(query.peer, sizeof(query.peer), "first-peer");
-    json_t *a = snag_view_query_route(&query);
+    json_t *a = snag_irc_conversation_route(&query);
     (void)snag_strcpy(query.conversation, sizeof(query.conversation), third);
     (void)snag_strcpy(query.peer, sizeof(query.peer), "second-peer");
-    json_t *b = snag_view_query_route(&query);
+    json_t *b = snag_irc_conversation_route(&query);
     assert(a && b);
     uint64_t a_revision = edit_route(server, &peer, generation, 1u, "same text", a);
     uint64_t b_revision = edit_route(server, &peer, generation, 1u, "same text", b);
@@ -386,7 +387,7 @@ test_admission_edit_order(void)
     assert(engine.submissions == 5u);
     a_revision = edit_route(server, &peer, generation, a_revision + 1u, "first retained", a);
     ++query.generation;
-    json_t *renewed = snag_view_query_route(&query);
+    json_t *renewed = snag_irc_conversation_route(&query);
     assert_route(server, &peer, generation, 1u, "", renewed);
     assert_route(server, &peer, generation, b_revision, "new second draft", b);
     assert_route(server, &peer, generation, a_revision, "first retained", a);

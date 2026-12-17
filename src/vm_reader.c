@@ -1423,7 +1423,7 @@ snag_vm_reader_request(struct snag_vm_reader *reader, const struct snag_vm_read_
     struct snag_irc_conversation_target target;
     if (!reader || !request ||
         (request->route && (request->kind != SNAG_VM_READ_HISTORY ||
-                               snag_view_conversation_read(request->route, &target) < 0)) ||
+                               snag_irc_conversation_read(request->route, &target) < 0)) ||
         (request->kind != SNAG_VM_READ_HISTORY && request->kind != SNAG_VM_READ_SESSIONS &&
             request->kind != SNAG_VM_READ_REPORT && request->kind != SNAG_VM_READ_REPORTS) ||
         request->verbosity > SNAG_VERBOSITY_MAX ||

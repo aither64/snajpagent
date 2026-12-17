@@ -8,7 +8,7 @@
 #      hard failure into a silently lean artifact;
 #   2. the GNU-standard packaging set a distro recipe passes is accepted, with
 #      --mandir mapping onto MANPREFIX, while the all-off run still rewrites
-#      exactly its four detected build keys and stays idempotent.
+#      exactly its detected build keys and stays idempotent.
 # Skips cleanly when ./configure is absent, like tools/check_portability.py.
 
 set -u
@@ -92,7 +92,7 @@ check 'all-off run' 0 changed \
 	--without-av --without-pdf --without-audio-device \
 	--without-office --without-office-commands
 keys=$(diff "$tmp/pristine.mk" "$tmp/config.mk" | grep -c '^[<>]')
-[ "$keys" = 10 ] || fail "all-off run changed $keys lines, expected 10 (five detected keys)"
+[ "$keys" = 12 ] || fail "all-off run changed $keys lines, expected 12 (six detected keys)"
 
 cp "$tmp/config.mk" "$tmp/once.mk"
 (cd "$tmp" && sh ./configure --without-av --without-pdf --without-audio-device \
@@ -105,6 +105,15 @@ grep -q '^WITH_VM ?= 0$' "$tmp/config.mk" || fail '--without-vm was not recorded
 check 'workspace is included explicitly' 0 changed --with-vm --without-av --without-pdf \
 	--without-audio-device --without-office --without-office-commands
 grep -q '^WITH_VM ?= 1$' "$tmp/config.mk" || fail '--with-vm was not recorded'
+
+check 'minimal profile resets even preceding requirements' 0 changed \
+	--with-vm --with-av --with-pdf --with-audio-device --with-office --minimal
+for key in WITH_VM WITH_AV WITH_PDF WITH_AUDIO_DEVICE WITH_OFFICE WITH_OFFICE_COMMANDS; do
+	grep -Fxq "$key ?= 0" "$tmp/config.mk" || fail "--minimal did not set $key=0"
+done
+grep -Fxq 'WITH_RESIDENT_VOICE = 0' "$tmp/config.mk" || fail '--minimal did not disable resident voice'
+check 'workspace can be restored after minimal' 0 changed --minimal --with-vm
+grep -Fxq 'WITH_VM ?= 1' "$tmp/config.mk" || fail 'option after --minimal did not take effect'
 
 # Cross builds select a target pkg-config explicitly.  Every query, including
 # API-generation checks, must use it rather than an unrelated native command
@@ -179,6 +188,7 @@ for available in yes no; do
     if [ "$available" = yes ]; then
         [ "$rc" = 0 ] || fail 'audio probe did not use target DSP flags'
         grep -Fqx 'WITH_AUDIO_DEVICE ?= 1' "$tmp/config.mk" || fail 'audio was not enabled'
+        grep -Fqx 'WITH_RESIDENT_VOICE ?= 0' "$tmp/config.mk" || fail 'audio lost the voice default'
     else
         [ "$rc" = 1 ] || fail 'required audio accepted missing DSP'
         cmp -s "$tmp/pristine.mk" "$tmp/config.mk" || fail 'failed audio changed config.mk'

@@ -605,7 +605,7 @@ insert_input(struct snag_vm_buffer *buffer, const struct snag_vm_input_event *ev
     term->skills_catalog = json_incref(json_object_get(state, "skills_catalog"));
     json_decref(term->irc_names);
     term->irc_names = json_incref(json_object_get(buffer->connection->state, "irc_names"));
-    if (term->chat && snag_view_conversation_read(buffer->route, &term->conversation) < 0)
+    if (term->chat && snag_irc_conversation_read(buffer->route, &term->conversation) < 0)
         return SNAG_VM_EDIT_ERROR;
     term->input_label = prompt;
 

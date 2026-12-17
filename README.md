@@ -449,6 +449,10 @@ make PREFIX="$HOME/.local" install
 ```
 
 Installation defaults to `/usr/local`; the example uses `$HOME/.local`.
+For a text-first source build, run `./configure --minimal && make`. This keeps
+the classic terminal and omits the Vim workspace, FFmpeg, PDF, local audio,
+and Office dependencies. Use `./configure --without-av` to skip only FFmpeg
+while probing the other features as usual.
 `make DEBUG=1` enables debugging. `make prod-matrix` builds standalone
 targets; see [release builds](RELEASE.md).
 

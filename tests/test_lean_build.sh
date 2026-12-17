@@ -12,7 +12,8 @@
 set -u
 
 [ -f Makefile ] || { printf '%s\n' 'test_lean_build: skipped (no Makefile)'; exit 0; }
-command -v make >/dev/null 2>&1 || { printf '%s\n' 'test_lean_build: skipped (no make)'; exit 0; }
+make_cmd=${MAKE:-make}
+command -v "$make_cmd" >/dev/null 2>&1 || { printf '%s\n' 'test_lean_build: skipped (no make)'; exit 0; }
 
 units=$(grep -l -E 'SNAJPAGENT_(AV|PDF|AUDIO_DEVICE|OFFICE)' src/*.c 2>/dev/null |
 	sed 's#^src/##; s#\.c$##' | sort)
@@ -29,7 +30,7 @@ compile_state() {
 	desc=$1
 	shift
 	for u in $units; do
-		cmd=$(make -n "$@" "src/$u.o" 2>/dev/null | grep -m1 -- " -c src/$u.c")
+		cmd=$("$make_cmd" -n "$@" "src/$u.o" 2>/dev/null | grep -m1 -- " -c src/$u.c")
 		if [ -z "$cmd" ]; then
 			printf 'test_lean_build: FAIL %s: no compile rule for src/%s.o\n' "$desc" "$u"
 			fails=$((fails + 1))
@@ -51,9 +52,30 @@ compile_state 'all modalities off' \
 compile_state 'commanded Office, others off' \
 	WITH_AV=0 WITH_PDF=0 WITH_AUDIO_DEVICE=0 WITH_OFFICE=0 WITH_OFFICE_COMMANDS=1
 
-units=ui
-compile_state 'workspace off' \
-	WITH_VM=0 WITH_AV=0 WITH_PDF=0 WITH_AUDIO_DEVICE=0 WITH_OFFICE=0
+
+# Compile-only probes miss cross-unit link failures. Build and launch the actual
+# workspace-free CLI in an isolated tree, even when the parent build enables VM.
+(
+	set -e
+	mkdir -p "$tmp/minimal/src"
+	cp Makefile META config.mk configure "$tmp/minimal/"
+	cp src/*.c src/*.h src/*.inc "$tmp/minimal/src/"
+	cd "$tmp/minimal"
+	unset MAKEFLAGS MFLAGS MAKEOVERRIDES
+	# Model a development shell that usually enables resident voice.
+	export WITH_RESIDENT_VOICE=1
+	sh ./configure --minimal
+	"$make_cmd" -j2 BUILD_VERSION=0.0.0-minimal-fixture all
+	[ "$(./snajpagent -V)" = 'snajpagent 0.0.0-minimal-fixture' ]
+	if ./snajpagent vm > vm.log 2>&1; then exit 1; fi
+	grep -Fq 'Vim mode is unavailable in this build (WITH_VM=0)' vm.log
+) >"$tmp/minimal.log" 2>&1
+if [ "$?" -ne 0 ]; then
+	tail -n 16 "$tmp/minimal.log"
+	printf '%s\n' 'test_lean_build: FAIL minimal build or CLI smoke test'
+	exit 1
+fi
+printf '%s\n' 'test_lean_build: minimal executable linked and ran'
 
 if [ "$fails" -ne 0 ]; then
 	printf 'test_lean_build: %s of %s compiles failed\n' "$fails" "$((fails + ok))"
