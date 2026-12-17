@@ -54,10 +54,14 @@ def expand_history(journal, turns, answer_bytes=2 * 1024 * 1024 - 128):
                 previous = event
 
 
-def check(binary, native, turns=20, context=12000000, exact=False):
+def check(binary, native, turns=20, context=12000000, exact=False, reject_restored=False):
     provider = FakeResponses()
     summaries = []
     counts = []
+    rejected = []
+    restoration = ('Earlier compacted context is unavailable under the selected '
+                   'provider binding.')
+    rebase = turns == 26 or reject_restored
 
     def count(handler, request):
         counts.append(request)
@@ -72,8 +76,17 @@ def check(binary, native, turns=20, context=12000000, exact=False):
             {'type': 'compaction', 'encrypted_content': f'opaque-{request["model"]}'}]
         }).encode(), 'application/json')
     provider.runtime_compact_handler = compact
-    provider.runtime_handler = lambda h, r, n: provider.reply(
-        h, provider.response_body(n, 'fixture finished').encode())
+    def respond(handler, request, sequence):
+        if reject_restored and any(restoration in str(item.get('content', ''))
+                                   for item in request['input']):
+            rejected.append(request)
+            provider.reply(handler, json.dumps({'error': {'type': 'invalid_request_error',
+                'code': 'context_length_exceeded', 'message': 'fixture archive exceeds context'}
+            }).encode(), 'application/json', 400)
+            return
+        provider.reply(handler, provider.response_body(sequence, 'fixture finished').encode())
+
+    provider.runtime_handler = respond
     try:
         with tempfile.TemporaryDirectory(prefix='snag-projection-overflow-') as directory:
             root = Path(directory).resolve()
@@ -122,8 +135,6 @@ def check(binary, native, turns=20, context=12000000, exact=False):
             # A different binding restores ordinary archive text. Only a real
             # wire overflow or token measurement can require its reduction.
             run('-e', '--', 'same model continuation')
-            restoration = ('Earlier compacted context is unavailable under the selected '
-                           'provider binding.')
             assert restoration not in json.dumps(provider.requests[-1]['body']['input'])
             assert any(i.get('encrypted_content') == 'opaque-host-model'
                        for i in provider.requests[-1]['body']['input']), (
@@ -134,7 +145,12 @@ def check(binary, native, turns=20, context=12000000, exact=False):
             result = run('-m', f'fake/two-model/high:{context}', '-e', '--',
                          'new model continuation')
             request = provider.requests[-1]['body']
-            if turns in (3, 14):
+            if rebase:
+                assert len(summaries) == old_compacts, 'automatic fitting rewound the checkpoint'
+                assert len(rejected) == int(reject_restored)
+                assert 'fixture answer ' not in json.dumps(request['input'])
+                assert 'read_session_history' in json.dumps(request['input'])
+            elif turns in (3, 14):
                 assert json.dumps(request['input']).count(restoration) == 1, (
                     'archive restoration lacks one explicit binding notice', turns, native)
                 assert len(summaries) == old_compacts, (
@@ -152,14 +168,10 @@ def check(binary, native, turns=20, context=12000000, exact=False):
             assert 'new model continuation' in json.dumps(request['input'])
             assert 'opaque-host-model' not in json.dumps(request['input'])
             events = read_events(journal)
-            if turns in (3, 14):
-                assert not any(e['type'] == 'context_rebased' for e in events)
-            elif turns == 20:
+            rebases = [event for event in events if event['type'] == 'context_rebased']
+            assert len(rebases) == int(rebase), rebases
+            if turns == 20:
                 assert 'opaque-two-model' in json.dumps(request['input'])
-                assert not any(e['type'] == 'context_rebased' for e in events)
-            else:
-                assert not any(e['type'] == 'context_rebased' for e in events)
-                assert len(summaries) > old_compacts + 1, len(summaries)
             assert not any(e['type'] in ('turn_failed', 'turn_recovery') for e in events)
             assert events[-1]['type'] != 'turn_failed'
             assert provider.failure is None, provider.failure
@@ -645,6 +657,7 @@ if __name__ == '__main__':
     for native in (False, True):
         check(binary, native)
     check(binary, True, 26)
+    check(binary, True, 14, 100000, reject_restored=True)
     check(binary, True, 14, 872000)
     check(binary, True, 3, 872000)
     for native in (False, True):
