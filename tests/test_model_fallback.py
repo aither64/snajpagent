@@ -133,7 +133,7 @@ class ModelFallbackTests(unittest.TestCase):
         self.command('/fallback off')
         self.inspect_setting('/fallback', 'Fallback: off')
 
-    def deny(self, handler, sequence, yellow=False, code='cyber_policy'):
+    def deny(self, handler, sequence, yellow=False, code='server_error'):
         # Unknown provider activity makes this a terminal error under the
         # existing classifier. Its incomplete local call must never execute.
         if not yellow:
@@ -366,23 +366,16 @@ class ModelFallbackTests(unittest.TestCase):
     def test_separate_failed_calls_can_fallback_in_same_turn(self):
         self.fallback_call(repeat=True)
 
-    def test_fallback_policy_clarification_uses_primary(self):
-        self.command('/fallback fake/two-model/high')
-
+    def test_fallback_policy_refusal_does_not_return_to_primary(self):
         def respond(handler, request, sequence):
             if sequence == 1:
-                return self.deny(handler, sequence)
+                return self.deny(handler, sequence, code='server_error')
             if sequence == 2:
-                return self.deny(handler, sequence, yellow=True)
-            self.provider.reply(handler, self.provider.response_body(sequence, 'corrected').encode(),
+                return self.deny(handler, sequence, yellow=True, code='cyber_policy')
+            self.provider.reply(handler, self.provider.response_body(sequence, 'unexpected').encode(),
                                 close_header=True)
 
-        self.provider.runtime_handler = respond
-        os.write(self.owner.initial.master, b'fallback correction fixture\r')
-        self.completed()
-        self.assertEqual(self.models(), ['host-model', 'two-model', 'host-model'])
-        self.assertEqual(sum(e['type'] == 'response_output_correction'
-                             for e in self.owner.events()), 1)
+        self.assert_policy_stop(respond, ['host-model', 'two-model'], 'cyber_policy')
 
     def explicit_selection(self, command, notice):
         self.command('/context 60000', 'selected=60000')
@@ -479,21 +472,28 @@ class ModelFallbackTests(unittest.TestCase):
     def test_model_change_wakes_active_goal_retry(self):
         self.switch_during_retry(True)
 
-    def test_yellow_clarification_stays_on_primary(self):
+    def assert_policy_stop(self, respond, models, code):
         self.command('/fallback fake/two-model/high')
+        self.provider.runtime_handler = respond
+        os.write(self.owner.initial.master, b'review the fixture worksheet\r')
+        self.owner.wait_event('turn_failed')
+        self.assertEqual(self.models(), models)
+        events = self.owner.events()
+        failed = [e['data'] for e in events if e['type'] == 'response_failed'][-1]
+        self.assertTrue(failed['policy_stopped'])
+        self.assertEqual(failed['policy']['code'], code)
+        self.assertEqual(sum(e['type'] == 'turn_fallback_started' for e in events), len(models) - 1)
+        self.assertFalse(any(e['type'] in ('response_output_correction', 'tool_started')
+                             for e in events))
 
+    def test_empty_cyber_policy_failure_is_terminal(self):
         def respond(handler, request, sequence):
             if sequence == 1:
-                return self.deny(handler, sequence, yellow=True)
-            self.provider.reply(handler, self.provider.response_body(sequence, 'done').encode(),
+                return self.deny(handler, sequence, yellow=True, code='cyber_policy')
+            self.provider.reply(handler, self.provider.response_body(sequence, 'unexpected').encode(),
                                 close_header=True)
 
-        self.provider.runtime_handler = respond
-        os.write(self.owner.initial.master, b'clarification fixture\r')
-        self.completed()
-        self.assertEqual(self.models(), ['host-model', 'host-model'])
-        self.assertFalse(any(e['type'] == 'turn_fallback_started' for e in self.owner.events()))
-        self.assertTrue(any(e['type'] == 'response_output_correction' for e in self.owner.events()))
+        self.assert_policy_stop(respond, ['host-model'], 'cyber_policy')
 
     def test_fallback_failure_stops_without_switching_again(self):
         self.command('/fallback fake/two-model/high')
@@ -504,23 +504,16 @@ class ModelFallbackTests(unittest.TestCase):
         self.assertEqual(len([e for e in self.owner.events()
                               if e['type'] == 'turn_fallback_started']), 1)
 
-    def test_named_policy_failure_uses_configured_fallback(self):
-        self.command('/fallback fake/two-model/high')
+    def test_named_policy_failure_does_not_use_configured_fallback(self):
+        code = 'content_policy_violation'
 
         def respond(handler, request, sequence):
-            if request['model'] == 'host-model':
-                return refuse(self.provider, handler, sequence, 'content_policy_violation')
-            self.provider.reply(handler,
-                                self.provider.response_body(sequence, 'fallback-finished').encode(),
+            if sequence == 1:
+                return refuse(self.provider, handler, sequence, code)
+            self.provider.reply(handler, self.provider.response_body(sequence, 'unexpected').encode(),
                                 close_header=True)
 
-        self.provider.runtime_handler = respond
-        os.write(self.owner.initial.master, b'review the fixture workflow\r')
-        self.completed()
-        self.assertEqual(self.models(), ['host-model', 'two-model'])
-        self.assertEqual(len([event for event in self.owner.events()
-                              if event['type'] == 'turn_fallback_started']), 1)
-        self.assertFalse(any(event['type'] == 'tool_started' for event in self.owner.events()))
+        self.assert_policy_stop(respond, ['host-model'], code)
 
     def overload(self, handler):
         body = self.provider.event('response.failed', {'response': {'error': {
@@ -605,22 +598,6 @@ class ModelFallbackTests(unittest.TestCase):
         self.assertEqual(self.models(), ['host-model', 'two-model'])
         self.assertEqual(len([event for event in self.owner.events()
                               if event['type'] == 'turn_fallback_started']), 1)
-
-    def test_exhausted_yellow_clarifications_use_fallback_once(self):
-        self.command('/fallback fake/two-model/high')
-
-        def respond(handler, request, sequence):
-            if request['model'] == 'host-model':
-                return self.deny(handler, sequence, yellow=True)
-            self.provider.reply(handler, self.provider.response_body(sequence, 'done').encode(),
-                                close_header=True)
-
-        self.provider.runtime_handler = respond
-        os.write(self.owner.initial.master, b'exhausted clarification fixture\r')
-        self.completed()
-        self.assertEqual(self.models(), ['host-model'] * 6 + ['two-model'])
-        self.assertEqual(len([e for e in self.owner.events()
-                              if e['type'] == 'response_output_correction']), 5)
 
     def resume_fallback(self):
         self.command('/fallback fake/two-model/high:100000')

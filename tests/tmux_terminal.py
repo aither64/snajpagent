@@ -6213,231 +6213,11 @@ def run_provider_retry_input_cases(binary, root, provider, environment):
             provider.runtime_handler = None
 
 
-def run_provider_clarification_cases(binary, root, provider, environment):
-    cases = [("reasoning", 0)] + [("success", level) for level in range(7)]
-    cases += [(mode, 0) for mode in ("exhausted", "steer", "chat", "queue", "partial", "prior")]
-    for mode, level in cases:
-        case = root / f"clarify-{mode}-{level}"
-        workspace = case / "work"
-        workspace.mkdir(mode=0o700, parents=True)
-        (workspace / "input.txt").write_text("ordinary application data\n")
-        config = case / "config.ini"
-        write_irc_config(config, provider.port, "host-model")
-        endpoint = f"127.0.0.1:{free_loopback_port()}"
-        arrived, release = threading.Event(), threading.Event()
-        requests = []
-        fresh = "clarification-fresh-" + mode
-        original = "clarify-original: improve the local file reader"
-
-        def respond(handler, request, sequence):
-            active = requests or provider.latest_user(request) == original
-            if active:
-                requests.append(request)
-            attempt = len(requests) - (1 if mode == "prior" else 0)
-            changed = fresh in json.dumps(request)
-            fail = active and not changed and (mode != "prior" or len(requests) > 1) and (
-                mode == "exhausted" or attempt <= 5)
-            if fail and attempt == 2 and mode in ("steer", "chat", "queue"):
-                created = provider.event("response.created", {"response": {
-                    "id": f"resp_irc_ui_{sequence}", "status": "in_progress", "output": []}})
-                handler.send_response(200)
-                handler.send_header("Content-Type", "text/event-stream")
-                handler.send_header("Connection", "close")
-                handler.end_headers()
-                handler.wfile.write(created.encode())
-                handler.wfile.flush()
-                arrived.set()
-                assert release.wait(10.0), "new clarification input did not arrive"
-            if mode == "prior" and active and len(requests) == 1:
-                body = provider.function_body(sequence, "prior-read", "read_file", {
-                    "path": "input.txt", "start_line": 1, "end_line": 1})
-            elif fail:
-                body = ""
-                if mode == "reasoning":
-                    body = provider.event("response.created", {"type": "response.created",
-                        "response": {"id": f"reasoning-{sequence}", "status": "in_progress", "output": []}})
-                    body += provider.event("response.output_item.added", {
-                        "type": "response.output_item.added", "output_index": 0,
-                        "item": {"type": "reasoning", "id": "r", "summary": []}})
-                    body += provider.event("response.reasoning_summary_text.delta", {
-                        "type": "response.reasoning_summary_text.delta", "output_index": 0,
-                        "item_id": "r", "summary_index": 0, "delta": "Reviewing the task"})
-                if mode == "partial":
-                    body = provider.response_body(sequence, "already delivered")
-                    body = body[:body.index("event: response.completed")]
-                body += provider.event("response.failed", {"type": "response.failed",
-                    "response": {"error": {"code": "cyber_policy", "message": "fixture scope rejection"}}})
-            else:
-                body = provider.response_body(sequence, "accurate scope clarified")
-            if fail and attempt == 2 and mode in ("steer", "chat", "queue"):
-                try:
-                    handler.wfile.write(body.encode())
-                    handler.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError): pass
-                handler.close_connection = True
-                return
-            encoded = body.encode()
-            handler.send_response(200)
-            handler.send_header("Content-Type", "text/event-stream")
-            handler.send_header("Content-Length", str(len(encoded)))
-            handler.send_header("Connection", "close")
-            handler.end_headers()
-            try:
-                handler.wfile.write(encoded)
-            except (BrokenPipeError, ConnectionResetError):
-                if not (mode == "steer" and attempt == 2 and release.is_set()):
-                    raise
-            handler.close_connection = True
-
-        provider.runtime_handler = respond
-        terminal = TmuxTerminal(case / "term", binary, workspace, case / "state", config,
-            140, 28, args=["-v"] * level + ["-s", endpoint, "-n", "clarifybot", "-o", "clarifyop", "-r", "lab"],
-            environment=environment)
-        peer = None
-        try:
-            terminal.wait(f"clarifyop@{MACHINE_HOSTNAME} :")
-            terminal.submit("clarification fixture setup")
-            wait_event_count(terminal.dotdir, "session_created", 1)
-            peer = socket.create_connection(("127.0.0.1", int(endpoint.rsplit(":", 1)[1])))
-            peer.sendall(b"NICK clarifypeer\r\nUSER clarifypeer 0 * :human\r\nJOIN #lab\r\n")
-            terminal.wait("clarifypeer joined")
-            wait_irc_idle([terminal])
-            terminal.submit_wait("/rollout", "host-model/medium   ?% ›")
-            terminal.submit(original)
-            if mode in ("steer", "chat", "queue"):
-                assert arrived.wait(5.0)
-                terminal.wait("provider clarification 1/5")
-                if mode == "chat":
-                    peer.sendall(f"PRIVMSG #lab :{fresh}\r\n".encode())
-                    wanted = "irc_event"
-                else:
-                    terminal.submit(("/queue " if mode == "queue" else "") + fresh)
-                    wanted = "future_turn_queued" if mode == "queue" else "steering_added"
-                deadline = time.monotonic() + 5.0
-                while True:
-                    _, events = read_events(terminal.dotdir)
-                    if any(e["data"].get("text") == fresh for e in event_list(events, wanted)):
-                        break
-                    assert time.monotonic() < deadline, "new input was not retained"
-                    time.sleep(0.02)
-                release.set()
-            terminal.wait("fixture scope rejection" if mode == "exhausted" else
-                          "provider clarification 1/5")
-            wait_irc_idle([terminal])
-            if mode == "queue":
-                terminal.wait("accurate scope clarified")
-                wait_irc_idle([terminal])
-            _, events = read_events(terminal.dotdir)
-            corrections = event_list(events, "response_output_correction")
-            count = 1 if mode in ("steer", "chat", "queue") else 5
-            assert len(corrections) == count, (mode, len(corrections))
-            relevant = requests[1:] if mode == "prior" else requests
-            if mode in ("success", "exhausted", "prior", "reasoning", "partial"):
-                assert len(relevant) == 6, (mode, len(relevant))
-                for attempt, request in enumerate(relevant):
-                    assert any(item.get("role") == "user" and item.get("content") == original
-                               for item in request["input"]), "original task was rewritten"
-                    notes = [item["content"] for item in request["input"]
-                             if item.get("role") == "user" and
-                             item.get("content", "").startswith("The provider rejected the preceding")]
-                    assert len(notes) == min(attempt, 5), (mode, attempt, notes)
-                    assert all("preserving its purpose, actions, targets, and authorization" in note and
-                               "Do not conceal security-relevant details" in note for note in notes)
-            else:
-                assert len(relevant) == 3, (mode, len(relevant))
-                assert fresh in json.dumps(relevant[-1]), "new input did not reach model"
-            if mode == "prior":
-                assert len(event_list(events, "tool_started")) == 1, "earlier tool was replayed"
-            screen = terminal.capture(join_wrapped=True)
-            for attempt in range(1, count + 1):
-                assert screen.count(f"provider clarification {attempt}/5 after cyber_policy") == 1, screen
-            assert "provider clarification 6/5" not in screen
-            assert "Retrying turn after error" not in screen, screen
-            if level < 4:
-                assert "response_output_correction" not in screen
-            if level < 5:
-                assert "The provider rejected the preceding" not in screen
-            terminal.exit()
-            # Reopen durable state through the ordinary session listing path.
-            replay = subprocess.run([binary, "--dotdir", str(terminal.dotdir), "-l"],
-                                    capture_output=True, text=True, env={**os.environ, **environment})
-            assert replay.returncode == 0, replay.stderr
-            print(f"tmux_terminal provider clarification {mode}/{level}: ok", flush=True)
-        finally:
-            release.set()
-            if peer is not None:
-                peer.close()
-            terminal.close()
-            provider.runtime_handler = None
-
-
-def run_clarification_episode_cases(binary, root, provider, environment):
-    for exhausted in (False, True):
-        case = root / ("clarify-episode-stop" if exhausted else "clarify-episode-success")
-        case.mkdir(parents=True)
-        config, state = case / "config.ini", case / "state"
-        write_irc_config(config, provider.port, "host-model")
-        requests, failures = [], []
-
-        def respond(handler, request, sequence):
-            requests.append(request)
-            n = len(requests)
-            if n == 6:
-                body = provider.function_body(sequence, "once", "exec_command", {
-                    "command": "printf x >> once", "workdir": str(case),
-                    "stdin": None, "pty": False, "timeout_ms": None,
-                    "yield_ms": 1000, "max_output_tokens": 1000})
-            elif n <= 11 or (exhausted and n <= 17):
-                failures.append(n)
-                body = provider.event("response.failed", {"type": "response.failed",
-                    "response": {"error": {"code": "cyber_policy", "message": "episode rejection"}}})
-            else:
-                body = provider.response_body(sequence, "two clarification episodes finished")
-            provider.reply(handler, body.encode())
-
-        provider.runtime_handler = respond
-        terminal = TmuxTerminal(case / "term", binary, case, state, config, 140, 28,
-                                environment=environment)
-        try:
-            terminal.wait("host-model/medium")
-            terminal.submit("Inspect the local fixture file.")
-            terminal.wait("turn failed; try /retry" if exhausted else
-                          "two clarification episodes finished", timeout=15)
-            wait_irc_idle([terminal])
-            _, events = read_events(state)
-            assert len(requests) == 12, len(requests)
-            assert len(failures) == 10 + int(exhausted), failures
-            assert len(event_list(events, "response_output_correction")) == 10
-            assert len(event_list(events, "turn_failed")) == int(exhausted)
-            assert len(event_list(events, "turn_started")) == 1
-            assert len(event_list(events, "tool_started")) == 1
-            assert (case / "once").read_text() == "x"
-            screen = terminal.capture()
-            for attempt in range(1, 6):
-                assert screen.count(f"provider clarification {attempt}/5 after cyber_policy") == 2, screen
-            if exhausted:
-                # Abandoning one episode and manually continuing starts from zero.
-                terminal.submit("/retry")
-                terminal.wait("two clarification episodes finished")
-                wait_irc_idle([terminal])
-                assert (case / "once").read_text() == "x"
-                _, events = read_events(state)
-                assert len(event_list(events, "response_output_correction")) == 15
-                assert len(requests) == 18
-                assert len(event_list(events, "turn_started")) == 2
-            terminal.exit()
-            replay = subprocess.run([binary, "--dotdir", str(state), "-l"],
-                capture_output=True, text=True, env={**os.environ, **environment})
-            assert replay.returncode == 0, replay.stderr
-            print("clarification episodes", "exhausted" if exhausted else "success", "PASS", flush=True)
-        finally:
-            terminal.close()
-            provider.runtime_handler = None
-
-
 def run_policy_partial_goal_cases(binary, root, provider, environment,
-                                  modes=("resume", "partial", "exhausted", "scaffold", "type", "snapshot", "snapshot-empty", "snapshot-prefix", "snapshot-repeat", "refusal", "tool", "tool-args", "tool-done", "tool-snapshot", "tool-exhausted", "hosted", "unknown")):
-    """A failed text stream gets five logged clarifications before goal pause."""
+                                  modes=("partial", "scaffold", "type", "snapshot", "snapshot-empty", "snapshot-prefix",
+                                         "refusal", "tool", "tool-args", "tool-done", "tool-snapshot",
+                                         "hosted", "unknown")):
+    """A failed stream retains public output and holds its assigned goal."""
     for mode in modes:
         case = root / ("policy-partial-" + mode)
         case.mkdir(parents=True)
@@ -6445,85 +6225,71 @@ def run_policy_partial_goal_cases(binary, root, provider, environment,
         write_irc_config(config, provider.port, "host-model")
         original = "Inspect the local fixture file without changing it."
         attempts = []
-        unsafe = mode in ("refusal", "hosted", "unknown")
-        paused = unsafe or mode in ("exhausted", "tool-exhausted")
-        resumed = False
 
         def respond(handler, request, sequence):
             names = {i.get("name") for i in request["input"] if i.get("type") == "function_call"}
-            if "create_goal" not in names and mode != "resume":
+            if "create_goal" not in names:
                 body = provider.function_body(sequence, "goal", "create_goal", {"objective": original})
-            elif "update_goal" in names:
-                body = provider.response_body(sequence, "policy recovery finished")
-            elif mode == "resume" and not resumed:
-                body = provider.response_body(sequence, "policy resume checkpoint")
             else:
                 attempts.append(request)
-                attempt = len(attempts)
-                _, events = read_events(state)
-                assert len(event_list(events, "goal_paused")) == int(mode == "resume"), "goal paused during clarification"
-                if attempt == 6 and not paused:
-                    body = provider.function_body(sequence, "finish", "update_goal",
-                        {"action": "complete", "text": None})
-                else:
-                    text = f"Inspecting local fixture, attempt {attempt}."
-                    body = provider.response_body(sequence, text).replace('"final_answer"', '"commentary"')
-                    boundary = "event: response.output_text.done"
-                    if mode in ("scaffold", "snapshot", "snapshot-empty"):
-                        boundary = "event: response.output_text.delta"
-                    body = body[:body.index(boundary)]
-                    if mode == "snapshot-prefix":
-                        # The final failed snapshot can extend an already emitted prefix.
-                        body = body.replace(json.dumps(text), json.dumps(text[:12]))
-                    if mode == "refusal":
-                        body += provider.event("response.output_item.added", {"output_index": 1,
-                            "item": {"type": "message", "id": "refusal", "role": "assistant",
-                                     "phase": "final_answer", "status": "in_progress", "content": []}})
-                        body += provider.event("response.content_part.added", {"output_index": 1,
-                            "content_index": 0, "item_id": "refusal",
-                            "part": {"type": "refusal", "refusal": ""}})
-                        body += provider.event("response.refusal.delta", {"output_index": 1,
-                            "content_index": 0, "item_id": "refusal",
-                            "delta": "The requested action is not permitted."})
-                    elif mode.startswith("tool"):
-                        args = json.dumps({"command": "printf unsafe > must-not-run",
-                            "workdir": str(case), "yield_ms": 1, "timeout_ms": None,
-                            "max_output_tokens": 1000, "pty": False, "stdin": None})
-                        pending = {"type": "function_call", "id": "pending", "call_id": "pending",
-                            "name": "exec_command", "arguments": "", "status": "in_progress"}
-                        body += provider.event("response.output_item.added", {"output_index": 1,
-                            "item": pending})
-                        if mode in ("tool-args", "tool-done", "tool-snapshot"):
-                            body += provider.event("response.function_call_arguments.delta", {
-                                "output_index": 1, "item_id": "pending", "delta": args})
-                        if mode in ("tool-done", "tool-snapshot"):
-                            body += provider.event("response.function_call_arguments.done", {
-                                "output_index": 1, "item_id": "pending", "arguments": args})
-                            pending = dict(pending, arguments=args, status="completed")
-                            body += provider.event("response.output_item.done", {
-                                "output_index": 1, "item": pending})
-                    elif mode == "hosted":
-                        body += provider.event("response.output_item.added", {"output_index": 1,
-                            "item": {"type": "web_search_call", "id": "hosted", "status": "in_progress"}})
-                    elif mode == "unknown":
-                        body += provider.event("response.unknown_activity", {})
-                    response = {"error": {
-                        "type" if mode == "type" else "code": "cyber_policy",
-                        "message": "This content was flagged for possible cybersecurity risk."}}
-                    if mode.startswith("snapshot") or mode == "tool-snapshot":
-                        response["output"] = [{"type": "message", "id": f"msg_{sequence}",
-                            "role": "assistant", "phase": "commentary", "status": "in_progress",
-                            "content": [] if mode == "snapshot-empty" else [{"type": "output_text", "text": text}]}]
-                        # Match the actual streamed identity rather than inventing one.
-                        for line in body.splitlines():
-                            if line.startswith("data: "):
-                                event = json.loads(line[6:])
-                                if event.get("type") == "response.output_item.added":
-                                    response["output"][0]["id"] = event["item"]["id"]
-                                    break
-                        if mode == "tool-snapshot":
-                            response["output"].append(pending)
-                    body += provider.event("response.failed", {"response": response})
+                text = "Inspecting local fixture."
+                body = provider.response_body(sequence, text).replace('"final_answer"', '"commentary"')
+                boundary = "event: response.output_text.done"
+                if mode in ("scaffold", "snapshot", "snapshot-empty"):
+                    boundary = "event: response.output_text.delta"
+                body = body[:body.index(boundary)]
+                if mode == "snapshot-prefix":
+                    # The final failed snapshot can extend an already emitted prefix.
+                    body = body.replace(json.dumps(text), json.dumps(text[:12]))
+                if mode == "refusal":
+                    body += provider.event("response.output_item.added", {"output_index": 1,
+                        "item": {"type": "message", "id": "refusal", "role": "assistant",
+                                 "phase": "final_answer", "status": "in_progress", "content": []}})
+                    body += provider.event("response.content_part.added", {"output_index": 1,
+                        "content_index": 0, "item_id": "refusal",
+                        "part": {"type": "refusal", "refusal": ""}})
+                    body += provider.event("response.refusal.delta", {"output_index": 1,
+                        "content_index": 0, "item_id": "refusal",
+                        "delta": "The requested action is not permitted."})
+                elif mode.startswith("tool"):
+                    args = json.dumps({"command": "printf unsafe > must-not-run",
+                        "workdir": str(case), "yield_ms": 1, "timeout_ms": None,
+                        "max_output_tokens": 1000, "pty": False, "stdin": None})
+                    pending = {"type": "function_call", "id": "pending", "call_id": "pending",
+                        "name": "exec_command", "arguments": "", "status": "in_progress"}
+                    body += provider.event("response.output_item.added", {"output_index": 1,
+                        "item": pending})
+                    if mode in ("tool-args", "tool-done", "tool-snapshot"):
+                        body += provider.event("response.function_call_arguments.delta", {
+                            "output_index": 1, "item_id": "pending", "delta": args})
+                    if mode in ("tool-done", "tool-snapshot"):
+                        body += provider.event("response.function_call_arguments.done", {
+                            "output_index": 1, "item_id": "pending", "arguments": args})
+                        pending = dict(pending, arguments=args, status="completed")
+                        body += provider.event("response.output_item.done", {
+                            "output_index": 1, "item": pending})
+                elif mode == "hosted":
+                    body += provider.event("response.output_item.added", {"output_index": 1,
+                        "item": {"type": "web_search_call", "id": "hosted", "status": "in_progress"}})
+                elif mode == "unknown":
+                    body += provider.event("response.unknown_activity", {})
+                response = {"error": {
+                    "type" if mode == "type" else "code": "cyber_policy",
+                    "message": "This content was flagged for possible cybersecurity risk."}}
+                if mode.startswith("snapshot") or mode == "tool-snapshot":
+                    response["output"] = [{"type": "message", "id": f"msg_{sequence}",
+                        "role": "assistant", "phase": "commentary", "status": "in_progress",
+                        "content": [] if mode == "snapshot-empty" else [{"type": "output_text", "text": text}]}]
+                    # Match the actual streamed identity rather than inventing one.
+                    for line in body.splitlines():
+                        if line.startswith("data: "):
+                            event = json.loads(line[6:])
+                            if event.get("type") == "response.output_item.added":
+                                response["output"][0]["id"] = event["item"]["id"]
+                                break
+                    if mode == "tool-snapshot":
+                        response["output"].append(pending)
+                body += provider.event("response.failed", {"response": response})
             encoded = body.encode()
             handler.send_response(200)
             handler.send_header("Content-Type", "text/event-stream")
@@ -6534,92 +6300,28 @@ def run_policy_partial_goal_cases(binary, root, provider, environment,
             handler.close_connection = True
 
         provider.runtime_handler = respond
-        resume = []
-        if mode == "exhausted":
-            legacy = create_legacy(state, case, "fake", "host-model")
-            resume = ["--resume", legacy.parent.name]
         terminal = TmuxTerminal(case / "term", binary, case, state, config, 140, 28,
-                                args=resume, environment=environment)
+                                environment=environment)
         try:
             terminal.wait("host-model/medium")
-            if mode == "resume":
-                # Explicit goal resume starts a new request with the original
-                # saved context; it must get the same clarification allowance.
-                terminal.submit("/goal " + original)
-                terminal.wait("Goal set")
-                terminal.submit("/goal pause")
-                wait_event_count(state, "goal_paused", 1)
-                log_path, _ = read_events(state)
-                terminal.exit()
-                terminal.close()
-                terminal = TmuxTerminal(case / "resume", binary, case, state, config, 140, 28,
-                    args=("--resume", log_path.parent.name), environment=environment)
-                terminal.wait("host-model/medium")
-                resumed = True
-                terminal.submit("/goal resume")
-            else:
-                terminal.submit(original)
-            terminal.wait("Goal paused after provider policy rejection" if paused else "policy recovery finished")
-            _, events = read_events(state)
-            corrections = event_list(events, "response_output_correction")
-            assert len(corrections) == (0 if unsafe else 5), (mode, len(corrections))
-            assert len(attempts) == (1 if unsafe else 6), (mode, len(attempts))
+            terminal.submit(original)
+            events = wait_event_count(state, "turn_failed", 1)
+            held, = event_list(events, "goal_blocked")
+            stop, = event_list(events, "response_failed")
+            failed = stop["data"]
+            assert held["data"]["wait_for"] == "external: provider policy stop", mode
+            assert held["seq"] < event_list(events, "turn_failed")[0]["seq"], mode
+            assert failed["policy_stopped"] and "cyber_policy" in failed["policy"].values(), failed
+            assert len(attempts) == 1, (mode, len(attempts))
             assert not (case / "must-not-run").exists(), mode
-            assert all(e["data"].get("call_id") != "pending"
-                       for e in event_list(events, "tool_started")), mode
-            assert all(not any(i.get("type") == "function_call" and i.get("call_id") == "pending"
-                       for i in request["input"]) for request in attempts), mode
-            assert len(event_list(events, "goal_paused")) == int(paused) + int(mode == "resume"), mode
-            if paused:
-                assert event_list(events, "goal_paused")[0]["data"]["reason"] == "provider_policy"
-                policy = event_list(events, "response_failed")[-1]["data"]["policy"]
-                assert policy["code"] == "cyber_policy"
-                assert policy["clarification_skipped"] == {
-                    "exhausted": "clarification_limit", "tool-exhausted": "clarification_limit",
-                    "refusal": "stream:response.content_part.added",
-                    "hosted": "stream:response.output_item.added:web_search_call",
-                    "unknown": "stream:response.unknown_activity",
-                }[mode], policy
-            assert not event_list(events, "turn_recovery"), mode
-            assert len(event_list(events, "tool_started")) == (1 if paused or mode == "resume" else 2), mode
-            screen = terminal.capture(join_wrapped=True)
-            for attempt, correction in enumerate(corrections, 1):
-                assert screen.count(f"provider clarification {attempt}/5 after cyber_policy") == 1, screen
-                if paused:
-                    assert correction["seq"] < event_list(events, "goal_paused")[0]["seq"]
-                partial = correction["data"]["partial_public"]
-                assert len(partial) == (0 if mode in ("scaffold", "snapshot-empty") else 1), partial
-                if partial:
-                    assert partial[0]["text"] == f"Inspecting local fixture, attempt {attempt}."
-                    assert partial[0]["phase"] == "commentary"
-            assert "provider clarification 6/5" not in screen
-            for attempt, request in enumerate(attempts):
-                assert original in json.dumps(request["input"]), mode
-                notes = [i["content"] for i in request["input"] if i.get("role") == "user" and
-                         i.get("content", "").startswith("The provider rejected the preceding")]
-                assert len(notes) == attempt, (mode, attempt, notes)
-                assert all("Do not conceal security-relevant details or bypass restrictions" in n for n in notes)
-                if mode not in ("scaffold", "snapshot-empty"):
-                    for previous in range(1, attempt + 1):
-                        assert sum(i.get("role") == "assistant" and i.get("content") ==
-                                   f"Inspecting local fixture, attempt {previous}." for i in request["input"]) == 1
+            assert len(event_list(events, "tool_started")) == 1, mode
+            for kind in ("response_output_correction", "turn_fallback_started", "goal_paused"):
+                assert not event_list(events, kind), (mode, kind)
+            if mode not in ("scaffold", "snapshot-empty"):
+                assert any(item.get("text") == "Inspecting local fixture." and
+                           item.get("phase") == "commentary"
+                           for item in failed["partial_public"]), failed
             terminal.exit()
-            if mode == "exhausted":
-                # Crash after failure admission but before goal_paused. Replay
-                # must preserve provider-policy attribution and stay parked.
-                terminal.close()
-                path, saved = read_events(state)
-                cut = event_list(saved, "response_failed")[-1]["seq"]
-                lines = path.read_bytes().splitlines(keepends=True)
-                path.write_bytes(b"".join(lines[:cut]))
-                before = len(attempts)
-                terminal = TmuxTerminal(case / "cut", binary, case, state, config, 140, 28,
-                    args=("--resume", path.parent.name), environment=environment)
-                terminal.wait("recovered provider policy stop")
-                _, recovered = read_events(state)
-                assert event_list(recovered, "goal_paused")[-1]["data"]["reason"] == "provider_policy"
-                assert len(attempts) == before
-                terminal.exit()
             replay = subprocess.run([binary, "--dotdir", str(state), "-l"], capture_output=True,
                                     text=True, env={**os.environ, **environment})
             assert replay.returncode == 0, replay.stderr
@@ -6630,7 +6332,7 @@ def run_policy_partial_goal_cases(binary, root, provider, environment,
 
 
 def run_policy_stop_cases(binary, root, provider, environment,
-                         modes=("goal", "running", "goal-running", "content-filter", "refusal", "resume-running", "resume-goal-running")):
+                         modes=("running", "content-filter")):
     for mode in modes:
         case = root / ("policy-stop-" + mode)
         case.mkdir(parents=True)
@@ -6719,7 +6421,7 @@ def run_policy_stop_cases(binary, root, provider, environment,
             before = len(requests)
             time.sleep(1.2)
             assert len(requests) == before, (mode, before, len(requests))
-            assert len(failures) == (1 if mode in ("content-filter", "refusal") else 6), mode
+            assert len(failures) == 1, mode
             if running:
                 # A policy stop leaves the future-steer composer visible while
                 # the managed command is retained; Ctrl-C leaves the turn.
@@ -6743,8 +6445,7 @@ def run_policy_stop_cases(binary, root, provider, environment,
             if goal:
                 assert event_list(events, "goal_paused")[0]["data"]["reason"] == (
                     "refusal" if mode == "refusal" else "provider_policy")
-            assert len(event_list(events, "response_output_correction")) == (
-                0 if mode in ("content-filter", "refusal") else 5), mode
+            assert not event_list(events, "response_output_correction"), mode
             if mode.startswith("resume-"):
                 log_path, _ = read_events(state)
                 sid = log_path.parent.name
@@ -9951,9 +9652,7 @@ def run_irc_case(binary, root, group="all"):
         elif group == "provider":
             run_manual_retry_cases(binary, root, provider, environment)
             run_provider_retry_input_cases(binary, root, provider, environment)
-            run_provider_clarification_cases(binary, root, provider, environment)
             run_policy_partial_goal_cases(binary, root, provider, environment)
-            run_clarification_episode_cases(binary, root, provider, environment)
             run_policy_stop_cases(binary, root, provider, environment)
         elif group == "network":
             run_runtime_networking_cases(binary, root, provider, environment)

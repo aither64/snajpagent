@@ -12,18 +12,17 @@
 static const struct refusal_alias_case {
     const char *name;
     const char *family;
-    bool fallback;
 } refusal_alias_cases[] = {
-    {"cyber_policy", "cyber-safety", true}, {"content_filter", "content filter", true},
-    {"content_policy_violation", "content policy", true},
-    {"misalignment_policy_violation", "safety system", true},
-    {"policy_violation", "policy", true}, {"safety_violation", "safety policy", true},
-    {"moderation_blocked", "moderation", true},
-    {"prohibited_content", "content policy", true},
-    {"unsafe_content", "content policy", true},
-    {"responsible_ai_policy", "policy", true}, {"safety_filter", "safety policy", true},
-    {"blocked_by_policy", "policy", true}, {"vendor.new_policy_refusal", "policy", false},
-    {"new_provider_safety_signal", "safety policy", false},
+    {"cyber_policy", "cyber-safety"}, {"content_filter", "content filter"},
+    {"content_policy_violation", "content policy"},
+    {"misalignment_policy_violation", "safety system"},
+    {"policy_violation", "policy"}, {"safety_violation", "safety policy"},
+    {"moderation_blocked", "moderation"},
+    {"prohibited_content", "content policy"},
+    {"unsafe_content", "content policy"},
+    {"responsible_ai_policy", "policy"}, {"safety_filter", "safety policy"},
+    {"blocked_by_policy", "policy"}, {"vendor.new_policy_refusal", "policy"},
+    {"new_provider_safety_signal", "safety policy"},
 };
 
 static const char *const refusal_alias_forms[] = {
@@ -1447,7 +1446,7 @@ test_provider_refusal_aliases(void)
                 snag_provider_failure_classify(&failure);
             if (!classification.policy || classification.capacity || !classification.refusal ||
                 !strstr(classification.refusal, refusal_alias_cases[i].family) ||
-                classification.fallback != refusal_alias_cases[i].fallback) {
+                classification.fallback) {
                 fprintf(stderr, "refusal alias %s form %zu: code=%s type=%s refusal=%s\n",
                     refusal_alias_cases[i].name, f, failure.code, failure.type,
                     classification.refusal ? classification.refusal : "(null)");

@@ -2553,7 +2553,7 @@ test_create_retries(void)
 }
 
 static void
-test_policy_clarification_after_reasoning(void)
+test_terminal_policy_after_reasoning(void)
 {
     const struct retry_case policy = {
         "data: "
@@ -2595,7 +2595,8 @@ test_policy_clarification_after_reasoning(void)
         sizeof(error), &retries);
     assert(rc < 0 && retries == 0u && emitted.text.len == 0u);
     assert(!strcmp(failure.code, "cyber_policy"));
-    assert(failure.output_correction == SNAG_OUTPUT_CORRECTION_CYBER_POLICY);
+    assert(failure.output_correction == SNAG_OUTPUT_CORRECTION_NONE);
+    assert(!strcmp(failure.clarification_skipped, "terminal_policy"));
     snag_response_graph_free(&graph);
     snag_buf_free(&emitted.text);
     snag_credential_clear(&credential);
@@ -13443,7 +13444,7 @@ main(int argc, char **argv)
     test_large_completion_transport();
     test_typeless_create_diagnostic();
     test_create_retries();
-    test_policy_clarification_after_reasoning();
+    test_terminal_policy_after_reasoning();
     test_count_capability_statuses();
     test_count_modes();
     puts("test_provider_transport: ok");
