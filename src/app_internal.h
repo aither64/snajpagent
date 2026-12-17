@@ -112,6 +112,7 @@ struct app_state {
     bool managed_subscription_transition, managed_subscription_gateway_covered;
     uint64_t managed_resume_hold_seq;
     uint64_t managed_private_after;
+    uint64_t managed_goal_intent_used;
     char managed_subscription_account[SNAG_ACCOUNT_ID_MAX + 1u];
     char managed_subscription_auth_revision[SNAG_AUTH_REVISION_MAX + 1u];
     struct snag_secret_set managed_subscription_secrets;
@@ -642,6 +643,7 @@ bool snag_app_provider_retry_allowed(const void *opaque);
 bool snag_app_goal_policy_pending(const struct app_state *);
 bool snag_app_scoped_goal_armed(const struct app_state *);
 bool snag_app_managed_model_goal(const struct app_state *);
+bool snag_app_managed_goal_intent(const struct app_state *, const char *goal_id, const char *text);
 bool snag_app_managed_goal_room_ready(const struct app_state *);
 bool snag_app_goal_wording_valid(const struct app_state *, const char *);
 bool snag_app_hold_lost_goal_lease(struct app_state *app);
