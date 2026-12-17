@@ -24,6 +24,8 @@
 #define SNAG_HISTORY_SETUP_BYTES (32u * 1024u)
 #define SNAG_HISTORY_REDACTIONS 32u
 #define SNAG_HISTORY_REQUEST_BYTES 512u
+#define SNAG_HISTORY_TIMING_REQUEST_BYTES 11u /* ,"timing":1 */
+#define SNAG_HISTORY_TIMING_REPLY_BYTES 160u
 #define SNAG_HISTORY_SEALED_REQUEST_BYTES 640u
 #define SNAG_HISTORY_FORK_REQUEST_BYTES 768u
 #define SNAG_HISTORY_FORK_SEALED_REQUEST_BYTES 896u
@@ -1504,6 +1506,50 @@ struct protected_pair {
     char instance[SNAG_ID_HEX_LEN + 1u];
 };
 
+struct history_turn_timing {
+    char turn[SNAG_ID_HEX_LEN + 1u];
+    uint64_t started, completed;
+};
+
+static void
+history_timing_record(struct history_turn_timing *timing, const struct snag_binary_record *record,
+    const json_t *data)
+{
+    uint64_t time = record->timestamp_ms;
+    switch (record->kind) {
+    case SNAG_BINARY_TURN_STARTED: {
+        const char *turn = protected_id(data, "turn_id");
+        *timing = (struct history_turn_timing){0};
+        if (turn && time <= INT64_MAX) {
+            memcpy(timing->turn, turn, sizeof(timing->turn));
+            timing->started = time;
+        }
+        break;
+    }
+    case SNAG_BINARY_TURN_COMPLETED:
+    case SNAG_BINARY_TURN_COMPLETED_SILENT:
+    case SNAG_BINARY_TURN_INTERRUPTED:
+    case SNAG_BINARY_TURN_FAILED:
+        if (!timing->started || timing->completed || time < timing->started || time > INT64_MAX ||
+            !string_is(data, "turn_id", timing->turn)) {
+            timing->started = 0u;
+        } else {
+            timing->completed = time;
+        }
+        break;
+    }
+}
+
+static int
+history_set_timing(json_t *reply, const struct history_turn_timing *timing)
+{
+    json_t *sample = timing->started ? json_pack("{s:s,s:I,s:o}",
+        "turn_id", timing->turn, "started_at_ms", (json_int_t)timing->started,
+        "completed_at_ms", timing->completed ? json_integer((json_int_t)timing->completed) :
+            json_null()) : json_null();
+    return json_object_set_new(reply, "timing", sample);
+}
+
 struct protected_pager {
     struct snag_session view;
     struct snag_history_scan *scan;
@@ -1516,6 +1562,7 @@ struct protected_pager {
     struct protected_pair *pairs;
     size_t count, capacity;
     struct snag_protected_turn turn;
+    struct history_turn_timing timing;
     uint64_t turn_close;
     bool fork_seen, negotiated_turns, clean_possible, turn_possible;
     bool startup_verified, startup_passive;
@@ -1969,6 +2016,9 @@ protected_pair_record(void *opaque, const struct snag_binary_record *record, uin
     if (pager->clean_possible &&
         protected_clean_record(pager, record, sequence, before, after, type, data) < 0)
         pager->clean_possible = false;
+    if (type && (pager->clean_possible || pager->turn_possible) &&
+        (!pager->read.has_sealed || sequence >= pager->read.sealed.next_seq))
+        history_timing_record(&pager->timing, record, data);
     if (pager->count > groups) {
         if (!(pager->fork && sequence == 2u)) {
             if (pager->turn_possible && pager->turn.outcome)
@@ -2207,6 +2257,8 @@ protected_pairs_json(struct protected_pager *pager, const json_t *request,
     if (!result) goto done;
     if (json_object_get(request, "final") &&
         json_object_set(result, "final", pager->final ? pager->final : json_null()) < 0) goto done;
+    if (json_object_get(request, "timing") && history_set_timing(result, &pager->timing) < 0)
+        goto done;
     if (json_dump_callback(result, append_json, reply, JSON_COMPACT) < 0) goto done;
     size_t wire = reply->len + 1u, shared = 512u, first = end;
     while (first && end - first < SNAG_HISTORY_ROWS) {
@@ -2455,18 +2507,21 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
     bool turns = json_object_get(request, "turns") != NULL;
     bool final = json_object_get(request, "final") != NULL;
     bool live = json_object_get(request, "live") != NULL;
+    bool timing = json_object_get(request, "timing") != NULL;
     bool fork_goals = protected_fork_goals(fork);
     const char *fork_digest = snag_json_bounded_string(
         json_object_get(fork, fork_goals ? "seed_sha256" : "snapshot_sha256"), SNAG_SHA256_HEX_LEN);
     const char *fields = has_fork ? "watermark instance fork directory journal through before" :
         startup ? "watermark instance startup directory journal through before" :
                   "watermark instance initial directory journal through before";
-    const char *optional = has_sealed ? "sealed turns final live" : "turns final live";
+    const char *optional = has_sealed ?
+        "sealed turns final live timing" : "turns final live timing";
     if (startup) initial.seq = 1u;
     if (!snag_json_arg_keys(request, fields, optional, NULL, 0u) ||
         (turns && !number_is(request, "turns", 1u)) ||
         (final && (!turns || !number_is(request, "final", 1u))) ||
         (live && (!turns || final || !number_is(request, "live", 1u))) ||
+        (timing && (!turns || !number_is(request, "timing", 1u))) ||
         !instance || !read_watermark(bound, &watermark) ||
         (has_sealed && !read_watermark(sealed_bound, &sealed)) ||
         json_string_length(json_object_get(bound, "sha256")) != SNAG_SHA256_HEX_LEN ||
@@ -2491,7 +2546,7 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
         !read_protected_file(json_object_get(request, "journal"), &initial.journal) ||
         snag_json_integer_u64(request, "through", &through) < 0 ||
         snag_json_integer_u64(request, "before", &before) < 0 ||
-        (final && before) || watermark.offset < SNAG_BINARY_HEADER_SIZE ||
+        ((final || timing) && before) || watermark.offset < SNAG_BINARY_HEADER_SIZE ||
         through < (has_fork ? 2u : initial.seq) ||
         through >= watermark.next_seq ||
         (has_sealed && (sealed.offset < (int64_t)SNAG_BINARY_HEADER_SIZE ||
@@ -2729,7 +2784,7 @@ run_protected(struct snag_store *store, const char *id)
     struct protected_pager *pager = NULL, *turns = NULL;
     int rc;
     for (;;) {
-        char line[SNAG_HISTORY_FORK_SEALED_REQUEST_BYTES + 1u];
+        char line[SNAG_HISTORY_FORK_SEALED_REQUEST_BYTES + SNAG_HISTORY_TIMING_REQUEST_BYTES + 1u];
         size_t length;
         int framed = read_line(line, sizeof(line), &length);
         if (framed <= 0) {
@@ -2742,6 +2797,7 @@ run_protected(struct snag_store *store, const char *id)
         size_t maximum = extended ? (sealed ? SNAG_HISTORY_FORK_SEALED_REQUEST_BYTES :
             SNAG_HISTORY_FORK_REQUEST_BYTES) :
             (sealed ? SNAG_HISTORY_SEALED_REQUEST_BYTES : SNAG_HISTORY_REQUEST_BYTES);
+        if (number_is(request, "timing", 1u)) maximum += SNAG_HISTORY_TIMING_REQUEST_BYTES;
         if (!request || length >= maximum) {
             rc = send_error("invalid");
         } else {
@@ -2860,6 +2916,7 @@ struct display_group {
 struct display_page {
     const struct display_source *source;
     struct forward_history response;
+    struct history_turn_timing timing;
     struct display_group groups[SNAG_HISTORY_ROWS];
     struct snag_binary_anchor boundary;
     struct snag_sha256 inputs;
@@ -2868,7 +2925,7 @@ struct display_page {
     char turn[SNAG_ID_HEX_LEN + 1u], final_item[SNAG_ID_HEX_LEN + 1u];
     char completed_response[SNAG_ID_HEX_LEN + 1u];
     char candidate_final[SNAG_ID_HEX_LEN + 24u], final_id[SNAG_ID_HEX_LEN + 24u];
-    bool more, gateway_proved, input_seen, cancelled;
+    bool more, gateway_proved, input_seen, cancelled, timed;
 };
 
 static int
@@ -2887,10 +2944,10 @@ display_add(struct display_page *page, uint64_t seq, json_t *rows)
         size += shared_row_bytes(&bytes) + 1u;
     }
     snag_buf_free(&bytes);
-    if (size > SNAG_HISTORY_PAGE_BYTES - SNAG_HISTORY_REQUEST_BYTES * 2u ||
-        count > SNAG_HISTORY_ROWS) return snag_errno(E2BIG);
-    while (page->rows + count > SNAG_HISTORY_ROWS ||
-        page->bytes + size > SNAG_HISTORY_PAGE_BYTES - SNAG_HISTORY_REQUEST_BYTES * 2u) {
+    size_t budget = SNAG_HISTORY_PAGE_BYTES - SNAG_HISTORY_REQUEST_BYTES * 2u;
+    if (page->timed) budget -= SNAG_HISTORY_TIMING_REPLY_BYTES;
+    if (size > budget || count > SNAG_HISTORY_ROWS) return snag_errno(E2BIG);
+    while (page->rows + count > SNAG_HISTORY_ROWS || page->bytes + size > budget) {
         struct display_group *first = &page->groups[0];
         page->rows -= json_array_size(first->rows);
         page->bytes -= first->bytes;
@@ -3028,7 +3085,6 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
     const struct snag_binary_cursor *before, const struct snag_binary_cursor *after,
     const char *type, json_t *data)
 {
-    (void)record;
     struct display_page *page = opaque;
     struct forward_history *response = &page->response;
     if (seq == page->through) page->boundary = after->before;
@@ -3099,6 +3155,7 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
                                     "irc_admitted")) {
         return snag_errno(ENOTSUP);
     }
+    if (page->timed) history_timing_record(&page->timing, record, data);
     return seq == page->through ? display_preview(page, seq) : 0;
 }
 
@@ -3126,7 +3183,9 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
     struct snag_buf reply = {.max = SNAG_HISTORY_PAGE_BYTES};
     const char *hold = "contradiction";
     const char *input_sha = snag_json_string(request, "input_sha256");
-    if (!snag_json_exact_keys(request, "watermark directory journal through before input_sha256") ||
+    page->timed = json_object_get(request, "timing") != NULL;
+    if (!snag_json_arg_keys(request, "watermark directory journal through before input_sha256",
+            "timing", NULL, 0u) || (page->timed && !number_is(request, "timing", 1u)) ||
         !input_sha || !snag_hex_is_lower(input_sha, SNAG_SHA256_HEX_LEN) ||
         !read_watermark(json_object_get(request, "watermark"), &watermark) ||
         !read_protected_file(json_object_get(request, "directory"), &identity.directory) ||
@@ -3134,6 +3193,7 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
         snag_json_integer_u64(request, "through", &page->through) < 0 ||
         snag_json_integer_u64(request, "before", &page->before) < 0 ||
         page->through < source->initial || page->through >= watermark.next_seq ||
+        (page->timed && page->before) ||
         (page->before ? page->before > page->through : page->through + 1u != watermark.next_seq))
         goto done;
     scan = snag_history_scan_open(store, &view, id, &binary);
@@ -3175,6 +3235,7 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
         rc = json_object_set_new(
             result, "final_id", final_id ? json_string(final_id) : json_null());
     }
+    if (!rc && page->timed) rc = history_set_timing(result, &page->timing);
     if (!rc && json_dump_callback(result, append_json, &reply, JSON_COMPACT) == 0 &&
         snag_buf_putc(&reply, '\n') == 0 && protected_source_matches(&view, &identity, NULL) &&
         snag_history_scan_check(scan, watermark.offset) == 0 && display_sources_current(source) &&
@@ -3210,13 +3271,17 @@ run_display(struct snag_store *store, const char *dotdir, const char *id)
     int n = snprintf(line, sizeof(line), "{\"type\":\"display_ready\",\"session\":\"%s\"}\n", id);
     rc = n < 0 ? -1 : snag_write_full(STDOUT_FILENO, line, (size_t)n);
     while (!rc) {
-        int framed = read_line(line, SNAG_HISTORY_REQUEST_BYTES, &length);
+        int framed = read_line(
+            line, SNAG_HISTORY_REQUEST_BYTES + SNAG_HISTORY_TIMING_REQUEST_BYTES, &length);
         if (framed <= 0) {
             rc = framed ? send_error("invalid") : 0;
             break;
         }
         json_t *request = json_loadb(line, length, JSON_REJECT_DUPLICATES, NULL);
-        rc = request ? read_display(store, id, &source, request) : send_error("invalid");
+        size_t maximum = SNAG_HISTORY_REQUEST_BYTES;
+        if (number_is(request, "timing", 1u)) maximum += SNAG_HISTORY_TIMING_REQUEST_BYTES;
+        rc = request && length < maximum ?
+            read_display(store, id, &source, request) : send_error("invalid");
         json_decref(request);
     }
 done:
