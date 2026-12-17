@@ -545,7 +545,11 @@ class ModelFallbackTests(unittest.TestCase):
                 sequence, 'finished after overload').encode(), close_header=True)
 
         self.provider.runtime_handler = respond
-        os.write(self.owner.initial.master, b'Finish the harmless worksheet fixture.\r')
+        child = self.owner.initial
+        child.output.clear()
+        os.write(child.master, b'Finish the harmless worksheet fixture.\r')
+        # Drain the retry output and wait for the idle prompt before sending again.
+        child.until_after(b'Fallback for this API call:', '›'.encode(), 15)
         self.completed()
         self.assertEqual(self.models(), ['host-model'] * transport_attempts +
                          ['two-model'] * (failed_attempts - transport_attempts + 1))
@@ -558,7 +562,7 @@ class ModelFallbackTests(unittest.TestCase):
         self.assertEqual([e['retry_count'] for e in failures], [2] * failed_calls)
         self.assertEqual(sum(e['type'] == 'turn_recovery' for e in events), failed_calls - 1)
         self.assertFalse(any(e['type'] in ('turn_failed', 'tool_started') for e in events))
-        os.write(self.owner.initial.master, b'Check the next worksheet fixture.\r')
+        os.write(child.master, b'Check the next worksheet fixture.\r')
         self.completed(2)
         self.assertEqual(self.models()[-1], 'host-model')
 
