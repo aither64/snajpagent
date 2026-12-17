@@ -131,6 +131,7 @@ class FakeResponses:
         self.requests = []
         self.catalog_requests = []
         self.catalog_failure = None
+        self.catalog_data = None
         self.failure = None
         self.sequence = 0
         self.exit_started = threading.Event()
@@ -512,7 +513,7 @@ class FakeResponses:
                 response = {"error": {"message": "catalog rejected"}}
             elif handler.path == "/v1/models":
                 status = 200
-                response = {
+                response = {"data": self.catalog_data} if self.catalog_data is not None else {
                     "data": [{
                         "id": "standard-model",
                         "metadata": {

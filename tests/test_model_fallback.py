@@ -114,6 +114,39 @@ class ModelFallbackTests(unittest.TestCase):
             self.command('/fast ' + value, 'Fast mode: ' + state)
             self.inspect_setting('/fast', 'Fast mode: ' + state)
 
+    def test_ultrafast_uses_catalog_support_for_each_model_after_resume(self):
+        self.provider.catalog_data = [
+            {'id': 'host-model', 'metadata': {'service_tiers': [{'id': 'priority'}]}},
+            {'id': 'two-model', 'service_tiers': [{'id': 'priority'}, {'id': 'ultrafast'}]},
+        ]
+        self.command('/fast on', 'Fast mode: ON')
+        self.command('/fast ultra', 'Ultrafast is not available for fake/host-model')
+        self.inspect_setting('/fast status', 'Fast mode: ON')
+        self.assertEqual(self.provider.catalog_requests, ['/v1/models'])
+        self.command('/model fake/two-model/high', 'model for next turn')
+        self.command('/fast ultra', 'Fast mode: ULTRA (requested)')
+        child = self.owner.initial
+        os.write(child.master, b'first tier check\r')
+        child.until(b'semantic-answer')
+        child.until_after(b'semantic-answer', '›'.encode())
+        self.assertEqual(self.provider.requests[-1]['body']['service_tier'], 'ultrafast')
+        self.command('/model fake/host-model/medium', 'model for next turn')
+        self.owner.finish(child, b'/exit')
+        resumed = self.owner.start(['--resume', self.owner.sid])
+        self.owner.initial = resumed
+        resumed.until('›'.encode())
+        resumed.output.clear()
+        self.inspect_setting('/fast status', 'ULTRA requested, not available for fake/host-model')
+        os.write(resumed.master, b'second tier check\r')
+        resumed.until_after(b'second tier check', b'semantic-answer')
+        resumed.until_after(b'semantic-answer', '›'.encode())
+        self.assertNotIn('service_tier', self.provider.requests[-1]['body'])
+        self.command('/model fake/two-model/high', 'model for next turn')
+        os.write(resumed.master, b'third tier check\r')
+        resumed.until_after(b'third tier check', b'semantic-answer')
+        self.assertEqual(self.provider.requests[-1]['body']['service_tier'], 'ultrafast')
+        self.assertEqual(self.provider.catalog_requests, ['/v1/models'])
+
     def test_bare_retry_keeps_configuration_default_reloadable(self):
         self.inspect_setting('/retry auto', 'Automatic retry: ON (configuration)')
         config = self.owner.config
