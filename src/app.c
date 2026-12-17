@@ -13332,10 +13332,8 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     if (managed && managed->initial_sha256 && !managed->peer && !managed->resume &&
         !managed->fork && snag_app_typed_subscription(&app) &&
         !app.managed_subscription_auth_revision[0] &&
-        !managed_subscription_initialize_revision(&app)) {
-        invalid_message = "Could not add a revision tag to the saved Codex login.";
+        !managed_subscription_initialize_revision(&app))
         goto invalid;
-    }
 #endif
     if (snag_app_typed_subscription(&app) && !managed_typed_subscription_current(&app))
         goto invalid;
