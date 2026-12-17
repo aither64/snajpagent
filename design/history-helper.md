@@ -458,10 +458,11 @@ and text SHA-256 in that order. Each line ends with a newline.
 
 The `protected_public_page` response echoes the request and identifies the
 exact `page_watermark` at the frozen `through` ancestor. Rows have stable
-native IDs and masked public assistant or refusal text. User rows carry
-only the input event ID and empty text. The supervisor can supply the
-independently verified accepted caption. Older pages keep the frozen cut
-and use `next_before` as an exclusive event boundary. A non-null `final_id`
+native IDs and masked user, assistant or refusal text. User rows carry
+the input event ID and exact committed plain text after native masking.
+The supervisor verifies accepted input custody and renders the native row.
+Older pages keep the frozen cut and use `next_before` as an exclusive event
+boundary. A non-null `final_id`
 identifies an included masked row whose response and item match the latest
 proved turn close at the frozen cut. This display selection supplies no
 turn receipt, shutdown coverage or mutation grant.

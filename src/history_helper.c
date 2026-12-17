@@ -29,7 +29,6 @@
 #define SNAG_HISTORY_FORK_SEALED_REQUEST_BYTES 896u
 #define SNAG_HISTORY_PAGE_BYTES (512u * 1024u)
 #define SNAG_HISTORY_ROWS 100u
-#define SNAG_HISTORY_SHARED_ROW_OVERHEAD 64u
 
 struct history_helper {
     struct snag_vm_reader *reader;
@@ -205,7 +204,7 @@ static size_t
 shared_row_bytes(const struct snag_buf *row)
 {
     /* The shared JSON projection adds row metadata and escapes HTML scalars. */
-    size_t bytes = row->len + SNAG_HISTORY_SHARED_ROW_OVERHEAD;
+    size_t bytes = row->len + 64u;
     for (size_t i = 0u; i < row->len; ++i) {
         const unsigned char *p = row->data + i;
         if (*p == '<' || *p == '>' || *p == '&') bytes += 5u;
@@ -2873,12 +2872,12 @@ struct display_page {
 };
 
 static int
-display_add(struct display_page *page, uint64_t seq, json_t *rows, size_t caption_bytes)
+display_add(struct display_page *page, uint64_t seq, json_t *rows)
 {
     size_t count = json_array_size(rows);
     if (!count) return 0;
     struct snag_buf bytes = {.max = SNAG_HISTORY_PAGE_BYTES};
-    size_t size = caption_bytes;
+    size_t size = 0u;
     for (size_t i = 0u; i < count; ++i) {
         snag_buf_reset(&bytes);
         if (json_dump_callback(json_array_get(rows, i), append_json, &bytes, JSON_COMPACT) < 0) {
@@ -2951,7 +2950,7 @@ display_terminal(struct display_page *page, uint64_t seq, const json_t *data)
         json_t *row = protected_pair_row(raw, "assistant");
         if (!row || json_array_append_new(rows, row) < 0) goto done;
     }
-    rc = display_add(page, seq, rows, 0u);
+    rc = display_add(page, seq, rows);
 done:
     json_decref(terminal);
     json_decref(rows);
@@ -2984,19 +2983,16 @@ display_input(struct display_page *page, uint64_t seq, const struct snag_binary_
     page->input = seq;
     page->input_seen = true;
     if (seq > page->through || (page->before && seq >= page->before)) return 0;
-    /* Reserve the caller's accepted caption without copying it into the reply.
-     * The placeholder already accounts for the two JSON quotes and row fields. */
-    struct snag_buf encoded = {.max = SNAG_HISTORY_PAGE_BYTES};
-    int rc = json_dump_callback(value, append_json, &encoded, JSON_COMPACT | JSON_ENCODE_ANY);
-    size_t caption_bytes = rc < 0 ? 0u :
-        shared_row_bytes(&encoded) - SNAG_HISTORY_SHARED_ROW_OVERHEAD - 2u;
-    snag_secret_clear(encoded.data, encoded.len);
-    snag_buf_free(&encoded);
-    if (rc < 0) return -1;
+    struct snag_buf masked = {.max = SNAG_VM_PREVIEW_BYTES};
+    int rc = snag_vm_terminal_preview(&masked, text, json_string_length(value),
+        page->response.secrets, page->response.deadline);
     char id[64];
     (void)snprintf(id, sizeof(id), "event/%" PRIu64 "/input_received", seq);
-    json_t *rows = json_pack("[{s:s,s:s,s:s}]", "id", id, "role", "user", "text", "");
-    rc = rows ? display_add(page, seq, rows, caption_bytes) : -1;
+    json_t *rows = rc < 0 || !masked.len ? NULL :
+        json_pack("[{s:s,s:s,s:s#}]", "id", id, "role", "user",
+            "text", (const char *)masked.data, masked.len);
+    snag_buf_free(&masked);
+    rc = rows ? display_add(page, seq, rows) : -1;
     json_decref(rows);
     return rc;
 }
@@ -3022,7 +3018,7 @@ display_preview(struct display_page *page, uint64_t seq)
         snag_buf_free(&text);
         rc = row ? json_array_append_new(rows, row) : -1;
     }
-    if (!rc) rc = display_add(page, seq, rows, 0u);
+    if (!rc) rc = display_add(page, seq, rows);
     json_decref(rows);
     return rc;
 }
