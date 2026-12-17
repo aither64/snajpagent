@@ -345,7 +345,8 @@ operator_nick = operator_{name}
     def watermark(state):
         return {key: state[key] for key in WATERMARK}
 
-    def protected(self, owner, bound, anchor, *, sealed=None, live=False, through=None, before=0):
+    def protected(self, owner, bound, anchor, *, sealed=None, live=False, through=None, before=0,
+                  timing=False, final=False, prior_bound=None):
         view, journal, *_ = owner
         identify = ProtectedHistoryTests.file_identity
         # A sealed-only reader is distinct from the original journal producer.
@@ -357,16 +358,44 @@ operator_nick = operator_{name}
             request["sealed"] = sealed
         if live:
             request["live"] = 1
+        requests = []
+        if prior_bound is not None:
+            requests.append(dict(request, watermark=prior_bound, through=prior_bound["seq"], live=1))
+        if timing:
+            request["timing"] = 1
+        if final:
+            request["final"] = 1
+        requests.append(request)
         root = journal.parents[3]
         helper = subprocess.run(
             [str(BINARY), "--internal-history-v1", str(root / "state"), journal.parent.name,
-             "protected"], input=json.dumps(request).encode() + b"\n", capture_output=True,
+             "protected"], input="".join(json.dumps(item) + "\n" for item in requests).encode(),
+            capture_output=True,
             timeout=10, cwd=root, env={"HOME": str(root)})
         self.assertEqual(helper.returncode, 0)
         self.assert_masked(helper.stdout.decode())
-        ready, page = map(json.loads, helper.stdout.splitlines())
+        ready, *pages = map(json.loads, helper.stdout.splitlines())
         self.assertEqual(ready, {"type": "protected_ready", "session": journal.parent.name})
-        return page
+        self.assertEqual(len(pages), len(requests))
+        if prior_bound is not None:
+            self.assertEqual(pages[0]["type"], "protected_turns_page")
+            self.assertEqual(pages[0]["page_watermark"], prior_bound)
+            self.assertNotIn("timing", pages[0])
+        return pages[-1]
+
+    def assert_turn_timing(self, journal, page, terminal=None):
+        expected = {"turn_id": None, "started_at_ms": None, "completed_at_ms": None}
+        events = [event for event in read_events(journal)
+                  if event["seq"] <= page["page_watermark"]["seq"]]
+        start = next(event for event in reversed(events) if event["type"] == "turn_started")
+        expected["turn_id"] = start["data"]["turn_id"]
+        expected["started_at_ms"] = start["time_ms"]
+        if terminal is not None:
+            ended, = (event for event in events if event["type"] == terminal and
+                      event["data"]["turn_id"] == expected["turn_id"])
+            expected["completed_at_ms"] = ended["time_ms"]
+        self.assertEqual(page["request"]["timing"], 1)
+        self.assertEqual(page["timing"], expected)
 
     def assert_masked(self, value):
         for literal in (GATEWAY_KEY, CODEX_KEY, RENEWED_KEY, REFRESH_KEY, ACCOUNT):
@@ -827,14 +856,18 @@ operator_nick = operator_{name}
         initial, bound = working(first)
         anchor = {"initial": {"seq": initial, "id": solo[5]}}
         self.assertEqual(self.protected(solo, bound, anchor)["type"], "coverage_hold")
-        empty = self.protected(solo, bound, anchor, live=True)
-        self.assertEqual((empty["type"], empty["page_watermark"], empty["proofs"],
-                          empty["rows"], empty["more"]),
-                         ("protected_turns_page", bound, [], [], False))
+        empty = self.protected(solo, bound, anchor, live=True, timing=True)
+        self.assertEqual(empty["type"], "protected_turns_page")
+        self.assertEqual((empty["page_watermark"], empty["proofs"], empty["rows"], empty["more"]),
+                         (bound, [], [], False))
         self.assertEqual(empty["request"]["live"], 1)
+        self.assert_turn_timing(solo[1], empty)
 
         idle = finish(initial)
-        first_page = self.protected(solo, idle, anchor)
+        first_page = self.protected(solo, idle, anchor, timing=True, final=True, prior_bound=bound)
+        self.assertEqual(first_page["type"], "protected_turns_page")
+        self.assertIn("final", first_page)
+        self.assert_turn_timing(solo[1], first_page, "turn_completed")
         second = view.direct_request("Second synthetic request", idle)
         view.send(**second)
         receipt = view.result(second["id"])
@@ -857,6 +890,10 @@ operator_nick = operator_{name}
         self.assertEqual(older["page_watermark"], frozen)
         self.assertEqual(older["proofs"], first_page["proofs"])
         self.assertEqual(older["rows"], first_page["rows"])
+        self.assertNotIn("timing", older)
+        refusal = self.protected(solo, latest, anchor, live=True, through=frozen["seq"],
+                                 before=receipt["seq"], timing=True)
+        self.assertEqual(refusal, {"type": "error", "code": "invalid"})
 
     def test_public_display_reads_active_and_closed_long_turn(self):
         self.assert_public_display_retains_history(failed=False)
@@ -896,6 +933,8 @@ operator_nick = operator_{name}
             request = dict(watermark=bound, directory=identify(journal.parent),
                            journal=identify(journal), through=frozen["seq"], before=before,
                            input_sha256=input_sha)
+            if not before:
+                request["timing"] = 1
             helper = subprocess.run(
                 [str(BINARY), "--internal-history-v1", str(root / "state"), journal.parent.name,
                  "display"], input=(json.dumps(setup) + "\n" + json.dumps(request) + "\n").encode(),
@@ -925,6 +964,7 @@ operator_nick = operator_{name}
                             row["state"].get("last_completed_response", {}).get("seq", 0) > initial)
         working = display(self.watermark(active["state"]))
         self.assertEqual(working["type"], "protected_public_page", working)
+        self.assert_turn_timing(journal, working)
         self.assertEqual(working["rows"][0], {
             "id": f"event/{initial}/input_received", "role": "user",
             "text": "fixture Team input <redacted:secret> then <redacted:secret>"})
@@ -937,6 +977,8 @@ operator_nick = operator_{name}
         bound = self.watermark(idle)
         closed = display(bound)
         self.assertEqual(closed["type"], "protected_public_page", closed)
+        self.assert_turn_timing(journal, closed, "turn_completed")
+        self.assertEqual(working["timing"]["started_at_ms"], closed["timing"]["started_at_ms"])
         self.assertEqual(closed["rows"][:2], working["rows"])
         self.assertEqual([row["text"] for row in closed["rows"][2:]],
                          ["Public final <redacted:secret> then <redacted:secret>"])
@@ -964,6 +1006,8 @@ operator_nick = operator_{name}
         self.assertEqual(latest["rows"][3], {
             "id": f"event/{seq}/input_received", "role": "user",
             "text": "Next public request <redacted:secret> then <redacted:secret>"})
+        self.assert_turn_timing(journal, latest, "turn_completed")
+        self.assertNotEqual(latest["timing"]["turn_id"], closed["timing"]["turn_id"])
         self.assertEqual(len({row["id"] for row in latest["rows"]}), 5)
         self.assertEqual(latest["final_id"], latest["rows"][-1]["id"])
         self.assertEqual(display(followed, valid_inputs=False)["type"], "coverage_hold")
@@ -1023,6 +1067,8 @@ operator_nick = operator_{name}
         login.unlink()
         self.write_credential(3600, access=RENEWED_KEY, revision="4" * 32)
         self.assertEqual(display(after_close), {"type": "error", "code": "unavailable"})
+        self.assert_turn_timing(journal, newest, close["type"])
+        self.assertNotIn("timing", older)
 
     def test_direct_solo(self):
         self.server.direct = True

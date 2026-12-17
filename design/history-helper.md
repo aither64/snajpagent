@@ -473,6 +473,23 @@ turn leaves previously verified rows and their final selection available.
 Diagnostic text, correction instructions and incomplete terminal payloads
 stay inside the reader.
 
+### Latest turn timing
+
+The matched live reader and adapter can request integer `timing: 1` on
+Newest in protected coding-turn and public display mode. The helper
+echoes it in the request, including in protected progress replies.
+Successful pages add `timing`, either null or an object containing
+`turn_id`, `started_at_ms` and `completed_at_ms`. The start and terminal
+times come from the accepted binary journal records at the page bound.
+An open turn has a null completion time. An absent, inherited or invalid
+timestamp pair yields null. Recovery of an open turn keeps its start.
+
+The helper folds this timing during the existing scan. Protected
+progress, row and receipt verification still govern eligibility for a
+page. Newest can request both strict final proof and timing. Older and
+stopped reads keep their existing wire contract. Timing supplies no
+action authority.
+
 ### Fixed mixed coding turns
 
 A fixed mixed managed writer uses coding-turn receipts throughout. A fallback
