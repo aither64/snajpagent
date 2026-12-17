@@ -895,6 +895,27 @@ operator_nick = operator_{name}
                                  before=receipt["seq"], timing=True)
         self.assertEqual(refusal, {"type": "error", "code": "invalid"})
 
+    def test_strict_history_keeps_messages_in_a_long_tool_turn(self):
+        self.server.long_tools = True
+        lead, _, initial, _ = self.start_team()
+        view, journal, *_ = lead
+        state = view.until("state", lambda envelope:
+            not envelope["state"]["active"] and
+            envelope["state"].get("last_completed_response", {}).get("seq", 0) > initial
+        )["state"]
+        anchor = {"initial": {"seq": initial, "id": lead[5]}}
+        page = self.protected(lead, self.watermark(state), anchor, final=True, timing=True)
+        self.assertEqual(page["type"], "protected_turns_page", page.get("reason"))
+        self.assertEqual([proof["v"] for proof in page["proofs"]], [4])
+        self.assertEqual(len(page["rows"]), 100)
+        self.assertEqual([row["text"] for row in page["rows"] if row["role"] != "tool"], [
+            "fixture Team input <redacted:secret> then <redacted:secret>",
+            "Public commentary <redacted:secret> then <redacted:secret>",
+            "Public final <redacted:secret> then <redacted:secret>",
+        ])
+        self.assertIsNone(page["final"])
+        self.assert_turn_timing(journal, page, "turn_completed")
+
     def test_public_display_reads_active_and_closed_long_turn(self):
         self.assert_public_display_retains_history(failed=False)
 
@@ -1449,6 +1470,7 @@ if __name__ == "__main__":
              ) if direct else (
         "test_exact_fallback_then_gateway_and_covered_peer_cut",
         "test_legacy_enrollment_gets_one_revision_on_fresh_lead",
+        "test_strict_history_keeps_messages_in_a_long_tool_turn",
         "test_public_display_reads_active_and_closed_long_turn",
         "test_public_display_reads_earlier_page_after_provider_failure",
         "test_public_display_reads_frozen_page_after_overflow_and_cancel",
