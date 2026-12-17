@@ -19,6 +19,7 @@ from test_managed_irc import (
     ACCEPTED, ACTIVATE, ACTIVATED, OFFER, RECORD, RELEASE, RELEASED, ManagedIRCTests,
 )
 from test_managed_startup import ManagedStartupTests
+from test_history_helper import ProtectedHistoryTests
 from test_session_view import View
 
 
@@ -298,8 +299,8 @@ class ManagedTeamIRCTests(ManagedStartupTests):
                 reply = provider.function_body(
                     sequence, "forbidden", "create_goal", {"objective": "must not create"})
             elif sequence == 5:
-                reply = provider.function_body(sequence, "finish", "update_goal", {
-                    "action": "complete"})
+                reply = provider.function_body(sequence, "block", "update_goal", {
+                    "action": "block", "text": "wait for operator", "wait_for": "operator"})
             else:
                 reply = provider.response_body(sequence, "goal finished")
             reply = reply.replace('"input_tokens":1,',
@@ -333,11 +334,34 @@ class ManagedTeamIRCTests(ManagedStartupTests):
         page = view.until("goal_page")
         self.assertEqual(len(page["goals"]), 2)
         original, successor = page["goals"]
-        self.assertEqual((original["status"], successor["status"]), ("replaced", "completed"))
+        self.assertEqual((original["status"], successor["status"]), ("replaced", "blocked"))
         self.assertEqual(original["replaced_by"], successor["id"])
         self.assertEqual(successor["parent"], original["id"])
         self.assertEqual(successor["turns"], 1)
         self.assertEqual(successor["tokens_used"], 6)
+        view.close()
+        terminal = ProtectedHistoryTests.managed_attach(self, journal.parents[3] / "frozen.ini",
+                                                        journal)
+        terminal.until("›".encode(), 8)
+        goal_id = successor["id"]
+        os.write(terminal.master, f"/goal lock {goal_id}\r".encode())
+        with closing(View(journal.parent)) as observer:
+            locked = observer.until("state", lambda message:
+                message["state"]["goal_set_revision"] > settled["goal_set_revision"])["state"]
+            protected = observer.goal_page(view.goal_scope(locked))
+            self.assertTrue(next(goal["locked"] for goal in protected["goals"]
+                                 if goal["id"] == goal_id))
+        os.write(terminal.master, f"/goal complete {goal_id}\r".encode())
+        with closing(View(journal.parent)) as observer:
+            complete = observer.until("state", lambda message:
+                message["state"]["goal_set_revision"] > locked["goal_set_revision"])["state"]
+            protected = observer.goal_page(view.goal_scope(complete))
+            self.assertEqual(next(goal["status"] for goal in protected["goals"]
+                                  if goal["id"] == goal_id), "completed")
+        terminal.close()
+        view = View(journal.parent)
+        self.addCleanup(view.close)
+        view.bind()
         command(self, lead, RELEASE, HOST, 0, RELEASED)
         command(self, peer, RELEASE, CLIENT, 1, RELEASED)
 
@@ -350,8 +374,8 @@ class ManagedTeamIRCTests(ManagedStartupTests):
         seal = self.prepare_resume(view, journal, bound)
         self.assertEqual(seal["status"], "prepared", seal)
         self.assertTrue(seal["direct_covered"])
-        view.fixture_frontend.close()
-        self.assertTrue(select.select([view.fixture_pidfd], [], [], 5)[0])
+        lead[0].fixture_frontend.close()
+        self.assertTrue(select.select([lead[0].fixture_pidfd], [], [], 5)[0])
         files = [path.stat() for path in (journal.parent, journal.with_name("lock"), journal)]
         cut = ":".join(str(value) for info in files for value in (info.st_dev, info.st_ino))
         cut += ":{seq}:{end}:{sha256}".format(**bound) + f":{receipt['seq']}:{request}"

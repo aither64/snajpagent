@@ -628,7 +628,7 @@ snag_protected_turn_event(struct snag_protected_turn *turn, uint64_t seq, const 
             "context_selection_changed command_shell_changed service_tier_changed "
             "fallback_changed control_requested control_started control_finished "
             "input_admitted steering_updated steering_deferred future_queue_state "
-            "goal_started goal_replaced goal_reworded goal_locked goal_paused goal_blocked "
+            "goal_started goal_replaced goal_reworded goal_lock_changed goal_paused goal_blocked "
             "goal_completed goal_resumed goal_cancelled goal_blocked_wait_for retry_auto_changed "
             "turn_yield_requested turn_recovery process_output "
             "process_closed irc_snapshot irc_admitted irc_sleep_set irc_sleep_woke rule_log "
