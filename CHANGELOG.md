@@ -68,6 +68,9 @@
   backoff when automatic retry is enabled. Switching to fallback leaves the
   turn retry budget intact across restart.
 
+- Manage goals through the lead of a supervised IRC team. Supervisors can
+  opt in to automatic goal maintenance from direct requests to the lead.
+
 - Set token budgets for managed goals and read their recorded usage.
 
 - Support supervisor-controlled IRC for fresh managed sessions on Linux.

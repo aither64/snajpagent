@@ -448,6 +448,14 @@ active. A resumed or forked owner starts held. The qualified state carries
 `managed_goal_policy_v1` with `selectable`, `policy_generation`, `enabled`
 and `phase`. Passive directory access is independent of the policy phase.
 
+A fixed managed IRC v2 lead requests this capability with
+`--goal-policy-v1 --host-context-v1 DIGEST --irc-control-v2` after the initial
+input commitment or resume cut. Its state has `selectable: false`. A peer
+cannot request the policy. Fixed v2 Resume requires the original journal's
+goal accounting mode to match the launch. The supervisor can set the initial
+policy before the committed Submit. The lead's first input stays pending
+until RUN. A resumed lead stays policy-held through RUN.
+
 A bound controller can submit `goal_policy` with the session and instance,
 controller generation, request ID, goal set revision, policy generation,
 action and desired `enabled` boolean. `hold` advances the policy generation
@@ -475,6 +483,13 @@ available during the hold. A qualified `goal_field` read checks that the
 full field is unchanged by the owner's protection at the current revision.
 It returns unavailable if the mask set is incomplete, work is in flight,
 or the field would need masking or clipping.
+
+On a fixed managed IRC v2 lead, goal mutations other than safety pause
+require current RUN custody. Room loss and RELEASE revoke goal arming.
+With an active enabled policy, the model can create a goal or replace
+the wording of an exact active unlocked goal in a protected direct Submit
+or terminal turn. The owner checks that same turn, policy and custody at
+commit. Only the operator can resume a paused goal.
 
 An opted-in `goal_read` with `accounting: true` adds `token_budget`,
 `tokens_used` and `active_ms` for goals with managed accounting. Unavailable

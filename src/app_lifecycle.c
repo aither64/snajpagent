@@ -548,6 +548,8 @@ snag_app_goal_command(struct app_state *app, const char *line, bool active)
         return goal_error(app, "Change goals from the attached terminal.");
     if (snag_app_goal_policy_pending(app) && strcmp(command, "pause"))
         return goal_error(app, "Goal policy is pending.");
+    if (!snag_app_managed_goal_room_ready(app) && strcmp(command, "pause"))
+        return goal_error(app, "Goal changes require the joined room.");
     char error[256] = {0};
     bool control = snag_string_in(command, "pause resume lock unlock complete cancel clear");
     if (control) {
@@ -641,15 +643,20 @@ snag_app_goal_tool(struct app_state *app, const struct snag_response_item *call,
 {
     *result = NULL;
     size_t limit = app->config->max_goal_prompt_bytes;
+    const char *maintenance_off = "Automatic goal maintenance is off.";
+    bool maintenance_enabled = app->managed_irc_v2 && app->ui.goal_policy.enabled;
     if (!strcmp(call->name, "create_goal")) {
-        if (app->managed_config_sha256)
-            return tool_result(false, "Automatic goal maintenance is off.", result);
+        if (app->managed_config_sha256 && !snag_app_managed_model_goal(app))
+            return tool_result(false, maintenance_enabled ?
+                "Automatic goal maintenance is unavailable for this turn." : maintenance_off,
+                result);
         if (snag_goal_scope_active(&app->session))
             return tool_result(false, "Continue the assigned goal only in this turn.", result);
         const char *objective;
         if (!snag_json_arg_keys(call->arguments, "objective", "", error, error_size) ||
             !snag_json_arg_text(call->arguments, "objective", 1u, limit, false, &objective,
-                error, error_size) || !goal_text_valid(objective, limit))
+                error, error_size) || !goal_text_valid(objective, limit) ||
+            (app->managed_config_sha256 && !snag_app_goal_wording_valid(app, objective)))
             return tool_result(false, error[0] ? error : "invalid goal objective", result);
         if (start_goal(app, objective, error, error_size) < 0) return -1;
         char message[128];
@@ -662,8 +669,12 @@ snag_app_goal_tool(struct app_state *app, const struct snag_response_item *call,
     if (!snag_json_arg_keys(call->arguments, "action", "id text wait_for", error, error_size) ||
         !snag_json_arg_text(call->arguments, "action", 1u, 8u, false, &action, error, error_size))
         return tool_result(false, error, result);
-    if (app->managed_config_sha256 && snag_string_in(action, "rewrite resume"))
-        return tool_result(false, "Automatic goal maintenance is off.", result);
+    if (app->managed_config_sha256 && (!strcmp(action, "resume") ||
+            (!strcmp(action, "rewrite") && !snag_app_managed_model_goal(app)))) {
+        return tool_result(false, maintenance_enabled ?
+            "Automatic goal maintenance is unavailable for this action." : maintenance_off,
+            result);
+    }
     json_t *id_value = json_object_get(call->arguments, "id");
     if (id_value && !json_is_null(id_value) && (!json_is_string(id_value) ||
             json_string_length(id_value) != SNAG_ID_HEX_LEN ||
@@ -696,6 +707,10 @@ snag_app_goal_tool(struct app_state *app, const struct snag_response_item *call,
         if (snag_goal_scope_active(&app->session))
             return tool_result(false, "Keep the assigned goal's original scope.", result);
         const char *text = json_string_value(text_value);
+        if (app->managed_config_sha256 && (!json_is_string(id_value) ||
+                status != SNAG_GOAL_ACTIVE || !snag_app_goal_wording_valid(app, text))) {
+            return tool_result(false, "Choose an exact active goal and valid new wording.", result);
+        }
         if (!goal_text_valid(text, limit))
             return tool_result(false, "new goal wording exceeds the configured limit or is invalid",
                 result);

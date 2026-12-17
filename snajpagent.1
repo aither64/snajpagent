@@ -4619,6 +4619,12 @@ policy. You can still view and pause goals. When the hold ends, use
 .B /goal resume ID
 to continue a paused goal.
 .PP
+In a managed IRC team with goal policy support, the lead manages goals.
+You can change them while the lead is running in the room. When the supervisor
+enables automatic goal maintenance, a direct request to the lead can start a
+goal or change the scope of an active, unlocked goal. After restoring the
+session, the supervisor must confirm the policy before goal work can resume.
+.PP
 A supervisor can set a token budget for a goal. If the goal reaches its budget
 or the session cannot verify its usage, work on that goal stops. If the provider
 supports an output limit, the current turn can finish with one brief summary
