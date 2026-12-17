@@ -520,6 +520,7 @@ class ModelFallbackTests(unittest.TestCase):
         resumed = self.owner.start(['--resume', self.owner.sid])
         self.addCleanup(lambda: self.owner.finish(resumed, b'/exit')
                         if resumed.process.poll() is None else None)
+        resumed.until('›'.encode(), 15)
         os.write(resumed.master, b'/retry\r')
         resumed.until(b'The policy-stopped turn cannot be retried.')
         self.assertEqual(self.models(), ['host-model'])
