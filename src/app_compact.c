@@ -261,6 +261,7 @@ run_compaction_attempt(struct app_state *app, const char *reason, bool active_pr
     const char *output_count_method = "unknown";
     const char *model;
     const char *effort;
+    const char *program = NULL;
     uint64_t input_tokens_bound = 0u;
     uint64_t output_tokens_bound = 0u;
     uint64_t source_budget;
@@ -304,6 +305,18 @@ run_compaction_attempt(struct app_state *app, const char *reason, bool active_pr
         goto out;
     }
 #ifndef SNAJPAGENT_TEST_FIXTURE
+#if SNAJPAGENT_VM
+    if (app->managed_direct) {
+        rc = snag_app_managed_direct_qualify(app, app->turn_provider, model, effort,
+            &owned_credential, app->managed_direct_dispatch_revision, &program,
+            snag_app_active_input_pump, error, error_size);
+        if (rc != 0) goto out;
+        rc = -1;
+        credential = &owned_credential;
+        /* Access programs are carried by Responses summary requests. */
+        if (program) native = false;
+    }
+#endif
     if (!credential) {
         if (snag_auth_read(app->store.root_fd, app->turn_provider, false, NULL, &owned_credential,
                 snag_app_active_input_pump, app, error, error_size) < 0)
@@ -401,6 +414,9 @@ run_compaction_attempt(struct app_state *app, const char *reason, bool active_pr
         if (projection.create_request.value && !native &&
             snag_auth_uses_codex(app->turn_provider->auth) &&
             snag_context_codex_request(projection.create_request.value) < 0)
+            goto out;
+        if (program && snag_json_set_new(projection.create_request.value, "access_programs",
+                json_pack("{s:s}", "cyber", program)) < 0)
             goto out;
         /* Summary generation shares the ordinary turn's session cache space.
          * Input-token counting accepts no cache-routing fields. */
@@ -516,7 +532,7 @@ run_compaction_attempt(struct app_state *app, const char *reason, bool active_pr
                 goto out;
             started = true;
 #if SNAJPAGENT_VM && defined(SNAJPAGENT_TEST_TRANSPORT_ENDPOINTS)
-            if (app->managed_subscription_primary && !app->managed_team_fallback) {
+            if (app->managed_subscription_primary && !snag_app_typed_subscription(app)) {
                 const struct snag_secret_set *retained = &app->managed_subscription_secrets;
 
                 if (!app->direct_history.ineligible ||

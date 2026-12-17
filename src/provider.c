@@ -368,12 +368,9 @@ process_controls(void *opaque, unsigned int timeout_ms)
 void
 snag_provider_transport_close(struct snag_provider_transport *transport)
 {
-    const char *expected_account = transport->expected_account;
-    bool private_mixed_diagnostics = transport->private_mixed_diagnostics;
     if (transport->multi) curl_multi_cleanup(transport->multi);
-    memset(transport, 0, sizeof(*transport));
-    transport->expected_account = expected_account;
-    transport->private_mixed_diagnostics = private_mixed_diagnostics;
+    transport->multi = NULL;
+    transport->busy = false;
 }
 
 static CURLcode
@@ -1162,6 +1159,7 @@ struct daybreak_catalog_check {
     const char *model;
     const char *effort;
     const char *program;
+    bool offered;
 };
 
 static bool
@@ -1229,6 +1227,7 @@ append_model(json_t *out, const json_t *source, bool codex, struct daybreak_cata
         if (!supported) goto fail;
     }
     if (check && !strcmp(check->model, id)) {
+        check->offered = catalog_has_string(efforts, check->effort);
         const json_t *access = json_object_get(source, "available_access_programs");
         const json_t *programs = json_object_get(access, "cyber");
         /* Missing metadata is allowed. Only a valid advertisement can prove no entitlement. */
@@ -1240,7 +1239,7 @@ append_model(json_t *out, const json_t *source, bool codex, struct daybreak_cata
         json_array_foreach(programs, index, program) {
             if (!json_is_string(program)) goto fail;
         }
-        if (catalog_has_string(efforts, check->effort)) {
+        if (check->offered) {
             if (catalog_has_string(programs, "daybreak_blue")) check->program = "daybreak_blue";
             else if (catalog_has_string(programs, "daybreak_red")) check->program = "daybreak_red";
         }
@@ -1559,6 +1558,19 @@ request_auth_headers(struct provider_ctx *ctx)
     return 0;
 }
 
+static bool
+request_subscription_current(struct provider_ctx *ctx)
+{
+    const struct snag_provider_transport *transport = ctx->transport;
+    if (!ctx->has_body || !transport || !transport->subscription_current ||
+        transport->subscription_current(transport->subscription_owner, &ctx->credential)) {
+        return true;
+    }
+    (void)snag_errorf(ctx->error, sizeof(ctx->error),
+        "Protected subscription selection changed before dispatch");
+    return false;
+}
+
 #if LIBCURL_VERSION_NUM >= 0x075000
 static int
 request_socket_options(void *opaque, curl_socket_t socket, curlsocktype purpose)
@@ -1586,6 +1598,7 @@ request_prerequisite(void *opaque, char *remote_ip, char *local_ip, int remote_p
     (void)local_ip;
     (void)remote_port;
     (void)local_port;
+    if (!request_subscription_current(ctx)) return CURL_PREREQFUNC_ABORT;
     if (ctx->request_started) {
         ctx->implicit_retry = true;
         return CURL_PREREQFUNC_ABORT;
@@ -1618,6 +1631,8 @@ provider_request_setup(struct provider_ctx *ctx, const struct snag_credential *c
         (!ctx->credential.account_id[0] ||
             strcmp(ctx->credential.account_id, ctx->expected_account)))
         return snag_errorf(error, error_size, "subscription account is unavailable or changed");
+    if (!request_subscription_current(ctx))
+        return snag_errorf(error, error_size, "%s", ctx->error);
     if (snag_secret_set_build(&ctx->secrets, ctx->config, &ctx->credential, error, error_size) < 0)
         return -1;
     if (has_body && snag_json_diagnostic(request, &ctx->body) < 0)
@@ -1939,9 +1954,9 @@ snag_provider_models_list(const struct snag_provider_connection *connection, jso
 }
 
 int
-snag_provider_daybreak_program(const struct snag_provider_connection *connection,
-    const char *model, const char *effort, struct snag_secret_set *protection,
-    const char **program, char *error, size_t error_size)
+snag_provider_subscription_selection(const struct snag_provider_connection *connection,
+    const char *model, const char *effort, bool require_daybreak,
+    struct snag_secret_set *protection, const char **program, char *error, size_t error_size)
 {
     *program = NULL;
     if (!model || !effort || !connection_valid(connection) ||
@@ -1949,7 +1964,7 @@ snag_provider_daybreak_program(const struct snag_provider_connection *connection
         strcmp(connection->provider->base_url, SNAG_CHATGPT_BASE) ||
         !connection->credential->account_id[0])
         return snag_fail(error, error_size, EACCES,
-            "Daybreak requires a direct subscription login");
+            "The selected model requires a direct subscription login");
 
     /* The normal cache is shared across owners and is not bound to an account. */
     struct daybreak_catalog_check check = {.model = model, .effort = effort};
@@ -1960,13 +1975,27 @@ snag_provider_daybreak_program(const struct snag_provider_connection *connection
     if (rc < 0)
         return snag_errorf(error, error_size, "Could not verify the subscription catalog");
     if (rc > 0) return rc;
-    if (!check.program) {
+    if (require_daybreak && !check.program) {
         (void)snag_errorf(error, error_size,
             "The subscription catalog does not offer Daybreak for the selected model and effort");
         return SNAG_PROVIDER_UNSUPPORTED;
     }
-    *program = check.program;
+    if (!check.offered) {
+        (void)snag_errorf(error, error_size,
+            "The subscription catalog does not offer the selected model and effort");
+        return SNAG_PROVIDER_UNSUPPORTED;
+    }
+    if (require_daybreak) *program = check.program;
     return 0;
+}
+
+int
+snag_provider_daybreak_program(const struct snag_provider_connection *connection,
+    const char *model, const char *effort, struct snag_secret_set *protection,
+    const char **program, char *error, size_t error_size)
+{
+    return snag_provider_subscription_selection(connection, model, effort, true, protection,
+        program, error, error_size);
 }
 
 int

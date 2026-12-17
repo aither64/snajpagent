@@ -70,6 +70,10 @@
   backoff when automatic retry is enabled. Switching to fallback leaves the
   turn retry budget intact across restart.
 
+- Start fixed managed sessions on a Codex subscription with optional Daybreak.
+  The owner verifies the model and reasoning effort against the current
+  account before inference.
+
 - Manage goals through the lead of a supervised IRC team. Supervisors can
   opt in to automatic goal maintenance from direct requests to the lead.
 

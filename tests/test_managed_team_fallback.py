@@ -121,6 +121,12 @@ class Provider(BaseHTTPRequestHandler):
             return
         count = self.record(packet)
         if self.path == GATEWAY_PATH and self.credential(subscription=False):
+            if self.server.direct:
+                tools = [tool.get("name") for tool in packet.get("tools", [])]
+                if tools != ["irc_send"]:
+                    return self.send_error(403)
+                return self.reply(tool_response(count, name="irc_send",
+                    arguments={"text": f"direct private reply {CODEX_KEY}"}))
             if self.server.renew and count == 1:
                 return self.reply(tool_response(10, name="irc_state", arguments={}))
             if count == (2 if self.server.renew else 1):
@@ -131,6 +137,10 @@ class Provider(BaseHTTPRequestHandler):
             answer = f"answer {CODEX_KEY} and {RENEWED_KEY}" if self.server.renew else None
             return self.reply(response(text=answer) if answer else response())
         if self.path == CODEX_PATH + "/responses" and self.credential(subscription=True):
+            if self.server.direct:
+                if sum(path == self.path for path, _ in self.server.calls) == 1:
+                    return self.reply(tool_response(11, name="irc_state", arguments={}))
+                return self.reply(response(text=f"direct answer {GATEWAY_KEY} then {CODEX_KEY}"))
             return self.reply(tool_response(11, name="irc_state", arguments={}))
         self.send_error(404)
 
@@ -155,6 +165,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.calls = []
         self.server.failure = "service_unavailable"
         self.server.renew = False
+        self.server.direct = False
         self.server.codex_key = CODEX_KEY
         self.server.gateway_seen = threading.Event()
         self.server.gateway_release = threading.Event()
@@ -177,17 +188,17 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.auth.mkdir(mode=0o700)
         self.write_credential(3600)
 
-    def write_credential(self, expires_seconds):
+    def write_credential(self, expires_seconds, *, access=CODEX_KEY, revision=REVISION):
         credential = self.auth / "codex.chatgpt.json"
         credential.write_text(json.dumps({
-            "kind": "chatgpt", "base_url": CODEX_BASE, "access_token": CODEX_KEY,
+            "kind": "chatgpt", "base_url": CODEX_BASE, "access_token": access,
             "refresh_token": REFRESH_KEY, "account_id": ACCOUNT,
             "expires_at_ms": int(time.time() * 1000) + expires_seconds * 1000,
         }))
         credential.chmod(0o600)
-        os.setxattr(credential, "user.snajpagent.auth-revision", REVISION.encode())
+        os.setxattr(credential, "user.snajpagent.auth-revision", revision.encode())
 
-    def owner(self, name, peer=False):
+    def owner(self, name, peer=False, *, direct=None, refused=False, irc_v2=True, goal_policy=False):
         root = self.root / name
         root.mkdir(mode=0o700)
         (root / "state").mkdir(mode=0o700)
@@ -195,12 +206,19 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         gateway.write_text(GATEWAY_KEY + "\n")
         gateway.chmod(0o600)
         config = root / "frozen.ini"
+        primary = "codex-lb" if direct is None else "codex"
+        model = "gpt-6.2-sol" if direct is None else FALLBACK_MODEL
+        effort = "high" if direct is None else "low"
+        fallback = f"fallback_model = codex/{FALLBACK_MODEL}/low\n" if direct is None else ""
+        daybreak = ("fallback_daybreak = true\n" if direct is None else
+                    "primary_daybreak = true\n" if direct else "")
+        private_pair = (f'[model-limit codex-lb/{FALLBACK_MODEL}]\nreasoning_efforts = ["low"]\n'
+                        if direct is not None else "")
         config.write_text(f"""[agent]
-provider = codex-lb
-model = gpt-6.2-sol
-reasoning_effort = high
-fallback_model = codex/{FALLBACK_MODEL}/low
-retry_auto = false
+provider = {primary}
+model = {model}
+reasoning_effort = {effort}
+{fallback}retry_auto = false
 auto_update = false
 read_agents_md = false
 [provider codex-lb]
@@ -212,10 +230,9 @@ exact_token_count = false
 auth = chatgpt
 base_url = {CODEX_BASE}
 exact_token_count = false
-fallback_daybreak = true
-[model-limit codex/{FALLBACK_MODEL}]
+{daybreak}[model-limit codex/{FALLBACK_MODEL}]
 reasoning_efforts = ["low"]
-[irc]
+{private_pair}[irc]
 room_name = team
 model_nick = {name}
 operator_nick = operator_{name}
@@ -223,7 +240,8 @@ operator_nick = operator_{name}
         config.chmod(0o600)
         return self.launch(name, peer=peer, root=root, auth_dir=self.auth,
                            prompt=f"fixture Team input {GATEWAY_KEY} then {CODEX_KEY}",
-                           environment=self.environment)
+                           environment=self.environment, refused=refused, irc_v2=irc_v2,
+                           goal_policy=goal_policy)
 
     @staticmethod
     def watermark(state):
@@ -585,9 +603,153 @@ operator_nick = operator_{name}
             self.assertEqual(proof["status"], "rejected", proof)
         self.assert_catalog_calls()
 
+    def assert_direct_team(self, daybreak):
+        self.server.direct = True
+        lead = self.owner("lead", direct=daybreak, goal_policy=daybreak)
+        peer = self.owner("peer", peer=True, direct=daybreak)
+        for owner in (lead, peer):
+            state = owner[0].states[-1]
+            self.assertEqual((state["provider"], state["model"], state["effort"]),
+                             ("codex", FALLBACK_MODEL, "low"))
+            self.assertIn("managed_auth_directory_v1", state)
+        if daybreak:
+            policy = lead[0].states[-1]["managed_goal_policy_v1"]
+            self.assertEqual(policy, dict(selectable=False, policy_generation=0,
+                                          enabled=False, phase="active"))
+        receipt = lead[0].result(lead[0].submit(lead[6], request=lead[5]))
+        initial = receipt["seq"]
+        self.assertEqual((receipt["status"], receipt["event"]), ("committed", "input_received"))
+        self.attach(lead, peer, 1, 1)
+        route = self.joined_room(lead)
+        command(self, peer, RUN, CLIENT, 0, RUNNING)
+        self.assertEqual(len(self.server.calls), 2)
+        self.assertTrue(all(path.startswith(CODEX_PATH + "/models?") and body is None
+                            for path, body in self.server.calls))
+        command(self, lead, RUN, HOST, 0, RUNNING)
+        tail = lead[0].until("state", lambda envelope:
+            not envelope["state"]["active"] and
+            envelope["state"].get("last_completed_response", {}).get("seq", 0) > initial)["state"]
+        self.assertEqual(tail["last_completed_response"]["provider"], "codex")
+        self.assertFalse(tail["last_completed_response"]["fallback"])
+        requests = [(path, body) for path, body in self.server.calls if body is not None]
+        self.assertEqual([path for path, _ in requests], [CODEX_PATH + "/responses"] * 2)
+        for _, body in requests:
+            self.assertEqual((body["model"], body["reasoning"]["effort"]), (FALLBACK_MODEL, "low"))
+            if daybreak:
+                self.assertEqual(body["access_programs"], {"cyber": "daybreak_blue"})
+            else:
+                self.assertNotIn("access_programs", body)
+        self.assertEqual(len([row for row in requests[-1][1]["input"] if
+                              row.get("type") == "function_call_output" and
+                              row.get("call_id") == "call-11"]), 1)
+        anchor = {"initial": {"seq": initial, "id": lead[5]}}
+        self.assertEqual(self.protected(lead, self.watermark(tail), anchor)["type"],
+                         "protected_turns_page")
+        self.send_room(lead, f"direct room {GATEWAY_KEY} and {CODEX_KEY}", route)
+        self.room_message(peer, "direct room <redacted:secret> and <redacted:secret>")
+        private_count = 0
+        if daybreak:
+            query = lead[0].result(lead[0].command("/query peer"))["selection"]
+            self.send_room(lead, f"direct private question {CODEX_KEY}", query)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                with closing(View(lead[1].parent)) as reader:
+                    state = reader.until("state")["state"]
+                    reader.send(type="irc_read", **self.chat_scope(reader, state, query))
+                    page = reader.until("irc_read")
+                if page["status"] == "ok" and any(
+                        row["text"] == "direct private reply <redacted:secret>"
+                        for row in page["rows"]):
+                    self.assert_masked(json.dumps(page))
+                    break
+                time.sleep(.02)
+            else:
+                self.fail("missing isolated private gateway reply")
+            path, body = self.server.calls[-1]
+            self.assertEqual(path, GATEWAY_PATH)
+            self.assertEqual((body["model"], body["reasoning"]["effort"]),
+                             (FALLBACK_MODEL, "low"))
+            self.assertNotIn("access_programs", body)
+            self.assertNotIn("previous_response_id", body)
+            self.assert_masked(json.dumps(body))
+            private_count = 1
+        self.release_team(lead, peer)
+        sealed, cut, proof, _ = self.seal(lead)
+        self.assertTrue(proof["direct_covered"])
+        self.assertEqual(self.protected(sealed, cut, anchor, sealed=cut)["type"],
+                         "protected_turns_page")
+        journal = lead[1]
+        files = [path.stat() for path in (journal.parent, journal.with_name("lock"), journal)]
+        identities = ":".join(str(value) for info in files for value in (info.st_dev, info.st_ino))
+        resume_cut = (identities + ":{seq}:{end}:{sha256}".format(**cut) +
+                      f":{initial}:{lead[5]}:{proof['auth_revision']}")
+        restored = self.launch("lead", root=journal.parents[3],
+                               resume=(journal.parent.name, resume_cut), auth_dir=self.auth,
+                               environment=self.environment, goal_policy=daybreak)
+        self.assertEqual(restored[0].states[-1]["provider"], "codex")
+        if daybreak:
+            self.assertEqual(restored[0].states[-1]["managed_goal_policy_v1"]["phase"], "held")
+        self.assertEqual(sum(body is not None for _, body in self.server.calls), 2 + private_count)
+
+    def test_direct_standard(self):
+        self.server.catalog_programs = ["standard"]
+        self.assert_direct_team(False)
+
+    def test_direct_daybreak(self):
+        self.assert_direct_team(True)
+
+    def test_direct_solo(self):
+        self.server.direct = True
+        self.server.renew = True
+        self.write_credential(-1)
+        solo = self.owner("solo", direct=True, irc_v2=False)
+        view = solo[0]
+        self.assertEqual(view.states[-1]["managed_new_off_v1"], 1)
+        self.assertEqual(len(self.server.calls), 2)
+        self.assertEqual(self.server.calls[0], (OAUTH_PATH, None))
+        self.assertTrue(self.server.calls[1][0].startswith(CODEX_PATH + "/models?"))
+        receipt = view.result(view.submit(solo[6], request=solo[5]))
+        self.assertEqual(receipt["status"], "committed")
+        tail = view.until("state", lambda envelope:
+            not envelope["state"]["active"] and
+            envelope["state"].get("last_completed_response", {}).get("seq", 0) > receipt["seq"]
+        )["state"]
+        requests = [(path, body) for path, body in self.server.calls if body is not None]
+        self.assertEqual([path for path, _ in requests], [CODEX_PATH + "/responses"] * 2)
+        self.assertTrue(all(body["access_programs"] == {"cyber": "daybreak_blue"}
+                            for _, body in requests))
+        self.assertEqual(tail["last_completed_response"]["provider"], "codex")
+
+    def test_direct_missing_program(self):
+        self.server.catalog_programs = ["standard"]
+        self.owner("lead", direct=True, refused=True)
+        self.assertEqual(len(self.server.calls), 1)
+        path, body = self.server.calls[0]
+        self.assertTrue(path.startswith(CODEX_PATH + "/models?"))
+        self.assertIsNone(body)
+
+    def test_direct_rotation_during_catalog_holds_dispatch(self):
+        self.server.direct = True
+        solo = self.owner("solo", direct=True, irc_v2=False)
+        self.server.catalog_seen.clear()
+        self.server.catalog_release.clear()
+        view = solo[0]
+        receipt = view.result(view.submit(solo[6], request=solo[5]))
+        self.assertEqual(receipt["status"], "committed")
+        self.assertTrue(self.server.catalog_seen.wait(5))
+        self.write_credential(3600, access=RENEWED_KEY, revision="4" * 32)
+        self.server.catalog_release.set()
+        self.completed(view, receipt["seq"])
+        self.assertEqual(len(self.server.calls), 2)
+        self.assertTrue(all(path.startswith(CODEX_PATH + "/models?") and body is None
+                            for path, body in self.server.calls))
+
 
 if __name__ == "__main__":
-    suite = unittest.TestSuite(ManagedTeamFallback(name) for name in (
+    direct = sys.argv[1:] == ["direct"]
+    cases = ("test_direct_standard", "test_direct_daybreak", "test_direct_solo",
+             "test_direct_missing_program", "test_direct_rotation_during_catalog_holds_dispatch"
+             ) if direct else (
         "test_exact_fallback_then_gateway_and_covered_peer_cut",
         "test_shared_renewal_retains_masked_chat_and_cold_proofs",
         "test_denial_never_uses_subscription",
@@ -595,8 +757,9 @@ if __name__ == "__main__":
         "test_cancel_during_fallback_catalog_preserves_history",
         "test_missing_daybreak_entitlement_never_sends_response",
         "test_malformed_daybreak_advertisement_cannot_prove_withdrawal",
-    ))
+    )
+    suite = unittest.TestSuite(ManagedTeamFallback(name) for name in cases)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
-    if result.wasSuccessful():
-        print("managed Team fallback: ok")
-    raise SystemExit(not result.wasSuccessful())
+    if result.wasSuccessful() and not result.skipped:
+        print("managed direct subscription package proof passed" if direct else "managed Team fallback: ok")
+    raise SystemExit(not result.wasSuccessful() or bool(result.skipped))

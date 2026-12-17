@@ -36,7 +36,7 @@ class ManagedStartupTests(unittest.TestCase):
 
     def launch(self, name, *, peer=False, root=None, resume=None, context=None, refused=False,
                provider_options="", prompt="actual fixture user task", environment=None,
-               auth_dir=None, goal_policy=False):
+               auth_dir=None, goal_policy=False, irc_v2=True):
         provider = None
         if root is None:
             temporary = tempfile.TemporaryDirectory(prefix="sjstartup-")
@@ -89,14 +89,19 @@ operator_nick = operator_{name}
                 "--config-sha256", sha256(config.read_bytes()), *startup]
         if goal_policy:
             args.append("--goal-policy-v1")
-        args.extend(["--host-context-v1", sha256(context), "--irc-control-v2"])
-        launched = self.managed_new_frontend(root, args, auxiliary_fd=context_rx.fileno(),
+        if irc_v2:
+            args.extend(["--host-context-v1", sha256(context), "--irc-control-v2"])
+        else:
+            args.append("--irc-control-v1")
+        launched = self.managed_new_frontend(root, args,
+            auxiliary_fd=context_rx.fileno() if irc_v2 else None,
             irc_fd=child_control.fileno(), expected_failure=refused, environment=environment)
         context_rx.close()
         child_control.close()
         if refused:
             return None
-        self.assertEqual(context_tx.recv(1), b"")
+        if irc_v2:
+            self.assertEqual(context_tx.recv(1), b"")
         sid, front, master = launched
         journal = root / "state" / "sessions" / sid / "journal.bin"
         observer = self.managed_new_observer(journal.parent, front)
@@ -114,7 +119,7 @@ operator_nick = operator_{name}
         ids = (sid.encode(), view.capabilities["instance"].encode())
         creds = struct.unpack("3i", view.peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
         self.assertEqual(self.reply(control, creds),
-                         (2, irc.REGISTER, 0, *ids, 0, bytes(256), 0, 0, 0, 0))
+                         (2 if irc_v2 else 1, irc.REGISTER, 0, *ids, 0, bytes(256), 0, 0, 0, 0))
         return view, journal, control, creds, ids, request, prompt, provider
 
     def peer_history(self, view, journal, startup, watermark, sealed=None):

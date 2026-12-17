@@ -421,7 +421,7 @@ irc_history_masks(struct app_state *app, struct snag_secret_set *secrets, uint64
     /* A provider call can still be capturing literals for this journal. */
     return app->protected_turn.enabled && app->protected_turn.rich &&
         !app->provider_active && !app->session.response_open &&
-        snag_app_team_fallback_masks(app, secrets, deadline, revision);
+        snag_app_managed_chat_masks(app, secrets, deadline, revision);
 }
 
 static bool
@@ -449,7 +449,7 @@ snag_app_irc_history_read(void *opaque, const json_t *request)
     const char *instance = snag_json_bounded_string(json_object_get(request, "instance"),
         SNAG_ID_HEX_LEN);
     bool retained = json_integer_value(json_object_get(request, "retained")) == 1;
-    bool mixed = app->managed_team_fallback;
+    bool mixed = snag_app_typed_subscription(app);
     if (!app->irc_supervised || app->irc_history_sources_changed ||
         (!mixed && !snag_app_irc_key_only(app)) || !session ||
         strcmp(session, app->session.id) || !instance || strcmp(instance, app->ui.view_instance) ||
@@ -573,10 +573,10 @@ static int
 protect_irc_message(struct app_state *app, struct snag_irc_event *event)
 {
 #if SNAJPAGENT_VM
-    if (app->managed_team_fallback &&
+    if (snag_app_typed_subscription(app) &&
         (event->kind == SNAG_IRC_MESSAGE || event->kind == SNAG_IRC_NOTICE)) {
         uint64_t deadline = snag_monotonic_ms() + 1000u;
-        const struct snag_wire_secrets *masks = snag_app_team_fallback_live_secrets(app, deadline);
+        const struct snag_wire_secrets *masks = snag_app_managed_chat_secrets(app, deadline);
         struct snag_buf body = {.max = SNAG_VM_PREVIEW_BYTES};
         struct snag_buf nick = {.data = (unsigned char *)event->nick, .len = strlen(event->nick)};
         bool safe = masks &&
@@ -801,7 +801,7 @@ snag_app_irc_trace(void *opaque, unsigned int level, char direction, const char 
         return snag_errno(EINVAL);
 #if SNAJPAGENT_VM
     /* Transport diagnostics precede the managed journal's local masking. */
-    if (app->managed_team_fallback) return 0;
+    if (snag_app_typed_subscription(app)) return 0;
 #endif
     if (!snag_ui_enabled(&app->ui, level == 6u ? SNAG_PRESENT_WIRE : SNAG_PRESENT_PROTOCOL))
         return 0;

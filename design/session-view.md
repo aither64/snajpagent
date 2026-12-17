@@ -512,6 +512,29 @@ This observation belongs to the live owner. It remains available on
 reconnect, including after a later unsuccessful attempt. Replacement
 owners begin with the field absent.
 
+### Fixed subscription primary
+
+A supervised fixed owner can start with the second provider, the canonical
+`codex` subscription. The first provider is the original API-key gateway.
+The frozen config selects the literal model and effort and leaves fallback
+disabled. `primary_daybreak=true` opts in on the subscription stanza.
+A fixed IRC v2 launch also requires the exact role pair on the gateway for
+isolated private replies. Private jobs use that gateway key, the existing
+shared mask set and the same private context and reply limits.
+
+The authenticated catalog verifies each writer's exact subscription selection
+at startup. For IRC v2 the owner holds RUN to that verified enrollment.
+Each inference checks the selection again and uses the same credential as
+the catalog lookup. A changed enrollment during the lookup or before send
+holds the attempt. The standard path omits access programs. The Daybreak path
+injects only a supported program and prefers Blue when both are offered.
+
+Protected turns bind the fixed subscription tuple and completed response
+scope. Fallback events are invalid on this path. Stop shares the original
+auth revision suffix and safe chat cut proof with mixed Team. A covered
+Resume checks the exact cut and its original enrollment before requalification.
+Passive History uses the masked receipt and makes no catalog request.
+
 ### Private Submit annotation
 
 A private client can send `private_input: {visible_bytes, literals}` with the

@@ -161,9 +161,10 @@ begin_turn(struct snag_protected_turn *turn, uint64_t seq, const json_t *data)
     const char *kind = snag_json_string(data, "input_kind");
     if (turn->start || !id || !plain_source(data)) return snag_errno(ENOTSUP);
     json_t *primary = json_object_get(data, "config");
-    if (selection_valid(primary) && !same(primary, "provider", "codex")) {
+    if (selection_valid(primary) &&
+        same(primary, "provider", "codex") == turn->direct_subscription) {
         turn->primary = json_incref(primary);
-    } else if (turn->mixed) {
+    } else if (turn->mixed || turn->direct_subscription) {
         return snag_errno(ENOTSUP);
     }
     if (snag_string_in(kind, "direct")) {
@@ -278,6 +279,7 @@ start_response(struct snag_protected_turn *turn, uint64_t seq, const json_t *dat
         consume_steers(turn, seq, data) < 0)
         return snag_errno(ENOTSUP);
     bool primary = turn->primary && selection_matches(data, turn->primary);
+    if (turn->direct_subscription && !primary) return snag_errno(ENOTSUP);
     if (turn->mixed && (turn->fallback_dispatched ||
             !(turn->fallback ? selection_matches(data, turn->fallback) : primary))) {
         return snag_errno(ENOTSUP);
@@ -461,6 +463,7 @@ fallback_reset(struct snag_protected_turn *turn)
 static int
 fallback_started(struct snag_protected_turn *turn, uint64_t seq, const json_t *data)
 {
+    if (turn->direct_subscription) return snag_errno(ENOTSUP);
     /* The managed writer emits this event after checking structured availability. */
     if (!turn->fallback_failure || turn->fallback_failure != seq - 1u ||
         !turn->primary || turn->fallback || turn->response_open || turn->cancelled ||
@@ -478,6 +481,7 @@ fallback_started(struct snag_protected_turn *turn, uint64_t seq, const json_t *d
 static int
 fallback_return(struct snag_protected_turn *turn, const json_t *data)
 {
+    if (turn->direct_subscription) return snag_errno(ENOTSUP);
     if (turn->mixed && (!turn->primary || !turn->fallback_dispatched || !turn->fallback ||
             turn->response_open || !same(data, "turn_id", turn->turn) ||
             !same(data, "old_provider", snag_json_string(turn->fallback, "provider")) ||
@@ -675,6 +679,7 @@ snag_protected_turn_advance(struct snag_protected_turn *turn)
     struct snag_buf irc_sources = turn->irc_sources;
     uint64_t last_irc_input = turn->last_irc_input;
     bool mixed = turn->mixed;
+    bool subscription = turn->direct_subscription;
     turn->queue = turn->steers = NULL;
     turn->irc_sources = (struct snag_buf){0};
     snag_protected_turn_close(turn);
@@ -684,6 +689,7 @@ snag_protected_turn_advance(struct snag_protected_turn *turn)
     turn->last_irc_input = last_irc_input;
     turn->last_close = last_close;
     turn->mixed = mixed;
+    turn->direct_subscription = subscription;
     memcpy(turn->summary, summary, sizeof(turn->summary));
 }
 
