@@ -106,10 +106,12 @@ struct app_state {
     bool managed_scoped_goal_arm, managed_scoped_goal_work;
 #if SNAJPAGENT_VM
     bool managed_subscription_primary, managed_subscription_protection_failed;
-    bool managed_team_fallback;
+    bool managed_team_fallback, managed_direct;
+    char managed_direct_start_revision[SNAG_AUTH_REVISION_MAX + 1u];
+    char managed_direct_dispatch_revision[SNAG_AUTH_REVISION_MAX + 1u];
     bool managed_subscription_transition, managed_subscription_gateway_covered;
     uint64_t managed_resume_hold_seq;
-    uint64_t managed_team_fallback_raw_after;
+    uint64_t managed_private_after;
     char managed_subscription_account[SNAG_ACCOUNT_ID_MAX + 1u];
     char managed_subscription_auth_revision[SNAG_AUTH_REVISION_MAX + 1u];
     struct snag_secret_set managed_subscription_secrets;
@@ -312,6 +314,14 @@ struct app_state {
     size_t queue_edit_number;
     char capacity_cache_error[256];
 };
+
+#if SNAJPAGENT_VM
+static inline bool
+snag_app_typed_subscription(const struct app_state *app)
+{
+    return app->managed_team_fallback || app->managed_direct;
+}
+#endif
 
 int snag_app_audio_command(struct app_state *, const char *, bool *);
 int snag_app_audio_service(struct app_state *);
@@ -544,6 +554,11 @@ int snag_app_request_diagnostics(struct app_state *app, const struct snag_creden
 int snag_app_prepare_daybreak(struct app_state *app, const struct snag_credential *credential,
     struct snag_json_document *request, struct snag_secret_set *protection,
     const char **program, char *error, size_t error_size);
+#if SNAJPAGENT_VM
+int snag_app_managed_direct_qualify(struct app_state *, const struct snag_provider_config *,
+    const char *, const char *, struct snag_credential *, char *, const char **,
+    snag_provider_pump_fn, char *, size_t);
+#endif
 json_t *snag_app_response_started_data(const struct app_state *app, const char *turn_id,
     const char *response_id, unsigned int cycle, const struct snag_context_projection *projection,
     const char *count_method, const char *provider_source_sha256, const json_t *steering);
@@ -644,9 +659,9 @@ bool snag_app_irc_key_only(const struct app_state *);
 /* Copy the original live writer's bounded masks and check its current sources.
  * The optional revision buffer has room for SNAG_AUTH_REVISION_MAX + 1 bytes.
  * Exact original revision is required at covered shutdown and restore. */
-const struct snag_wire_secrets *snag_app_team_fallback_live_secrets(
-    const struct app_state *, uint64_t deadline);
-bool snag_app_team_fallback_masks(struct app_state *, struct snag_secret_set *, uint64_t deadline,
+const struct snag_wire_secrets *snag_app_managed_chat_secrets(
+    struct app_state *, uint64_t deadline);
+bool snag_app_managed_chat_masks(struct app_state *, struct snag_secret_set *, uint64_t deadline,
     char *revision);
 #endif
 void snag_app_irc_fence(struct app_state *);

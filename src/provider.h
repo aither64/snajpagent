@@ -55,6 +55,8 @@ struct snag_provider_transport {
      * launch account and withholds provider-authored diagnostics. */
     const char *expected_account;
     bool private_mixed_diagnostics;
+    bool (*subscription_current)(void *, const struct snag_credential *);
+    void *subscription_owner;
 };
 void snag_provider_transport_close(struct snag_provider_transport *);
 
@@ -201,6 +203,9 @@ int snag_provider_models_list(const struct snag_provider_connection *connection,
  * The returned spelling is static. A positive result is a pump interruption. */
 int snag_provider_daybreak_program(const struct snag_provider_connection *connection,
     const char *model, const char *effort, struct snag_secret_set *protection,
+    const char **program, char *error, size_t error_size);
+int snag_provider_subscription_selection(const struct snag_provider_connection *,
+    const char *model, const char *effort, bool require_daybreak, struct snag_secret_set *,
     const char **program, char *error, size_t error_size);
 
 int snag_provider_native_compaction_protocol(const struct snag_provider_connection *connection,
