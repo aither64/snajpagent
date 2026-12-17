@@ -70,6 +70,9 @@
   backoff when automatic retry is enabled. Switching to fallback leaves the
   turn retry budget intact across restart.
 
+- New managed sessions can reuse an older Codex login for subscription
+  access or fallback when the original login lock is available.
+
 - Start fixed managed sessions on a Codex subscription with optional Daybreak.
   The owner verifies the model and reasoning effort against the current
   account before inference. If the catalog check stops an unsent turn,

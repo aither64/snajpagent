@@ -31,6 +31,11 @@ int snag_auth_enrollment_main(int argc);
  * returns a nonzero result for managed continuity. */
 int snag_auth_sample_revision(int, const struct snag_provider_config *,
     struct snag_auth_tokens *, char [SNAG_AUTH_REVISION_MAX + 1u]);
+/* Fresh managed startup only. Use the existing writer lock to initialize a
+ * missing revision on the exact selected login, preserving its contents. */
+int snag_auth_initialize_revision(const struct snag_provider_config *,
+    const struct snag_auth_tokens *, uint64_t deadline, bool (*admitted)(void *), void *,
+    char [SNAG_AUTH_REVISION_MAX + 1u]);
 #endif
 void snag_auth_clear(struct snag_auth_tokens *tokens);
 /* Snapshot every provider at owner startup or explicit configuration reload.
