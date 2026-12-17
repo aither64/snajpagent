@@ -653,11 +653,12 @@ atomic rename. The private revision combines that random tag with the file
 device, inode, and ctime. Tag loss, a replacement login, and storage without
 attribute support prevent covered restart.
 
-A fresh fixed subscription owner or mixed IRC lead with a committed initial
-input can initialize a missing tag on a valid login. This requires the
-existing private provider lock and a stable selection in the named private
-auth directory. Startup syncs the new attribute and samples the resulting
-ctime on the same inode. The credential bytes and directory pin are preserved.
+On Linux, a fresh fixed subscription owner or mixed IRC lead with a
+committed initial input can initialize a missing tag on a valid login.
+This requires the existing private provider lock and a stable selection in
+the named private auth directory. Startup reads the new tag and resulting
+ctime back from the same inode under the lock. The credential bytes and
+directory pin are preserved.
 Enrollment observation and retained-owner checks remain read-only. Covered
 restart still requires the exact revision in its original cut.
 
