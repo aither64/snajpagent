@@ -652,6 +652,11 @@ snag_app_goal_tool(struct app_state *app, const struct snag_response_item *call,
                 error, error_size) || !goal_text_valid(objective, limit) ||
             (app->managed_config_sha256 && !snag_app_goal_wording_valid(app, objective)))
             return tool_result(false, error[0] ? error : "invalid goal objective", result);
+        if (app->managed_config_sha256 &&
+            !snag_app_managed_goal_intent(app, NULL, objective)) {
+            return tool_result(false, "Use the whole original operator request on the first "
+                "response, without steering or other tools.", result);
+        }
         if (start_goal(app, objective, error, error_size) < 0) return -1;
         char message[128];
         (void)snprintf(message, sizeof(message),
@@ -691,18 +696,29 @@ snag_app_goal_tool(struct app_state *app, const struct snag_response_item *call,
         return tool_result(false, "goal is locked by the operator", result);
     if (!strcmp(action, "rewrite")) {
         const char *text = json_string_value(text_value);
-        if (app->managed_config_sha256 && (!json_is_string(id_value) ||
-                status != SNAG_GOAL_ACTIVE || !snag_app_goal_wording_valid(app, text))) {
-            return tool_result(false, "Choose an exact active goal and valid new wording.", result);
-        }
         if (!goal_text_valid(text, limit))
             return tool_result(false, "new goal wording exceeds the configured limit or is invalid",
                 result);
-        if (!strcmp(text, snag_json_string(goal, "prompt")))
+        const char *prior = snag_json_string(goal, "prompt");
+        struct snag_buf combined = {.max = limit + 1u};
+        if (app->managed_config_sha256) {
+            if (!json_is_string(id_value) || !prior ||
+                snag_buf_printf(&combined, "%s\n\n%s", prior, text) < 0 ||
+                snag_buf_terminate(&combined) < 0 ||
+                !snag_app_managed_goal_intent(app, id, (const char *)combined.data)) {
+                snag_buf_free(&combined);
+                return tool_result(false, "Use an exact active goal and the whole original "
+                    "operator amendment.", result);
+            }
+            text = (const char *)combined.data;
+        } else if (!strcmp(text, prior)) {
             return tool_result(true, "goal wording is unchanged", result);
+        }
         char old_id[33];
         memcpy(old_id, id, sizeof(old_id));
-        if (replace_goal(app, old_id, "model", text, error, error_size) < 0) return -1;
+        int rc = replace_goal(app, old_id, "model", text, error, error_size);
+        snag_buf_free(&combined);
+        if (rc < 0) return -1;
         char message[160];
         (void)snprintf(message, sizeof(message), "goal %s replaced by %s with explicit lineage",
             old_id, app->session.goal_id);

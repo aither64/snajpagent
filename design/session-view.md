@@ -488,8 +488,13 @@ On a fixed managed IRC v2 lead, goal mutations other than safety pause
 require current RUN custody. Room loss and RELEASE revoke goal arming.
 With an active enabled policy, the model can create a goal or replace
 the wording of an exact active unlocked goal in a protected direct Submit
-or terminal turn. The owner checks that same turn, policy and custody at
-commit. Only the operator can resume a paused goal.
+or terminal turn. Creation uses the whole original operator request as written.
+An amendment appends the whole new request after a blank line, preserving the
+previous wording. The full wording must pass the owner's protection unchanged.
+The change must come
+from the only tool in the first response, before any steering or other
+tool work. The owner checks the original input, policy, custody and any
+existing goal at commit. Only the operator can resume a paused goal.
 
 An opted-in `goal_read` with `accounting: true` adds `token_budget`,
 `tokens_used` and `active_ms` for goals with managed accounting. Unavailable
