@@ -106,9 +106,23 @@ add_row(struct snag_protected_turn *turn, uint64_t seq, uint64_t source, const c
     const char *role, const json_t *text)
 {
     size_t bytes = json_string_length(text);
-    if (!json_is_string(text) || bytes != strlen(json_string_value(text)) ||
-        json_array_size(turn->items) == SNAG_VM_TERMINAL_ROWS)
+    if (!json_is_string(text) || bytes != strlen(json_string_value(text)))
         return snag_errno(ENOTSUP);
+
+    /* Tool effects are checked separately. Keep the earliest fixed markers
+     * that fit alongside the user and assistant rows in the v4 receipt. */
+    size_t count = json_array_size(turn->items);
+    if (count == SNAG_VM_TERMINAL_ROWS) {
+        if (!strcmp(role, "tool")) return 0;
+        size_t marker = count;
+        while (marker && !same(json_array_get(turn->items, marker - 1u), "role", "tool")) {
+            --marker;
+        }
+        if (!marker) return snag_errno(ENOTSUP);
+        if (json_array_remove(turn->items, marker - 1u) < 0) return -1;
+        if (turn->final_row > marker) --turn->final_row;
+    }
+
     json_t *row = json_pack("{s:I,s:I,s:s,s:s,s:I,s:O}", "seq", (json_int_t)seq, "source",
         (json_int_t)source, "id", id, "role", role, "end", (json_int_t)bytes, "text", text);
     if (!turn->items) turn->items = json_array();
