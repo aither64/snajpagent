@@ -363,37 +363,91 @@ enrollment_file_unchanged(int dir, const struct snag_provider_config *provider,
         snag_file_unchanged(&opened, &named);
 }
 
+static int
+auth_revision(const struct auth_sample *sample, const char *tag,
+    char revision[SNAG_AUTH_REVISION_MAX + 1u])
+{
+    int written = snprintf(revision, SNAG_AUTH_REVISION_MAX + 1u, "%s.%llu.%llu.%lld.%ld", tag,
+        (unsigned long long)sample->stat.st_dev, (unsigned long long)sample->stat.st_ino,
+        (long long)sample->stat.st_ctim.tv_sec, sample->stat.st_ctim.tv_nsec);
+    if (!snag_hex_is_lower(tag, SNAG_ID_HEX_LEN) || written <= 0 ||
+        written > (int)SNAG_AUTH_REVISION_MAX || !snag_auth_revision_valid(revision)) {
+        revision[0] = '\0';
+        return snag_errno(EINVAL);
+    }
+    return 0;
+}
+
 int
 snag_auth_sample_revision(int dir, const struct snag_provider_config *provider,
     struct snag_auth_tokens *tokens, char revision[SNAG_AUTH_REVISION_MAX + 1u])
 {
     struct auth_sample sample = {.fd = -1};
-    char tag[SNAG_ID_HEX_LEN + 1u];
+    char tag[SNAG_ID_HEX_LEN + 1u] = {0};
     revision[0] = '\0';
     if (!provider || provider->auth != SNAG_AUTH_CHATGPT) return snag_errno(EINVAL);
     int rc = read_tokens_sample(dir, provider, tokens, &sample);
     if (rc != 0) return rc;
     ssize_t length = fgetxattr(sample.fd, AUTH_REVISION_XATTR, tag, SNAG_ID_HEX_LEN);
-    if (length != SNAG_ID_HEX_LEN || !enrollment_file_unchanged(dir, provider, &sample)) {
-        rc = snag_errno(ESTALE);
-        goto out;
-    }
-    tag[SNAG_ID_HEX_LEN] = '\0';
-    int written = snprintf(revision, SNAG_AUTH_REVISION_MAX + 1u, "%s.%llu.%llu.%lld.%ld", tag,
-            (unsigned long long)sample.stat.st_dev, (unsigned long long)sample.stat.st_ino,
-            (long long)sample.stat.st_ctim.tv_sec, sample.stat.st_ctim.tv_nsec);
-    if (!snag_hex_is_lower(tag, SNAG_ID_HEX_LEN) || written <= 0 ||
-        written > (int)SNAG_AUTH_REVISION_MAX || !snag_auth_revision_valid(revision)) {
-        rc = snag_errno(EINVAL);
-        goto out;
-    }
-    rc = 0;
-out:
+    rc = length == SNAG_ID_HEX_LEN && enrollment_file_unchanged(dir, provider, &sample) ?
+        auth_revision(&sample, tag, revision) : snag_errno(ESTALE);
     (void)close(sample.fd);
-    if (rc != 0) {
-        snag_auth_clear(tokens);
-        revision[0] = '\0';
-    }
+    if (rc != 0) snag_auth_clear(tokens);
+    return rc;
+}
+
+int
+snag_auth_initialize_revision(const struct snag_provider_config *provider,
+    const struct snag_auth_tokens *attached, uint64_t deadline, bool (*admitted)(void *),
+    void *opaque, char revision[SNAG_AUTH_REVISION_MAX + 1u])
+{
+    struct auth_sample sample = {.fd = -1};
+    struct snag_auth_tokens tokens = {0};
+    snag_file_info directory, current, lock_open, lock_named;
+    char path[SNAG_CONFIG_PROVIDER_NAME_MAX + 8u];
+    char tag[SNAG_ID_HEX_LEN + 1u], stored[SNAG_ID_HEX_LEN];
+    int lock = -1, rc = -1;
+
+    revision[0] = '\0';
+    if (provider->auth != SNAG_AUTH_CHATGPT || !provider->auth_directory) return -1;
+    int dir = provider->auth_directory->fd;
+    if (private_fd(dir, true) < 0 || snag_fstat(dir, &directory) < 0 ||
+        read_tokens_sample(dir, provider, &tokens, &sample) != 0 ||
+        fgetxattr(sample.fd, AUTH_REVISION_XATTR, stored, sizeof(stored)) >= 0 ||
+        errno != ENODATA || snag_random_id(tag) < 0)
+        goto out;
+
+    /* A new lock pathname would change the supervisor's directory pin. */
+    (void)snprintf(path, sizeof(path), "%s.lock", provider->name);
+    lock = snag_open_private_append_at(dir, path, false);
+    if (lock < 0 || snag_lock_file(lock, false) < 0 ||
+        snag_fstat(lock, &lock_open) < 0 || snag_lstat_at(dir, path, &lock_named) < 0 ||
+        !snag_file_unchanged(&lock_open, &lock_named))
+        goto out;
+    uint64_t now = snag_time_ms();
+    if (!now || tokens.expires_at_ms <= now ||
+        tokens.expires_at_ms - now <= AUTH_RENEWAL_WINDOW_MS ||
+        strcmp(tokens.credential.value, attached->credential.value) ||
+        strcmp(tokens.refresh_token, attached->refresh_token) ||
+        strcmp(tokens.credential.account_id, attached->credential.account_id) ||
+        tokens.expires_at_ms != attached->expires_at_ms ||
+        !enrollment_file_unchanged(dir, provider, &sample) ||
+        snag_fstat(dir, &current) < 0 || !snag_file_unchanged(&directory, &current) ||
+        !admitted(opaque) || snag_monotonic_ms() >= deadline ||
+        fsetxattr(sample.fd, AUTH_REVISION_XATTR, tag, SNAG_ID_HEX_LEN, XATTR_CREATE) < 0 ||
+        snag_sync_file(sample.fd) < 0 || snag_fstat(sample.fd, &current) < 0)
+        goto out;
+
+    sample.stat.st_ctim = current.st_ctim;
+    if (fgetxattr(sample.fd, AUTH_REVISION_XATTR, stored, sizeof(stored)) == SNAG_ID_HEX_LEN &&
+        !memcmp(stored, tag, sizeof(stored)) && enrollment_file_unchanged(dir, provider, &sample) &&
+        snag_fstat(dir, &current) == 0 && snag_file_unchanged(&directory, &current) &&
+        admitted(opaque) && snag_monotonic_ms() < deadline)
+        rc = auth_revision(&sample, tag, revision);
+out:
+    snag_auth_clear(&tokens);
+    if (sample.fd >= 0) (void)close(sample.fd);
+    if (lock >= 0) (void)close(lock);
     return rc;
 }
 

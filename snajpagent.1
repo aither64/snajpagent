@@ -3166,6 +3166,12 @@ Fixed subscription sessions decline terminal
 .B /ro
 and IRC compaction.
 .PP
+On Linux, when starting a new managed session with a Codex subscription or
+subscription fallback, Snajpagent can add a missing revision tag to an
+existing login. This requires the original login lock to be present and
+available. Snajpagent adds the tag locally and leaves the saved credentials
+unchanged.
+.PP
 In a managed session with two selectable profiles, an SV/1 client can require
 the owner to check protected history before accepting input. Copy
 .B protected_direct_revision
