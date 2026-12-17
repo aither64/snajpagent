@@ -29,6 +29,7 @@
 #define SNAG_HISTORY_FORK_SEALED_REQUEST_BYTES 896u
 #define SNAG_HISTORY_PAGE_BYTES (512u * 1024u)
 #define SNAG_HISTORY_ROWS 100u
+#define SNAG_HISTORY_SHARED_ROW_OVERHEAD 64u
 
 struct history_helper {
     struct snag_vm_reader *reader;
@@ -204,7 +205,7 @@ static size_t
 shared_row_bytes(const struct snag_buf *row)
 {
     /* The shared JSON projection adds row metadata and escapes HTML scalars. */
-    size_t bytes = row->len + 64u;
+    size_t bytes = row->len + SNAG_HISTORY_SHARED_ROW_OVERHEAD;
     for (size_t i = 0u; i < row->len; ++i) {
         const unsigned char *p = row->data + i;
         if (*p == '<' || *p == '>' || *p == '&') bytes += 5u;
@@ -2761,15 +2762,8 @@ struct display_source {
     snag_file_info auth_directory, config_file;
     char revision[SNAG_AUTH_REVISION_MAX + 1u];
     const char *auth_path, *config_path;
-    uint64_t initial, owner_start;
+    uint64_t initial;
 };
-
-static bool
-display_older_than(uint64_t seconds, unsigned long nanos, uint64_t start)
-{
-    return seconds <= start / 1000u &&
-        (seconds < start / 1000u || nanos / 1000000u < start % 1000u);
-}
 
 static bool
 display_login_sample(const struct display_source *source, struct snag_auth_tokens *login,
@@ -2788,13 +2782,7 @@ display_login_sample(const struct display_source *source, struct snag_auth_token
     if (current < 0) return false;
     exact = snag_fstat(current, &after) == 0 && snag_file_unchanged(&before, &after);
     (void)close(current);
-    if (!exact) return false;
-    const char *seconds = strchr(revision, '.');
-    seconds = strchr(seconds + 1u, '.');
-    seconds = strchr(seconds + 1u, '.');
-    char *nanos;
-    uint64_t sec = strtoull(seconds + 1u, &nanos, 10);
-    return display_older_than(sec, strtoul(nanos + 1u, NULL, 10), source->owner_start);
+    return exact;
 }
 
 static bool
@@ -2822,16 +2810,16 @@ display_source_open(struct display_source *source, const json_t *setup, const ch
 {
     const char *path = snag_json_string(setup, "config");
     const char *digest = snag_json_string(setup, "config_sha256");
+    const char *login_witness = snag_json_string(setup, "auth_revision_sha256");
     struct protected_file directory;
     source->config_path = path;
     source->auth_path = snag_json_string(setup, "auth_dir");
     if (!snag_json_exact_keys(setup,
-            "config config_sha256 auth_dir auth_directory owner_start_ms initial_seq") ||
+            "config config_sha256 auth_dir auth_directory auth_revision_sha256 initial_seq") ||
         !path || path[0] != '/' || !digest || !snag_hex_is_lower(digest, SNAG_SHA256_HEX_LEN) ||
+        !login_witness || !snag_hex_is_lower(login_witness, SNAG_SHA256_HEX_LEN) ||
         !source->auth_path || !read_protected_file(json_object_get(setup, "auth_directory"),
                                   &directory) ||
-        snag_json_integer_u64(setup, "owner_start_ms", &source->owner_start) < 0 ||
-        !source->owner_start || source->owner_start > snag_time_ms() ||
         snag_json_integer_u64(setup, "initial_seq", &source->initial) < 0 || !source->initial ||
         snag_lstat_at(-1, path, &source->config_file) < 0 ||
         !S_ISREG(source->config_file.st_mode) ||
@@ -2849,10 +2837,11 @@ display_source_open(struct display_source *source, const json_t *setup, const ch
     source->auth.fd = snag_auth_directory_open(source->auth_path, NULL, 0u);
     if (source->auth.fd < 0 || snag_fstat(source->auth.fd, &source->auth_directory) < 0 ||
         !file_matches(&source->auth_directory, &directory) ||
-        !display_older_than((uint64_t)source->auth_directory.st_ctim.tv_sec,
-            (unsigned long)source->auth_directory.st_ctim.tv_nsec, source->owner_start))
+        !display_login_sample(source, &source->login, source->revision))
         return false;
-    return display_login_sample(source, &source->login, source->revision) &&
+    char actual[SNAG_SHA256_HEX_LEN + 1u];
+    snag_sha256_hex(source->revision, strlen(source->revision), actual);
+    return !strcmp(login_witness, actual) &&
         snag_credential_resolve(&source->gateway, &gateway->api_key, NULL, 0u) == 0 &&
         display_sources_current(source);
 }
@@ -2874,16 +2863,16 @@ struct display_page {
     char turn[SNAG_ID_HEX_LEN + 1u], final_item[SNAG_ID_HEX_LEN + 1u];
     char completed_response[SNAG_ID_HEX_LEN + 1u];
     char candidate_final[SNAG_ID_HEX_LEN + 24u], final_id[SNAG_ID_HEX_LEN + 24u];
-    bool more, gateway_proved, input_seen;
+    bool more, gateway_proved, input_seen, cancelled;
 };
 
 static int
-display_add(struct display_page *page, uint64_t seq, json_t *rows)
+display_add(struct display_page *page, uint64_t seq, json_t *rows, size_t caption_bytes)
 {
     size_t count = json_array_size(rows);
     if (!count) return 0;
     struct snag_buf bytes = {.max = SNAG_HISTORY_PAGE_BYTES};
-    size_t size = 0u;
+    size_t size = caption_bytes;
     for (size_t i = 0u; i < count; ++i) {
         snag_buf_reset(&bytes);
         if (json_dump_callback(json_array_get(rows, i), append_json, &bytes, JSON_COMPACT) < 0) {
@@ -2956,7 +2945,7 @@ display_terminal(struct display_page *page, uint64_t seq, const json_t *data)
         json_t *row = protected_pair_row(raw, "assistant");
         if (!row || json_array_append_new(rows, row) < 0) goto done;
     }
-    rc = display_add(page, seq, rows);
+    rc = display_add(page, seq, rows, 0u);
 done:
     json_decref(terminal);
     json_decref(rows);
@@ -2989,10 +2978,19 @@ display_input(struct display_page *page, uint64_t seq, const struct snag_binary_
     page->input = seq;
     page->input_seen = true;
     if (seq > page->through || (page->before && seq >= page->before)) return 0;
+    /* Reserve the caller's accepted caption without copying it into the reply.
+     * The placeholder already accounts for the two JSON quotes and row fields. */
+    struct snag_buf encoded = {.max = SNAG_HISTORY_PAGE_BYTES};
+    int rc = json_dump_callback(value, append_json, &encoded, JSON_COMPACT | JSON_ENCODE_ANY);
+    size_t caption_bytes = rc < 0 ? 0u :
+        shared_row_bytes(&encoded) - SNAG_HISTORY_SHARED_ROW_OVERHEAD - 2u;
+    snag_secret_clear(encoded.data, encoded.len);
+    snag_buf_free(&encoded);
+    if (rc < 0) return -1;
     char id[64];
     (void)snprintf(id, sizeof(id), "event/%" PRIu64 "/input_received", seq);
     json_t *rows = json_pack("[{s:s,s:s,s:s}]", "id", id, "role", "user", "text", "");
-    int rc = rows ? display_add(page, seq, rows) : -1;
+    rc = rows ? display_add(page, seq, rows, caption_bytes) : -1;
     json_decref(rows);
     return rc;
 }
@@ -3001,7 +2999,8 @@ static int
 display_preview(struct display_page *page, uint64_t seq)
 {
     struct forward_history *response = &page->response;
-    if (!response->count || page->before || response->status != FORWARD_OK) return 0;
+    if (!response->count || page->before || page->cancelled || response->status != FORWARD_OK)
+        return 0;
     json_t *rows = json_array();
     if (!rows) return -1;
     int rc = 0;
@@ -3017,7 +3016,7 @@ display_preview(struct display_page *page, uint64_t seq)
         snag_buf_free(&text);
         rc = row ? json_array_append_new(rows, row) : -1;
     }
-    if (!rc) rc = display_add(page, seq, rows);
+    if (!rc) rc = display_add(page, seq, rows, 0u);
     json_decref(rows);
     return rc;
 }
@@ -3035,12 +3034,16 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
     if (!type) return 0;
     if (!strcmp(type, "input_received")) {
         if (display_input(page, seq, &before->before, data) < 0) return -1;
+    } else if (!strcmp(type, "input_cancelled")) {
+        if (!page->input || page->turn[0]) return snag_errno(ENOTSUP);
+        page->input = 0u;
     } else if (!strcmp(type, "turn_started")) {
         const char *turn = protected_id(data, "turn_id");
         if (!turn || page->turn[0] || !page->input || !string_is(data, "input_kind", "direct"))
             return snag_errno(ENOTSUP);
         memcpy(page->turn, turn, sizeof(page->turn));
         page->input = 0u;
+        page->cancelled = false;
     } else if (!strcmp(type, "response_started")) {
         const struct snag_config *config = &page->source->config;
         if (!page->turn[0] || !string_is(data, "turn_id", page->turn) ||
@@ -3055,6 +3058,21 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
         if (display_terminal(page, seq, data) < 0) return -1;
         memcpy(page->completed_response, response->response_id, sizeof(page->completed_response));
         forward_clear(response, FORWARD_OK);
+    } else if (response_closed(type)) {
+        if (!forward_same_response(response, data)) return snag_errno(ENOTSUP);
+        forward_clear(response, FORWARD_OK);
+        page->completed_response[0] = '\0';
+        page->final_item[0] = '\0';
+    } else if (!strcmp(type, "turn_cancel_requested")) {
+        if (!page->turn[0] || !string_is(data, "turn_id", page->turn))
+            return snag_errno(ENOTSUP);
+        page->cancelled = true;
+    } else if (snag_string_in(type, "turn_interrupted turn_failed turn_recovery")) {
+        if (!page->turn[0] || response->response_id[0] || !string_is(data, "turn_id", page->turn))
+            return snag_errno(ENOTSUP);
+        page->completed_response[0] = '\0';
+        page->final_item[0] = '\0';
+        if (strcmp(type, "turn_recovery")) page->turn[0] = '\0';
     } else if (snag_string_in(type, "turn_completed turn_completed_silent")) {
         bool silent = !strcmp(type, "turn_completed_silent");
         if (!page->turn[0] || response->response_id[0] || !string_is(data, "turn_id", page->turn) ||
@@ -3077,8 +3095,6 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
     } else if (snag_string_in(type, "turn_fallback_started turn_model_changed "
                                     "model_selection_changed session_forked steering_added "
                                     "irc_admitted")) {
-        return snag_errno(ENOTSUP);
-    } else if (response_closed(type) || turn_boundary(type)) {
         return snag_errno(ENOTSUP);
     }
     return seq == page->through ? display_preview(page, seq) : 0;
@@ -3119,8 +3135,7 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
         (page->before ? page->before > page->through : page->through + 1u != watermark.next_seq))
         goto done;
     scan = snag_history_scan_open(store, &view, id, &binary);
-    if (!scan || binary.created_ms < source->owner_start ||
-        !protected_source_matches(&view, &identity, NULL)) goto done;
+    if (!scan || !protected_source_matches(&view, &identity, NULL)) goto done;
     uint64_t staged, checked;
     int rc;
     do {
