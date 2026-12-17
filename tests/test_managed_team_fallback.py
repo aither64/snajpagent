@@ -269,16 +269,18 @@ operator_nick = operator_{name}
     def watermark(state):
         return {key: state[key] for key in WATERMARK}
 
-    def protected(self, owner, bound, anchor, *, sealed=None):
+    def protected(self, owner, bound, anchor, *, sealed=None, live=False, through=None, before=0):
         view, journal, *_ = owner
         identify = ProtectedHistoryTests.file_identity
         # A sealed-only reader is distinct from the original journal producer.
         instance = uuid.uuid4().hex if sealed is not None else view.capabilities["instance"]
         request = dict(instance=instance, watermark=bound,
-                       through=bound["seq"], before=0, turns=1,
+                       through=bound["seq"] if through is None else through, before=before, turns=1,
                        directory=identify(journal.parent), journal=identify(journal), **anchor)
         if sealed is not None:
             request["sealed"] = sealed
+        if live:
+            request["live"] = 1
         root = journal.parents[3]
         helper = subprocess.run(
             [str(BINARY), "--internal-history-v1", str(root / "state"), journal.parent.name,
@@ -720,6 +722,66 @@ operator_nick = operator_{name}
     def test_direct_daybreak(self):
         self.assert_direct_team(True)
 
+    def test_live_history_keeps_only_receipted_turns_at_the_frozen_bound(self):
+        self.server.direct = True
+        solo = self.owner("solo", direct=False, irc_v2=False)
+        view = solo[0]
+
+        def working(send):
+            self.server.catalog_seen.clear()
+            self.server.catalog_release.clear()
+            view.send(**send)
+            receipt = view.result(send["id"])
+            self.assertEqual(receipt["status"], "committed")
+            self.assertTrue(self.server.catalog_seen.wait(5))
+            state = view.until("state", lambda envelope:
+                envelope["state"]["active"] and envelope["state"]["seq"] > receipt["seq"]
+            )["state"]
+            return (receipt["seq"], self.watermark(state))
+
+        def finish(seq):
+            self.server.catalog_release.set()
+            state = view.until("state", lambda envelope:
+                not envelope["state"]["active"] and
+                envelope["state"].get("last_completed_response", {}).get("seq", 0) > seq
+            )["state"]
+            return self.watermark(state)
+
+        first = dict(type="submit", generation=view.generation, id=solo[5], text=solo[6])
+        initial, bound = working(first)
+        anchor = {"initial": {"seq": initial, "id": solo[5]}}
+        self.assertEqual(self.protected(solo, bound, anchor)["type"], "coverage_hold")
+        empty = self.protected(solo, bound, anchor, live=True)
+        self.assertEqual((empty["type"], empty["page_watermark"], empty["proofs"],
+                          empty["rows"], empty["more"]),
+                         ("protected_turns_page", bound, [], [], False))
+        self.assertEqual(empty["request"]["live"], 1)
+
+        idle = finish(initial)
+        first_page = self.protected(solo, idle, anchor)
+        second = view.direct_request("Second synthetic request", idle)
+        view.send(**second)
+        receipt = view.result(second["id"])
+        self.assertEqual(receipt["status"], "committed")
+        idle = finish(receipt["seq"])
+        finished = self.protected(solo, idle, anchor)
+        self.assertEqual(len(finished["proofs"]), 2)
+
+        third, frozen = working(view.direct_request(f"Still working on {CODEX_KEY}", idle))
+        working_page = self.protected(solo, frozen, anchor, live=True)
+        self.assertEqual(working_page["page_watermark"], frozen)
+        self.assertEqual(working_page["proofs"], finished["proofs"])
+        self.assertEqual(working_page["rows"], finished["rows"])
+
+        latest = finish(third)
+        complete = self.protected(solo, latest, anchor)
+        self.assertEqual(len(complete["proofs"]), 3)
+        older = self.protected(solo, latest, anchor, live=True, through=frozen["seq"],
+                               before=receipt["seq"])
+        self.assertEqual(older["page_watermark"], frozen)
+        self.assertEqual(older["proofs"], first_page["proofs"])
+        self.assertEqual(older["rows"], first_page["rows"])
+
     def test_direct_solo(self):
         self.server.direct = True
         self.server.renew = True
@@ -1086,6 +1148,7 @@ if __name__ == "__main__":
     direct = sys.argv[1:] == ["direct"]
     cases = ("test_direct_standard", "test_direct_daybreak", "test_direct_solo",
              "test_direct_missing_program", "test_direct_start_with_legacy_enrollment",
+             "test_live_history_keeps_only_receipted_turns_at_the_frozen_bound",
              "test_direct_rotation_during_catalog_holds_dispatch",
              "test_direct_withdrawn_program_preserves_resume",
              "test_direct_withdrawn_program_after_tool_preserves_resume",
