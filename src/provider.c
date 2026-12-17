@@ -1956,24 +1956,10 @@ out:
         const struct snag_provider_failure_classification classification =
             snag_provider_failure_classify(failure);
         if (rc < 0 && classification.policy) {
-            const char *skipped = NULL;
-            if (!classification.cyber_policy)
-                skipped = "policy_type";
-            else if (ctx.stream.clarification_skipped[0])
-                skipped = ctx.stream.clarification_skipped;
-            else if (ctx.stream.terminal)
-                skipped = "terminal_response";
-            else if (ctx.body_failed)
-                skipped = "body_failure";
-            else if (process_controls(&ctx, 0u))
-                skipped = "control";
-            else if (ctx.new_input)
-                skipped = "new_input";
-            if (skipped)
-                (void)snag_strcpy(failure->clarification_skipped,
-                    sizeof(failure->clarification_skipped), skipped);
-            else
-                failure->output_correction = SNAG_OUTPUT_CORRECTION_CYBER_POLICY;
+            failure->output_correction = SNAG_OUTPUT_CORRECTION_NONE;
+            (void)snag_strcpy(failure->clarification_skipped,
+                sizeof(failure->clarification_skipped), ctx.stream.clarification_skipped[0]
+                    ? ctx.stream.clarification_skipped : "terminal_policy");
         }
         failure->new_input = ctx.new_input;
         failure->retry_after_ms = ctx.retry_after_present ? ctx.retry_after_ms : 0u;

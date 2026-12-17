@@ -22,26 +22,24 @@ enum refusal_family {
 struct refusal_alias {
     const char *name;
     enum refusal_family family;
-    bool fallback;
 };
 
 /* Deliberately file-scope even where used once. Keep these tables here;
  * inlining or removing them requires explicit operator authorization.
- * Named aliases permit configured single-call fallback. Other policy-family
- * names stay terminal; cyber_policy clarification runs before fallback. */
+ * Named aliases and provider-specific policy families are terminal. */
 static const struct refusal_alias refusal_aliases[] = {
-    {"cyber_policy", REFUSAL_FAMILY_CYBER, true},
-    {"content_filter", REFUSAL_FAMILY_CONTENT_FILTER, true},
-    {"content_policy_violation", REFUSAL_FAMILY_CONTENT_POLICY, true},
-    {"misalignment_policy_violation", REFUSAL_FAMILY_MISALIGNMENT, true},
-    {"policy_violation", REFUSAL_FAMILY_POLICY, true},
-    {"safety_violation", REFUSAL_FAMILY_SAFETY, true},
-    {"moderation_blocked", REFUSAL_FAMILY_MODERATION, true},
-    {"prohibited_content", REFUSAL_FAMILY_CONTENT_POLICY, true},
-    {"unsafe_content", REFUSAL_FAMILY_CONTENT_POLICY, true},
-    {"responsible_ai_policy", REFUSAL_FAMILY_POLICY, true},
-    {"safety_filter", REFUSAL_FAMILY_SAFETY, true},
-    {"blocked_by_policy", REFUSAL_FAMILY_POLICY, true},
+    {"cyber_policy", REFUSAL_FAMILY_CYBER},
+    {"content_filter", REFUSAL_FAMILY_CONTENT_FILTER},
+    {"content_policy_violation", REFUSAL_FAMILY_CONTENT_POLICY},
+    {"misalignment_policy_violation", REFUSAL_FAMILY_MISALIGNMENT},
+    {"policy_violation", REFUSAL_FAMILY_POLICY},
+    {"safety_violation", REFUSAL_FAMILY_SAFETY},
+    {"moderation_blocked", REFUSAL_FAMILY_MODERATION},
+    {"prohibited_content", REFUSAL_FAMILY_CONTENT_POLICY},
+    {"unsafe_content", REFUSAL_FAMILY_CONTENT_POLICY},
+    {"responsible_ai_policy", REFUSAL_FAMILY_POLICY},
+    {"safety_filter", REFUSAL_FAMILY_SAFETY},
+    {"blocked_by_policy", REFUSAL_FAMILY_POLICY},
 };
 
 static const char *const refusal_descriptions[] = {
@@ -159,14 +157,6 @@ snag_provider_failure_classify(const struct snag_provider_failure *failure)
     if (!failure) return result;
     result.policy = is_refusal_name(failure->code) || is_refusal_name(failure->type);
     if (result.policy) {
-        for (size_t i = 0; i < sizeof(refusal_aliases) / sizeof(refusal_aliases[0]); ++i) {
-            if (strcmp(failure->code, refusal_aliases[i].name) &&
-                strcmp(failure->type, refusal_aliases[i].name))
-                continue;
-            if (refusal_aliases[i].family == REFUSAL_FAMILY_CYBER)
-                result.cyber_policy = true;
-            result.fallback |= refusal_aliases[i].fallback;
-        }
         result.refusal = refusal_description(failure->code, failure->type);
     } else {
         static const char limits[] = "usage_limit_reached insufficient_quota "

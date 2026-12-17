@@ -21,6 +21,8 @@
 
 - Hold an automatic goal that receives a policy stop while unrelated goals
   continue, including after a session restart. `/goal` shows the blocker.
+  Policy refusals also stop ordinary turns without automatic clarification or
+  fallback.
 
 - Retry a confirmed overload on the pending fallback route with cancellable
   backoff when automatic retry is enabled.

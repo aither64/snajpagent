@@ -41,7 +41,7 @@ struct snag_process_state {
 #define SNAG_OVERSIZED_OUTPUT_CORRECTION                                                           \
     "You tried to send an oversized assistant message. Send a shorter message or take another "    \
     "action."
-#define SNAG_CYBER_CLARIFICATIONS_MAX 5u
+/* Historical journals still validate this exact output-correction text. */
 #define SNAG_CYBER_CLARIFICATION                                                                   \
     "The provider rejected the preceding request or response with cyber_policy "                   \
     "(possible cybersecurity risk); it did not return the rejected wording. "                      \
@@ -54,8 +54,7 @@ struct snag_process_state {
 enum snag_output_correction {
     SNAG_OUTPUT_CORRECTION_NONE,
     SNAG_OUTPUT_CORRECTION_EMPTY,
-    SNAG_OUTPUT_CORRECTION_OVERSIZED,
-    SNAG_OUTPUT_CORRECTION_CYBER_POLICY
+    SNAG_OUTPUT_CORRECTION_OVERSIZED
 };
 
 /* These are semantic response items, not a provider plug-in interface. */

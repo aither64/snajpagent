@@ -6042,7 +6042,6 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
     char rejected_request_hash[SNAG_SHA256_HEX_LEN + 1u] = {0};
     bool compacted_before_response = false;
     bool skip_proactive_compaction = false;
-    unsigned int cyber_clarifications = 0u;
     bool continuing = app->session.active_turn;
     bool retry_skills = app->retry_skill_binding ||
         (!continuing && app->session.last_turn_failed && !strcmp(prompt, "/retry"));
@@ -6297,7 +6296,6 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
          * the edge set would spuriously interrupt or add an empty cycle. */
         if (!app->session.steering_deferred) app->steering_requested = false;
         bool fallback_call = app->session.turn_fallback_active;
-        bool assigned_goal = app->session.active_goal_id[0] != '\0';
         bool scoped_goal = snag_goal_scope_active(&app->session);
         bool minimal_rebased_request = app->session.context_rebase_seq > app->session.compact_seq &&
                                        !app->session.context_rebase_has_new_results &&
@@ -6667,28 +6665,21 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                                            : "interruption could not be persisted";
                 goto fail;
             }
-            if (steered || controlled) {
-                cyber_clarifications = 0u;
-                continue;
-            }
+            if (steered || controlled) continue;
             goto user_interrupted;
         }
-        bool cyber_clarification =
-            provider_failure.output_correction == SNAG_OUTPUT_CORRECTION_CYBER_POLICY;
+        const struct snag_provider_failure_classification classification =
+            snag_provider_failure_classify(&provider_failure);
         if (provider_failure.output_correction != SNAG_OUTPUT_CORRECTION_NONE &&
-            !app->stream_failed &&
-            (!cyber_clarification ||
-                (!assigned_goal && cyber_clarifications < SNAG_CYBER_CLARIFICATIONS_MAX))) {
+            !classification.policy && !app->stream_failed) {
             static const char repeated[] =
                 "assistant output remained invalid after one model-facing correction";
             const char *correction =
-                cyber_clarification ? SNAG_CYBER_CLARIFICATION
-                : provider_failure.output_correction == SNAG_OUTPUT_CORRECTION_EMPTY
-                    ? SNAG_EMPTY_OUTPUT_CORRECTION
-                    : SNAG_OVERSIZED_OUTPUT_CORRECTION;
+                provider_failure.output_correction == SNAG_OUTPUT_CORRECTION_EMPTY
+                    ? SNAG_EMPTY_OUTPUT_CORRECTION : SNAG_OVERSIZED_OUTPUT_CORRECTION;
             char correction_id[SNAG_ID_HEX_LEN + 1u];
 
-            if (!cyber_clarification && app->session.output_correction_used) {
+            if (app->session.output_correction_used) {
                 app->stream_failed = true;
                 app->stream_errno = EPROTO;
                 (void)snprintf(app->stream_error, sizeof(app->stream_error), "%s", repeated);
@@ -6713,37 +6704,18 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                         error[0] ? error : "assistant output correction could not be persisted";
                     goto fail;
                 }
-                if (cyber_clarification) {
-                    char notice[128];
-                    snprintf(notice, sizeof(notice),
-                        "provider clarification %u/%u after cyber_policy; preserving original task "
-                        "scope",
-                        ++cyber_clarifications, SNAG_CYBER_CLARIFICATIONS_MAX);
-                    if (app_warning(app, notice) < 0) {
-                        result = 6;
-                        goto out;
-                    }
-                }
                 continue;
             }
         }
-        const struct snag_provider_failure_classification classification =
-            snag_provider_failure_classify(&provider_failure);
-        if (classification.policy &&
-            !provider_failure.clarification_skipped[0])
+        if (classification.policy && !provider_failure.clarification_skipped[0])
             (void)snag_strcpy(provider_failure.clarification_skipped,
-                sizeof(provider_failure.clarification_skipped),
-                app->stream_failed ? "output_failure" :
-                assigned_goal ? "assigned_goal" : "clarification_limit");
-        bool policy_correction_seen = cyber_clarification || cyber_clarifications != 0u;
-        cyber_clarifications = 0u;
+                sizeof(provider_failure.clarification_skipped), "terminal_policy");
         if (provider_rc < 0 && !app->stream_failed) {
-            int fallback_rc = assigned_goal && classification.policy ? 0 :
-                start_turn_fallback(app, retry, turn_id, response_id, cycle,
-                    provider_retry_count, &provider_failure, error, sizeof(error));
+            int fallback_rc = start_turn_fallback(app, retry, turn_id, response_id, cycle,
+                provider_retry_count, &provider_failure, error, sizeof(error));
             if (fallback_rc < 0) goto fail;
             if (fallback_rc > 0) {
-                fallback_from_overload = !classification.policy && !policy_correction_seen &&
+                fallback_from_overload =
                     (!strcmp(provider_failure.code, "server_is_overloaded") ||
                         !strcmp(provider_failure.type, "server_is_overloaded")) &&
                     snag_provider_failure_retryable(provider_failure.http_status,

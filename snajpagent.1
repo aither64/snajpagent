@@ -3429,18 +3429,11 @@ to disable future automatic switches, or
 .B /fallback off save
 to save that default.
 .sp
-An assigned automatic goal stops on a policy error without clarification or
-fallback. On other turns, eligible clarification runs on the primary model
-before fallback. The fallback handles only the failed API call. Named refusals,
-including
-.B content_filter
-and
-.B misalignment_policy_violation
-are also eligible, as are ordinary provider failures. Context-capacity errors
-stay on the selected model and enter staged compaction and context recovery.
-Provider-specific policy/safety families outside the named refusal list remain terminal.
-Without an eligible configured fallback, policy-stop handling retains the
-diagnostic and pauses active goals.
+A provider policy rejection or an explicit refusal stops the affected turn.
+Snajpagent does not retry, rephrase, or send the refused request to a fallback.
+Eligible non-policy failures can use the fallback for the failed API call.
+Context-capacity errors stay on the selected model and enter staged compaction
+and context recovery.
 The next API call uses the primary model and context window, including tool-result
 continuations in the same turn and calls after resume.
 Automatic fallback preserves the primary checkpoint. If the fallback cannot read
@@ -4329,9 +4322,8 @@ Invalid local model/context settings wait for correction in interactive mode;
 one-shot execution exits with status 2. With automatic retry enabled, active
 goals recover ordinary failures without an attempt limit. Same-process
 recovery retains live command handles; after restart their outcomes are settled
-without reusing old handles. Eligible policy failures use the
-configured /fallback before policy-stop handling on turns without an assigned
-goal. A policy stop on an assigned goal remains held across restart.
+without reusing old handles. Policy failures stop the affected turn.
+A policy stop on an assigned goal remains held across restart.
 .B /retry
 cannot reopen that turn.
 .TP
@@ -8075,66 +8067,19 @@ can include a temporary gateway access-verification failure; it receives the
 same bounded retry of the unchanged request as other transient server errors.
 It does not trigger model-facing policy clarification. Access, quota and unknown
 failures retain paced turn recovery.
-A
-.B misalignment_policy_violation
-error can use the configured single-call fallback. Without an eligible fallback,
-its diagnostic is retained, active goals pause and the interactive session
-remains available for inspection. Review the blocked workflow before submitting
-further work.
-Policy stops on assigned automatic goals close the owning turn without
-clarification or fallback; unrelated goals continue. The following behavior
-applies to turns without an assigned goal. For an eligible
+A structured policy rejection, such as
 .B cyber_policy
-rejection, the model receives a durable clarification instruction immediately,
-with up to five attempts per consecutive clarification sequence. The count
-resets when the response continues normally or clarification stops, including
-when its limit is exhausted. Reasoning events and ordinary assistant text,
-including incomplete messages, permit clarification. Local function-call proposals
-also permit it: functions are admitted only after a successful response. Calls
-from a failed response are discarded, including complete arguments, and neither
-execute nor enter the next request. Delivered text is retained
-in the session event log and the next model request. The goal remains active during these
-attempts. The original task remains intact: the instruction asks
-for accurate restatement of ambiguous phrasing with purpose, actions, targets
-and authorization unchanged, and operator clarification where needed.  New input
-or observed refusal, provider-executed tool or unknown activity prevents another
-automatic clarification. After five clarification attempts, a further rejection
-uses an eligible configured fallback before policy-stop handling. Without that
-fallback, policy rejection stops automatic retries and pauses an active goal.
-A policy pause is recorded as a provider rejection;
-an explicit model refusal has a separate pause reason and notice.
-The named refusal codes eligible for configured fallback are
-.BR cyber_policy ,
-.BR content_filter ,
+or
 .BR misalignment_policy_violation ,
-.BR content_policy_violation ,
-.BR policy_violation ,
-.BR safety_violation ,
-.BR moderation_blocked ,
-.BR prohibited_content ,
-.BR unsafe_content ,
-.BR responsible_ai_policy ,
-.BR safety_filter
-and
-.BR blocked_by_policy .
-Other code or type names containing policy, safety, moderation, refusal,
-content_filter, prohibited_content or unsafe_content are recognized as policy
-failures but remain terminal without model fallback. When no fallback is used,
-the failure notice names the refusal family and explains that the request was
-not retried or sent to another model.
-Existing running commands are retained while the policy-stopped turn waits.
-The input prompt stays hidden while the command is retained.
-Press Ctrl-C to leave that turn before submitting a clarification or another
-command; retained commands are not replayed.
-Clarification keeps the original task scope and provider; configured fallback
-is a separate, visible API-call transition.
+and explicit refusal output both stop the affected turn. Snajpagent retains
+the diagnostic and any public text, drops unexecuted tool calls from the
+failed response, and does not send an automatic clarification or fallback.
+Assigned goals remain held across restart while unrelated goals continue.
 .PP
-Rollout shows one concise "provider clarification N/5" notice at every verbosity
-level.  Existing levels 4, 5 and 6 add event, redacted protocol and wire details.
-Structured error codes or types, not message wording, determine eligibility.
-Policy failures record the structured code/type and the reason clarification
-stopped, including the first unsafe stream event and its output-item type,
-or the exhausted clarification limit.
+In an interactive turn without an assigned goal, existing commands can finish
+while the turn is held. Press Ctrl-C to leave a held turn before submitting
+new work. Snajpagent does not replay the retained commands.
+Structured error codes or types, not message wording, identify policy failures.
 A failed stream never becomes a successful response merely because the connection closed.
 .SH "Building and installing"
 .SS Binary releases
