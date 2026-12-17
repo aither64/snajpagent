@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Manage goals through the lead of a supervised IRC team. Supervisors can
+  opt in to automatic goal maintenance from direct requests to the lead.
+
 - Set token budgets for managed goals and read their recorded usage.
 
 - Support supervisor-controlled IRC for fresh managed sessions on Linux.

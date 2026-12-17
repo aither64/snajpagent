@@ -1369,7 +1369,8 @@ snag_app_request_build(struct app_state *app, const json_t *steering, unsigned i
         .history_orientation = fallback_history_only ? SNAG_HISTORY_ORIENTATION_RECOVERY
                                                      : app->history_orientation,
         .goal_recovery_rebase = fallback_history_only || app->history_recovery_rebase,
-        .goal_budget_wrapup = app->goal_budget_wrapup};
+        .goal_budget_wrapup = app->goal_budget_wrapup,
+        .managed_goal_maintenance = snag_app_managed_model_goal(app)};
 
     if (!control.goal_budget_wrapup && snag_app_skills_refresh(app, error, error_size) < 0)
         return -1;

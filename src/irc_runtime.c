@@ -1299,6 +1299,12 @@ snag_irc_custody_running(const struct snag_irc_custody *custody)
     return custody && custody->running;
 }
 
+bool
+snag_irc_custody_run_current(const struct snag_irc_custody *custody, const struct snag_irc *irc)
+{
+    return snag_irc_custody_attached(custody, irc) && custody->run_acknowledged;
+}
+
 static int
 accept_custody_run(struct snag_irc_custody *custody, struct snag_irc *irc,
     struct snag_irc_custody_record *record, const struct custody_rights *rights, bool run_ready)
