@@ -435,7 +435,7 @@ snag_auth_initialize_revision(const struct snag_provider_config *provider,
         snag_fstat(dir, &current) < 0 || !snag_file_unchanged(&directory, &current) ||
         !admitted(opaque) || snag_monotonic_ms() >= deadline ||
         fsetxattr(sample.fd, AUTH_REVISION_XATTR, tag, SNAG_ID_HEX_LEN, XATTR_CREATE) < 0 ||
-        fsync(sample.fd) < 0 || snag_fstat(sample.fd, &current) < 0)
+        snag_sync_file(sample.fd) < 0 || snag_fstat(sample.fd, &current) < 0)
         goto out;
 
     sample.stat.st_ctim = current.st_ctim;
