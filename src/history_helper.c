@@ -366,16 +366,22 @@ forward_timed_out(void *opaque)
 }
 
 static void
-forward_clear(struct forward_history *forward, enum forward_status status)
+forward_clear_preview(struct forward_history *forward, enum forward_status status)
 {
     for (size_t i = 0u; i < forward->count; ++i) {
         snag_vm_preview_close(&forward->rows[i].preview);
         snag_secret_clear(forward->rows[i].provider_id, sizeof(forward->rows[i].provider_id));
     }
     forward->count = 0u;
-    forward->response_id[0] = 0;
     forward->status = status;
     if (status != FORWARD_OK) forward->rebaseline = true;
+}
+
+static void
+forward_clear(struct forward_history *forward, enum forward_status status)
+{
+    forward_clear_preview(forward, status);
+    forward->response_id[0] = '\0';
 }
 
 static bool
@@ -470,7 +476,7 @@ forward_fragment(struct forward_history *forward, const json_t *data)
     if (ordinal == forward->count) {
         if (offset) return snag_errno(EINVAL);
         if (forward->count == SNAG_HISTORY_ROWS) {
-            forward_clear(forward, FORWARD_LIMIT);
+            forward_clear_preview(forward, FORWARD_LIMIT);
             return 0;
         }
         struct forward_item *row = &forward->rows[forward->count++];
