@@ -2478,6 +2478,7 @@ apply_event_one(struct snag_session *session, const char *type, const json_t *da
         session->turn_retry_attempts = 0u;
         session->active_turn = true;
         session->last_turn_failed = false;
+        session->policy_stopped = SNAG_POLICY_STOP_NONE;
         session->goal_policy_handoff = false;
         session->max_parallel_commands = (uint32_t)max_parallel;
         session->default_yield_ms = (uint32_t)default_yield;
@@ -3429,7 +3430,11 @@ apply_event_one(struct snag_session *session, const char *type, const json_t *da
             }
             clear_pending_steering(session);
         }
+        /* Keep the terminal fact until a fresh turn starts. The same field
+         * already travels through both checkpoint formats. */
+        enum snag_policy_stop stop = session->policy_stopped;
         clear_turn_state(session);
+        session->policy_stopped = stop;
     } else if (strcmp(type, "rule_log") == 0) {
         /* Observational only: a matched filter rule recorded a line. It never
          * changes session state, but replay must accept it or a session that

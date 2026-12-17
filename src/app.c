@@ -611,7 +611,8 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     if (strcmp(type, "turn_failed") == 0 && snag_goals_status(&app->session) != SNAG_GOAL_ACTIVE)
         return app_warning(app, app->session.goal_policy_handoff
             ? "Goal held after a provider policy stop; see /goal for status."
-            : "turn failed; try /retry to continue");
+            : app->session.policy_stopped ? "Provider policy stopped this turn; it cannot be retried."
+                                          : "turn failed; try /retry to continue");
     return 0;
 }
 int
@@ -4778,7 +4779,8 @@ input_line_command(struct app_state *app, const char *line,
     /* Idle retry starts a turn through submit_idle. Keep its frontend request
      * until the same durable input admission used by ordinary prompts. */
     if (!active && !commands->error && !commands->chained && !strcmp(line, "/retry") &&
-        (app->session.last_turn_failed || app->session.active_turn || app->session.pending_input)) {
+        (app->session.last_turn_failed || app->session.policy_stopped ||
+            app->session.active_turn || app->session.pending_input)) {
         *handled = *prompt_ready = false;
         return app->ui.input_echoed ? 0 :
             snag_ui_submitted(&app->ui, app->ui.label, line, true);
@@ -7030,7 +7032,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
          * boundary and waits for the next turn. Calls are admitted below before
          * either path can advance. */
         if (app->session.pending_steering_count && !app->session.steering_deferred &&
-            decision.outcome != SNAG_GRAPH_CALLS) {
+            decision.outcome != SNAG_GRAPH_CALLS && decision.outcome != SNAG_GRAPH_REFUSAL) {
             app->steering_requested = false;
             continue;
         }
@@ -7064,8 +7066,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         }
         if (app->networked && !app->session.active_read_only && !app->session.steering_deferred &&
             snag_app_irc_replies_pending(app) && !app->session.irc_reply_reminded &&
-            (decision.outcome == SNAG_GRAPH_NONPRODUCTIVE || decision.outcome == SNAG_GRAPH_FINAL ||
-                decision.outcome == SNAG_GRAPH_REFUSAL)) {
+            (decision.outcome == SNAG_GRAPH_NONPRODUCTIVE || decision.outcome == SNAG_GRAPH_FINAL)) {
             char steering_id[SNAG_ID_HEX_LEN + 1u];
 
             if (snag_random_id(steering_id) < 0 ||
@@ -7920,8 +7921,10 @@ submit_idle(
             if (snag_app_queue_arm(app, true) < 0) return 3;
             rc = run_ready_chains(app);
         }
-    } else if (retry && app->session.goal_policy_handoff) {
-        (void)app_error(app, "The policy-stopped turn cannot be retried; see /goal for status.");
+    } else if (retry && (app->session.policy_stopped || app->session.goal_policy_handoff)) {
+        (void)app_error(app, app->session.goal_policy_handoff
+            ? "The policy-stopped turn cannot be retried; see /goal for status."
+            : "The policy-stopped turn cannot be retried.");
     } else if (retry && !app->session.last_turn_failed && !app->session.active_turn &&
                !app->session.pending_input) {
         (void)app_error(app, "no failed turn to retry");
