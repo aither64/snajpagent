@@ -372,12 +372,14 @@ def check_source_fit(binary, native, exact, reject_all=False, model_switch=None)
         provider.close()
 
 
-def check_capacity_recovery(binary, native, mode, switch=False, reject_all=False, tool_turns=1):
+def check_capacity_recovery(binary, native, mode, switch=False, reject_all=False, tool_turns=1,
+                            restart=False):
     provider = FakeResponses()
     compacts, ordinary, rejected = [], [], []
     hard = 54000
     seeded = False
     tool_calls = 0
+    compact_held, release_compact = threading.Event(), threading.Event()
 
     def size(request):
         return (len(json.dumps(request['input'], separators=(',', ':')).encode()) + 3) // 4
@@ -398,9 +400,16 @@ def check_capacity_recovery(binary, native, mode, switch=False, reject_all=False
 
     def compact(handler, request):
         compacts.append(request)
-        provider.reply(handler, json.dumps({'object': 'response.compaction', 'output': [
-            {'type': 'compaction', 'encrypted_content': 'capacity-checkpoint'}]}).encode(),
-            'application/json')
+        if restart and len(compacts) == 1:
+            compact_held.set()
+            assert release_compact.wait(20), 'owner did not exit during capacity compaction'
+        try:
+            provider.reply(handler, json.dumps({'object': 'response.compaction', 'output': [
+                {'type': 'compaction', 'encrypted_content': 'capacity-checkpoint'}]}).encode(),
+                'application/json')
+        except (BrokenPipeError, ConnectionResetError):
+            if not (restart and request is compacts[0]):
+                raise
 
     def respond(handler, request, sequence):
         nonlocal tool_calls
@@ -477,8 +486,25 @@ def check_capacity_recovery(binary, native, mode, switch=False, reject_all=False
                                                             'auto_compact_input_tokens = 40000'))
             seeded = True
             model = 'two-model' if switch else 'host-model'
-            result = subprocess.run([*prefix, '--resume', sid, '-m',
-                f'fake/{model}/medium:60000', '-e', '--', 'continue capacity fixture'],
+            launch = [*prefix, '--resume', sid, '-m', f'fake/{model}/medium:60000']
+            if restart:
+                child = RemoteProcess(root, launch, wrapped=None, extra_env=env, winsize=(24, 180))
+                try:
+                    child.until('›'.encode(), timeout=10)
+                    os.write(child.master, b'first capacity attempt\r')
+                    assert compact_held.wait(15), 'first rejection did not start fitting'
+                    child.output.clear()
+                    os.write(child.master, b'\x03')
+                    child.until_after(b'turn interrupted', '›'.encode(), timeout=15)
+                    os.write(child.master, b'/exit\r')
+                    child.wait(0)
+                finally:
+                    release_compact.set()
+                    child.close()
+                events = [e for e in read_events(journal) if e['seq'] > before]
+                assert sum(e['type'] == 'response_capacity_rejected' for e in events) == 1
+                assert not any(e['type'] == 'compaction_completed' for e in events)
+            result = subprocess.run([*launch, '-e', '--', 'continue capacity fixture'],
                 cwd=root, env=env, capture_output=True, timeout=60)
             events = [e for e in read_events(journal) if e['seq'] > before]
             assert not any(e['type'] == 'turn_fallback_started' for e in events), events[-6:]
@@ -493,9 +519,13 @@ def check_capacity_recovery(binary, native, mode, switch=False, reject_all=False
                 before_first = sum(e['seq'] < first for e in completed)
                 assert before_first == 1, ('speculative compaction delayed response', before_first)
                 assert 'fixture answer 89:' in json.dumps(ordinary[0]['input'])
-            else:
+            elif mode in ('exact', 'counter_rejection'):
                 assert len(completed) >= 2, (
                     'must fit in multiple stages', len(completed), result.stderr)
+            else:
+                assert len(completed) == (2 if mode == 'estimated_rejection' else 1), (
+                    'unmeasured capacity recovery kept summarizing', len(completed))
+                assert len(rejected) == (3 if reject_all else 2), len(rejected)
             starts = [e for e in events if e['type'] == 'compaction_started']
             if mode == 'estimated_rejection':
                 # A confirmed rejection gets another fitting step if needed,
@@ -510,7 +540,7 @@ def check_capacity_recovery(binary, native, mode, switch=False, reject_all=False
                         fitted = True
                     elif event['type'] == 'response_started':
                         fitted = False
-            cuts = [e['data']['source_seq'] for e in starts]
+            cuts = [e['data']['source_seq'] for e in starts[int(restart):]]
             assert all(a < b for a, b in zip(cuts, cuts[1:])), cuts
             assert len(ordinary) < tool_turns + 20, ('repeated capacity loop', len(ordinary))
             if reject_all:
@@ -519,7 +549,8 @@ def check_capacity_recovery(binary, native, mode, switch=False, reject_all=False
                            for e in events), events[-4:]
             else:
                 assert result.returncode == 0, result.stderr
-                assert not any(e['type'] == 'context_rebased' for e in events)
+                assert sum(e['type'] == 'context_rebased' for e in events) == int(
+                    mode in ('rejection', 'estimated_rejection'))
                 assert any(e['type'] == 'turn_completed' for e in events)
                 assert tool_calls == tool_turns, tool_calls
                 assert sum(e['type'] == 'tool_finished' for e in events) == tool_turns
@@ -534,7 +565,7 @@ def check_capacity_recovery(binary, native, mode, switch=False, reject_all=False
                     assert not rejected, len(rejected)
                 else:
                     assert rejected, 'fixture did not exercise rejection'
-                if completed and mode != 'estimated':
+                if mode in ('exact', 'counter_rejection'):
                     first = next(e['seq'] for e in events if e['type'] == 'response_completed')
                     assert sum(e['seq'] < first for e in completed) >= 2
             assert provider.failure is None, provider.failure
@@ -681,3 +712,4 @@ if __name__ == '__main__':
         check_capacity_recovery(binary, native, 'estimated', switch=True)
         check_capacity_recovery(binary, native, 'rejection', reject_all=True)
         check_capacity_recovery(binary, native, 'estimated', tool_turns=40)
+    check_capacity_recovery(binary, True, 'rejection', restart=True)
