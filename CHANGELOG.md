@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- Continue from durable history when the provider rejects a fitted request
+  again without establishing a tighter input limit. This also applies after
+  resuming a session with a recorded rejection.
+
 - Add `./configure --minimal` for a text-first source build and fix linking
   when the Vim workspace is disabled.
 

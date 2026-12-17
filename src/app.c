@@ -6308,7 +6308,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 app->turn_provider->name, app->turn_model, app->turn_effort, provider_source_hash,
                 app->session.compact_id)) {
             apply_capacity_ceiling(app, app->turn_provider, app->turn_model, &app->turn_capacity);
-            if (!minimal_rebased_request && !fallback_call) {
+            if (!minimal_rebased_request && !fallback_call && !app->history_recovery_rebase) {
                 bool compacted = false;
                 int compact_rc = snag_app_compact_for_capacity(app, "provider_rejection",
                     &credential, &compacted, error, sizeof(error));
@@ -6785,6 +6785,12 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             }
             if (replay_safe && !pure_history_recovery &&
                 strcmp(rejected_request_hash, projection.create_request.sha256)) {
+                const struct snag_input_observation *previous = &app->session.capacity_rejection;
+                bool rejected_before = snag_input_observation_matches(previous,
+                    app->turn_provider->name, app->turn_model, app->turn_effort,
+                    provider_source_hash, previous->compact_id);
+                uint64_t prior_limit = app->turn_capacity.hard_input_known
+                                           ? app->turn_capacity.hard_input_tokens : 0u;
                 if (commit_event(app, "response_capacity_rejected",
                         snag_app_response_capacity_rejected_data(turn_id, response_id, cycle,
                             projection.create_request.sha256, &provider_failure,
@@ -6798,9 +6804,17 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 if (capacity_ceiling_matches(app, app->turn_provider, app->turn_model))
                     snag_app_record_model_accounting(
                         app, SNAG_COUNT_UNKNOWN, app->session.capacity_ceiling_input_tokens);
+                apply_capacity_ceiling(app, app->turn_provider, app->turn_model,
+                    &app->turn_capacity);
                 if (fallback_call) {
                     fallback = FALLBACK_READY;
                     fallback_history_only = true;
+                } else if (rejected_before && (!app->turn_capacity.hard_input_known ||
+                        app->turn_capacity.hard_input_tokens == prior_limit)) {
+                    /* Advancing a checkpoint can shave off a little history
+                     * while leaving the request far outside the provider limit. */
+                    app->history_orientation = SNAG_HISTORY_ORIENTATION_RECOVERY;
+                    app->history_recovery_rebase = true;
                 }
                 continue;
             }
