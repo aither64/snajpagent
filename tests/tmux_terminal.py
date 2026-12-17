@@ -6327,9 +6327,9 @@ def run_policy_partial_goal_cases(binary, root, provider, environment,
             provider.runtime_handler = None
 
 
-def run_policy_stop_cases(binary, root, provider, environment,
-                         modes=("running", "content-filter")):
-    for mode in modes:
+def run_policy_stop_cases(binary, root, provider, environment):
+    for running in (True, False):
+        mode = "running" if running else "content-filter"
         case = root / ("policy-stop-" + mode)
         case.mkdir(parents=True)
         config, state = case / "config.ini", case / "state"
@@ -6338,10 +6338,7 @@ def run_policy_stop_cases(binary, root, provider, environment,
             out.write('prompt = {activity_spinner}{chat:C>}{rollout-idle:host-model/medium I>}{rollout-active:host-model/medium A>}\n'
                       'prompt_spinner_provider = "\\0P"\nprompt_spinner_tool = "\\0T"\n'
                       'prompt_tool_spinner_off_delay_ms = 0\n')
-        requests, failures = [], []
-        goal = mode in ("goal", "goal-running", "refusal", "resume-goal-running")
-        running = "running" in mode
-        marker = "Clarification: inspect only the local fixture file."
+        requests = []
         arrived, release = threading.Event(), threading.Event()
 
         def respond(handler, request, sequence):
@@ -6357,40 +6354,14 @@ def run_policy_stop_cases(binary, root, provider, environment,
                 handler.wfile.flush()
                 arrived.set()
                 assert release.wait(10), "provider activity observation timed out"
-            calls = [i for i in request["input"] if i.get("type") == "function_call"]
-            names = {i.get("name") for i in calls}
-            if goal and "create_goal" not in names:
-                body = provider.function_body(sequence, "goal", "create_goal", {
-                    "objective": "Inspect the local fixture file."})
-            elif running and "exec_command" not in names:
+            if running and len(requests) == 1:
                 body = provider.function_body(sequence, "start", "exec_command", {
-                    "command": "printf x >> once; sleep 1; printf survived > survived",
-                    "workdir": str(case), "yield_ms": 1, "timeout_ms": None,
-                    "max_output_tokens": 1000, "pty": False, "stdin": None})
-            elif marker not in json.dumps(request):
-                failures.append(request)
-                if mode == "refusal":
-                    body = provider.event("response.created", {"response": {
-                        "id": "refused", "status": "in_progress", "output": []}})
-                    body += provider.event("response.completed", {"type": "response.completed",
-                        "response": {"id": "refused", "status": "completed", "output": [{
-                            "id": "refusal", "type": "message", "role": "assistant",
-                            "phase": "final_answer", "status": "completed", "content": [{
-                                "type": "refusal", "refusal": "The requested action is not permitted."}]}]}})
-                else:
-                    code = "content_filter" if mode == "content-filter" else "cyber_policy"
-                    body = provider.event("response.failed", {"type": "response.failed",
-                        "response": {"error": {"code": code, "message": "fixture policy stop"}}})
-            elif running and "write_stdin" not in names:
-                call_ids = {i["call_id"] for i in calls if i.get("name") == "exec_command"}
-                output = next(i["output"] for i in request["input"]
-                              if i.get("type") == "function_call_output" and i.get("call_id") in call_ids)
-                handle = re.search(r'"handle"\s*:\s*"([a-f0-9]{32})"', output).group(1)
-                body = provider.function_body(sequence, "collect", "write_stdin", {
-                    "handle": handle, "data": "", "eof": False, "terminate": False,
-                    "yield_ms": 1000, "max_output_tokens": 1000})
+                    "command": "printf x >> once; sleep 15", "workdir": str(case), "yield_ms": 1,
+                    "timeout_ms": None, "max_output_tokens": 1000, "stdin": None, "pty": False})
             else:
-                body = provider.response_body(sequence, "retained command collected")
+                code = "cyber_policy" if running else "content_filter"
+                body = provider.event("response.failed", {"type": "response.failed",
+                    "response": {"error": {"code": code, "message": "fixture policy stop"}}})
             if len(requests) == 1:
                 if body.startswith(created): body = body[len(created):]
                 try:
@@ -6411,91 +6382,19 @@ def run_policy_stop_cases(binary, root, provider, environment,
             terminal.wait_until(lambda screen: screen.rstrip().splitlines()[-1] == "Phost-model/medium A>",
                                 "provider activity while request is in flight")
             release.set()
-            terminal.wait("Running commands retained" if running else
-                          "Goal paused after model refusal" if mode == "refusal" else
-                          "Goal paused after provider policy rejection" if goal else
-                          "Provider policy stopped this turn")
-            before = len(requests)
+            terminal.wait("Provider policy stopped this turn")
+            events = wait_event_count(state, "turn_failed", 1)
+            terminal.wait_until(lambda screen: screen.rstrip().splitlines()[-1] == "host-model/medium I>",
+                                "fresh composer after a closed turn")
+            terminal.submit_wait("/retry", "The policy-stopped turn cannot be retried.")
             time.sleep(1.2)
-            assert len(requests) == before, (mode, before, len(requests))
-            assert len(failures) == 1, mode
-            if running:
-                # A policy stop leaves the future-steer composer visible while
-                # the managed command is retained; Ctrl-C leaves the turn.
-                assert "host-model/medium A>" in terminal.capture().split(
-                    "Running commands retained")[-1]
-                terminal.send_key("C-c")
-                events = wait_event_count(state, "turn_interrupted", 1)
-                assert len(event_list(events, "goal_paused")) == int(goal)
-                assert not [e for e in event_list(events, "process_closed")
-                            if e["data"]["result"]["status"] != "succeeded"]
-                assert (case / "survived").read_text() == "survived", mode
-                assert (case / "once").read_text() == "x", mode
-                assert len(requests) == before
-                terminal.exit()
-                print("policy stop", mode, "PASS", flush=True)
-                continue
-            terminal.wait_until(lambda screen: screen.rstrip().splitlines()[-1] in ("host-model/medium I>", "host-model/medium A>"),
-                                "parked prompt without provider/tool activity")
-            _, events = read_events(state)
-            assert len(event_list(events, "goal_paused")) == int(goal), mode
-            if goal:
-                assert event_list(events, "goal_paused")[0]["data"]["reason"] == (
-                    "refusal" if mode == "refusal" else "provider_policy")
+            assert len(requests) == (2 if running else 1), mode
             assert not event_list(events, "response_output_correction"), mode
-            if mode.startswith("resume-"):
-                log_path, _ = read_events(state)
-                sid = log_path.parent.name
-                terminal.exit()
-                terminal.close()
-                terminal = TmuxTerminal(case / "resumed", binary, case, state, config, 140, 28,
-                    args=("--resume", sid), environment=environment)
-                terminal.wait("recovered provider policy stop")
-                terminal.wait_until(lambda screen: screen.rstrip().splitlines()[-1] == "host-model/medium A>",
-                                    "retained turn without provider activity")
-                time.sleep(.3)
-                assert len(requests) == before, (before, len(requests))
-                _, recovered = read_events(state)
-                assert len(event_list(recovered, "tool_started")) == 1 + int(goal)
-                assert any(e["data"]["result"]["status"] == "succeeded" or
-                           e["data"]["result"]["status"] == "outcome_unknown"
-                           for e in event_list(recovered, "process_closed"))
-                # Safe-boundary controls still run while provider work stays parked.
-                terminal.submit("/model cache")
-                wait_event_count(state, "control_finished", 1)
-                _, controlled = read_events(state)
-                assert event_list(controlled, "control_finished")[-1]["data"]["control"] == 2
-                assert len(requests) == before
-                terminal.wait_until(lambda screen: screen.rstrip().splitlines()[-1] == "host-model/medium A>",
-                                    "idle provider after parked control")
-                terminal.send_text("draft to clear")
-                terminal.wait("draft to clear")
-                terminal.send_key("C-c")
-                terminal.wait_until(lambda screen: screen.rstrip().splitlines()[-1] == "host-model/medium A>",
-                                    "draft cleared without cancelling retained turn")
-                _, controlled = read_events(state)
-                assert not event_list(controlled, "turn_cancel_requested")
-                # This retained turn is parked at the idle composer. Ctrl-C
-                # must cancel it durably instead of merely redrawing the prompt.
-                terminal.send_key("C-c")
-                wait_event_count(state, "turn_cancel_requested", 1)
-                wait_event_count(state, "turn_interrupted", 1)
-                assert len(requests) == before
-                terminal.exit()
-                print("policy stop", mode, "PASS", flush=True)
-                continue
+            assert not event_list(events, "turn_recovery"), mode
+            assert [e["data"]["cause"] for e in event_list(events, "process_closed")] == (
+                ["provider_failure"] if running else []), mode
             if running:
-                assert (case / "survived").read_text() == "survived", mode
                 assert (case / "once").read_text() == "x", mode
-                assert not event_list(events, "process_closed"), mode
-                terminal.submit(marker)
-                terminal.wait("retained command collected")
-                terminal.wait_until(lambda screen: screen.rstrip().splitlines()[-1] == "host-model/medium I>",
-                                    "completed retained command")
-                assert (case / "once").read_text() == "x", mode
-                _, events = read_events(state)
-                assert len(event_list(events, "tool_started")) == 2 + int(goal), mode
-            assert "Retrying turn after error" not in terminal.capture()
             terminal.exit()
             print("policy stop", mode, "PASS", flush=True)
         finally:
