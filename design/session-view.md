@@ -742,9 +742,16 @@ revision and three literal strings. The owner checks the lease, revision,
 idle work and the target's current context choice before applying the selection.
 An exact configured tuple, or a model in the loaded catalog matching provider,
 base URL and protocol, supplies model and effort evidence. Applicable configured
-effort rules also constrain catalog selections. The operation reads local inputs,
-preserves drafts and paused work, and changes only the next-turn journal defaults.
-It makes no provider request.
+effort rules also constrain catalog selections. The operation preserves drafts
+and paused work and changes only the next-turn journal defaults.
+
+A fixed-profile direct subscription lead verifies a changed pair with a single
+catalog GET using its current unexpired login revision. The request uses the
+admitted credential for reading and leaves its stored tokens and revision
+untouched. The controller can detach during this read. Before an append, the
+owner verifies the original controller generation, the settings revision, idle
+state, and the same unexpired login revision. If those checks fail, the
+selection stays unchanged.
 
 Catalog lookup resolves an alias using the selected provider's exact mapping.
 Settings and receipts keep the requested model name. Selecting primary

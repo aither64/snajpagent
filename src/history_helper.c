@@ -3292,6 +3292,8 @@ struct protected_restore {
     const struct snag_wire_secrets *chat_masks;
     char provider[SNAG_CONFIG_PROVIDER_NAME_MAX + 1u], model[SNAG_MODEL_MAX_BYTES];
     char effort[SNAG_EFFORT_MAX_BYTES];
+    const char *fixed_provider;
+    char fixed_model[SNAG_MODEL_MAX_BYTES], fixed_effort[SNAG_EFFORT_MAX_BYTES];
     bool completed;
 };
 
@@ -3328,6 +3330,24 @@ protected_restore_selection(const struct protected_restore *restore, const json_
         restore->scope(restore->opaque, provider, model, effort, NULL);
 }
 
+static bool
+protected_restore_change_primary(struct protected_restore *restore, const json_t *data)
+{
+    const struct protected_pager *pager = restore->pager;
+    const char *model = snag_json_string(data, "new_model");
+    const char *effort = snag_json_string(data, "new_effort");
+    return pager->count && !pager->turn_close && !pager->turn.start && !pager->turn.input &&
+        !pager->turn.compact[0] &&
+        string_is(data, "old_provider", restore->fixed_provider) &&
+        string_is(data, "new_provider", restore->fixed_provider) &&
+        string_is(data, "old_model", restore->fixed_model) &&
+        string_is(data, "old_effort", restore->fixed_effort) && model && effort &&
+        (strcmp(model, restore->fixed_model) || strcmp(effort, restore->fixed_effort)) &&
+        restore->scope(restore->opaque, restore->fixed_provider, model, effort, NULL) &&
+        snag_strcpy(restore->fixed_model, sizeof(restore->fixed_model), model) &&
+        snag_strcpy(restore->fixed_effort, sizeof(restore->fixed_effort), effort);
+}
+
 static int
 protected_restore_record(void *opaque, const struct snag_binary_record *record, uint64_t seq,
     const struct snag_binary_cursor *before, const struct snag_binary_cursor *after,
@@ -3339,7 +3359,9 @@ protected_restore_record(void *opaque, const struct snag_binary_record *record, 
         !protected_chat_record(restore, type, data)) {
         return snag_errno(ENOTSUP);
     }
-    if (type && !strcmp(type, "response_started")) {
+    if (restore->fixed_provider && type && !strcmp(type, "model_selection_changed")) {
+        if (!protected_restore_change_primary(restore, data)) return snag_errno(ENOTSUP);
+    } else if (type && !strcmp(type, "response_started")) {
         if (!snag_strcpy(restore->provider, sizeof(restore->provider),
                 snag_json_string(data, "provider")) ||
             !snag_strcpy(restore->model, sizeof(restore->model), snag_json_string(data, "model"))) {
@@ -3351,7 +3373,12 @@ protected_restore_record(void *opaque, const struct snag_binary_record *record, 
             return snag_errno(ENOTSUP);
         }
     } else if (bound && type && !strcmp(type, "turn_started")) {
-        if (!protected_restore_selection(restore, json_object_get(data, "config"))) {
+        const json_t *config = json_object_get(data, "config");
+        if (!protected_restore_selection(restore, config) ||
+            (restore->fixed_provider &&
+                (!string_is(config, "provider", restore->fixed_provider) ||
+                    !string_is(config, "model", restore->fixed_model) ||
+                    !string_is(config, "effort", restore->fixed_effort)))) {
             return snag_errno(ENOTSUP);
         }
     } else if (bound && type && !strcmp(type, "turn_fallback_started")) {
@@ -3366,7 +3393,9 @@ protected_restore_record(void *opaque, const struct snag_binary_record *record, 
     } else if (type && !strcmp(type, "compaction_started")) {
         const char *model = snag_json_string(data, "compaction_model");
         const char *scope = snag_json_string(data, "continuation_scope");
-        if ((bound && !scope) || !restore->scope(restore->opaque, NULL, model, NULL, scope)) {
+        if ((bound && !scope) ||
+            (restore->fixed_provider && (!model || strcmp(model, restore->fixed_model))) ||
+            !restore->scope(restore->opaque, NULL, model, NULL, scope)) {
             return snag_errno(ENOTSUP);
         }
     }
@@ -3389,8 +3418,8 @@ snag_history_restore_protected_turns(struct snag_store *store, struct snag_sessi
     const struct snag_journal_cursor *cut, uint64_t original, const char *request,
     const json_t *startup, bool mixed, bool direct_subscription,
     const struct snag_wire_secrets *chat_masks, const struct snag_secret_set *base_masks,
-    struct snag_secret_set *restored_masks, snag_protected_scope_fn scope, void *opaque,
-    struct snag_protected_turn *restored)
+    struct snag_secret_set *restored_masks, const struct snag_config *fixed_primary,
+    snag_protected_scope_fn scope, void *opaque, struct snag_protected_turn *restored)
 {
     snag_file_info directory, journal;
     if (!writer_at_cut(writer, cut) || !scope || (startup && !startup_valid(startup, cut)) ||
@@ -3420,6 +3449,15 @@ snag_history_restore_protected_turns(struct snag_store *store, struct snag_sessi
     struct protected_restore restore = {
         .pager = pager, .scope = scope, .opaque = opaque, .chat_masks = chat_masks,
     };
+    if (fixed_primary) {
+        restore.fixed_provider = fixed_primary->provider;
+        if (!snag_strcpy(restore.fixed_model, sizeof(restore.fixed_model), fixed_primary->model) ||
+            !snag_strcpy(restore.fixed_effort, sizeof(restore.fixed_effort),
+                fixed_primary->reasoning_effort)) {
+            protected_pager_close(pager);
+            return snag_errno(ENOTSUP);
+        }
+    }
     uint64_t staged = 0u, checked = 0u;
     int rc = 1;
     for (unsigned int pass = 0u; rc == 1 && pass < 4u; ++pass)
@@ -3434,7 +3472,10 @@ snag_history_restore_protected_turns(struct snag_store *store, struct snag_sessi
         pager->turn_possible && !pager->turn_close &&
         !pager->turn.start && !pager->turn.input && !pager->turn.compact[0] &&
         pager->count == writer->turn_count && checked == cut->next_seq - 1u &&
-        writer_at_cut(writer, cut) && protected_pager_source(pager, &input, cut);
+        writer_at_cut(writer, cut) && protected_pager_source(pager, &input, cut) &&
+        (!restore.fixed_provider || (!strcmp(restore.fixed_provider, writer->default_provider) &&
+            !strcmp(restore.fixed_model, writer->default_model) &&
+            !strcmp(restore.fixed_effort, writer->default_effort)));
     if (closed) {
         *restored = pager->turn;
         pager->turn = (struct snag_protected_turn){0};

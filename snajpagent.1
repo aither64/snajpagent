@@ -3109,6 +3109,15 @@ command from the attached terminal. Use literal model names for the initial
 selection and all later changes. The selection applies to the live session
 and leaves the configuration file unchanged.
 .PP
+A supervisor can start a managed Team lead with
+.BR --allow-fixed-primary-selection .
+The lead can then use
+.B select_primary
+to change the model and reasoning effort within its original provider profile.
+For a direct subscription, the private IRC gateway must also support that
+combination. Daybreak sessions check access for the selected model and effort.
+A covered Resume restores the last saved selection.
+.PP
 On Linux, a supervisor can provide one tool when it starts a new managed
 session. The model sees the tool name with the prefix
 .BR host_ .
