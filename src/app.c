@@ -736,12 +736,49 @@ snag_app_goal_policy_pending(const struct app_state *app)
     return phase == SNAG_GOAL_POLICY_HELD || phase == SNAG_GOAL_POLICY_INSTALLED;
 }
 
+bool
+snag_app_managed_goal_room_ready(const struct app_state *app)
+{
+#if defined(__linux__) && SNAJPAGENT_VM
+    if (app->managed_irc_v2 && app->ui.goal_policy.phase != SNAG_GOAL_POLICY_ABSENT) {
+        return !app->managed_startup_held && !app->managed_startup_dispatch &&
+            snag_irc_custody_run_current(app->irc_custody, app->irc);
+    }
+#else
+    (void)app;
+#endif
+    return true;
+}
+
+bool
+snag_app_managed_model_goal(const struct app_state *app)
+{
+#if defined(__linux__) && SNAJPAGENT_VM
+    const struct snag_protected_turn *turn = &app->protected_turn.turn;
+    const json_t *input = app->protected_turn.input;
+    const struct snag_session *session = &app->session;
+    return app->managed_irc_v2 && app->ui.goal_policy.phase == SNAG_GOAL_POLICY_ACTIVE &&
+        app->ui.goal_policy.enabled && snag_app_managed_goal_room_ready(app) &&
+        session->active_turn && !session->active_read_only && !session->active_queued &&
+        !session->cancel_requested && !session->policy_stopped &&
+        !app->automatic_work_held && !app->input_closed && !app->interrupt_requested &&
+        !app->shutdown_prepared && !snag_ui_interrupt_pending(&app->ui) &&
+        !atomic_load(&pending_shutdown_signal) && app->protected_turn.enabled &&
+        snag_string_in(turn->kind, "direct") && !strcmp(turn->turn, session->active_turn_id) &&
+        !json_object_get(input, "private_input_sha256") &&
+        snag_string_in(snag_json_string(input, "source"), "submit terminal");
+#else
+    (void)app;
+    return false;
+#endif
+}
+
 static bool
 managed_goal_lease_current(const struct app_state *app, uint64_t generation)
 {
     return generation && !snag_app_goal_policy_pending(app) &&
         !app->managed_initial_sha256 && !app->interrupt_requested &&
-        !app->input_closed && !app->automatic_work_held &&
+        !app->input_closed && !app->automatic_work_held && snag_app_managed_goal_room_ready(app) &&
         generation == snag_ui_session_attachment(&app->ui);
 }
 
@@ -757,7 +794,8 @@ snag_app_scoped_goal_armed(const struct app_state *app)
 {
     return app->managed_scoped_goal_arm &&
         app->ui.goal_policy.phase == SNAG_GOAL_POLICY_ACTIVE && !app->interrupt_requested &&
-        !app->input_closed && !app->automatic_work_held && !app->shutdown_prepared;
+        !app->input_closed && !app->automatic_work_held && !app->shutdown_prepared &&
+        snag_app_managed_goal_room_ready(app);
 }
 
 static bool
@@ -1000,6 +1038,10 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     bool submit_origin = direct;
     bool arms_goal = app->managed_config_sha256 &&
         snag_string_in(type, "goal_started goal_resumed");
+    bool model_goal = app->managed_config_sha256 && !app->managed_goal_command &&
+        (!strcmp(type, "goal_started") || (!strcmp(type, "goal_replaced") &&
+            snag_string_in(snag_json_string(data, "actor"), "model"))) &&
+        snag_app_managed_model_goal(app);
     bool starts_managed_goal = app->managed_config_sha256 && !strcmp(type, "turn_started") &&
         snag_string_in(snag_json_string(data, "input_kind"), "goal");
     if (app->managed_initial_sha256 && !snag_string_in(type, "session_named session_options") &&
@@ -1011,9 +1053,13 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
         return snag_fail(error, error_size, EPERM, "initial input is held");
     }
     if (app->managed_config_sha256 && (arms_goal || !strcmp(type, "goal_replaced")) &&
-        !app->managed_goal_command) {
+        !app->managed_goal_command && !model_goal) {
         json_decref(data);
         return snag_fail(error, error_size, EPERM, "goal control requires the attached terminal");
+    }
+    if (arms_goal && !snag_app_managed_goal_room_ready(app)) {
+        json_decref(data);
+        return snag_fail(error, error_size, EPERM, "goal work requires the joined room");
     }
     if (app->managed_goal_command && !strncmp(type, "goal_", 5u))
         generation = app->managed_goal_command;
@@ -1196,6 +1242,10 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
             snag_ui_managed_initial_pending(&app->ui, false);
         }
         if (!committed && arms_goal) app->managed_goal_generation = generation;
+        if (!committed && model_goal) {
+            app->managed_scoped_goal_arm = true;
+            app->managed_goal_generation = 0u;
+        }
         if (!committed && starts_managed_goal) app->managed_goal_turn_generation = generation;
 #if SNAJPAGENT_VM
         tail_lost = tail_gap || app->session.write_failures != writes_failed ||
@@ -10445,8 +10495,14 @@ service_managed_irc(void *opaque, bool idle)
     app->ui.irc_control_fd = snag_irc_custody_fd(custody);
     app->networked = app->managed_irc_v2 ? snag_irc_custody_attached(custody, app->irc) :
         snag_irc_custody_live(custody, app->irc);
-    if (previously_attached && !app->networked)
+    if (previously_attached && !app->networked) {
         snag_app_irc_fence(app);
+        if (app->managed_irc_v2 && app->ui.goal_policy.phase != SNAG_GOAL_POLICY_ABSENT) {
+            app->goal_armed = false;
+            app->managed_scoped_goal_arm = false;
+            app->managed_goal_generation = 0u;
+        }
+    }
     bool first_submit = !app->managed_resume && !app->ui.managed_peer_startup &&
         app->session.pending_input;
     if (startup_ready && snag_irc_custody_running(custody) &&
@@ -11455,8 +11511,8 @@ goal_request_scope(struct app_state *app, const json_t *request)
             ui->goal_policy.generation;
 }
 
-static bool
-goal_wording_valid(const struct app_state *app, const char *text)
+bool
+snag_app_goal_wording_valid(const struct app_state *app, const char *text)
 {
     if (!snag_text_valid(text, 1u, app->config->max_goal_prompt_bytes) || snag_text_blank(text))
         return false;
@@ -11498,7 +11554,8 @@ view_goal_mutate(struct app_state *app)
     if (!goal_request_scope(app, request)) {
         reason = "conflict";
     } else if (ui->goal_policy.phase == SNAG_GOAL_POLICY_ABSENT ||
-        app->managed_initial_sha256 || (!pause && snag_app_goal_policy_pending(app))) {
+        app->managed_initial_sha256 || (!pause &&
+            (snag_app_goal_policy_pending(app) || !snag_app_managed_goal_room_ready(app)))) {
         reason = "unavailable";
     } else if (!owner_idle(app, pause) || (!pause && (app->interrupt_requested ||
             session->policy_stopped || session->last_turn_failed))) {
@@ -11506,7 +11563,7 @@ view_goal_mutate(struct app_state *app)
     } else if (!create && !goal) {
         reason = "missing";
     } else if ((!create && !snag_goal_unfinished(state)) ||
-        (wording && (!goal_wording_valid(app, wording) ||
+        (wording && (!snag_app_goal_wording_valid(app, wording) ||
             json_is_true(json_object_get(goal, "locked"))))) {
         reason = "unavailable";
     } else if ((budget && !session->goal_work_enabled) || (resume && snag_goal_limit(account))) {
@@ -11670,6 +11727,10 @@ interactive_loop(struct app_state *app, const char *initial)
             rc = run_tracked_turn(app, snag_json_string(app->session.pending_input, "text"),
                 NULL, false, false, NULL, false);
             if (rc == 3 || rc == 6) goto operation_failed;
+            if ((rc == 0 || rc == SNAG_APP_INPUT_READY) && app->goal_armed) {
+                rc = run_ready_chains(app);
+                if (rc == 3 || rc == 6) goto operation_failed;
+            }
             continue;
         }
         if (!app->automatic_work_held && snag_app_irc_summary_take(app, NULL, 0) < 0)
@@ -12815,6 +12876,10 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         }
         if (app.managed_resume) {
             const char *resume_effort = snag_app_resolve_effort(app.session.default_effort);
+            if (app.managed_irc_v2 && managed->goal_policy != app.session.goal_work_enabled) {
+                invalid_message = "managed resume goal accounting mode changed";
+                goto invalid;
+            }
             if (app.session.active_turn || app.session.pending_input ||
                 app.session.pending_controls || app.session.pending_queue_count ||
                 app.session.pending_steering_count || app.session.pending_call_count ||
@@ -13678,7 +13743,7 @@ snag_app_managed_new_main(int argc, char **argv)
     bool supervised_irc = irc_v2 || (argc >= 15 && !strcmp(argv[argc - 1], "--irc-control-v1"));
     int irc_control = supervised_irc ? 5 : -1;
     if (supervised_irc) --argc;
-    bool goal_policy = argc >= 15 && !strcmp(argv[argc - 1], "--goal-policy-v1");
+    bool goal_policy = !irc_v2 && argc >= 15 && !strcmp(argv[argc - 1], "--goal-policy-v1");
     if (goal_policy) --argc;
     const char *host_definition = NULL;
     const char *context_sha256 = NULL;
@@ -13689,6 +13754,11 @@ snag_app_managed_new_main(int argc, char **argv)
     } else if (argc >= 16 && !strcmp(argv[argc - 2], "--host-tool-v1")) {
         host_definition = argv[argc - 1];
         argc -= 2;
+    }
+    if (irc_v2 && context_sha256 && argc >= 14 &&
+        !strcmp(argv[argc - 1], "--goal-policy-v1")) {
+        goal_policy = true;
+        --argc;
     }
     bool selection = argc == 15 && !strcmp(argv[14], "--allow-primary-selection");
     bool resuming = (argc == 14 || selection) && !strcmp(argv[8], "--resume") &&
@@ -13709,7 +13779,8 @@ snag_app_managed_new_main(int argc, char **argv)
     if ((creating || resuming || forking || (irc_v2 && peer)) && !strcmp(argv[2], "--dotdir") &&
         !strcmp(argv[4], "--config") &&
         !strcmp(argv[6], "--auth-dir") &&
-        (irc_v2 == (context_sha256 != NULL)) && (!irc_v2 || (!selection && !goal_policy)) &&
+        (irc_v2 == (context_sha256 != NULL)) && (!irc_v2 || (!selection &&
+            (!goal_policy || (!peer && !resume.peer_end)))) &&
         (!resume.peer_end || (irc_v2 && !strcmp(context_sha256, resume.peer_context_sha256))) &&
         (!host_definition || !goal_policy) &&
         (!supervised_irc || ((creating || resuming || peer) &&

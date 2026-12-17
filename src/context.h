@@ -46,6 +46,7 @@ struct snag_context_control {
      * goal may still need orientation, but must retain ordinary history. */
     bool goal_recovery_rebase;
     bool goal_budget_wrapup;
+    bool managed_goal_maintenance;
     bool irc_supervised;
     const char *irc_replies;
     const json_t *mcp_tools; /* Borrowed, immutable active-turn catalog. */

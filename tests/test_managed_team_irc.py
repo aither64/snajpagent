@@ -2,13 +2,18 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Verify the managed Team IRC contract using the selected native binary."""
 import array
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import re
+import select
 import signal
 import socket
+import sys
 import time
 import unittest
+import uuid
 
 from test_managed_irc import (
     ACCEPTED, ACTIVATE, ACTIVATED, OFFER, RECORD, RELEASE, RELEASED, ManagedIRCTests,
@@ -240,14 +245,144 @@ class ManagedTeamIRCTests(ManagedStartupTests):
         self.assertEqual(rejected["status"], "rejected")
         self.assertEqual(len(provider.requests), 1)
 
+    def test_managed_lead_goal_policy(self):
+        lead = self.launch("lead", goal_policy=True)
+        peer = self.launch("peer", peer=True)
+        legacy = self.launch("legacy")
+        self.launch("invalid-peer", peer=True, goal_policy=True, refused=True)
+        view, journal, _, _, _, request, prompt, provider = lead
+        marker = "managed_goal_policy_v1"
+        initial = view.states[-1]
+        self.assertEqual(initial[marker], dict(selectable=False, policy_generation=0,
+                         enabled=False, phase="active"))
+        self.assertNotIn("managed_new_off_v1", initial)
+        self.assertTrue({"goal_policy", "goal_mutate", "goal_read"}.issubset(
+            view.capabilities["features"]))
+        for owner in (peer, legacy):
+            self.assertEqual(owner[0].states[-1]["managed_new_off_v1"], 1)
+            self.assertNotIn(marker, owner[0].states[-1])
+            self.assertNotIn("goal_mutate", owner[0].capabilities["features"])
+
+        def goal_control(kind, action, scope, revision, **options):
+            operation = uuid.uuid4().hex
+            view.send(type=kind, id=operation, generation=view.generation, action=action,
+                      policy_generation=revision, **scope, **options)
+            return view.result(operation)
+
+        scope = view.goal_scope(initial)
+        for action, generation, phase in (
+                ("hold", 0, "held"), ("install", 1, "installed"), ("activate", 1, "active")):
+            result = goal_control("goal_policy", action, scope, generation, enabled=True)
+            self.assertEqual((result["status"], result["seq"]), ("committed", 0))
+            self.assertEqual(result[marker], dict(selectable=False, policy_generation=1,
+                             enabled=True, phase=phase))
+            self.assertEqual(result["watermark"]["seq"], initial["seq"])
+            if phase == "held":
+                self.assertEqual(view.result(view.submit(prompt))["status"], "rejected")
+        premature = goal_control("goal_mutate", "create", scope, 1, objective="too early")
+        self.assertEqual(premature["status"], "rejected")
+
+        def respond(handler, body, sequence):
+            if sequence == 1:
+                reply = provider.function_body(
+                    sequence, "create", "create_goal", {"objective": "fixture scoped goal"})
+            elif sequence == 2:
+                output, = [item["output"] for item in body["input"] if
+                           item.get("type") == "function_call_output" and item["call_id"] == "create"]
+                goal = re.fullmatch(r"goal ([0-9a-f]{32}) started; .*", output).group(1)
+                reply = provider.function_body(sequence, "rewrite", "update_goal", {
+                    "action": "rewrite", "id": goal, "text": "fixture revised goal"})
+            elif sequence == 3:
+                reply = provider.response_body(sequence, "initial response")
+            elif sequence == 4:
+                reply = provider.function_body(
+                    sequence, "forbidden", "create_goal", {"objective": "must not create"})
+            elif sequence == 5:
+                reply = provider.function_body(sequence, "finish", "update_goal", {
+                    "action": "complete"})
+            else:
+                reply = provider.response_body(sequence, "goal finished")
+            reply = reply.replace('"input_tokens":1,',
+                                  '"input_tokens":1,"input_tokens_details":{"cached_tokens":0},')
+            provider.reply(handler, reply.encode(), close_header=True)
+
+        provider.runtime_handler = respond
+        receipt = view.result(view.submit(prompt, request=request))
+        self.assertEqual((receipt["status"], receipt["event"]), ("committed", "input_received"))
+        self.attach(lead, peer, 1, 1)
+        self.joined_room(lead)
+        command(self, peer, RUN, CLIENT, 0, RUNNING)
+        self.assertFalse(provider.requests)
+        command(self, lead, RUN, HOST, 0, RUNNING)
+        self.assert_role_context(provider, "lead", 6)
+        settled = view.until("state", lambda message: not message["state"]["active"] and
+                             not message["state"]["active_goal_count"] and
+                             message["state"]["goal_set_revision"] > receipt["seq"])["state"]
+        allowed = "operator enabled automatic goal maintenance"
+        for request_row in provider.requests[:3]:
+            self.assertTrue(any(allowed in item.get("content", "") for item in
+                                request_row["body"]["input"] if item.get("role") == "developer"))
+        for request_row in provider.requests[3:]:
+            self.assertFalse(any(allowed in item.get("content", "") for item in
+                                 request_row["body"]["input"] if item.get("role") == "developer"))
+        denied, = [item["output"] for item in provider.requests[4]["body"]["input"] if
+                   item.get("type") == "function_call_output" and item["call_id"] == "forbidden"]
+        self.assertIn("unavailable for this turn", denied)
+        scope = view.goal_scope(settled)
+        view.send(type="goal_read", after=None, accounting=True, **scope)
+        page = view.until("goal_page")
+        self.assertEqual(len(page["goals"]), 2)
+        original, successor = page["goals"]
+        self.assertEqual((original["status"], successor["status"]), ("replaced", "completed"))
+        self.assertEqual(original["replaced_by"], successor["id"])
+        self.assertEqual(successor["parent"], original["id"])
+        self.assertEqual(successor["turns"], 1)
+        self.assertEqual(successor["tokens_used"], 6)
+        command(self, lead, RELEASE, HOST, 0, RELEASED)
+        command(self, peer, RELEASE, CLIENT, 1, RELEASED)
+
+        with closing(View(journal.parent)) as observer:
+            released = observer.until("state")["state"]
+        denied = goal_control("goal_mutate", "create", view.goal_scope(released), 1,
+                              objective="room is gone")
+        self.assertEqual(denied["status"], "rejected")
+        bound = {key: released[key] for key in ("seq", "end", "sha256")}
+        seal = self.prepare_resume(view, journal, bound)
+        self.assertEqual(seal["status"], "prepared", seal)
+        self.assertTrue(seal["direct_covered"])
+        view.fixture_frontend.close()
+        self.assertTrue(select.select([view.fixture_pidfd], [], [], 5)[0])
+        files = [path.stat() for path in (journal.parent, journal.with_name("lock"), journal)]
+        cut = ":".join(str(value) for info in files for value in (info.st_dev, info.st_ino))
+        cut += ":{seq}:{end}:{sha256}".format(**bound) + f":{receipt['seq']}:{request}"
+        resume = (journal.parent.name, cut)
+        root = journal.parents[3]
+        self.launch("lead", root=root, resume=resume, refused=True)
+        restored = self.launch("lead", root=root, resume=resume, goal_policy=True)
+        self.assertEqual(restored[0].states[-1][marker], dict(
+            selectable=False, policy_generation=0, enabled=False, phase="held"))
+        self.attach(restored, peer, 1, 2)
+        self.joined_room(restored)
+        command(self, peer, RUN, CLIENT, 0, RUNNING)
+        command(self, restored, RUN, HOST, 0, RUNNING)
+        with closing(View(journal.parent)) as observer:
+            self.assertEqual(observer.until("state")["state"][marker]["phase"], "held")
+        self.assertEqual(restored[0].result(restored[0].submit("still held"))["status"], "rejected")
+        self.assertEqual(len(provider.requests), 6)
+        command(self, restored, RELEASE, HOST, 0, RELEASED)
+        command(self, peer, RELEASE, CLIENT, 2, RELEASED)
+
 
 if __name__ == "__main__":
-    suite = unittest.TestSuite([
+    goals = sys.argv[1:] == ["goals"]
+    cases = [ManagedTeamIRCTests("test_managed_lead_goal_policy")] if goals else [
         ManagedStartupTests("test_idle_peer_history_and_resume"),
         ManagedStartupTests("test_context_on_compaction_retry"),
         ManagedStartupTests("test_leading_only_profile_refuses_context_owner"),
         ManagedTeamIRCTests("test_multiple_peers_share_room_and_reconnect"),
         ManagedTeamIRCTests("test_run_then_immediate_withdrawal"),
-    ])
-    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    ]
+    result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(cases))
+    if goals and result.wasSuccessful() and not result.skipped:
+        print("managed Team goal policy package proof passed")
     raise SystemExit(not result.wasSuccessful() or bool(result.skipped))
