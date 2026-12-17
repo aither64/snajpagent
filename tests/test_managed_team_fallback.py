@@ -24,7 +24,7 @@ from store_history import journal_frames
 from test_history_helper import ProtectedHistoryTests
 from test_managed_irc import RELEASE, RELEASED
 from test_managed_team_irc import CLIENT, HOST, RUN, RUNNING, ManagedTeamIRCTests, command
-from test_provider_https import response, tool_response
+from test_provider_https import event, response, tool_response
 from test_session_view import BINARY, View
 
 
@@ -40,6 +40,27 @@ OAUTH_PATH = "/oauth/token"
 ACCOUNT = "fixture-native-team-account"
 REVISION = "3" * 32
 WATERMARK = ("seq", "end", "sha256")
+
+
+def assistant_rows(count):
+    identity = f"response-{count}"
+    packet = event("response.created", response={"id": identity, "status": "in_progress", "output": []})
+    for index in range(count):
+        item = {"id": f"message-{index}", "type": "message", "status": "in_progress",
+                "role": "assistant", "phase": "final_answer" if index == count - 1 else "commentary",
+                "content": []}
+        position = {"item_id": item["id"], "output_index": index, "content_index": 0}
+        text = f"Assistant entry {index}"
+        part = {"type": "output_text", "text": text, "annotations": []}
+        packet += event("response.output_item.added", output_index=index, item=item)
+        packet += event("response.content_part.added", **position, part=dict(part, text=""))
+        packet += event("response.output_text.delta", **position, delta=text)
+        packet += event("response.output_text.done", **position, text=text)
+        packet += event("response.output_item.done", output_index=index,
+                        item=dict(item, status="completed", content=[part]))
+    return packet + event("response.completed", response={
+        "id": identity, "status": "completed", "output": [],
+        "usage": {"input_tokens": 1, "output_tokens": count, "total_tokens": count + 1}})
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -124,6 +145,15 @@ class Provider(BaseHTTPRequestHandler):
             return
         count = self.record(packet)
         if self.path == GATEWAY_PATH and self.credential(subscription=False):
+            if self.server.fill_with_messages:
+                return self.reply(assistant_rows(98 + count))
+            if self.server.long_tool_cycles:
+                cycles = self.server.long_tool_cycles
+                if count <= cycles:
+                    return self.reply(tool_response(count, name="irc_state", arguments={}))
+                if count == cycles + 2:
+                    return self.reply({"error": {"code": "service_unavailable"}}, 503)
+                return self.reply(response(text=f"answer {count} {GATEWAY_KEY} then {CODEX_KEY}"))
             if self.server.direct:
                 tools = [tool.get("name") for tool in packet.get("tools", [])]
                 if tools != ["irc_send"]:
@@ -180,6 +210,8 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.lock = threading.Lock()
         self.server.calls = []
         self.server.failure = "service_unavailable"
+        self.server.long_tool_cycles = 0
+        self.server.fill_with_messages = False
         self.server.renew = False
         self.server.direct = False
         self.server.direct_tool = "irc_state"
@@ -269,13 +301,13 @@ operator_nick = operator_{name}
     def watermark(state):
         return {key: state[key] for key in WATERMARK}
 
-    def protected(self, owner, bound, anchor, *, sealed=None):
+    def protected(self, owner, bound, anchor, *, sealed=None, before=0):
         view, journal, *_ = owner
         identify = ProtectedHistoryTests.file_identity
         # A sealed-only reader is distinct from the original journal producer.
         instance = uuid.uuid4().hex if sealed is not None else view.capabilities["instance"]
         request = dict(instance=instance, watermark=bound,
-                       through=bound["seq"], before=0, turns=1,
+                       through=bound["seq"], before=before, turns=1,
                        directory=identify(journal.parent), journal=identify(journal), **anchor)
         if sealed is not None:
             request["sealed"] = sealed
@@ -362,6 +394,87 @@ operator_nick = operator_{name}
         old_view.fixture_frontend.close()
         self.assertTrue(select.select([old_view.fixture_pidfd], [], [], 5)[0])
         return (view, journal, *transport), cut, proof, idle_state
+
+    def test_long_tool_turn_keeps_history_fallback_and_resume(self):
+        cycles = 51
+        self.server.long_tool_cycles = cycles
+        lead, peer, initial, _ = self.start_team()
+        view, journal, *_ = lead
+        tail = view.until("state", lambda envelope:
+            not envelope["state"]["active"] and
+            envelope["state"].get("last_completed_response", {}).get("seq", 0) > initial
+        )["state"]
+        anchor = {"initial": {"seq": initial, "id": lead[5]}}
+        page = self.protected(lead, self.watermark(tail), anchor)
+        self.assertEqual(page["type"], "protected_turns_page", page.get("reason"))
+        self.assertEqual([proof["v"] for proof in page["proofs"]], [4])
+        rows = page["rows"]
+        self.assertEqual([row["role"] for row in rows], ["user"] + ["tool"] * 98 + ["assistant"])
+        self.assertEqual([row["text"] for row in rows[1:-1]], ["Tool started", "Tool finished"] * 49)
+        self.assertEqual(rows[0]["text"],
+                         "fixture Team input <redacted:secret> then <redacted:secret>")
+        self.assertEqual(rows[-1]["text"], f"answer {cycles + 1} <redacted:secret> then <redacted:secret>")
+        self.assertEqual(len([body for path, body in self.server.calls if path == GATEWAY_PATH]),
+                         cycles + 1)
+
+        send = view.direct_request("Follow up after the long turn", self.watermark(tail))
+        view.send(**send)
+        receipt = view.result(send["id"])
+        self.assertEqual(receipt["status"], "committed", receipt)
+        view.until("state", lambda envelope:
+            not envelope["state"]["active"] and
+            envelope["state"].get("last_completed_response", {}).get("seq", 0) > receipt["seq"])
+        paths = [path.split("?", 1)[0] for path, _ in self.server.calls]
+        self.assertEqual(paths[cycles + 1:],
+                         [GATEWAY_PATH, CODEX_PATH + "/models", CODEX_PATH + "/responses", GATEWAY_PATH])
+
+        self.release_team(lead, peer)
+        stopped, cut, proof, _ = self.seal(lead)
+        self.assertIs(proof["direct_covered"], True)
+        newest = self.protected(stopped, cut, anchor, sealed=cut)
+        self.assertEqual([group["v"] for group in newest["proofs"]], [4])
+        self.assertTrue(newest["more"])
+        older = self.protected(stopped, cut, anchor, sealed=cut, before=newest["next_before"])
+        self.assertEqual((older["rows"], older["proofs"], older["more"]),
+                         (rows, page["proofs"], False))
+
+        files = [path.stat() for path in (journal.parent, journal.with_name("lock"), journal)]
+        identities = ":".join(str(value) for info in files for value in (info.st_dev, info.st_ino))
+        resume_cut = (identities + ":{seq}:{end}:{sha256}".format(**cut) +
+                      f":{initial}:{lead[5]}:{proof['auth_revision']}")
+        restored = self.launch("lead", root=journal.parents[3],
+                               resume=(journal.parent.name, resume_cut), auth_dir=self.auth,
+                               environment=self.environment)
+        self.assertFalse(restored[0].states[-1]["active"])
+        self.assertEqual(len(self.server.calls), len(paths))
+
+    def test_substantive_rows_keep_the_projection_limit(self):
+        self.server.fill_with_messages = True
+        lead, peer, initial, _ = self.start_team()
+        view = lead[0]
+
+        def settled(sequence):
+            return view.until("state", lambda envelope:
+                not envelope["state"]["active"] and
+                envelope["state"].get("last_completed_response", {}).get("seq", 0) > sequence
+            )["state"]
+
+        anchor = {"initial": {"seq": initial, "id": lead[5]}}
+        tail = settled(initial)
+        page = self.protected(lead, self.watermark(tail), anchor)
+        self.assertEqual(page["type"], "protected_turns_page", page.get("reason"))
+        self.assertEqual([row["role"] for row in page["rows"]], ["user"] + ["assistant"] * 99)
+        self.assertEqual([row["text"] for row in page["rows"][1:]],
+                         [f"Assistant entry {index}" for index in range(99)])
+
+        send = view.direct_request("Follow up with more public messages", self.watermark(tail))
+        view.send(**send)
+        receipt = view.result(send["id"])
+        self.assertEqual(receipt["status"], "committed", receipt)
+        overflow = self.protected(lead, self.watermark(settled(receipt["seq"])), anchor)
+        self.assertEqual(overflow["type"], "coverage_hold")
+        self.assertEqual([path for path, _ in self.server.calls], [GATEWAY_PATH, GATEWAY_PATH])
+        self.release_team(lead, peer)
 
     def test_exact_fallback_then_gateway_and_covered_peer_cut(self):
         lead, peer, initial, route = self.start_team()
@@ -1097,6 +1210,8 @@ if __name__ == "__main__":
              "test_direct_changed_account_stays_held", "test_direct_partial_response_stays_held"
              ) if direct else (
         "test_exact_fallback_then_gateway_and_covered_peer_cut",
+        "test_long_tool_turn_keeps_history_fallback_and_resume",
+        "test_substantive_rows_keep_the_projection_limit",
         "test_legacy_enrollment_gets_one_revision_on_fresh_lead",
         "test_shared_renewal_retains_masked_chat_and_cold_proofs",
         "test_denial_never_uses_subscription",
