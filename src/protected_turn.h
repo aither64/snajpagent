@@ -11,7 +11,7 @@ struct snag_protected_turn {
     struct snag_buf irc_sources;
     uint64_t last_irc_input;
     const char *kind, *outcome;
-    uint64_t input_seq, start, turn_started, cycle;
+    uint64_t input_seq, start, turn_started, cycle, completed_tool_cycles;
     char turn[SNAG_ID_HEX_LEN + 1u], response[SNAG_ID_HEX_LEN + 1u];
     char final[SNAG_ID_HEX_LEN + 1u];
     char compact[SNAG_ID_HEX_LEN + 1u], summary[SNAG_ID_HEX_LEN + 1u];
@@ -20,6 +20,7 @@ struct snag_protected_turn {
     uint64_t fallback_failure;
     size_t final_row; /* One-based position of a completed assistant final answer. */
     bool input_irc, sampled, response_open, cancelled;
+    bool unsettled_process;
     bool mixed, direct_subscription, primary_response, fallback_dispatched;
 };
 
@@ -29,6 +30,7 @@ void snag_protected_turn_close(struct snag_protected_turn *);
 void snag_protected_turn_advance(struct snag_protected_turn *);
 int snag_protected_turn_event(struct snag_protected_turn *, uint64_t sequence,
     const char *type, const json_t *data);
+bool snag_protected_turn_can_withdraw_subscription(const struct snag_protected_turn *);
 json_t *snag_protected_turn_rows(const struct snag_protected_turn *,
     const struct snag_wire_secrets *, const size_t *private_caption, uint64_t deadline);
 bool snag_protected_turn_rows_match(const struct snag_protected_turn *, const json_t *rows,

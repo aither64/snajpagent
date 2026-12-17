@@ -73,6 +73,11 @@ snag_app_irc_attention_tool(struct app_state *app, const struct snag_response_it
             "Operator transcript remains live." : "IRC delivery awake.",
             (unsigned long long)delay, (unsigned long long)messages);
     } else {
+        if (snag_app_irc_compaction_disabled(app)) {
+            *result = snag_tool_result_terminal(false,
+                "IRC compaction is unavailable when you start on Codex subscription.");
+            return *result ? 0 : -1;
+        }
         json_t *value = json_object_get(call->arguments, "instruction");
         instruction = json_is_null(value) || !value ? "" : json_string_value(value);
         if (!snag_json_arg_keys(call->arguments, "after_updates", "instruction", error, size) ||
@@ -566,10 +571,8 @@ void
 snag_app_irc_summary_start(struct app_state *app, const struct snag_context_projection *projection,
                           const struct snag_credential *credential)
 {
-#if SNAJPAGENT_VM
     /* Direct subscription inference requires a current catalog and dispatch proof. */
-    if (app->managed_direct) return;
-#endif
+    if (snag_app_irc_compaction_disabled(app)) return;
     static const char instruction[] =
         "IRC context compaction branch. Return only a concise summary of the IRC updates "
         "and any previous IRC context summary in this context. The other conversation and "
