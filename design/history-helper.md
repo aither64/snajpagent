@@ -438,13 +438,16 @@ writer and ordinary input issuances, including the absence of private input
 and additional masking sources, through publication.
 
 The private setup has `config`, `config_sha256`, `auth_dir`, `auth_directory`,
-`owner_start_ms` and `initial_seq`. The start is the authenticated conservative
-host realtime bound for the original owner. The named auth directory and
-selected login must predate that bound. The reader samples privately and
-verifies the gateway value against every checked gateway completion scope,
-including at least one such completion. It rechecks the original sources
-and named journal before returning rows. Secrets stay inside the reader.
-The response to setup is `display_ready` with the native `session`.
+`auth_revision_sha256` and `initial_seq`. The supervisor supplies the lowercase
+SHA-256 of the exact native revision bytes recorded under original launch
+custody, with no trailing newline. The reader requires the original named
+auth directory and a matching stable revision of the selected login.
+A missing original witness holds the read. Runtime timestamps cannot
+establish that witness. The reader also verifies the gateway value against
+every checked gateway completion scope, including at least one completion.
+It rechecks the named sources and journal before returning rows. Secrets
+stay inside the reader. The response is `display_ready` with the native
+`session`.
 
 Request `watermark`, `directory`, `journal`, `through`, `before` and
 `input_sha256`. The last field hashes the ordered issuance lines through
@@ -462,6 +465,12 @@ and use `next_before` as an exclusive event boundary. A non-null `final_id`
 identifies an included masked row whose response and item match the latest
 proved turn close at the frozen cut. This display selection supplies no
 turn receipt, shutdown coverage or mutation grant.
+
+A matching response interruption, failure, capacity rejection or output
+correction discards that attempt's provisional text. A later unsuccessful
+turn leaves previously verified rows and their final selection available.
+Diagnostic text, correction instructions and incomplete terminal payloads
+stay inside the reader.
 
 ### Fixed mixed coding turns
 
