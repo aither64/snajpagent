@@ -13717,6 +13717,10 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         direct_primary = (app.irc_supervised || fork_rows) && !managed->allow_primary_selection &&
             (managed->irc_v2 || !managed->host_tool) && (!managed->fork || fork_rows) &&
             managed_direct_config(&config, managed->irc_v2);
+        if (fork_rows && !managed->resume && app.irc_supervised && !managed->irc_v2 &&
+            !direct_primary) {
+            goto invalid;
+        }
 #endif
         if (!direct_primary && (!(managed->allow_primary_selection || team_fallback ?
                 managed_selection_config(&config, &managed_subscription) :
@@ -14887,8 +14891,8 @@ snag_app_managed_new_main(int argc, char **argv)
     bool fork_input = argc == 14 && !strcmp(argv[12], "--fork-sha256");
     const char *fork_address = addressed_fork ? argv[15] : NULL;
     bool fork_rows_input = addressed_fork && (argc == 16 || fixed_selection) &&
-        ((!supervised_irc && !strcmp(fork_address, "lead")) || irc_v2);
-    int fork_fd = fork_rows_input && irc_v2 ? 6 : 4;
+        (irc_v2 || !strcmp(fork_address, "lead"));
+    int fork_fd = fork_rows_input && supervised_irc ? 6 : 4;
     bool compatible_fork = fork_input && !context_sha256 && !supervised_irc;
     bool forking = (compatible_fork || fork_rows_input) && !host_definition &&
         !strcmp(argv[8], "--name") &&
@@ -14907,7 +14911,7 @@ snag_app_managed_new_main(int argc, char **argv)
             (!goal_policy || (!peer && !resume.peer_end)))) &&
         (!resume.peer_end || (irc_v2 && !strcmp(context_sha256, resume.peer_context_sha256))) &&
         (!host_definition || !goal_policy) &&
-        (!supervised_irc || ((creating || resuming || peer || (forking && irc_v2)) &&
+        (!supervised_irc || ((creating || resuming || peer || forking) &&
             snag_irc_custody_prepare(irc_control) == 0)) &&
         !strcmp(argv[10], "--config-sha256") &&
         managed_report_socket(report_fd) && snag_session_host_supported() &&
