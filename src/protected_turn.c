@@ -530,8 +530,8 @@ compact_event(struct snag_protected_turn *turn, uint64_t seq, const char *type, 
             !source || !snag_hex_is_lower(source, SNAG_SHA256_HEX_LEN) ||
             !scope || !snag_hex_is_lower(scope, SNAG_SHA256_HEX_LEN) ||
             snag_json_integer_u64(data, "source_seq", &through) < 0 ||
-            !turn->last_close || !through || through >= seq ||
-            (turn->turn_started && through >= turn->turn_started))
+            !through || through >= seq ||
+            (!turn->last_close && (!turn->turn_started || through < turn->turn_started)))
             return snag_errno(ENOTSUP);
         memcpy(turn->compact, id, sizeof(turn->compact));
         memcpy(turn->compact_source, source, sizeof(turn->compact_source));
