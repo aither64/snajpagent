@@ -68,6 +68,9 @@
   backoff when automatic retry is enabled. Switching to fallback leaves the
   turn retry budget intact across restart.
 
+- Show tool starts, finishes and per-turn counts in paired managed History.
+  The counts include running calls and completed public assistant messages.
+
 - Keep masked managed gateway Messages readable after an accepted operator
   Steer during follow-up work.
 
