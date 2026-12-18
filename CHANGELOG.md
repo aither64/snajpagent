@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Apply model and context changes while a turn is waiting for running commands.
+  The new selection takes effect without restarting the commands.
+
 - Check model catalog support for Ultrafast instead of confirming it for a model
   that does not advertise it. Retain the selection across model switches without
   sending Ultrafast to a model known not to support it.

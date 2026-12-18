@@ -6373,8 +6373,9 @@ the model ask for input needed by an interactive command.  Output continues
 to be buffered, and the same command handles remain available.  No provider
 requests or automatic retries run during this wait.
 .B /yield
-returns control to the model; Ctrl-C interrupts the turn and closes its commands.
-Urgent IRC input also returns control to the model.
+and urgent IRC input return control to the model. A model or context change
+also resumes the turn with the new selection and keeps the command handles.
+Ctrl-C interrupts the turn and closes its commands.
 .PP
 Ready command results must be collected before a final answer completes the
 turn.  One-shot execution requires every command to settle before answering.

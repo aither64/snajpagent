@@ -5996,8 +5996,9 @@ wait_for_command_or_input(struct app_state *app)
             rc = -1;
             break;
         }
-        if (app->steering_requested || app->yield_requested || app->irc_urgent.len ||
-            (app->irc_sleep_released && app->irc_background.len))
+        /* There is no open response for the input pump to interrupt here. */
+        if (app->model_switch_requested || app->steering_requested || app->yield_requested ||
+            app->irc_urgent.len || (app->irc_sleep_released && app->irc_background.len))
             break;
         bool ready = false;
         for (size_t i = 0u; i < app->session.process_count; ++i)
