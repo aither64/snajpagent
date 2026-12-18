@@ -22,7 +22,7 @@ import unittest
 import uuid
 
 from store_history import journal_frames, read_events
-from test_history_helper import ProtectedHistoryTests
+from test_history_helper import ProtectedHistoryTests, event_timestamp
 from test_managed_irc import RELEASE, RELEASED
 from test_managed_team_irc import CLIENT, HOST, RUN, RUNNING, ManagedTeamIRCTests, command
 from test_provider_https import event, response, tool_response
@@ -396,6 +396,23 @@ operator_nick = operator_{name}
             expected["completed_at_ms"] = ended["time_ms"]
         self.assertEqual(page["request"]["timing"], 1)
         self.assertEqual(page["timing"], expected)
+
+    def assert_row_timestamps(self, events, page):
+        events = {event["seq"]: event for event in events
+                  if event["seq"] <= page["page_watermark"]["seq"]}
+        terminal = {event["data"]["response_id"]: event for event in events.values()
+                    if event["type"] in ("response_completed", "response_interrupted")}
+        for row in page["rows"]:
+            parts = row["id"].split("/")
+            if parts[0] == "event":
+                event = events[int(parts[1])]
+                self.assertEqual(event["type"], parts[2])
+            else:
+                event = terminal.get(parts[0])
+                if event is None:
+                    self.assertNotIn("timestamp", row)
+                    continue
+            self.assertEqual(row["timestamp"], event_timestamp(event))
 
     def assert_masked(self, value):
         for literal in (GATEWAY_KEY, CODEX_KEY, RENEWED_KEY, REFRESH_KEY, ACCOUNT):
@@ -894,6 +911,9 @@ operator_nick = operator_{name}
         refusal = self.protected(solo, latest, anchor, live=True, through=frozen["seq"],
                                  before=receipt["seq"], timing=True)
         self.assertEqual(refusal, {"type": "error", "code": "invalid"})
+        events = read_events(solo[1])
+        for page in (first_page, working_page, complete, older):
+            self.assert_row_timestamps(events, page)
 
     def test_strict_history_keeps_messages_in_a_long_tool_turn(self):
         self.server.long_tools = True
@@ -915,6 +935,7 @@ operator_nick = operator_{name}
         ])
         self.assertIsNone(page["final"])
         self.assert_turn_timing(journal, page, "turn_completed")
+        self.assert_row_timestamps(read_events(journal), page)
 
     def test_public_display_reads_active_and_closed_long_turn(self):
         self.assert_public_display_retains_history(failed=False)
@@ -925,7 +946,10 @@ operator_nick = operator_{name}
     def test_public_display_reads_frozen_page_after_overflow_and_cancel(self):
         self.assert_public_display_retains_history(failed=False, preview_items=101)
 
-    def assert_public_display_retains_history(self, *, failed, preview_items=1):
+    def test_public_display_preserves_row_times_across_pages(self):
+        self.assert_public_display_retains_history(failed=False, pages_only=True)
+
+    def assert_public_display_retains_history(self, *, failed, preview_items=1, pages_only=False):
         self.server.long_tools = True
         self.server.held_prefix_items = preview_items
         self.server.gateway_release.clear()
@@ -946,6 +970,7 @@ operator_nick = operator_{name}
 
         text_sha = hashlib.sha256(lead[6].encode()).hexdigest()
         inputs = [f"{initial}:{text_sha}\n"]
+        displayed = []
 
         def display(bound, *, frozen=None, before=0, valid_inputs=True):
             input_sha = hashlib.sha256("".join(inputs).encode()).hexdigest() if valid_inputs else (
@@ -969,6 +994,7 @@ operator_nick = operator_{name}
             self.assertEqual(ready, {"type": "display_ready", "session": journal.parent.name})
             if page["type"] == "protected_public_page":
                 self.assertEqual((page["request"], page["page_watermark"]), (request, frozen))
+                displayed.append(page)
             return page
 
         def send_after(bound, text):
@@ -986,7 +1012,7 @@ operator_nick = operator_{name}
         working = display(self.watermark(active["state"]))
         self.assertEqual(working["type"], "protected_public_page", working)
         self.assert_turn_timing(journal, working)
-        self.assertEqual(working["rows"][0], {
+        self.assertEqual({key: value for key, value in working["rows"][0].items() if key != "timestamp"}, {
             "id": f"event/{initial}/input_received", "role": "user",
             "text": "fixture Team input <redacted:secret> then <redacted:secret>"})
         self.assertIsNone(working["final_id"])
@@ -1024,7 +1050,7 @@ operator_nick = operator_{name}
         latest = display(followed)
         self.assertEqual(latest["type"], "protected_public_page", latest)
         self.assertEqual(latest["rows"][:3], closed["rows"])
-        self.assertEqual(latest["rows"][3], {
+        self.assertEqual({key: value for key, value in latest["rows"][3].items() if key != "timestamp"}, {
             "id": f"event/{seq}/input_received", "role": "user",
             "text": "Next public request <redacted:secret> then <redacted:secret>"})
         self.assert_turn_timing(journal, latest, "turn_completed")
@@ -1032,6 +1058,16 @@ operator_nick = operator_{name}
         self.assertEqual(len({row["id"] for row in latest["rows"]}), 5)
         self.assertEqual(latest["final_id"], latest["rows"][-1]["id"])
         self.assertEqual(display(followed, valid_inputs=False)["type"], "coverage_hold")
+
+        if pages_only:
+            older = display(followed, frozen=bound, before=bound["seq"])
+            self.assertEqual(older["type"], "protected_public_page")
+            self.assertEqual(older["rows"], closed["rows"])
+            self.assertEqual(display(followed), latest)
+            events = read_events(journal)
+            for page in displayed:
+                self.assert_row_timestamps(events, page)
+            return
 
         self.server.long_action = "fail" if failed else "correct_then_cancel"
         self.server.gateway_seen.clear()
@@ -1054,7 +1090,7 @@ operator_nick = operator_{name}
                 self.assertEqual(preview["rows"][-1]["text"], "Pending <redacted:secret>")
             else:
                 self.assertEqual(preview["rows"][:-1], latest["rows"])
-                self.assertEqual(preview["rows"][-1], {
+                self.assertEqual({key: value for key, value in preview["rows"][-1].items() if key != "timestamp"}, {
                     "id": f"event/{seq}/input_received", "role": "user",
                     "text": "Unsuccessful public request"})
             self.assertEqual(preview["final_id"], latest["final_id"])
@@ -1072,10 +1108,13 @@ operator_nick = operator_{name}
         newest = display(after_close)
         self.assertEqual(newest["type"], "protected_public_page", newest)
         self.assertEqual(newest["rows"][:-1], latest["rows"])
-        self.assertEqual(newest["rows"][-1], {
+        self.assertEqual({key: value for key, value in newest["rows"][-1].items() if key != "timestamp"}, {
             "id": f"event/{seq}/input_received", "role": "user",
             "text": "Unsuccessful public request"})
         self.assertEqual(newest["final_id"], latest["final_id"])
+        events = read_events(journal)
+        for page in displayed:
+            self.assert_row_timestamps(events, page)
 
         key = root / "key"
         key.write_text("changed-fixture-key\n")

@@ -2057,6 +2057,35 @@ protected_pair_before(const struct protected_pager *pager, uint64_t sequence)
     return first;
 }
 
+static int
+set_row_timestamp(json_t *row, uint64_t milliseconds)
+{
+    time_t seconds = (time_t)(milliseconds / 1000u);
+    struct tm utc;
+    char timestamp[25u];
+    if (!milliseconds || (uint64_t)seconds != milliseconds / 1000u ||
+        !snag_gmtime(&seconds, &utc) || utc.tm_year > 8099 ||
+        strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%S", &utc) != 19u) {
+        return 0;
+    }
+    snprintf(timestamp + 19u, sizeof(timestamp) - 19u, ".%03uZ",
+        (unsigned)(milliseconds % 1000u));
+    return json_object_set_new(row, "timestamp", json_string(timestamp));
+}
+
+static int
+protected_row_time(struct protected_pager *pager, uint64_t sequence, struct snag_buf *scratch,
+    uint64_t *milliseconds)
+{
+    struct snag_binary_record event;
+    struct snag_binary_anchor before, after;
+    if (snag_history_scan_record(pager->scan, sequence, scratch, &event, &before, &after) < 0) {
+        return -1;
+    }
+    *milliseconds = event.timestamp_ms;
+    return 0;
+}
+
 static json_t *
 protected_pair_row(const json_t *record, const char *role)
 {
@@ -2134,7 +2163,14 @@ protected_page_pair(struct protected_pager *pager, const struct protected_pair *
     *user = protected_pair_row(json_object_get(data, "input"), "user");
     *assistant = protected_pair_row(json_array_get(json_object_get(data, "rows"), 0u), "assistant");
     json_decref(data);
-    return *proof && *user && *assistant ? 0 : snag_errno(ENOMEM);
+    if (!*proof || !*user || !*assistant) return snag_errno(ENOMEM);
+    uint64_t milliseconds;
+    if (protected_row_time(pager, pair->input, scratch, &milliseconds) < 0 ||
+        set_row_timestamp(*user, milliseconds) < 0 ||
+        protected_row_time(pager, pair->receipt - 1u, scratch, &milliseconds) < 0) {
+        return -1;
+    }
+    return set_row_timestamp(*assistant, milliseconds);
 }
 
 static int
@@ -2162,11 +2198,19 @@ protected_page_group(struct protected_pager *pager, const struct protected_pair 
         if (!items || !*rows) goto done;
         size_t i;
         json_t *item;
+        uint64_t prior_source = 0u, milliseconds = 0u;
         json_array_foreach((json_t *)source, i, item) {
+            /* The verified receipt distinguishes the originating event from
+             * the consumption position of queued input and steering. */
+            uint64_t origin;
+            if (snag_json_integer_u64(item, "source", &origin) < 0 || !origin) goto done;
+            if (origin != prior_source &&
+                protected_row_time(pager, origin, scratch, &milliseconds) < 0) goto done;
+            prior_source = origin;
             json_t *identity = json_pack("{s:O,s:O,s:O}", "seq", json_object_get(item, "seq"),
                 "id", json_object_get(item, "id"), "role", json_object_get(item, "role"));
             json_t *row = protected_pair_row(item, snag_json_string(item, "role"));
-            if (!identity || !row) {
+            if (!identity || !row || set_row_timestamp(row, milliseconds) < 0) {
                 json_decref(identity);
                 json_decref(row);
                 goto done;
@@ -2963,7 +3007,7 @@ display_add(struct display_page *page, uint64_t seq, json_t *rows)
 }
 
 static int
-display_terminal(struct display_page *page, uint64_t seq, const json_t *data)
+display_terminal(struct display_page *page, uint64_t seq, uint64_t milliseconds, const json_t *data)
 {
     struct forward_history *response = &page->response;
     const struct snag_config *config = &page->source->config;
@@ -3005,7 +3049,11 @@ display_terminal(struct display_page *page, uint64_t seq, const json_t *data)
     const json_t *raw;
     json_array_foreach(terminal, i, raw) {
         json_t *row = protected_pair_row(raw, "assistant");
-        if (!row || json_array_append_new(rows, row) < 0) goto done;
+        if (!row || set_row_timestamp(row, milliseconds) < 0) {
+            json_decref(row);
+            goto done;
+        }
+        if (json_array_append_new(rows, row) < 0) goto done;
     }
     rc = display_add(page, seq, rows);
 done:
@@ -3015,8 +3063,8 @@ done:
 }
 
 static int
-display_input(struct display_page *page, uint64_t seq, const struct snag_binary_anchor *before,
-    const json_t *data)
+display_input(struct display_page *page, uint64_t seq, uint64_t milliseconds,
+    const struct snag_binary_anchor *before, const json_t *data)
 {
     const json_t *value = json_object_get(data, "text");
     const char *text = json_string_value(value);
@@ -3049,7 +3097,8 @@ display_input(struct display_page *page, uint64_t seq, const struct snag_binary_
         json_pack("[{s:s,s:s,s:s#}]", "id", id, "role", "user",
             "text", (const char *)masked.data, masked.len);
     snag_buf_free(&masked);
-    rc = rows ? display_add(page, seq, rows) : -1;
+    rc = rows && set_row_timestamp(json_array_get(rows, 0u), milliseconds) == 0 ?
+        display_add(page, seq, rows) : -1;
     json_decref(rows);
     return rc;
 }
@@ -3091,7 +3140,7 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
     if (forward_timed_out(response)) return snag_errno(ETIMEDOUT);
     if (!type) return 0;
     if (!strcmp(type, "input_received")) {
-        if (display_input(page, seq, &before->before, data) < 0) return -1;
+        if (display_input(page, seq, record->timestamp_ms, &before->before, data) < 0) return -1;
     } else if (!strcmp(type, "input_cancelled")) {
         if (!page->input || page->turn[0]) return snag_errno(ENOTSUP);
         page->input = 0u;
@@ -3113,7 +3162,7 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
     } else if (!strcmp(type, "response_output")) {
         if (forward_fragment(response, data) < 0) return -1;
     } else if (!strcmp(type, "response_completed")) {
-        if (display_terminal(page, seq, data) < 0) return -1;
+        if (display_terminal(page, seq, record->timestamp_ms, data) < 0) return -1;
         memcpy(page->completed_response, response->response_id, sizeof(page->completed_response));
         forward_clear(response, FORWARD_OK);
     } else if (response_closed(type)) {

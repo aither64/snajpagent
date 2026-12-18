@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Verify private history using synthetic native journals and loopback transport."""
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -31,6 +32,12 @@ from tmux_terminal import FakeResponses, write_irc_config
 
 
 TRANSPORT = Path(__file__).resolve().with_name("snajpagent-transport")
+
+
+def event_timestamp(event):
+    seconds, fraction = divmod(event["time_ms"], 1000)
+    stamp = datetime.fromtimestamp(seconds, timezone.utc).replace(microsecond=fraction * 1000)
+    return stamp.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 MANAGED_FRONTEND_CUSTODIAN = r"""
@@ -3384,7 +3391,15 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         pager = self.open_protected(root, dotdir, sid, values)
         first_pairs = warm_cold(first_bound)
         self.assertEqual(first_pairs["type"], "protected_pairs_page")
-        self.assertEqual(first_pairs["rows"], initial["rows"])
+
+        def dated_rows(page, index, rows):
+            proof = page["proofs"][index]
+            events = {event["seq"]: event for event in read_events(journal)}
+            positions = proof["input"]["seq"], proof["terminal"]["seq"]
+            return [dict(row, timestamp=event_timestamp(events[seq]))
+                    for row, seq in zip(rows, positions, strict=True)]
+
+        self.assertEqual(first_pairs["rows"], dated_rows(first_pairs, 0, initial["rows"]))
         self.assertEqual(len(first_pairs["proofs"]), 1)
 
         state = owner.states[-1] if owner.states else owner.until("state")["state"]
@@ -3569,12 +3584,12 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         self.assertEqual(len(spare_page["rows"]), 4)
         self.assertEqual(spare_page["rows"][:2], first_pairs["rows"])
         self.assertEqual(spare_page["proofs"][:1], first_pairs["proofs"])
-        self.assertEqual(spare_page["rows"][2:], [
+        self.assertEqual(spare_page["rows"][2:], dated_rows(spare_page, 1, [
             {"id": f"event/{sent['seq']}/input_received", "role": "user",
              "text": "follow up <redacted:secret> then <redacted:secret>"},
             {"id": spare_page["proofs"][1]["response"] + "/0", "role": "assistant",
              "text": "answer <redacted:secret> then <redacted:secret>"},
-        ])
+        ]))
 
         end_state = owner.until("state", lambda message:
             not message["state"]["active"] and message["state"]["seq"] >= spare_bound["seq"])["state"]
@@ -3621,12 +3636,12 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         self.assertEqual(len(final_page["rows"]), 6)
         self.assertEqual(final_page["rows"][:4], spare_page["rows"])
         self.assertEqual(final_page["proofs"][:2], spare_page["proofs"])
-        self.assertEqual(final_page["rows"][4:], [
+        self.assertEqual(final_page["rows"][4:], dated_rows(final_page, 2, [
             {"id": f"event/{final['seq']}/input_received", "role": "user",
              "text": "follow up <redacted:secret> then <redacted:secret>"},
             {"id": final_page["proofs"][2]["response"] + "/0", "role": "assistant",
              "text": "answer <redacted:secret> then <redacted:secret>"},
-        ])
+        ]))
         self.assertFalse(final_page["more"])
         self.assertEqual(final_page["next_before"], 0)
         encoded_rows = json.dumps(final_page["rows"])
