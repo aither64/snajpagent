@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Recover masked public Team room history from a verified managed lead
+  journal after first-turn compaction.
+
 - Keep completed public messages visible in managed gateway History during
   first-turn compaction with Team activity.
 
