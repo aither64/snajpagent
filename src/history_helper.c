@@ -8,9 +8,11 @@
 #include "json.h"
 #include "protected_turn.h"
 #include "secret_source.h"
+#include "session_view.h"
 #include "store.h"
 #include "store_binary_legacy.h"
 #include "store_internal.h"
+#include "ui.h"
 #include "vm_public.h"
 #include "vm_reader.h"
 
@@ -2900,6 +2902,8 @@ struct display_source {
     snag_file_info auth_directory, config_file;
     char revision[SNAG_AUTH_REVISION_MAX + 1u];
     const char *auth_path, *config_path;
+    const json_t *room;
+    struct snag_irc_conversation_target room_target;
     uint64_t initial;
 };
 
@@ -2944,6 +2948,19 @@ display_sources_current(const struct display_source *source)
 }
 
 static bool
+display_room_setup(struct display_source *source)
+{
+    const json_t *room = source->room;
+    const char *instance = protected_id(room, "instance");
+    struct snag_irc_conversation_target *target = &source->room_target;
+    return snag_json_exact_keys(room, "instance route") && instance &&
+        snag_irc_conversation_read(json_object_get(room, "route"), target) == 0 &&
+        target->kind == SNAG_IRC_CHANNEL && target->identity == SNAG_IRC_OPERATOR &&
+        !strcmp(target->room, "#team") && !strncmp(target->endpoint, "team/", 5u) &&
+        snag_hex_is_lower(target->endpoint + 5u, SNAG_ID_HEX_LEN);
+}
+
+static bool
 display_source_open(struct display_source *source, const json_t *setup, const char *dotdir)
 {
     const char *path = snag_json_string(setup, "config");
@@ -2952,8 +2969,10 @@ display_source_open(struct display_source *source, const json_t *setup, const ch
     struct protected_file directory;
     source->config_path = path;
     source->auth_path = snag_json_string(setup, "auth_dir");
-    if (!snag_json_exact_keys(setup,
-            "config config_sha256 auth_dir auth_directory auth_revision_sha256 initial_seq") ||
+    source->room = json_object_get(setup, "room");
+    if (!snag_json_arg_keys(setup,
+            "config config_sha256 auth_dir auth_directory auth_revision_sha256 initial_seq",
+            "room", NULL, 0u) || (source->room && !display_room_setup(source)) ||
         !path || path[0] != '/' || !digest || !snag_hex_is_lower(digest, SNAG_SHA256_HEX_LEN) ||
         !login_witness || !snag_hex_is_lower(login_witness, SNAG_SHA256_HEX_LEN) ||
         !source->auth_path || !read_protected_file(json_object_get(setup, "auth_directory"),
@@ -2990,28 +3009,40 @@ struct display_group {
     size_t bytes;
 };
 
+struct display_rows {
+    struct display_group groups[SNAG_HISTORY_ROWS];
+    size_t count, rows, bytes;
+    bool more;
+};
+
+struct display_room {
+    struct display_rows pending;
+    json_t *seen;
+    bool endpoint_seen, compact_started_inside, compacted_inside;
+};
+
 struct display_page {
     const struct display_source *source;
     struct forward_history response;
     struct history_turn_timing timing;
     struct snag_protected_turn irc;
     json_t *admitted;
-    struct display_group groups[SNAG_HISTORY_ROWS];
+    struct display_rows visible;
+    struct display_room room;
     struct snag_binary_anchor boundary;
     struct snag_sha256 inputs;
-    uint64_t through, before, input;
-    size_t count, rows, bytes;
+    uint64_t through, before, input, turn_started;
     char turn[SNAG_ID_HEX_LEN + 1u], final_item[SNAG_ID_HEX_LEN + 1u];
     char completed_response[SNAG_ID_HEX_LEN + 1u];
     char compact[SNAG_ID_HEX_LEN + 1u], summary[SNAG_ID_HEX_LEN + 1u];
     char compact_source[SNAG_SHA256_HEX_LEN + 1u], compact_scope[SNAG_SHA256_HEX_LEN + 1u];
     uint64_t compact_source_seq, summary_seq;
     char candidate_final[SNAG_ID_HEX_LEN + 24u], final_id[SNAG_ID_HEX_LEN + 24u];
-    bool more, gateway_proved, input_seen, cancelled, timed;
+    bool gateway_proved, input_seen, cancelled, timed;
 };
 
 static int
-display_add(struct display_page *page, uint64_t seq, json_t *rows)
+display_add(struct display_rows *window, uint64_t seq, json_t *rows, bool timed)
 {
     size_t count = json_array_size(rows);
     if (!count) return 0;
@@ -3031,21 +3062,77 @@ display_add(struct display_page *page, uint64_t seq, json_t *rows)
     size_t timestamp_budget = budget - SNAG_HISTORY_TIMING_REPLY_BYTES;
     if (size > timestamp_budget)
         size -= omit_row_timestamps(rows, size - timestamp_budget);
-    if (page->timed) budget = timestamp_budget;
+    if (timed) budget = timestamp_budget;
     if (size > budget || count > SNAG_HISTORY_ROWS) return snag_errno(E2BIG);
-    while (page->rows + count > SNAG_HISTORY_ROWS || page->bytes + size > budget) {
-        struct display_group *first = &page->groups[0];
-        page->rows -= json_array_size(first->rows);
-        page->bytes -= first->bytes;
+    while (window->rows + count > SNAG_HISTORY_ROWS || window->bytes + size > budget) {
+        struct display_group *first = &window->groups[0];
+        window->rows -= json_array_size(first->rows);
+        window->bytes -= first->bytes;
         json_decref(first->rows);
-        --page->count;
-        memmove(page->groups, page->groups + 1u, page->count * sizeof(*first));
-        page->more = true;
+        --window->count;
+        memmove(window->groups, window->groups + 1u, window->count * sizeof(*first));
+        window->more = true;
     }
-    page->groups[page->count++] = (struct display_group){json_incref(rows), seq, size};
-    page->rows += count;
-    page->bytes += size;
+    window->groups[window->count++] = (struct display_group){json_incref(rows), seq, size};
+    window->rows += count;
+    window->bytes += size;
     return 0;
+}
+
+static void
+display_clear(struct display_rows *window)
+{
+    for (size_t i = 0u; i < window->count; ++i) json_decref(window->groups[i].rows);
+    window->count = window->rows = window->bytes = 0u;
+    window->more = false;
+}
+
+static int
+display_room_promote(struct display_page *page)
+{
+    struct display_rows *pending = &page->room.pending;
+    if (pending->more) {
+        display_clear(&page->visible);
+        page->visible.more = true;
+    }
+    for (size_t i = 0u; i < pending->count; ++i) {
+        const struct display_group *group = &pending->groups[i];
+        if (display_add(&page->visible, group->seq, group->rows, false) < 0) return -1;
+    }
+    display_clear(pending);
+    return 0;
+}
+
+static int
+display_room_event(struct display_page *page, const struct snag_irc_event *event,
+    const json_t *data, uint64_t seq)
+{
+    const struct snag_irc_conversation_target *target = &page->source->room_target;
+    bool chat = event->kind == SNAG_IRC_MESSAGE || event->kind == SNAG_IRC_NOTICE;
+    if (!event->routed || event->route.kind != SNAG_IRC_CHANNEL ||
+        strcmp(target->endpoint, event->endpoint) ||
+        !snag_irc_name_equal(target->casemapping, target->room, event->room))
+        return 0;
+    page->room.endpoint_seen = true;
+    if (event->route.direction != SNAG_IRC_INCOMING ||
+        (chat ? !event->sequence : event->kind != SNAG_IRC_HISTORY_READY))
+        return 0;
+    if (chat) {
+        /* Keep the same durable row when a stream entry repeats across pages. */
+        char key[SNAG_ID_HEX_LEN + 24u];
+        (void)snprintf(key, sizeof(key), "%s/%" PRIu64, event->stream, event->sequence);
+        if (json_object_get(page->room.seen, key)) return 0;
+        if (json_object_set_new(page->room.seen, key, json_true()) < 0) return -1;
+    }
+    if (page->before && seq >= page->before) return 0;
+    json_t *row = snag_ui_irc_history_row(event, data, seq, page->response.secrets,
+        page->response.deadline);
+    json_t *rows = json_array();
+    int rc = row && rows && json_array_append(rows, row) == 0 ?
+        display_add(&page->room.pending, seq, rows, false) : -1;
+    json_decref(row);
+    json_decref(rows);
+    return rc;
 }
 
 static bool
@@ -3090,6 +3177,7 @@ display_terminal(struct display_page *page, uint64_t seq, uint64_t milliseconds,
         }
     }
     if (ordinal < response->count) return snag_errno(EBADMSG);
+    if (page->source->room) return display_room_promote(page);
     if (seq > page->through || (page->before && seq >= page->before)) return 0;
     json_t *terminal = snag_vm_terminal_rows(data, response->secrets, response->deadline);
     json_t *rows = json_array();
@@ -3104,7 +3192,7 @@ display_terminal(struct display_page *page, uint64_t seq, uint64_t milliseconds,
         }
         if (json_array_append_new(rows, row) < 0) goto done;
     }
-    rc = display_add(page, seq, rows);
+    rc = display_add(&page->visible, seq, rows, page->timed);
 done:
     json_decref(terminal);
     json_decref(rows);
@@ -3136,7 +3224,8 @@ display_input(struct display_page *page, uint64_t seq, uint64_t milliseconds,
     snag_sha256_update(&page->inputs, line, (size_t)bytes);
     page->input = seq;
     page->input_seen = true;
-    if (seq > page->through || (page->before && seq >= page->before)) return 0;
+    if (page->source->room || seq > page->through || (page->before && seq >= page->before))
+        return 0;
     struct snag_buf masked = {.max = SNAG_VM_PREVIEW_BYTES};
     int rc = snag_vm_terminal_preview(&masked, text, json_string_length(value),
         page->response.secrets, page->response.deadline);
@@ -3147,7 +3236,7 @@ display_input(struct display_page *page, uint64_t seq, uint64_t milliseconds,
             "text", (const char *)masked.data, masked.len);
     snag_buf_free(&masked);
     rc = rows && set_row_timestamp(json_array_get(rows, 0u), milliseconds) == 0 ?
-        display_add(page, seq, rows) : -1;
+        display_add(&page->visible, seq, rows, page->timed) : -1;
     json_decref(rows);
     return rc;
 }
@@ -3156,7 +3245,8 @@ static int
 display_preview(struct display_page *page, uint64_t seq)
 {
     struct forward_history *response = &page->response;
-    if (!response->count || page->before || page->cancelled || response->status != FORWARD_OK)
+    if (page->source->room || !response->count || page->before || page->cancelled ||
+        response->status != FORWARD_OK)
         return 0;
     json_t *rows = json_array();
     if (!rows) return -1;
@@ -3173,7 +3263,7 @@ display_preview(struct display_page *page, uint64_t seq)
         snag_buf_free(&text);
         rc = row ? json_array_append_new(rows, row) : -1;
     }
-    if (!rc) rc = display_add(page, seq, rows);
+    if (!rc) rc = display_add(&page->visible, seq, rows, page->timed);
     json_decref(rows);
     return rc;
 }
@@ -3203,6 +3293,7 @@ display_compaction(struct display_page *page, uint64_t seq, const char *type, co
             (source_seq <= page->summary_seq && !string_is(data, "reason", "reduce")))
             return snag_errno(ENOTSUP);
         page->compact_source_seq = source_seq;
+        page->room.compact_started_inside = page->turn[0] && source_seq >= page->turn_started;
         memcpy(page->compact, id, sizeof(page->compact));
         memcpy(page->compact_source, source, sizeof(page->compact_source));
         memcpy(page->compact_scope, scope, sizeof(page->compact_scope));
@@ -3218,6 +3309,7 @@ display_compaction(struct display_page *page, uint64_t seq, const char *type, co
             !string_is(data, "output_sha256", digest))
             return snag_errno(EBADMSG);
         page->summary_seq = page->compact_source_seq;
+        page->room.compacted_inside |= page->room.compact_started_inside;
         memcpy(page->summary, page->compact, sizeof(page->summary));
     }
     page->compact[0] = '\0';
@@ -3232,6 +3324,7 @@ display_irc_record(struct display_page *page, uint64_t seq, const char *type, co
         if (snag_irc_event_record_read(type, data, &event) < 0 ||
             (event.input && (!event.routed || event.route.kind != SNAG_IRC_CHANNEL)))
             return snag_errno(ENOTSUP);
+        if (page->source->room && display_room_event(page, &event, data, seq) < 0) return -1;
         return snag_protected_turn_event(&page->irc, seq, type, data);
     }
     const json_t *steer = json_object_get(data, "steering");
@@ -3312,6 +3405,7 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
                 !string_is(data, "text", snag_json_string(page->irc.input, "text"))))
             return snag_errno(ENOTSUP);
         memcpy(page->turn, turn, sizeof(page->turn));
+        page->turn_started = seq;
         page->input = 0u;
         page->cancelled = false;
         json_decref(page->irc.input);
@@ -3378,6 +3472,48 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
     return seq == page->through ? display_preview(page, seq) : 0;
 }
 
+static json_t *
+display_reply(struct display_page *page, const char *id, const json_t *request)
+{
+    const json_t *room = page->source->room;
+    if (room && !page->turn[0] && display_room_promote(page) < 0) return NULL;
+    const struct display_rows *window = &page->visible;
+    json_t *rows = json_array();
+    if (!rows) return NULL;
+    for (size_t i = 0u; i < window->count; ++i) {
+        if (json_array_extend(rows, window->groups[i].rows) < 0) {
+            json_decref(rows);
+            return NULL;
+        }
+    }
+    json_int_t next = (json_int_t)(window->more ? window->groups[0].seq : 0u);
+    if (room) {
+        return json_pack("{s:s,s:s,s:s,s:O,s:O,s:O,s:o,s:I,s:b}",
+            "type", "irc_read", "status", "ok", "session", id,
+            "instance", json_object_get(room, "instance"), "watermark",
+            json_object_get(request, "watermark"), "route", json_object_get(room, "route"),
+            "rows", rows, "next_before", next, "more", window->more);
+    }
+    size_t i;
+    json_t *row;
+    const char *final_id = NULL;
+    json_array_foreach(rows, i, row) {
+        if (page->final_id[0] && string_is(row, "id", page->final_id)) {
+            final_id = page->final_id;
+            break;
+        }
+    }
+    json_t *result = json_pack("{s:s,s:s,s:O,s:o,s:o,s:I,s:b,s:o}",
+        "type", "protected_public_page", "session", id, "request", request, "page_watermark",
+        protection_bound(&page->boundary), "rows", rows, "next_before", next, "more", window->more,
+        "final_id", final_id ? json_string(final_id) : json_null());
+    if (result && page->timed && history_set_timing(result, &page->timing) < 0) {
+        json_decref(result);
+        return NULL;
+    }
+    return result;
+}
+
 static int
 read_display(struct snag_store *store, const char *id, const struct display_source *source,
     const json_t *request)
@@ -3390,6 +3526,7 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
     struct display_page *page = calloc(1u, sizeof(*page));
     if (!page) return -1;
     page->source = source;
+    if (source->room) page->room.seen = json_object();
     page->response.deadline = snag_monotonic_ms() + SNAG_FORWARD_TIMEOUT_MS;
     page->response.secrets = &masks;
     snag_sha256_init(&page->inputs);
@@ -3405,6 +3542,7 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
     page->timed = json_object_get(request, "timing") != NULL;
     if (!snag_json_arg_keys(request, "watermark directory journal through before input_sha256",
             "timing", NULL, 0u) || (page->timed && !number_is(request, "timing", 1u)) ||
+        (source->room && (!page->room.seen || page->timed)) ||
         !input_sha || !snag_hex_is_lower(input_sha, SNAG_SHA256_HEX_LEN) ||
         !read_watermark(json_object_get(request, "watermark"), &watermark) ||
         !read_protected_file(json_object_get(request, "directory"), &identity.directory) ||
@@ -3412,8 +3550,8 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
         snag_json_integer_u64(request, "through", &page->through) < 0 ||
         snag_json_integer_u64(request, "before", &page->before) < 0 ||
         page->through < source->initial || page->through >= watermark.next_seq ||
-        (page->timed && page->before) ||
-        (page->before ? page->before > page->through : page->through + 1u != watermark.next_seq))
+        (page->timed && page->before) || page->before > page->through ||
+        ((!page->before || source->room) && page->through + 1u != watermark.next_seq))
         goto done;
     scan = snag_history_scan_open(store, &view, id, &binary);
     if (!scan || !protected_source_matches(&view, &identity, NULL)) goto done;
@@ -3429,44 +3567,25 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
     char actual_inputs[SNAG_SHA256_HEX_LEN + 1u];
     snag_sha256_final_hex(&page->inputs, actual_inputs);
     if (rc || !page->gateway_proved || !page->input_seen ||
+        (source->room && (!page->room.endpoint_seen || !page->room.compacted_inside)) ||
         strcmp(input_sha, actual_inputs) || page->boundary.next_seq != page->through + 1u) {
         hold = forward_timed_out(&page->response) ? "limit" : "unsupported";
         goto done;
     }
-    json_t *rows = json_array();
-    json_t *result = rows ? json_pack("{s:s,s:s,s:O,s:o,s:O,s:I,s:b}",
-        "type", "protected_public_page", "session", id, "request", request, "page_watermark",
-        protection_bound(&page->boundary), "rows", rows, "next_before",
-        (json_int_t)(page->more ? page->groups[0].seq : 0u), "more", page->more) : NULL;
-    rc = result ? 0 : -1;
-    for (size_t i = 0u; !rc && i < page->count; ++i)
-        rc = json_array_extend(rows, page->groups[i].rows);
-    if (!rc) {
-        size_t i;
-        json_t *row;
-        const char *final_id = NULL;
-        json_array_foreach(rows, i, row) {
-            if (page->final_id[0] && string_is(row, "id", page->final_id)) {
-                final_id = page->final_id;
-                break;
-            }
-        }
-        rc = json_object_set_new(
-            result, "final_id", final_id ? json_string(final_id) : json_null());
-    }
-    if (!rc && page->timed) rc = history_set_timing(result, &page->timing);
-    if (!rc && json_dump_callback(result, append_json, &reply, JSON_COMPACT) == 0 &&
+    json_t *result = display_reply(page, id, request);
+    if (result && json_dump_callback(result, append_json, &reply, JSON_COMPACT) == 0 &&
         snag_buf_putc(&reply, '\n') == 0 && protected_source_matches(&view, &identity, NULL) &&
         snag_history_scan_check(scan, watermark.offset) == 0 && display_sources_current(source) &&
         !forward_timed_out(&page->response))
         hold = NULL;
     json_decref(result);
-    json_decref(rows);
 done:
     forward_clear(&page->response, FORWARD_OK);
     snag_protected_turn_close(&page->irc);
     json_decref(page->admitted);
-    for (size_t i = 0u; i < page->count; ++i) json_decref(page->groups[i].rows);
+    json_decref(page->room.seen);
+    display_clear(&page->room.pending);
+    display_clear(&page->visible);
     free(page);
     snag_history_scan_close(scan);
     snag_session_close(&view);
