@@ -513,6 +513,29 @@ reply echoes the exact request watermark even when working rows stop
 earlier. Rows remain ordered by journal sequence with exclusive Older
 cursors. Display supplies read access only.
 
+### Public display for a compacted Startup peer
+
+A qualified original managed peer supplies `startup` and `witness`
+in place of `initial_seq` in the private display setup. The Startup
+bound has `seq`, `end`, `sha256` and `context_sha256` as in protected
+Startup paging. The original credential witness bound has `seq`, `end`
+and `sha256`. Room and goal objective requests require their own setup.
+The caller retains the same verified peer and original config and auth
+proofs and supplies the SHA-256 of empty input for this peer scope.
+
+The helper verifies the creation record at sequence 1 and the credential
+witness bound in its pinned scan. Only checkpoint receipts, session
+naming and session options may intervene before the witness. The helper
+proves each turn through its typed channel input, dispatch, compaction
+and response events. Model input must refer to the same canonical Team
+channel. The native decoder checks turn instruction references. The
+display helper does not open them or include them in its reply. Pages
+contain committed masked assistant rows and fixed tool labels.
+Newest can return its timing and Activity sample. Earlier retains the
+same frozen `through` and exclusive `before` without timing or Activity.
+Use this display scope only for reading the admitted peer conversation.
+Startup-anchored strict coverage still governs protected receipt reads.
+
 ### Protected row timestamps
 
 Protected pairs, coding-turn and public display pages may include a row
