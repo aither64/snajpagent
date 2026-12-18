@@ -190,7 +190,7 @@ json_t *snag_ui_irc_history_row(const struct snag_irc_event *, const json_t *, u
     const struct snag_wire_secrets *, uint64_t deadline);
 json_t *snag_ui_irc_history_read(struct snag_session *,
     const struct snag_irc_conversation_target *, const json_t *,
-    const struct snag_wire_secrets *, uint64_t deadline);
+    const struct snag_wire_secrets *, uint64_t exclusive, uint64_t deadline);
 #endif
 int snag_ui_view_state(struct snag_ui *, const struct snag_session *);
 int snag_ui_view_state_tail(struct snag_ui *, const struct snag_session *, const json_t *);

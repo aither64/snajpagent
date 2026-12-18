@@ -110,6 +110,9 @@
 
 - Record a private native startup witness for managed recovery after host loss.
 
+- Keep earlier shared Team messages readable in protected room history during
+  an open response on supervised subscription and fallback sessions.
+
 - Keep protected History, follow-up messages and teamwork available after
   hosted search in a managed Team.
 
