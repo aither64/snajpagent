@@ -8217,11 +8217,14 @@ snag_app_protected_compact_prepare(struct app_state *app,
     if (!app->protected_turn.enabled) return false;
     char hash[SNAG_SHA256_HEX_LEN + 1u];
     size_t size;
+    const struct snag_session *session = &app->session;
     const struct snag_protected_turn *turn = &app->protected_turn.turn;
+    bool active_source = turn->turn_started && projection->source_seq >= turn->turn_started;
     if (exact_count || !protected_render_matches(app, projection) ||
-        !turn->last_close || !projection->source_seq ||
+        session->response_open || session->pending_call_count ||
+        (!turn->last_close && !active_source) || !projection->source_seq ||
         projection->source_seq >= projection->source.next_seq ||
-        (turn->turn_started && projection->source_seq >= turn->turn_started) ||
+        (active_source && (!session->active_turn || strcmp(turn->turn, session->active_turn_id))) ||
         snag_json_digest_bounded(projection->create_request.value, SNAG_CONTEXT_MAX_COMPACT,
             hash, &size) < 0 || size != projection->create_request.bytes ||
         strcmp(hash, projection->create_request.sha256)) {
