@@ -31,6 +31,8 @@ void snag_protected_turn_advance(struct snag_protected_turn *);
 int snag_protected_turn_event(struct snag_protected_turn *, uint64_t sequence,
     const char *type, const json_t *data);
 bool snag_protected_turn_can_withdraw_subscription(const struct snag_protected_turn *);
+json_t *snag_protected_turn_user_row(const struct snag_protected_turn *,
+    const struct snag_wire_secrets *, uint64_t);
 json_t *snag_protected_turn_rows(const struct snag_protected_turn *,
     const struct snag_wire_secrets *, const size_t *private_caption, uint64_t deadline);
 bool snag_protected_turn_rows_match(const struct snag_protected_turn *, const json_t *rows,

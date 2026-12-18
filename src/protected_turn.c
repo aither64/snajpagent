@@ -742,6 +742,44 @@ snag_protected_turn_advance(struct snag_protected_turn *turn)
     memcpy(turn->summary, summary, sizeof(turn->summary));
 }
 
+static json_t *
+protected_row(json_t *item, const struct snag_wire_secrets *literals,
+    const size_t *private_caption, uint64_t deadline)
+{
+    const json_t *text = json_object_get(item, "text");
+    const char *value = json_string_value(text);
+    size_t length = json_string_length(text);
+    struct snag_buf preview = {.max = SNAG_VM_PREVIEW_BYTES};
+    int rc = private_caption ?
+        snag_vm_private_caption(&preview, value, length, *private_caption, literals, deadline) :
+        snag_vm_terminal_preview(&preview, value, length, literals, deadline);
+    json_t *row = rc < 0 ? NULL : json_copy(item);
+    if (row && ((same(item, "role", "tool") && (preview.len != length ||
+            memcmp(preview.data, value, preview.len))) ||
+            json_object_set_new(row, "text",
+                json_stringn(preview.data ? (const char *)preview.data : "", preview.len)) < 0)) {
+        json_decref(row);
+        row = NULL;
+    }
+    snag_buf_free(&preview);
+    return row;
+}
+
+json_t *
+snag_protected_turn_user_row(const struct snag_protected_turn *turn,
+    const struct snag_wire_secrets *literals, uint64_t deadline)
+{
+    json_t *item = json_array_get(turn->items, 0u);
+    if (!turn->start || turn->outcome || !turn->input_seq || turn->input_irc ||
+        !same(item, "role", "user")) return NULL;
+    json_t *masked = protected_row(item, literals, NULL, deadline);
+    if (!masked) return NULL;
+    json_t *row = json_pack("{s:O,s:s,s:O}", "id", json_object_get(masked, "id"),
+        "role", "user", "text", json_object_get(masked, "text"));
+    json_decref(masked);
+    return row;
+}
+
 json_t *
 snag_protected_turn_rows(const struct snag_protected_turn *turn,
     const struct snag_wire_secrets *literals, const size_t *private_caption, uint64_t deadline)
@@ -755,25 +793,8 @@ snag_protected_turn_rows(const struct snag_protected_turn *turn,
     size_t i;
     json_t *item;
     json_array_foreach(turn->items, i, item) {
-        const json_t *text = json_object_get(item, "text");
-        struct snag_buf preview = {.max = SNAG_VM_PREVIEW_BYTES};
-        bool tool = same(item, "role", "tool");
-        const char *value = json_string_value(text);
-        size_t length = json_string_length(text);
-        int rc = private_caption && !i ?
-            snag_vm_private_caption(&preview, value, length, *private_caption, literals, deadline) :
-            snag_vm_terminal_preview(&preview, value, length, literals, deadline);
-        json_t *row = rc < 0 ? NULL : json_copy(item);
-        if (row && (!tool || (preview.len == json_string_length(text) &&
-                !memcmp(preview.data, json_string_value(text), preview.len))) &&
-            json_object_set_new(row, "text",
-                json_stringn(preview.data ? (const char *)preview.data : "", preview.len)) == 0)
-            rc = json_array_append(rows, row);
-        else
-            rc = -1;
-        json_decref(row);
-        snag_buf_free(&preview);
-        if (rc < 0) {
+        json_t *row = protected_row(item, literals, i ? NULL : private_caption, deadline);
+        if (!row || json_array_append_new(rows, row) < 0) {
             json_decref(rows);
             return NULL;
         }

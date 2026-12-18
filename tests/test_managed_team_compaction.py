@@ -3,11 +3,15 @@
 """Verify protected first-turn compaction on a managed Team writer."""
 
 import json
+import threading
 import unittest
 import uuid
 
+from store_history import read_boundary
+from test_history_helper import ProtectedHistoryTests
 from test_managed_irc import ManagedIRCTests
 import test_managed_team_fallback as mixed
+from test_session_view import View
 from tmux_terminal import FakeResponses
 
 
@@ -168,7 +172,148 @@ class FirstCompactTests(mixed.ManagedTeamFallback):
         self.release_team(restored, peer)
 
 
+class PeerCaptionProvider(CompactProvider):
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.record(body)
+        if not self.credential(subscription=False):
+            return self.send_error(403)
+        if self.server.caption_phase == "setup":
+            return self.reply(mixed.response(text="Settled lead setup"))
+        if self.server.caption_phase == "irc":
+            self.hold("irc")
+            return self.reply(mixed.response(text="Settled peer IRC"))
+        if self.path == mixed.GATEWAY_PATH + "/compact":
+            self.hold("compact_again" if self.server.caption_seen["compact"].is_set() else "compact")
+            return self.reply({"object": "response.compaction", "output": [
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": SUMMARY}]},
+                {"type": "compaction", "encrypted_content": "fixture-opaque-summary"},
+            ]})
+        if self.path != mixed.GATEWAY_PATH:
+            return self.send_error(404)
+        for attempt, stage in enumerate(self.server.caption_tool_stages, 1):
+            if not self.server.caption_seen[stage].is_set():
+                self.hold(stage)
+                packet = mixed.tool_response(attempt, name="irc_state", arguments={})
+                events = [json.loads(line[6:]) for line in packet.splitlines()
+                          if line.startswith(b"data: ")]
+                events[-1]["response"]["usage"].update(input_tokens=20000, total_tokens=20003)
+                return self.reply(b"".join(mixed.event(event.pop("type"), **event) for event in events))
+        self.hold("final")
+        return self.reply(mixed.response(text="Settled peer Direct"))
+
+    def hold(self, stage):
+        self.server.caption_seen[stage].set()
+        if not self.server.caption_release[stage].wait(8):
+            raise TimeoutError("caption fixture did not release " + stage)
+
+
+class PeerCaptionTests(mixed.ManagedTeamFallback):
+    def launch(self, name, **options):
+        if name == "peer":
+            source = options["root"] / "frozen.ini"
+            source.write_text(source.read_text().replace(
+                "[provider codex-lb]\n", "[provider codex-lb]\nauto_compact_input_tokens = 10000\n"))
+        return super().launch(name, **options)
+
+    def peer_caption(self, prior_irc):
+        self.server.RequestHandlerClass = PeerCaptionProvider
+        self.server.caption_phase = "setup"
+        self.server.caption_tool_stages = ("first", "second") if prior_irc else ("first",)
+        stages = ("irc", "first", "compact", "second", "compact_again", "final")
+        self.server.caption_seen = {stage: threading.Event() for stage in stages}
+        self.server.caption_release = {stage: threading.Event() for stage in self.server.caption_seen}
+        for release in self.server.caption_release.values():
+            self.addCleanup(release.set)
+        lead, peer, _, _ = self.start_fixed_primary(None)
+        view, journal, *_ = peer
+        self.assertIn("direct_tail", view.capabilities["features"])
+        self.assertNotIn("direct_tail", lead[0].capabilities["features"])
+        observer = View(journal.parent)
+        self.addCleanup(observer.close)
+        startup = view.states[-1]["startup"]
+
+        def live_tail(bound, **overrides):
+            return ProtectedHistoryTests.live_tail(self, observer, bound, **overrides)
+
+        def held_cut(stage):
+            self.assertTrue(self.server.caption_seen[stage].wait(8), stage)
+            bound = read_boundary(journal)
+            ProtectedHistoryTests.wait_tail_state(observer, bound)
+            return bound
+
+        if prior_irc:
+            self.server.caption_phase = "irc"
+            route = self.joined_room(lead)
+            self.send_room(lead, "peer: Check the prior role history", route)
+            self.assertEqual(live_tail(held_cut("irc"))["status"], "empty")
+            self.server.caption_release["irc"].set()
+            view.until("state", lambda message:
+                not message["state"]["active"] and
+                message["state"].get("last_completed_response", {}).get("seq", 0) > startup["seq"])
+        preceding = read_boundary(journal)
+        ProtectedHistoryTests.wait_tail_state(view, preceding)
+        self.assertEqual(live_tail(preceding)["status"], "empty")
+        self.server.caption_phase = "direct"
+        prompt = f"Peer Direct {mixed.GATEWAY_KEY} then {mixed.CODEX_KEY}"
+        send = view.direct_request(prompt, preceding)
+        view.send(**send)
+        receipt = view.result(send["id"])
+        self.assertEqual((receipt["status"], receipt["seq"]), ("committed", preceding["seq"] + 1))
+        first_cut = held_cut("first")
+        first = next(event for event in mixed.read_events(journal)
+                     if event["seq"] > receipt["seq"] and event["type"] == "response_started")
+        expected = {
+            "preceding": preceding, "input_seq": receipt["seq"], "origin": "submit",
+            "request": receipt["id"], "turn_id": first["data"]["turn_id"],
+            "response_id": first["data"]["response_id"], "policy": 1,
+            "user": {"id": f"event/{receipt['seq']}/input_received", "role": "user",
+                     "text": "Peer Direct <redacted:secret> then <redacted:secret>"},
+            "phase": "active", "end_seq": None, "preview": None,
+        }
+        self.assertEqual(live_tail(first_cut)["tail"], expected)
+        self.assertEqual(live_tail(first_cut, session=lead[0].capabilities["session"])["status"], "conflict")
+        self.server.caption_release["first"].set()
+        compact_cut = held_cut("compact")
+        self.assertEqual(live_tail(compact_cut)["tail"], expected)
+        self.server.caption_release["compact"].set()
+        if prior_irc:
+            # The first compact can cover the older IRC group. Cover the
+            # Direct turn's own response and tools in the next compact.
+            self.assertEqual(live_tail(held_cut("second"))["tail"], expected)
+            self.server.caption_release["second"].set()
+            self.assertEqual(live_tail(held_cut("compact_again"))["tail"], expected)
+            self.server.caption_release["compact_again"].set()
+        final_cut = held_cut("final")
+        self.assertEqual(live_tail(final_cut)["tail"], expected)
+        self.assertEqual(live_tail(compact_cut)["status"], "conflict")
+        self.server.caption_release["final"].set()
+        idle = observer.until("state", lambda message: not message["state"]["active"])["state"]
+        self.assertEqual(live_tail(self.watermark(idle))["status"], "empty")
+        events = mixed.read_events(journal)
+        started = next(event for event in events if event["seq"] > receipt["seq"] and event["type"] == "turn_started")
+        compacted = [event for event in events if event["seq"] > started["seq"] and event["type"] == "compaction_started"]
+        self.assertTrue(any(event["data"]["source_seq"] >= started["seq"] for event in compacted))
+        self.assertEqual([event["seq"] for event in events if event["type"] == "input_received"], [receipt["seq"]])
+        cut, anchor = self.watermark(idle), {"startup": startup}
+        page = self.protected(peer, cut, anchor)
+        self.assertEqual(page["type"], "protected_turns_page", page.get("reason"))
+        self.assertEqual([proof["v"] for proof in page["proofs"]], [4] * (1 + prior_irc))
+        user, = [row for row in page["rows"] if row["role"] == "user"]
+        self.assertEqual({key: user[key] for key in expected["user"]}, expected["user"])
+        self.release_team(lead, peer)
+
+    def test_caption_on_first_peer_direct(self):
+        self.peer_caption(False)
+
+    def test_caption_on_peer_direct_after_irc(self):
+        self.peer_caption(True)
+
+
 if __name__ == "__main__":
-    suite = unittest.TestSuite([FirstCompactTests("test_first_turn_keeps_coverage_after_compaction")])
+    suite = unittest.TestSuite([FirstCompactTests("test_first_turn_keeps_coverage_after_compaction"),
+                                PeerCaptionTests("test_caption_on_first_peer_direct"),
+                                PeerCaptionTests("test_caption_on_peer_direct_after_irc")])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     raise SystemExit(not result.wasSuccessful() or bool(result.skipped))

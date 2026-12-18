@@ -111,6 +111,9 @@
 - Let a supervisor start a managed Fork with ordered, independent inherited
   conversations for the lead and each peer.
 
+- Show a masked direct input while a qualified managed Team peer is working,
+  including during protected compaction.
+
 - Keep protected History and follow-up messages available when a managed Team
   compacts its first turn between responses.
 
