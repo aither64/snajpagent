@@ -349,8 +349,11 @@ competing work, pending controls or recovery holds. If the owner has reserved
 the first input, only the original request can supply it. The controller lease
 covers the authoritative frontier check and the ordinary `input_received`
 append, including the admission used for protected direct provenance.
-Existing checkpoint upkeep may advance the frontier before staging the input.
-In that case the attempt is stale and the checkpoint alone remains committed.
+A settled managed writer runs due checkpoint upkeep after rendering a
+completed turn and appending any required protected projections, before it
+publishes the next idle watermark. When upkeep is still due at input staging,
+it can advance the watermark. The owner rejects that stale request and
+retains the checkpoint alone.
 The operation preserves drafts and never falls through to steering or queueing.
 
 With the same capability, once the owner commits the cancellation and records

@@ -1207,6 +1207,8 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     bool private_bound = false;
     bool turn_close = app->protected_turn.enabled &&
         snag_string_in(type, "turn_completed turn_completed_silent turn_interrupted");
+    bool checkpoint_after_close = app->managed_owner && app->ui.submit_direct &&
+        !strcmp(type, "turn_completed");
     json_t *turn_receipt = turn_close ? protected_turn_stage(app, type, data) : NULL;
     if (private_chat && (!app->irc_supervised || json_is_true(json_object_get(data, "input"))) &&
         app->protected_turn.enabled)
@@ -1422,6 +1424,7 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
                 &app->session, seq, app->ui.view_instance, turn_receipt) :
             app->protected_turn.clean_projection ? 0 : 1;
         if (projection) {
+            checkpoint_after_close = false;
             protected_turn_hold(app);
             if (projection < 0) {
                 managed_subscription_protection_lost(app);
@@ -1477,6 +1480,16 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     /* Chunk durability must not insert debug notices inside the public text. */
     if (private_irc || !strcmp(type, "response_output")) return 0;
     if (present_committed_event(app, type, seq, error, error_size) < 0) return -1;
+#if SNAJPAGENT_VM
+    /* Finish due upkeep after the close and its projection, before an owner
+     * pump can advertise the next idle input boundary. */
+    if (checkpoint_after_close) {
+        bool tail_current = app->direct_tail.input_seq &&
+            direct_tail_current(&app->direct_tail, &app->session);
+        if (snag_session_checkpoint_after_turn(&app->session) && tail_current)
+            app->direct_tail.bound = direct_tail_bound(&app->session);
+    }
+#endif
     /* Accounting and its display projection are adopted before repainting. */
     if (app->ui.opened &&
         snag_string_in(
