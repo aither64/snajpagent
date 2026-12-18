@@ -31,6 +31,7 @@ struct snag_process_state {
 };
 #define SNAG_MAX_PUBLIC_ITEM (2u * 1024u * 1024u)
 #define SNAG_MAX_PROVIDER_ID 512u
+#define SNAG_SERVICE_TIER_MAX 32u
 /* Provider-hosted web-search evidence retained for display only. */
 #define SNAG_MAX_HOSTED_ACTION (16u * 1024u)
 #define SNAG_MAX_HOSTED_SOURCE_URL 2048u
@@ -100,6 +101,7 @@ struct snag_response_graph {
     size_t count;
     size_t encoded_bytes;
     struct snag_response_usage usage;
+    char service_tier[SNAG_SERVICE_TIER_MAX + 1u]; /* Reported by the completion. */
 };
 
 enum snag_graph_outcome {

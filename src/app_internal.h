@@ -135,6 +135,11 @@ struct app_state {
     uint64_t request_context_estimate;
     bool prompt_context_estimated, prompt_context_output_known;
     char prompt_context_value[32u];
+    struct {
+        char requested[SNAG_SERVICE_TIER_MAX + 1u];
+        char reported[SNAG_SERVICE_TIER_MAX + 1u];
+        bool seen;
+    } last_response_tier;
     const struct snag_cli *cli;
     struct snag_config *config;
     struct snag_irc_config irc_file_config;

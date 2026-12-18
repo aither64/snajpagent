@@ -3490,9 +3490,12 @@ activate it. If an existing Ultrafast selection is carried over to a model
 known not to support it, requests use the provider default without clearing
 the selection or switching models. A provider with no tier metadata is
 reported as unverified. Confirmation reports the requested mode, not the tier
-served by the provider. Use
+served by the provider. A different tier reported by a completed response
+produces a warning without retrying the request. Use
 .B /status
-to inspect it. Sessions that have used this command require a reader with
+to see the requested tier and the tier reported in the last response in the current owner.
+The reported label is not independently verified routing or billing evidence. Sessions that have used
+this command require a reader with
 service-tier support when resumed. Sessions that have requested Ultrafast
 require a reader that supports the Ultrafast tier.
 .TP

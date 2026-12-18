@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Show the requested tier and the provider's reported tier in `/status` and
+  flag a mismatch without treating the reported label as proof of routing.
+
 - Apply model and context changes while a turn is waiting for running commands.
   The new selection takes effect without restarting the commands.
 

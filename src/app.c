@@ -1779,6 +1779,13 @@ render_status(struct app_state *app)
                 configured->max_output_tokens) < 0)
             goto out;
     }
+    if (app->last_response_tier.seen &&
+        snag_buf_printf(&text, "\nlast response tier: requested=%s · reported=%s",
+            app->last_response_tier.requested[0] ? app->last_response_tier.requested
+                                                 : "provider default",
+            app->last_response_tier.reported[0] ? app->last_response_tier.reported
+                                              : "not reported") < 0)
+        goto out;
     if (append_advertised_capacity(&text, advertised) < 0) goto out;
     if (snag_buf_printf(&text, "\nprovider model: %s",
             snag_config_model_upstream(provider, model)) < 0)
@@ -6676,6 +6683,8 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             int control_rc = snag_app_active_input_pump(app, 0u);
             if (control_rc != 0) provider_rc = control_rc;
         }
+        char admitted_tier[SNAG_SERVICE_TIER_MAX + 1u] = {0};
+        if (request_tier) (void)snag_strcpy(admitted_tier, sizeof(admitted_tier), request_tier);
         json_decref(projection.create_request.value);
         projection.create_request.value = NULL;
         json_decref(steering);
@@ -6972,6 +6981,17 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 error, sizeof(error)) < 0) {
             goto fail;
         }
+        bool tier_changed = !app->last_response_tier.seen ||
+            strcmp(app->last_response_tier.requested, admitted_tier) ||
+            strcmp(app->last_response_tier.reported, graph.service_tier);
+        app->last_response_tier.seen = true;
+        memcpy(app->last_response_tier.requested, admitted_tier, sizeof(admitted_tier));
+        memcpy(app->last_response_tier.reported, graph.service_tier, sizeof(graph.service_tier));
+        if (tier_changed && snag_string_in(admitted_tier, "priority ultrafast") &&
+            graph.service_tier[0] && strcmp(admitted_tier, graph.service_tier) &&
+            !(strcmp(admitted_tier, "priority") == 0 && strcmp(graph.service_tier, "fast") == 0))
+            (void)app_textf(app, SNAG_UI_WARNING, "Provider reported tier %s; requested %s",
+                graph.service_tier, admitted_tier);
         /* Bound repeated proactive and hard-budget compactions within one request,
          * not for the whole (possibly very long) active turn. A completed
          * provider response is genuine progress; its new tool/assistant group

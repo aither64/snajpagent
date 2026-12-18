@@ -99,6 +99,7 @@ struct snag_responses_stream {
     size_t text_bytes;
     char *response_id;
     struct snag_response_usage usage;
+    char service_tier[SNAG_SERVICE_TIER_MAX + 1u];
     snag_responses_emit_fn emit;
     void *opaque;
     snag_responses_hosted_fn hosted;

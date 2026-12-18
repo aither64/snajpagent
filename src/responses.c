@@ -1110,6 +1110,13 @@ handle_response_completed(struct snag_responses_stream *stream, const json_t *ro
     if (snag_provider_failure_classify(&stream->provider_failure).capacity)
         return stream_fail(stream, EOVERFLOW, "provider context length exceeded");
     if (parse_provider_usage(stream, response) < 0) return -1;
+    /* The initial response can say "auto" even when completion reports another tier.
+     * Only accept a bounded display token, not arbitrary terminal text. */
+    const json_t *value = json_object_get(response, "service_tier");
+    const char *tier = json_string_value(value);
+    if (tier && json_string_length(value) == strlen(tier) &&
+        tier[strspn(tier, "abcdefghijklmnopqrstuvwxyz0123456789_-")] == '\0')
+        (void)snag_strcpy(stream->service_tier, sizeof(stream->service_tier), tier);
     output = json_object_get(response, "output");
     if (output) {
         if (!json_is_array(output))
@@ -1477,6 +1484,7 @@ snag_responses_stream_finish(struct snag_responses_stream *stream,
     }
     struct snag_response_graph staged = {0};
     staged.usage = stream->usage;
+    memcpy(staged.service_tier, stream->service_tier, sizeof(staged.service_tier));
     if (snag_response_graph_set_provider_id(&staged, stream->response_id) < 0) {
         (void)stream_fail(stream, errno ? errno : EPROTO, "invalid provider response id");
         goto staged_out;
