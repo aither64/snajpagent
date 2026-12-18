@@ -248,7 +248,7 @@ class Provider(BaseHTTPRequestHandler):
                 return self.reply({"object": "response.compaction", "output": [
                     {"type": "compaction", "encrypted_content": "fixture-opaque-summary"}]})
             if self.path == GATEWAY_PATH:
-                if count == 1:
+                if count == 1 and not self.server.extra_compact_responses:
                     self.server.gateway_seen.set()
                     if not self.server.gateway_release.wait(10):
                         return self.send_error(500)
@@ -269,7 +269,8 @@ class Provider(BaseHTTPRequestHandler):
                         return self.send_error(500)
                     return self.reply(tool_response(count, name="update_goal", arguments={
                         "action": "block", "text": "wait for fixture operator", "wait_for": "operator"}))
-                if self.server.steered_followup and count == 4:
+                if ((self.server.steered_followup and count == 4) or
+                        count in self.server.extra_compact_responses):
                     return self.reply(long_tool_response(input_tokens=20000,
                         text=self.server.snapshot_commentary))
                 return self.reply(response(text=self.server.snapshot_final or
@@ -367,6 +368,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.compacted_goal_release = threading.Event()
         self.addCleanup(self.server.compacted_goal_release.set)
         self.server.steered_followup = False
+        self.server.extra_compact_responses = ()
         self.server.room_release = None
         self.server.room_response_seen = threading.Event()
         self.server.compaction_seen = threading.Event()
@@ -412,10 +414,12 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         os.setxattr(credential, "user.snajpagent.auth-revision", revision.encode())
 
     def owner(self, name, peer=False, *, direct=None, refused=False, irc_v2=True, goal_policy=False,
-              prompt=f"fixture Team input {GATEWAY_KEY} then {CODEX_KEY}"):
+              prompt=f"fixture Team input {GATEWAY_KEY} then {CODEX_KEY}", read_agents=False):
         root = self.root / name
         root.mkdir(mode=0o700)
         (root / "state").mkdir(mode=0o700)
+        if read_agents:
+            (root / "AGENTS.md").write_text("Internal fixture instruction marker.\n")
         gateway = root / "key"
         gateway.write_text(GATEWAY_KEY + "\n")
         gateway.chmod(0o600)
@@ -435,7 +439,7 @@ model = {model}
 reasoning_effort = {effort}
 {fallback}retry_auto = false
 auto_update = false
-read_agents_md = false
+read_agents_md = {str(read_agents).lower()}
 [provider codex-lb]
 auth = api_key
 base_url = {self.endpoint}/v1
@@ -1761,6 +1765,113 @@ operator_nick = operator_{name}
                 dict(role="assistant", text="Fixture final."),
             ])
 
+    def test_public_display_reads_compacted_startup_peer(self):
+        self.server.display_compaction = True
+        self.server.extra_compact_responses = (2, 4)
+        self.server.compaction_release.set()
+        lead = self.owner("lead")
+        peer = self.owner("peer", peer=True, read_agents=True)
+        view, journal, *_ = peer
+        startup = view.states[-1]["startup"]
+        witness = json.loads((journal.parent / ".managed-cold.json").read_text())["startup"]
+        self.assertEqual((startup["seq"], witness["seq"]), (1, 4))
+        setup = self.public_display_setup(journal, startup=startup, witness=witness)
+        receipt = lead[0].result(lead[0].submit(lead[6], request=lead[5]))
+        self.assertEqual(receipt["status"], "committed")
+        endpoint = b"team/0123456789abcdef0123456789abcdef".ljust(256, b"\0")
+        with patch("test_managed_team_irc.ENDPOINT", endpoint):
+            self.attach(lead, peer, 1, 1)
+            route = self.joined_room(lead)
+            command(self, peer, RUN, CLIENT, 0, RUNNING)
+            command(self, lead, RUN, HOST, 0, RUNNING)
+        self.completed(lead[0], receipt["seq"])
+
+        self.send_room(lead, "peer: First private fixture question", route)
+        first = ProtectedHistoryTests.wait_event(self, journal, "turn_completed")
+        events = read_events(journal)
+        started = next(row for row in events if row["type"] == "turn_started")
+        self.assertTrue(started["data"]["instructions"])
+        compacts = [row["seq"] for row in events if row["type"] == "compaction_completed"]
+        self.assertEqual(len(compacts), 1, (
+            [path for path, _ in self.server.calls],
+            [row["type"] for row in events if not row["type"].startswith("tool_")]))
+        self.assertLess(compacts[0], first["seq"])
+        view.until("state", lambda row: not row["state"]["active"] and
+                   row["state"]["seq"] >= first["seq"])
+        first_cut = read_boundary(journal)
+        self.assertEqual(self.protected(peer, first_cut, {"startup": startup})["type"],
+                         "coverage_hold")
+        first_page = self.public_display(journal, setup, [], first_cut, activity=True)
+        self.assertEqual(first_page["type"], "protected_public_page", first_page)
+        self.assert_turn_timing(journal, first_page, "turn_completed")
+        self.assertEqual(self.display_messages(first_page), [
+            row for row in first_page["rows"] if row["role"] == "assistant"])
+        self.assertTrue(any(row["role"] == "tool" for row in first_page["rows"]))
+
+        self.server.compaction_seen.clear()
+        self.server.compaction_release.clear()
+        try:
+            self.send_room(lead, "peer: Second private fixture question", route)
+            self.assertTrue(self.server.compaction_seen.wait(7))
+            second = ProtectedHistoryTests.wait_event(self, journal, "compaction_started",
+                                                      after=first["seq"])
+            state = view.until("state", lambda row: row["state"]["active"] and
+                               row["state"]["seq"] >= second["seq"])["state"]
+            cut = self.watermark(state)
+            active = self.public_display(journal, setup, [], cut, activity=True)
+            self.assertEqual(active["type"], "protected_public_page", active)
+            self.assert_turn_timing(journal, active)
+            self.assertEqual((active["activity"]["assistant_messages"],
+                              active["activity"]["tool_calls"]), (1, 50))
+            self.assertEqual(active["final_id"], first_page["final_id"])
+            earlier = self.public_display(journal, setup, [], cut, frozen=first_cut,
+                                          before=first_cut["seq"])
+            self.assertEqual(earlier["rows"], first_page["rows"])
+            self.assertNotIn("activity", earlier)
+        finally:
+            self.server.compaction_release.set()
+
+        terminal = ProtectedHistoryTests.wait_event(self, journal, "turn_completed",
+                                                    after=second["seq"])
+        idle = view.until("state", lambda row: not row["state"]["active"] and
+                          row["state"]["seq"] >= terminal["seq"])["state"]
+        latest = self.watermark(idle)
+        closed = self.public_display(journal, setup, [], latest, activity=True)
+        self.assertEqual(closed["type"], "protected_public_page", closed)
+        self.assert_turn_timing(journal, closed, "turn_completed")
+        self.assertIsNotNone(closed["final_id"])
+        self.assertEqual([row["text"] for row in self.display_messages(closed)], [
+            "Public commentary <redacted:secret> then <redacted:secret>",
+            "Public final <redacted:secret> then <redacted:secret>",
+            "Public commentary <redacted:secret> then <redacted:secret>",
+            "Public final <redacted:secret> then <redacted:secret>",
+        ])
+        self.assertTrue(all(row["role"] in ("assistant", "tool") for row in closed["rows"]))
+        for text in ("private fixture question", "Scope for fixture role", "AGENTS.md",
+                     "Internal fixture instruction marker", HOSTED_SEARCH_DETAIL):
+            self.assertNotIn(text, json.dumps([active, closed, earlier]))
+        wrong = dict(setup, startup=dict(startup, sha256="0" * 64))
+        self.assertEqual(self.public_display(journal, wrong, [], latest)["type"], "coverage_hold")
+        for bad in (dict(witness, sha256="0" * 64), first_cut):
+            self.assertEqual(self.public_display(journal, dict(setup, witness=bad), [], latest)["type"],
+                             "coverage_hold")
+        missing = dict(setup)
+        del missing["witness"]
+        self.assertEqual(self.public_display(journal, missing, [], latest),
+                         {"type": "error", "code": "unavailable"})
+        self.assertEqual(self.public_display(journal, setup, ["wrong digest"], latest)["type"],
+                         "coverage_hold")
+        self.assertEqual(self.public_display(journal, dict(setup, initial_seq=2), [], latest),
+                         {"type": "error", "code": "unavailable"})
+        before_witness = self.public_display(journal, setup, [], latest,
+                                             frozen=self.watermark(startup), before=startup["seq"])
+        self.assertEqual(before_witness["type"], "coverage_hold")
+        transfer = self.role_snapshot(peer, latest, {"startup": startup}, setup=setup)
+        self.assertEqual(transfer["type"], "coverage_hold")
+        self.write_credential(3600, revision="4" * 32)
+        self.assertEqual(self.public_display(journal, setup, [], latest),
+                         {"type": "error", "code": "unavailable"})
+
     def test_public_display_reads_earlier_page_after_provider_failure(self):
         self.assert_public_display_retains_history(failed=True)
 
@@ -1774,7 +1885,7 @@ operator_nick = operator_{name}
     def display_messages(page):
         return [row for row in page["rows"] if row["role"] != "tool"]
 
-    def public_display_setup(self, journal, initial):
+    def public_display_setup(self, journal, initial=None, *, startup=None, witness=None):
         login = self.auth / "codex.chatgpt.json"
         stat = login.stat()
         sec, nanos = divmod(stat.st_ctime_ns, 1_000_000_000)
@@ -1782,11 +1893,12 @@ operator_nick = operator_{name}
         login_witness = hashlib.sha256(revision.encode()).hexdigest()
         root = journal.parents[3]
         configuration = root / "frozen.ini"
+        anchor = dict(startup=startup, witness=witness) if startup else dict(initial_seq=initial)
         return dict(config=str(configuration),
                     config_sha256=hashlib.sha256(configuration.read_bytes()).hexdigest(),
                     auth_dir=str(self.auth),
                     auth_directory=ProtectedHistoryTests.file_identity(self.auth),
-                    auth_revision_sha256=login_witness, initial_seq=initial)
+                    auth_revision_sha256=login_witness, **anchor)
 
     def public_display(self, journal, setup, inputs, bound, *, frozen=None, before=0, activity=False,
                        goal_objective=None):
