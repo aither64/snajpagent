@@ -44,7 +44,7 @@ WATERMARK = ("seq", "end", "sha256")
 HOSTED_SEARCH_DETAIL = "private hosted search fixture detail"
 
 
-def long_tool_response():
+def long_tool_response(hosted_search=False):
     identifier = "fixture-many-tools"
     text = f"Public commentary {GATEWAY_KEY} then {CODEX_KEY}"
     part = {"type": "output_text", "text": text, "annotations": []}
@@ -69,8 +69,18 @@ def long_tool_response():
         body += event("response.function_call_arguments.done", output_index=ordinal,
                       item_id=item["id"], arguments=item["arguments"])
         body += event("response.output_item.done", output_index=ordinal, item=item)
+    if hosted_search:
+        search = {"id": "fixture-search", "type": "web_search_call",
+                  "action": {"type": "search", "query": HOSTED_SEARCH_DETAIL}}
+        body += event("response.output_item.added", output_index=len(items),
+                      item=dict(search, status="in_progress"))
+        search["status"] = "completed"
+        body += event("response.output_item.done", output_index=len(items), item=search)
+        items.append(search)
     return body + event("response.completed", response={"id": identifier, "status": "completed",
-        "output": items, "usage": {"input_tokens": 1, "output_tokens": 3, "total_tokens": 4}})
+        "output": items, "usage": {"input_tokens": 20000 if hosted_search else 1,
+                                    "output_tokens": 3,
+                                    "total_tokens": 20003 if hosted_search else 4}})
 
 
 def page_budget_response(texts):
@@ -192,6 +202,10 @@ class Provider(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.record()
+        if (self.server.display_compaction and self.path == "/v1/models" and
+                self.credential(subscription=False)):
+            return self.reply({"data": [{"id": "gpt-6.2-sol",
+                                        "metadata": {"context_window": 120000}}]})
         if not self.path.startswith(CODEX_PATH + "/models?client_version=") or not self.credential(
                 subscription=True):
             self.send_error(403)
@@ -224,6 +238,20 @@ class Provider(BaseHTTPRequestHandler):
             self.reply({"access_token": RENEWED_KEY, "expires_in": 3600})
             return
         count = self.record(packet)
+        if self.server.display_compaction and self.credential(subscription=False):
+            if self.path == GATEWAY_PATH + "/compact":
+                self.server.compaction_seen.set()
+                if not self.server.compaction_release.wait(10):
+                    return self.send_error(500)
+                return self.reply({"object": "response.compaction", "output": [
+                    {"type": "compaction", "encrypted_content": "fixture-opaque-summary"}]})
+            if self.path == GATEWAY_PATH:
+                if count == 1:
+                    self.server.gateway_seen.set()
+                    if not self.server.gateway_release.wait(10):
+                        return self.send_error(500)
+                    return self.reply(long_tool_response(hosted_search=True))
+                return self.reply(response(text=f"Public final {CODEX_KEY} then {GATEWAY_KEY}"))
         if self.path == GATEWAY_PATH and self.credential(subscription=False):
             if self.server.hosted_search:
                 return self.reply_held_search()
@@ -306,6 +334,10 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.page_budget_body = None
         self.server.long_tools = False
         self.server.hosted_search = False
+        self.server.display_compaction = False
+        self.server.compaction_seen = threading.Event()
+        self.server.compaction_release = threading.Event()
+        self.addCleanup(self.server.compaction_release.set)
         self.server.long_action = None
         self.server.held_prefix_items = 1
         self.server.direct_tool = "irc_state"
@@ -362,6 +394,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
                     "primary_daybreak = true\n" if direct else "")
         private_pair = (f'[model-limit codex-lb/{FALLBACK_MODEL}]\nreasoning_efforts = ["low"]\n'
                         if direct is not None else "")
+        compact = "auto_compact_input_tokens = 10000\n" if self.server.display_compaction else ""
         config.write_text(f"""[agent]
 provider = {primary}
 model = {model}
@@ -374,7 +407,7 @@ auth = api_key
 base_url = {self.endpoint}/v1
 api_key = {gateway}
 exact_token_count = false
-[provider codex]
+{compact}[provider codex]
 auth = chatgpt
 base_url = {CODEX_BASE}
 exact_token_count = false
@@ -1024,6 +1057,65 @@ operator_nick = operator_{name}
         self.assertNotIn(HOSTED_SEARCH_DETAIL, json.dumps(closed))
         self.assert_turn_timing(journal, closed, "turn_completed")
 
+    def test_public_display_reads_first_turn_during_compaction_with_team_steering(self):
+        self.server.display_compaction = True
+        self.server.gateway_release.clear()
+        lead, peer, initial, _ = self.start_team()
+        view, journal, *_ = lead
+        setup = self.public_display_setup(journal, initial)
+        inputs = [f"{initial}:{hashlib.sha256(lead[6].encode()).hexdigest()}\n"]
+
+        self.assertTrue(self.server.gateway_seen.wait(7))
+        self.send_room(peer, "@lead private fixture steering marker", self.joined_room(peer))
+        self.server.gateway_release.set()
+        ProtectedHistoryTests.wait_event(self, journal, "irc_admitted")
+        try:
+            self.assertTrue(self.server.compaction_seen.wait(10), (
+                [path for path, _ in self.server.calls],
+                [(row["type"], row["data"].get("class"), row["data"].get("reason"))
+                 for row in read_events(journal) if not row["type"].startswith("tool_")][-60:]))
+            compact = ProtectedHistoryTests.wait_event(self, journal, "compaction_started")
+            state = view.until("state", lambda row: row["state"]["active"] and
+                               row["state"]["seq"] >= compact["seq"])["state"]
+            cut = self.watermark(state)
+            events = read_events(journal)
+            start, = (row for row in events if row["type"] == "turn_started")
+            self.assertLess(start["seq"], compact["data"]["source_seq"])
+            self.assertTrue(any(row["type"] == "hosted_search_finished" for row in events))
+            page = self.public_display(journal, setup, inputs, cut)
+            self.assertEqual(page["type"], "protected_public_page")
+            self.assertEqual([(row["role"], row["text"]) for row in page["rows"]
+                              if row["role"] != "tool"], [
+                ("user", "fixture Team input <redacted:secret> then <redacted:secret>"),
+                ("assistant", "Public commentary <redacted:secret> then <redacted:secret>"),
+            ])
+            self.assert_turn_timing(journal, page)
+            self.assertIsNone(page["final_id"])
+            self.assertNotIn(HOSTED_SEARCH_DETAIL, json.dumps(page))
+            self.assertNotIn("private fixture steering marker", json.dumps(page))
+            self.assertEqual(self.public_display(journal, setup, ["wrong digest"], cut)["type"],
+                             "coverage_hold")
+        finally:
+            self.server.compaction_release.set()
+        idle = view.until("state", lambda row: not row["state"]["active"] and
+                          row["state"]["seq"] > cut["seq"])["state"]
+        latest = self.watermark(idle)
+        events = read_events(journal)
+        sources = {seq for row in events if row["type"] == "irc_admitted"
+                   for seq in row["data"]["sequences"]}
+        self.assertTrue(any(row["type"] == "response_started" and row["data"]["irc_seq"] in sources
+                            for row in events))
+        closed = self.public_display(journal, setup, inputs, latest)
+        self.assertEqual(closed["type"], "protected_public_page")
+        self.assertEqual(closed["rows"][-1]["text"],
+                         "Public final <redacted:secret> then <redacted:secret>")
+        self.assertEqual(closed["final_id"], closed["rows"][-1]["id"])
+        self.assert_turn_timing(journal, closed, "turn_completed")
+        strict = self.protected(lead, latest, {"initial": {"seq": initial, "id": lead[5]}})
+        self.assertEqual(strict["type"], "coverage_hold")
+        older = self.public_display(journal, setup, inputs, latest, frozen=cut, before=cut["seq"])
+        self.assertEqual(older["rows"], page["rows"])
+
     def test_public_display_reads_earlier_page_after_provider_failure(self):
         self.assert_public_display_retains_history(failed=True)
 
@@ -1672,6 +1764,7 @@ if __name__ == "__main__":
         "test_strict_history_keeps_messages_in_a_long_tool_turn",
         "test_strict_history_keeps_hosted_search_out_of_the_projection",
         "test_public_display_reads_active_and_closed_long_turn",
+        "test_public_display_reads_first_turn_during_compaction_with_team_steering",
         "test_public_display_reads_earlier_page_after_provider_failure",
         "test_public_display_reads_frozen_page_after_overflow_and_cancel",
         "test_shared_renewal_retains_masked_chat_and_cold_proofs",
