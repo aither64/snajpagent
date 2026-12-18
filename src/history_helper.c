@@ -3183,7 +3183,7 @@ struct display_page {
     struct history_turn_timing timing;
     struct history_turn_activity activity;
     struct snag_protected_turn irc;
-    json_t *admitted;
+    json_t *admitted, *corrections;
     struct display_rows visible;
     struct display_room room;
     struct snag_binary_anchor boundary;
@@ -3546,6 +3546,35 @@ display_irc_record(struct display_page *page, uint64_t seq, const char *type, co
     return 0;
 }
 
+static int
+display_correction(struct display_page *page, const json_t *data)
+{
+    const char *id = protected_id(data, "correction_id");
+    const char *text = snag_json_string(data, "text");
+    const json_t *partial = json_object_get(data, "partial_public");
+    bool cyber = text && !strcmp(text, SNAG_CYBER_CLARIFICATION);
+    if (!snag_json_exact_keys(data,
+            "correction_id cycle partial_public response_id text turn_id") ||
+        !id || !text || strlen(text) != json_string_length(json_object_get(data, "text")) ||
+        (!cyber && strcmp(text, SNAG_EMPTY_OUTPUT_CORRECTION) &&
+                   strcmp(text, SNAG_OVERSIZED_OUTPUT_CORRECTION)) ||
+        json_object_get(page->irc.steers, id) || json_object_get(page->corrections, id) ||
+        snag_partial_public_validate(partial, NULL, 0u) < 0) {
+        return snag_errno(ENOTSUP);
+    }
+    if (cyber) {
+        size_t index;
+        json_t *item;
+        json_array_foreach((json_t *)partial, index, item) {
+            if (!string_is(item, "kind", "assistant")) return snag_errno(ENOTSUP);
+        }
+    }
+
+    /* The next response can cite this internal input. It has no user row. */
+    if (!page->corrections) page->corrections = json_object();
+    return json_object_set_new(page->corrections, id, json_true());
+}
+
 static bool
 display_response_source(const struct display_page *page, const json_t *data)
 {
@@ -3562,7 +3591,10 @@ display_response_source(const struct display_page *page, const json_t *data)
     json_t *item;
     json_array_foreach((json_t *)steers, i, item) {
         const char *id = json_string_value(item);
-        if (!id || !json_object_get(page->irc.steers, id)) return false;
+        if (!id || (!json_object_get(page->irc.steers, id) &&
+                    !json_object_get(page->corrections, id))) {
+            return false;
+        }
     }
     return true;
 }
@@ -3602,6 +3634,7 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
             return snag_errno(ENOTSUP);
         memcpy(page->turn, turn, sizeof(page->turn));
         page->turn_started = seq;
+        if (page->corrections && json_object_clear(page->corrections) < 0) return -1;
         page->input = 0u;
         page->cancelled = false;
         json_decref(page->irc.input);
@@ -3626,6 +3659,8 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
         forward_clear(response, FORWARD_OK);
     } else if (response_closed(type)) {
         if (!forward_same_response(response, data)) return snag_errno(ENOTSUP);
+        if (!strcmp(type, "response_output_correction") && display_correction(page, data) < 0)
+            return -1;
         forward_clear(response, FORWARD_OK);
         page->completed_response[0] = '\0';
         page->final_item[0] = '\0';
@@ -3798,6 +3833,7 @@ done:
     snag_protected_turn_close(&page->irc);
     history_activity_clear(&page->activity);
     json_decref(page->admitted);
+    json_decref(page->corrections);
     json_decref(page->room.seen);
     display_clear(&page->room.pending);
     display_clear(&page->visible);
