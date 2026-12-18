@@ -3089,6 +3089,11 @@ current watermark. The preview includes only text the owner has committed and
 clears when the response ends. A viewer can reconnect to the same owner without
 taking control.
 .PP
+After RUN, a managed Team peer with a fixed gateway primary can show the masked
+text of a direct message once its first protected response starts. The viewer
+sees only the prompt while the turn is open. The prompt keeps its History item
+ID across tool work, protected compaction and turn closure.
+.PP
 A client with the
 .B select_primary
 capability may submit an exact provider, ordinary model and explicit effort

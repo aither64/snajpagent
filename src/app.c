@@ -340,6 +340,7 @@ direct_tail_snapshot(const struct app_state *app, bool *failed)
     const struct snag_session *session = &app->session;
     *failed = false;
     if (!tail->input_seq || !direct_tail_current(tail, session) ||
+        (app->peer_direct_tail && !tail->user) ||
         (session->response_open && !tail->response[0]))
         return NULL;
     const struct snag_journal_cursor *previous = &tail->preceding;
@@ -353,7 +354,8 @@ direct_tail_snapshot(const struct app_state *app, bool *failed)
     }
     const struct snag_vm_preview *projection = &app->assistant_preview.projection;
     json_t *preview = json_null();
-    if (tail->user && session->response_open && !session->cancel_requested &&
+    if (!app->peer_direct_tail && tail->user && session->response_open &&
+        !session->cancel_requested &&
         app->assistant_preview.input_seq == tail->input_seq && projection->text.len) {
         preview = json_pack("{s:s,s:s%,s:b}", "id", app->assistant_preview.id, "text",
             (const char *)projection->text.data, projection->text.len, "clipped",
@@ -392,7 +394,8 @@ snag_app_publish_view_state(struct app_state *app)
     refresh_protected_direct(app);
     if (app->ui.direct_tail_access) {
         bool refresh = app->direct_tail_view_dirty;
-        if (app->input_closed || snag_ui_leaving(&app->ui) ||
+        if ((app->peer_direct_tail && !app->protected_turn.enabled) ||
+            app->input_closed || snag_ui_leaving(&app->ui) ||
             atomic_load(&pending_shutdown_signal) || app->session.append_rollback_pending ||
             (app->direct_tail.input_seq &&
                 !direct_tail_current(&app->direct_tail, &app->session))) {
@@ -946,6 +949,18 @@ direct_tail_transition(const struct app_state *app, const char *type, const json
     const struct snag_app_direct_tail *tail = &app->direct_tail;
     if (!tail->input_seq || tail->end_seq) return DIRECT_TAIL_DISPLACE;
     if (starts_input) return DIRECT_TAIL_START;
+    if (app->peer_direct_tail) {
+        const struct snag_session *session = &app->session;
+        /* The v4 reducer certifies each append before this row is served. */
+        if (snag_string_in(type, "turn_completed turn_completed_silent turn_interrupted "
+                                 "turn_failed turn_cancel_requested input_cancelled "
+                                 "turn_started") ||
+            (tail->turn[0] && (!session->active_turn ||
+                strcmp(tail->turn, session->active_turn_id)))) {
+            return DIRECT_TAIL_DISPLACE;
+        }
+        return DIRECT_TAIL_KEEP;
+    }
 
     const char *turn = snag_json_string(data, "turn_id");
     if (!turn || !tail->turn[0] || strcmp(turn, tail->turn))
@@ -999,6 +1014,11 @@ begin_direct_tail(struct app_state *app, const struct snag_journal_cursor *prece
 static void
 protected_turn_hold(struct app_state *app)
 {
+    if (app->peer_direct_tail && app->ui.direct_tail_access) {
+        /* The UI may already be writing a caption from the superseded proof. */
+        snag_ui_direct_tail_close(&app->ui);
+        clear_direct_tail(app);
+    }
     app->protected_turn.enabled = false;
     snag_protected_turn_close(&app->protected_turn.turn);
     snag_secret_set_free(&app->protected_turn.secrets);
@@ -1194,8 +1214,14 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     bool tail_gap = app->direct_tail.input_seq &&
         !direct_tail_current(&app->direct_tail, &app->session);
     bool tail_lost = tail_gap;
+    bool had_peer_caption = app->peer_direct_tail && app->direct_tail.user;
+    bool starts_peer = app->peer_direct_tail && app->direct_tail.input_seq &&
+        !app->direct_tail.turn[0] && app->session.pending_input &&
+        !strcmp(type, "turn_started") &&
+        snag_string_in(snag_json_string(data, "input_kind"), "direct") &&
+        !json_object_get(data, "content");
     enum direct_tail_event tail_event = direct_tail_transition(app, type, data,
-        starts_initial || starts_direct);
+        starts_initial || starts_direct || starts_peer);
     struct snag_journal_cursor preceding = {0};
     if (app->ui.direct_tail_access && next_direct)
         preceding = direct_tail_bound(&app->session);
@@ -1359,7 +1385,7 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
                 app->direct_history.terminal_input = terminal_proof;
                 if (submit_proof)
                     memcpy(app->direct_history.request, view_request, sizeof(view_request));
-                if (app->ui.direct_tail_access && preceding.next_seq)
+                if (app->ui.direct_tail_access && !app->peer_direct_tail && preceding.next_seq)
                     begin_direct_tail(app, &preceding, seq, submit_proof ? view_request : NULL);
             }
             if (app->protected_turn.enabled &&
@@ -1374,6 +1400,11 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
                     (private_bound && json_object_set_new(app->protected_turn.input,
                         "private_input_sha256", json_string(private_digest)) < 0))
                     protected_turn_hold(app);
+                if (app->peer_direct_tail && app->ui.direct_tail_access &&
+                    app->protected_turn.enabled && direct && submit_proof && !private_bound &&
+                    !app->managed_startup_held && !app->managed_startup_dispatch &&
+                    preceding.next_seq == seq)
+                    begin_direct_tail(app, &preceding, seq, view_request);
             }
             app->initial_input.sequence = 0u;
             app->initial_input.turn[0] = '\0';
@@ -1386,8 +1417,8 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
                 memcpy(app->initial_input.session, session->id, sizeof(session->id));
                 app->managed_original_input_sequence = seq;
                 memcpy(app->managed_original_input_request, view_request, sizeof(view_request));
-                if (app->ui.direct_tail_access && managed_first && !private_bound &&
-                    !app->direct_history.ineligible)
+                if (app->ui.direct_tail_access && !app->peer_direct_tail && managed_first &&
+                    !private_bound && !app->direct_history.ineligible)
                     begin_direct_tail(app, NULL, seq, view_request);
             }
         } else if (starts_direct) {
@@ -1438,6 +1469,9 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
         }
     }
     json_decref(turn_receipt);
+    if (had_peer_caption && !app->direct_tail.user && app->ui.direct_tail_access &&
+        snag_app_publish_view_state(app) < 0)
+        revoke_direct_tail(app);
     snag_app_preview_boundary(app);
 #endif
     if (app->interrupt_requested == SNAG_INTERRUPT_CANCEL_PENDING &&
@@ -8075,8 +8109,18 @@ snag_app_protected_compact_event(struct app_state *app, int committed, uint64_t 
     const char *type, const json_t *data)
 {
     if (!app->protected_turn.enabled) return;
-    if (committed < 0 || snag_protected_turn_event(&app->protected_turn.turn, seq, type, data) < 0)
+    if (committed < 0 ||
+        snag_protected_turn_event(&app->protected_turn.turn, seq, type, data) < 0) {
         protected_turn_hold(app);
+    } else if (app->peer_direct_tail && app->direct_tail.input_seq) {
+        /* Compaction appends outside commit_event_with_request. */
+        if (app->direct_tail.bound.next_seq == seq &&
+            app->direct_tail.bound.offset == app->session.committed_start &&
+            app->session.next_seq == seq + 1u)
+            advance_direct_tail(app, DIRECT_TAIL_KEEP, seq);
+        else
+            revoke_direct_tail(app);
+    }
 }
 
 bool
@@ -8227,7 +8271,7 @@ activate_direct_tail(struct app_state *app, const char *turn, const char *respon
     const struct snag_credential *credential, bool direct, bool later)
 {
     struct snag_app_direct_tail *tail = &app->direct_tail;
-    if (!tail->input_seq) return;
+    if (!tail->input_seq || app->peer_direct_tail) return;
 
     if (app->managed_subscription_primary) {
         clear_direct_tail(app);
@@ -8259,6 +8303,40 @@ activate_direct_tail(struct app_state *app, const char *turn, const char *respon
     }
     snag_secret_set_free(&protection);
     errno = saved;
+}
+
+static void
+activate_peer_direct_tail(struct app_state *app, const struct snag_credential *credential)
+{
+    struct snag_app_direct_tail *tail = &app->direct_tail;
+    const struct snag_protected_turn *turn = &app->protected_turn.turn;
+    const struct snag_secret_set *masks = &app->protected_turn.secrets;
+    if (!app->peer_direct_tail || !tail->input_seq) return;
+
+    const struct snag_provider_config *gateway = &app->config->providers[0];
+    uint64_t deadline = managed_subscription_deadline(app);
+    if (!direct_tail_current(tail, &app->session) || !turn->response_open ||
+        turn->input_seq != tail->input_seq || strcmp(turn->turn, tail->turn) ||
+        !managed_typed_subscription_current(app) || !checked_direct_literals(masks, deadline)) {
+        revoke_direct_tail(app);
+        return;
+    }
+    if (tail->user) return;
+    if (turn->cycle != 1u || !turn->primary_response || app->turn_provider != gateway ||
+        !credential->len || strcmp(credential->value, gateway->api_key.snapshot)) {
+        clear_direct_tail(app);
+        return;
+    }
+
+    json_t *row = snag_protected_turn_user_row(turn, &masks->wire, deadline);
+    if (!row) {
+        clear_direct_tail(app);
+        return;
+    }
+    tail->user = row;
+    memcpy(tail->response, turn->response, sizeof(tail->response));
+    tail->phase = "active";
+    if (snag_app_publish_view_state(app) < 0) revoke_direct_tail(app);
 }
 
 #endif /* SNAJPAGENT_VM */
@@ -9044,6 +9122,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             protected_cycle = protected_dispatch_matches(app, &projection, &protected_dispatch);
             if (!protected_cycle) protected_turn_hold(app);
         }
+        if (protected_cycle) activate_peer_direct_tail(app, &credential);
         if (app->managed_team_fallback && daybreak_call &&
             (!protected_cycle || !managed_subscription_sources_current(app, NULL))) {
             if (snag_app_provider_activity(app, false) < 0) goto fail;
@@ -13811,8 +13890,12 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     app.ui.snapshot_ready_access = app.ui.native && managed && managed->initial_sha256 &&
         !cli->resume && !managed->fork;
     app.ui.queue_access = app.ui.native && managed && app.session.binary;
+    app.peer_direct_tail = app.managed_irc_v2 && app.ui.managed_peer_startup &&
+        app.managed_team_fallback && !app.managed_direct && !app.managed_primary_selection &&
+        !strcmp(config.provider, config.providers[0].name) && !app.session.fork;
     app.ui.direct_tail_access = app.ui.native && managed && app.managed_config_sha256 &&
-        !app.managed_subscription_primary && !cli->resume && app.session.binary &&
+        (!app.managed_subscription_primary || app.peer_direct_tail) && !cli->resume &&
+        app.session.binary &&
         app.auth_directory.fd >= 0;
 #endif
 #ifdef SNAJPAGENT_TEST_TRANSPORT_ENDPOINTS
