@@ -3200,6 +3200,27 @@ done:
 }
 
 static int
+display_user_row(struct display_page *page, uint64_t seq, uint64_t milliseconds, const char *type,
+    const char *text, size_t length)
+{
+    if (page->source->room || seq > page->through || (page->before && seq >= page->before))
+        return 0;
+    struct snag_buf masked = {.max = SNAG_VM_PREVIEW_BYTES};
+    int rc = snag_vm_terminal_preview(&masked, text, length,
+        page->response.secrets, page->response.deadline);
+    char id[64];
+    (void)snprintf(id, sizeof(id), "event/%" PRIu64 "/%s", seq, type);
+    json_t *rows = rc < 0 || !masked.len ? NULL :
+        json_pack("[{s:s,s:s,s:s#}]", "id", id, "role", "user",
+            "text", (const char *)masked.data, masked.len);
+    snag_buf_free(&masked);
+    rc = rows && set_row_timestamp(json_array_get(rows, 0u), milliseconds) == 0 ?
+        display_add(&page->visible, seq, rows, page->timed) : -1;
+    json_decref(rows);
+    return rc;
+}
+
+static int
 display_input(struct display_page *page, uint64_t seq, uint64_t milliseconds,
     const struct snag_binary_anchor *before, const json_t *data)
 {
@@ -3224,21 +3245,30 @@ display_input(struct display_page *page, uint64_t seq, uint64_t milliseconds,
     snag_sha256_update(&page->inputs, line, (size_t)bytes);
     page->input = seq;
     page->input_seen = true;
-    if (page->source->room || seq > page->through || (page->before && seq >= page->before))
-        return 0;
-    struct snag_buf masked = {.max = SNAG_VM_PREVIEW_BYTES};
-    int rc = snag_vm_terminal_preview(&masked, text, json_string_length(value),
-        page->response.secrets, page->response.deadline);
-    char id[64];
-    (void)snprintf(id, sizeof(id), "event/%" PRIu64 "/input_received", seq);
-    json_t *rows = rc < 0 || !masked.len ? NULL :
-        json_pack("[{s:s,s:s,s:s#}]", "id", id, "role", "user",
-            "text", (const char *)masked.data, masked.len);
-    snag_buf_free(&masked);
-    rc = rows && set_row_timestamp(json_array_get(rows, 0u), milliseconds) == 0 ?
-        display_add(&page->visible, seq, rows, page->timed) : -1;
-    json_decref(rows);
-    return rc;
+    return display_user_row(page, seq, milliseconds, "input_received",
+        text, json_string_length(value));
+}
+
+static int
+display_steering(struct display_page *page, uint64_t seq, uint64_t milliseconds, const json_t *data)
+{
+    const char *id = protected_id(data, "steering_id");
+    const char *text = snag_json_string(data, "text");
+    size_t length = json_string_length(json_object_get(data, "text"));
+    if (!page->turn[0] || !string_is(data, "turn_id", page->turn) || !id || !text ||
+        strlen(text) != length || !snag_text_valid(text, 1u, SNAG_MAX_STEERING_TEXT) ||
+        !snag_json_arg_keys(data, "steering_id text turn_id", "received_at_ms", NULL, 0u) ||
+        snag_protected_turn_event(&page->irc, seq, "steering_added", data) < 0)
+        return snag_errno(ENOTSUP);
+
+    /* A bare native steering record needs its own accepted issuer proof. */
+    char digest[SNAG_SHA256_HEX_LEN + 1u], line[2u * SNAG_ID_HEX_LEN + SNAG_SHA256_HEX_LEN + 32u];
+    snag_sha256_hex(text, length, digest);
+    int bytes = snprintf(line, sizeof(line), "steer:%" PRIu64 ":%s:%s:%s\n",
+        seq, page->turn, id, digest);
+    if (bytes < 0 || (size_t)bytes >= sizeof(line)) return -1;
+    snag_sha256_update(&page->inputs, line, (size_t)bytes);
+    return display_user_row(page, seq, milliseconds, "steering_added", text, length);
 }
 
 static int
@@ -3385,6 +3415,8 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
     if (!type) return 0;
     if (!strcmp(type, "input_received")) {
         if (display_input(page, seq, record->timestamp_ms, &before->before, data) < 0) return -1;
+    } else if (!strcmp(type, "steering_added")) {
+        if (display_steering(page, seq, record->timestamp_ms, data) < 0) return -1;
     } else if (snag_string_in(type, "irc_event irc_event_v2 irc_admitted")) {
         if (display_irc_record(page, seq, type, data) < 0) return -1;
     } else if (!strcmp(type, "irc_reply_reminder")) {
@@ -3465,7 +3497,7 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
             (control & (SNAG_CONTROL_CONFIG | SNAG_CONTROL_RELOAD)))
             return snag_errno(ENOTSUP);
     } else if (snag_string_in(type, "turn_fallback_started turn_model_changed "
-                                    "model_selection_changed session_forked steering_added")) {
+                                    "model_selection_changed session_forked")) {
         return snag_errno(ENOTSUP);
     }
     if (page->timed) history_timing_record(&page->timing, record, data);
