@@ -70,6 +70,9 @@
   backoff when automatic retry is enabled. Switching to fallback leaves the
   turn retry budget intact across restart.
 
+- Keep completed public messages visible in managed gateway History during
+  first-turn compaction with Team activity.
+
 - Preserve protected managed History across provider-hosted search.
 
 - Include verified event times in protected History pages for the supervisor.

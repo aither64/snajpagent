@@ -471,6 +471,16 @@ identifies an included masked row whose response and item match the latest
 proved turn close at the frozen cut. This display selection supplies no
 turn receipt, shutdown coverage or mutation grant.
 
+The fixed gateway display accepts admitted, typed public channel input
+as context. A response carrying an IRC frontier must name an admitted
+source event. The display includes masked public items from completed
+responses and omits channel inputs, reminders and IRC-bearing partial
+previews. Goal-origin and channel-origin turns add no operator input row.
+In-turn compaction keeps the same turn identity and adds no display rows.
+Its model, gateway scope, source, predecessor and completion must match
+the recorded compaction. Display pages can remain available while the
+original writer lacks adjacent protected turn receipts.
+
 A matching response interruption, failure, capacity rejection or output
 correction discards that attempt's provisional text. A later unsuccessful
 turn leaves previously verified rows and their final selection available.
