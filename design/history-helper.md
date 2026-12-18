@@ -256,6 +256,43 @@ followed by verified goal metadata through the exact watermark. This reply
 adds `snapshot: 2` and contains only the two protected conversation rows.
 Read the directory and its fields separately at a matching revision.
 
+#### Whole-conversation transfer
+
+The private `snapshot: 3` request contains `snapshot`, `instance`,
+`watermark`, `directory`, `journal` and either `initial` or `startup`.
+Use the protected helper and the existing file identity, watermark and
+origin encodings. For the qualified original fixed-gateway lead with an
+in-turn compaction and missing turn receipts, use the display helper with
+its frozen configuration and credential sources. Include `initial` and
+the ordered `input_sha256` for that request. A refusal on the protected
+helper cannot authorize this alternate request.
+
+The helper verifies the full source prefix and independently reconstructs
+settled native state at the pinned physical EOF. Protected transfer requires
+closed receipt coverage or a proved empty Startup peer. The fixed-gateway
+transfer checks typed input admission, response and turn closure, compaction
+scope and exact text under both source masks. A changed cut, unresolved work,
+an unsupported source or a row that needs redaction or clipping holds the
+whole transfer. The verified source and its journal format stay read-only.
+
+The reply contains exactly `type` (`protected_role_snapshot`), `session`,
+the complete echoed `request` and a private `rows` array in conversation
+order. Assistant rows contain `role` and `text`. User rows add an `input`
+object with the original `seq`, `event` (`input_received` or
+`steering_added`), consuming `turn_id` and exact request `id` when
+available. Later direct inputs on the fixed-gateway path omit `id` and
+require an independent receipt join at the exact original event. Steers
+retain their source sequence even when several are consumed at one
+response start. A proved empty peer returns an empty array. IRC input,
+tool internals and goal records have no transfer rows.
+
+The request limit is 768 bytes, and the reply limit is 512 KiB, both
+including the final newline. Each text is nonempty and at most 16 KiB.
+The caller holds the role, owner and delivery proofs and checks every
+contributing operator input before stripping provenance from the
+destination seed. The caller also checks destination masks and transport
+limits and handles goals through the separate goal proof.
+
 A forked child uses the ordinary protected pairs reader with a request of at
 most 768 bytes including its newline.
 The request replaces `initial` with
