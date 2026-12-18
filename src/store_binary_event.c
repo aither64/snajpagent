@@ -1002,6 +1002,94 @@ snag_binary_fork_goal_next(struct snag_binary_text rows, size_t *offset,
     return 0;
 }
 
+int
+snag_binary_fork_row_append(struct snag_buf *out, bool assistant, struct snag_binary_text text)
+{
+    if (write_uint(out, assistant, 1u) < 0) return -1;
+    return write_text(out, text, 1u, 16u * 1024u);
+}
+
+int
+snag_binary_fork_row_next(struct snag_binary_text rows, size_t *offset, bool *assistant,
+    struct snag_binary_text *text)
+{
+    if (*offset == rows.size) return 1;
+    struct fields fields = {.data = rows.data, .size = rows.size, .offset = *offset};
+    uint64_t role;
+    if (!read_uint(&fields, 1u, &role) || role > 1u ||
+        !read_text(&fields, text, 1u, 16u * 1024u))
+        return invalid();
+    *assistant = role != 0u;
+    *offset = fields.offset;
+    return 0;
+}
+
+static bool
+decode_fork_goals(struct fields *fields, struct snag_binary_session_fork *fork)
+{
+    if (!fork->goal_revision || fork->goal_revision > fork->source_seq ||
+        fields->offset == fields->size || fields->size - fields->offset > SNAG_FORK_SEED_BYTES)
+        return false;
+    fork->goals = (struct snag_binary_text){fields->data + fields->offset,
+        fields->size - fields->offset};
+    size_t offset = 0u;
+    struct snag_binary_fork_goal row;
+    int rc;
+    while ((rc = snag_binary_fork_goal_next(fork->goals, &offset, &row)) == 0) {}
+    if (rc < 0) return false;
+    fields->offset = fields->size;
+    return true;
+}
+
+static int
+encode_fork_rows(struct snag_buf *out, const struct snag_binary_session_fork *fork)
+{
+    if (!fork->source_seq || !fork->source_end ||
+        fork->rows.size > SNAG_FORK_SEED_BYTES ||
+        fork->goals.size > SNAG_FORK_SEED_BYTES - fork->rows.size ||
+        (fork->goal_revision != 0u) != (fork->goals.size != 0u) ||
+        fork->goal_revision > fork->source_seq ||
+        snag_buf_append(out, fork->child, 16u) < 0 ||
+        snag_buf_append(out, fork->source, 16u) < 0 ||
+        snag_buf_append(out, fork->operation, 16u) < 0 ||
+        write_uint(out, fork->source_seq, 8u) < 0 ||
+        write_uint(out, fork->source_end, 8u) < 0 ||
+        snag_buf_append(out, fork->source_sha256, 32u) < 0 ||
+        snag_buf_append(out, fork->snapshot_sha256, 32u) < 0 ||
+        snag_buf_append(out, fork->seed_sha256, 32u) < 0 ||
+        write_text(out, fork->address, 1u, 64u) < 0 ||
+        write_uint(out, fork->rows.size, 4u) < 0 ||
+        snag_buf_append(out, fork->rows.data, fork->rows.size) < 0 ||
+        write_uint(out, fork->goal_revision, 8u) < 0)
+        return -1;
+    return snag_buf_append(out, fork->goals.data, fork->goals.size);
+}
+
+static bool
+decode_fork_rows(struct fields *fields, struct snag_binary_session_fork *fork)
+{
+    uint64_t size;
+    if (!read_id(fields, fork->child) || !read_id(fields, fork->source) ||
+        !read_id(fields, fork->operation) || !read_uint(fields, 8u, &fork->source_seq) ||
+        !fork->source_seq || !read_uint(fields, 8u, &fork->source_end) || !fork->source_end ||
+        !read_bytes(fields, fork->source_sha256, 32u) ||
+        !read_bytes(fields, fork->snapshot_sha256, 32u) ||
+        !read_bytes(fields, fork->seed_sha256, 32u) ||
+        !read_text(fields, &fork->address, 1u, 64u) ||
+        !read_uint(fields, 4u, &size) || size > SNAG_FORK_SEED_BYTES ||
+        size > fields->size - fields->offset)
+        return false;
+    fork->rows = (struct snag_binary_text){fields->data + fields->offset, (size_t)size};
+    fields->offset += (size_t)size;
+    size_t offset = 0u;
+    bool assistant;
+    struct snag_binary_text text;
+    int rc;
+    while ((rc = snag_binary_fork_row_next(fork->rows, &offset, &assistant, &text)) == 0) {}
+    return rc > 0 && read_uint(fields, 8u, &fork->goal_revision) &&
+        (fork->goal_revision ? decode_fork_goals(fields, fork) : fields->offset == fields->size);
+}
+
 static int
 encode_fork(struct snag_buf *out, const struct snag_binary_session_fork *fork, bool with_goals)
 {
@@ -1042,20 +1130,8 @@ decode_fork(struct fields *fields, struct snag_binary_session_fork *fork, bool w
         read_text(fields, &fork->user, 1u, 16u * 1024u) &&
         read_text(fields, &fork->assistant, 1u, 16u * 1024u);
     if (!valid || !with_goals) return valid;
-    if (!read_bytes(fields, fork->seed_sha256, 32u) ||
-        !read_uint(fields, 8u, &fork->goal_revision) || !fork->goal_revision ||
-        fork->goal_revision > fork->source_seq || fields->offset == fields->size ||
-        fields->size - fields->offset > SNAG_FORK_SEED_BYTES)
-        return false;
-    fork->goals = (struct snag_binary_text){fields->data + fields->offset,
-        fields->size - fields->offset};
-    size_t offset = 0u;
-    struct snag_binary_fork_goal row;
-    int rc;
-    while ((rc = snag_binary_fork_goal_next(fork->goals, &offset, &row)) == 0) {}
-    if (rc < 0) return false;
-    fields->offset = fields->size;
-    return true;
+    return read_bytes(fields, fork->seed_sha256, 32u) &&
+        read_uint(fields, 8u, &fork->goal_revision) && decode_fork_goals(fields, fork);
 }
 
 static int
@@ -4605,6 +4681,8 @@ decode_capacity_rejection(struct fields *fields, struct snag_binary_capacity_rej
 static int
 encode_fields(struct snag_buf *out, const struct snag_binary_event *event)
 {
+    if (event->kind == SNAG_BINARY_SESSION_FORKED_ROWS)
+        return encode_fork_rows(out, &event->data.fork);
     if (event->kind == SNAG_BINARY_SESSION_FORKED ||
         event->kind == SNAG_BINARY_SESSION_FORKED_GOALS)
         return encode_fork(out, &event->data.fork, event->kind == SNAG_BINARY_SESSION_FORKED_GOALS);
@@ -4817,6 +4895,7 @@ static const struct {
     {SNAG_BINARY_TURN_FALLBACK_STARTED, "turn_fallback_started"},
     {SNAG_BINARY_SESSION_FORKED, "session_forked"},
     {SNAG_BINARY_SESSION_FORKED_GOALS, "session_forked"},
+    {SNAG_BINARY_SESSION_FORKED_ROWS, "session_forked"},
     {SNAG_BINARY_CONTROL_REQUESTED, "control_requested"},
     {SNAG_BINARY_CONTROL_STARTED, "control_started"},
     {SNAG_BINARY_CONTROL_FINISHED, "control_finished"},
@@ -4937,6 +5016,7 @@ snag_binary_event_version(enum snag_binary_kind kind)
         kind == SNAG_BINARY_RETRY_AUTO_CHANGED ||
         kind == SNAG_BINARY_FALLBACK_CHANGED || kind == SNAG_BINARY_TURN_FALLBACK_STARTED ||
         kind == SNAG_BINARY_SESSION_FORKED || kind == SNAG_BINARY_SESSION_FORKED_GOALS ||
+        kind == SNAG_BINARY_SESSION_FORKED_ROWS ||
         timer_kind(kind) || goal_kind(kind) || hosted_search_kind(kind) ||
         kind == SNAG_BINARY_TURN_STARTED ||
         turn_outcome_kind(kind) || kind == SNAG_BINARY_RESPONSE_STARTED ||
@@ -4970,6 +5050,8 @@ static bool
 decode_fields(struct fields *fields, struct snag_binary_event *event)
 {
     uint64_t value;
+    if (event->kind == SNAG_BINARY_SESSION_FORKED_ROWS)
+        return decode_fork_rows(fields, &event->data.fork);
     if (event->kind == SNAG_BINARY_SESSION_FORKED ||
         event->kind == SNAG_BINARY_SESSION_FORKED_GOALS)
         return decode_fork(fields, &event->data.fork,

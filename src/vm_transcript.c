@@ -329,6 +329,23 @@ event_block(struct transcript *view, uint64_t seq, const char *type,
     const json_t *data, const json_t *source)
 {
     if (!strcmp(type, "session_forked")) {
+        const json_t *rows = json_object_get(data, "rows");
+        if (rows) {
+            size_t i;
+            const json_t *row;
+            json_array_foreach((json_t *)rows, i, row) {
+                const char *text = snag_json_string(row, "text");
+                const char *original = snag_json_string(
+                    json_array_get(json_object_get(source, "rows"), i), "text");
+                bool user = snag_string_in(snag_json_string(row, "role"), "user");
+                if (!text || !original || text_block(view, seq,
+                        user ? "input_received" : "assistant",
+                        user ? "inherited operator" : "inherited assistant",
+                        text, original, NULL) < 0)
+                    return -1;
+            }
+            return 0;
+        }
         const char *user = snag_json_string(data, "user");
         const char *assistant = snag_json_string(data, "assistant");
         const char *source_user = snag_json_string(source, "user");

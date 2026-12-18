@@ -48,6 +48,7 @@ import time
 control_fd, status_fd, report_fd, auxiliary_fd, write_fault, status_fault = \
     map(int, sys.argv[1:7])
 irc_fd = int(os.environ.pop("SNAG_TEST_IRC_FD", "-1"))
+seed_fd = int(os.environ.pop("SNAG_TEST_SEED_FD", "-1"))
 binary = sys.argv[7]
 arguments = sys.argv[7:]
 if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
@@ -63,11 +64,12 @@ if front == 0:
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
         if write_fault:
             signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-        report_copy = (fcntl.fcntl(report_fd, fcntl.F_DUPFD_CLOEXEC, 6)
+        report_copy = (fcntl.fcntl(report_fd, fcntl.F_DUPFD_CLOEXEC, 7)
                        if report_fd >= 0 else -1)
-        auxiliary_copy = (fcntl.fcntl(auxiliary_fd, fcntl.F_DUPFD_CLOEXEC, 6)
+        auxiliary_copy = (fcntl.fcntl(auxiliary_fd, fcntl.F_DUPFD_CLOEXEC, 7)
                           if auxiliary_fd >= 0 else -1)
-        irc_copy = fcntl.fcntl(irc_fd, fcntl.F_DUPFD_CLOEXEC, 6) if irc_fd >= 0 else -1
+        irc_copy = fcntl.fcntl(irc_fd, fcntl.F_DUPFD_CLOEXEC, 7) if irc_fd >= 0 else -1
+        seed_copy = fcntl.fcntl(seed_fd, fcntl.F_DUPFD_CLOEXEC, 7) if seed_fd >= 0 else -1
         if report_fd >= 0:
             os.dup2(report_copy, 3)
         if auxiliary_fd >= 0:
@@ -78,7 +80,11 @@ if front == 0:
         if irc_fd >= 0:
             os.dup2(irc_copy, 5)
             targets.add(5)
-        for descriptor in {report_fd, auxiliary_fd, irc_fd, report_copy, auxiliary_copy, irc_copy}:
+        if seed_fd >= 0:
+            os.dup2(seed_copy, 6)
+            targets.add(6)
+        for descriptor in {report_fd, auxiliary_fd, irc_fd, seed_fd,
+                           report_copy, auxiliary_copy, irc_copy, seed_copy}:
             if descriptor >= 0 and descriptor not in targets:
                 os.close(descriptor)
         os.execv(binary, arguments)
@@ -90,6 +96,8 @@ if auxiliary_fd >= 0:
     os.close(auxiliary_fd)
 if irc_fd >= 0:
     os.close(irc_fd)
+if seed_fd >= 0:
+    os.close(seed_fd)
 null = os.open(os.devnull, os.O_RDWR)
 for descriptor in (0, 1, 2):
     os.dup2(null, descriptor)
@@ -4711,7 +4719,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
     def managed_new_frontend(self, root, args, digest=None, report=True, packet=False,
                              cwd=None, write_fault=False, binary=BINARY, environment=None,
                              report_fault=None, expected_failure=False, lose_status=None,
-                             auxiliary_fd=None, irc_fd=None):
+                             auxiliary_fd=None, irc_fd=None, seed_fd=None):
         if digest is not None:
             args = [*args[:10], digest, *args[11:]]
         receiver, sender = socket.socketpair(type=socket.SOCK_DGRAM if packet else socket.SOCK_STREAM)
@@ -4739,6 +4747,9 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             if irc_fd is not None:
                 inherited.append(irc_fd)
                 environment = {**environment, "SNAG_TEST_IRC_FD": str(irc_fd)}
+            if seed_fd is not None:
+                inherited.append(seed_fd)
+                environment = {**environment, "SNAG_TEST_SEED_FD": str(seed_fd)}
             child = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave,
                 pass_fds=tuple(inherited), cwd=root if cwd is None else cwd,
                 env={"HOME": str(root), "LANG": "C.UTF-8", "TERM": "xterm-256color",

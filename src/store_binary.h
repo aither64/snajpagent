@@ -47,7 +47,9 @@ struct snag_binary_identity {
 
 #define SNAG_BINARY_FEATURE_FORK UINT64_C(1)
 #define SNAG_BINARY_FEATURE_GOAL_WORK UINT64_C(2)
-#define SNAG_BINARY_FEATURES (SNAG_BINARY_FEATURE_FORK | SNAG_BINARY_FEATURE_GOAL_WORK)
+#define SNAG_BINARY_FEATURE_FORK_ROWS UINT64_C(4)
+#define SNAG_BINARY_FEATURES (SNAG_BINARY_FEATURE_FORK | SNAG_BINARY_FEATURE_GOAL_WORK | \
+    SNAG_BINARY_FEATURE_FORK_ROWS)
 
 /* A verified boundary. The first predecessor digest binds the immutable header;
  * later digests bind the entire previous batch. These are file byte offsets. */

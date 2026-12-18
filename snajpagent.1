@@ -3252,6 +3252,16 @@ plain final answer. Each prompt and answer is limited to 16 KiB, and the
 sealed snapshot is limited to 512 KiB. This private startup is available on
 Linux.
 .PP
+A supervisor can also give each owner in a managed fork its own ordered
+message history by adding
+.B --fork-address
+to the private startup. The lead receives its own messages, and a peer
+can start with an empty conversation. Solo uses file descriptor 4 for
+the sealed seed. Full keeps host context on 4 and IRC control on 5,
+with the sealed seed on 6. The inherited messages appear in History
+and in that owner's first explicit new turn. The owner waits for new
+input after startup and room join.
+.PP
 A supervisor can prepare a fixed-provider child for shutdown before its
 first local turn or once protected history covers all its direct turns.
 Use sequence 2 and the fork operation ID from the shutdown receipt in the

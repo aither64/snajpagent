@@ -104,7 +104,8 @@ metadata_kind(enum snag_binary_kind kind)
     return (kind >= SNAG_BINARY_SESSION_CREATED && kind <= SNAG_BINARY_SERVICE_TIER_CHANGED) ||
         (kind == SNAG_BINARY_RETRY_AUTO_CHANGED ||
         kind == SNAG_BINARY_FALLBACK_CHANGED || kind == SNAG_BINARY_TURN_FALLBACK_STARTED ||
-        kind == SNAG_BINARY_SESSION_FORKED || kind == SNAG_BINARY_SESSION_FORKED_GOALS);
+        kind == SNAG_BINARY_SESSION_FORKED || kind == SNAG_BINARY_SESSION_FORKED_GOALS ||
+        kind == SNAG_BINARY_SESSION_FORKED_ROWS);
 }
 
 static bool
@@ -332,6 +333,34 @@ read_fork_goals(const json_t *rows, struct snag_buf *scratch)
 }
 
 static int
+read_fork_rows(const json_t *data, struct snag_binary_session_fork *fork, struct snag_buf *scratch)
+{
+    const json_t *rows = json_object_get(data, "rows");
+    const json_t *goals = json_object_get(data, "goals");
+    if (read_text(data, "address", &fork->address) < 0 ||
+        read_digest(data, "seed_sha256", fork->seed_sha256) < 0)
+        return -1;
+
+    size_t i;
+    const json_t *row;
+    json_array_foreach((json_t *)rows, i, row) {
+        struct snag_binary_text text;
+        bool assistant = !strcmp(snag_json_string(row, "role"), "assistant");
+        if (read_text(row, "text", &text) < 0 ||
+            snag_binary_fork_row_append(scratch, assistant, text) < 0)
+            return -1;
+    }
+    size_t rows_end = scratch->len;
+    if (goals && (snag_json_integer_u64(data, "goal_set_revision", &fork->goal_revision) < 0 ||
+            read_fork_goals(goals, scratch) < 0))
+        return -1;
+    fork->rows = (struct snag_binary_text){scratch->data, rows_end};
+    if (goals)
+        fork->goals = (struct snag_binary_text){scratch->data + rows_end, scratch->len - rows_end};
+    return 0;
+}
+
+static int
 read_metadata(const json_t *data, struct snag_binary_event *event, struct snag_buf *scratch)
 {
     switch (event->kind) {
@@ -344,18 +373,24 @@ read_metadata(const json_t *data, struct snag_binary_event *event, struct snag_b
             read_id(data, "child", fork->child) < 0 ||
             read_id(data, "source", fork->source) < 0 ||
             read_id(data, "operation", fork->operation) < 0 ||
-            read_id(data, "request_id", fork->request) < 0 ||
-            read_id(data, "turn_id", fork->turn) < 0 ||
-            read_id(data, "response_id", fork->response) < 0 ||
-            read_id(data, "item_id", fork->item) < 0 ||
             snag_json_integer_u64(watermark, "seq", &fork->source_seq) < 0 ||
             snag_json_integer_u64(watermark, "end", &fork->source_end) < 0 ||
             read_digest(watermark, "sha256", fork->source_sha256) < 0 ||
-            read_digest(data, "snapshot_sha256", fork->snapshot_sha256) < 0 ||
+            read_digest(data, "snapshot_sha256", fork->snapshot_sha256) < 0)
+            return -1;
+        json_int_t version = json_integer_value(json_object_get(data, "version"));
+        if (version == 3) {
+            event->kind = SNAG_BINARY_SESSION_FORKED_ROWS;
+            return read_fork_rows(data, fork, scratch);
+        }
+        if (read_id(data, "request_id", fork->request) < 0 ||
+            read_id(data, "turn_id", fork->turn) < 0 ||
+            read_id(data, "response_id", fork->response) < 0 ||
+            read_id(data, "item_id", fork->item) < 0 ||
             read_text(data, "user", &fork->user) < 0 ||
             read_text(data, "assistant", &fork->assistant) < 0)
             return -1;
-        if (json_integer_value(json_object_get(data, "version")) == 2) {
+        if (version == 2) {
             event->kind = SNAG_BINARY_SESSION_FORKED_GOALS;
             if (read_digest(data, "seed_sha256", fork->seed_sha256) < 0 ||
                 snag_json_integer_u64(data, "goal_set_revision", &fork->goal_revision) < 0 ||
@@ -2408,36 +2443,65 @@ put_fork_goals(json_t *data, const struct snag_binary_session_fork *fork)
 }
 
 static int
+put_fork_rows(json_t *data, const struct snag_binary_session_fork *fork)
+{
+    json_t *rows = json_array();
+    if (!rows) return -1;
+    size_t offset = 0u;
+    struct snag_binary_text text;
+    bool assistant;
+    int rc;
+    while ((rc = snag_binary_fork_row_next(fork->rows, &offset, &assistant, &text)) == 0) {
+        json_t *row = json_pack("{s:s,s:s%}", "role", assistant ? "assistant" : "user",
+            "text", (const char *)text.data, text.size);
+        if (!row || json_array_append_new(rows, row) < 0) {
+            rc = -1;
+            break;
+        }
+    }
+    if (rc > 0) rc = json_object_set(data, "rows", rows);
+    json_decref(rows);
+    return rc;
+}
+
+static int
 put_metadata(json_t *data, const struct snag_binary_event *event)
 {
     switch (event->kind) {
     case SNAG_BINARY_SESSION_CREATED:
         return put_created(data, event);
     case SNAG_BINARY_SESSION_FORKED:
-    case SNAG_BINARY_SESSION_FORKED_GOALS: {
-        bool goals = event->kind == SNAG_BINARY_SESSION_FORKED_GOALS;
+    case SNAG_BINARY_SESSION_FORKED_GOALS:
+    case SNAG_BINARY_SESSION_FORKED_ROWS: {
+        bool rows = event->kind == SNAG_BINARY_SESSION_FORKED_ROWS;
         const struct snag_binary_session_fork *fork = &event->data.fork;
+        bool goals = fork->goal_revision != 0u;
         json_t *watermark = json_pack("{s:I,s:I}", "seq", (json_int_t)fork->source_seq,
             "end", (json_int_t)fork->source_end);
         int rc = (!watermark || put_digest(watermark, "sha256", fork->source_sha256) < 0 ||
-            snag_json_set_new(data, "version", json_integer(goals ? 2 : 1)) < 0 ||
+            snag_json_set_new(data, "version", json_integer(rows ? 3 : goals ? 2 : 1)) < 0 ||
             put_id(data, "child", fork->child) < 0 || put_id(data, "source", fork->source) < 0 ||
             put_id(data, "operation", fork->operation) < 0 ||
-            put_text(data, "user", fork->user) < 0 ||
-            put_text(data, "assistant", fork->assistant) < 0 ||
             put_digest(data, "snapshot_sha256", fork->snapshot_sha256) < 0 ||
-            put_id(data, "request_id", fork->request) < 0 ||
-            put_id(data, "turn_id", fork->turn) < 0 ||
-            put_id(data, "response_id", fork->response) < 0 ||
-            put_id(data, "item_id", fork->item) < 0 ||
             json_object_set(data, "watermark", watermark) < 0) ? -1 : 0;
         json_decref(watermark);
-        if (!rc && goals && (put_digest(data, "seed_sha256", fork->seed_sha256) < 0 ||
-                snag_json_set_new(data, "goal_set_revision",
+        if (rc) return rc;
+        if (rows ? put_text(data, "address", fork->address) < 0 ||
+                put_fork_rows(data, fork) < 0 :
+            put_text(data, "user", fork->user) < 0 ||
+                put_text(data, "assistant", fork->assistant) < 0 ||
+                put_id(data, "request_id", fork->request) < 0 ||
+                put_id(data, "turn_id", fork->turn) < 0 ||
+                put_id(data, "response_id", fork->response) < 0 ||
+                put_id(data, "item_id", fork->item) < 0)
+            return -1;
+        if ((goals || rows) && put_digest(data, "seed_sha256", fork->seed_sha256) < 0)
+            return -1;
+        if (goals && (snag_json_set_new(data, "goal_set_revision",
                     json_integer((json_int_t)fork->goal_revision)) < 0 ||
-                put_fork_goals(data, fork) < 0 || !snag_session_fork_valid(data, NULL)))
-            rc = -1;
-        return rc;
+                put_fork_goals(data, fork) < 0))
+            return -1;
+        return (!goals && !rows) || snag_session_fork_valid(data, NULL) ? 0 : -1;
     }
     case SNAG_BINARY_CWD_CHANGED:
         if (put_text(data, "old_cwd", event->data.cwd.before) < 0 ||

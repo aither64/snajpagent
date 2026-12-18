@@ -741,6 +741,32 @@ goals, queues, drafts, local turns or provider usage. Its first real prompt is a
 normal child-local direct turn. The inherited exchange appears once in that
 request context and the source owner remains unchanged.
 
+For an ordered per-role seed, append `--fork-address ADDRESS` after the
+digest. The address begins with a lowercase ASCII letter and contains up to
+64 lowercase ASCII letters or digits. Solo uses address `lead` and FD 4.
+Full uses the existing host-context suffix on FD 4 and IRC control on FD 5.
+Each Full owner reads its own sealed seed on FD 6 and closes it before
+publishing Ready. The legacy command continues to use seed versions 1 and 2.
+
+Version 3 has exact fields `version`, `child`, `source`, `watermark`,
+`operation`, `address` and `rows`. Each row has exact `role` and `text`
+fields. Roles are `user` and `assistant`. A represented Steer message is a
+user row in its original position. Text is nonempty NUL-free UTF-8 of at
+most 16 KiB per row. A peer can carry an empty array. A lead can additionally
+carry the paired `goal_set_revision` and `goals` keys from the goal-bearing
+seed. The 512 KiB sealed file bound and SHA-256 over its exact JSON bytes
+apply to each owner. The supervisor must authorize and verify the source
+and preserve the exact admitted seed across startup and reads.
+
+The required inherited-rows feature binds `session_forked` at sequence 2.
+It preserves the ordered rows, the supplied seed digest and the
+length-prefixed role-text digest. A peer's ordinary `startup` still binds
+the independent sequence-1 creation batch. The Ready child has no local
+turns, provider usage or pending input. RUN allows collaboration and releases
+no inherited work. An explicit new input uses only that child's seed and
+local conversation. On managed restart, the lead uses sequence 2 and the
+fork operation ID, and the peer uses its sequence-1 Startup proof.
+
 ### Primary settings selection
 
 Supporting owners add an opaque 64-character lowercase hex `settings_revision`

@@ -287,6 +287,24 @@ contains the inherited pair followed by the ordinary version-3 protected pair
 when they fit. Older pages never split or duplicate the seed. Ordinary parent
 requests and non-fork paging retain their existing formats and checks.
 
+An ordered per-role child uses the protected turns request with
+`fork: {version: 3, source, watermark, operation, seed_sha256}`.
+The helper verifies the required sequence-2 event and returns each
+inherited row with ID `fork/<child>/<ordinal>` (one-based ordinal).
+The exact proof is `{fork: 3, seq: 2, first, total}`. The inherited
+slice is contiguous and chronological. An empty peer returns a seed
+proof with `first: 0` and `total: 0` and no inherited rows.
+Later local turns use their ordinary proofs.
+
+When older seed rows remain, the response sets `next_before: 2` and
+`next_seed_before` to the first returned ordinal. Request the older
+slice using `before: 2` and the exclusive `seed_before` ordinal within
+the same bound. That request returns only inherited rows. The caller
+binds both cursor coordinates and the original seed to the authorized
+child, verifies each inherited slice against the exact admitted seed
+and verifies the peer Startup witness independently. The 768/896-byte
+requests and 512 KiB reply limit still apply.
+
 ### Protected direct page
 
 Before extending the first pair to a second, the writer checks that the
