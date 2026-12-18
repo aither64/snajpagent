@@ -835,8 +835,11 @@ admitted provider, model and effort. A later call in that turn returns to
 the gateway and retains completed tool results. The writer and typed prefix
 verification check the ordered transitions. Restore also checks the frozen
 selection and provider continuation scopes against the original credential
-proof. A resumable shutdown also verifies that the local chat up to its cut
-requires no further masking. A complete masked turn prefix, including an
+proof. A compaction between responses can use a verified prefix of the active
+turn, including the first turn. The same turn continues with its original rows
+and close. The reducer checks the compaction predecessor, source and scope.
+Compaction adds no public row. A resumable shutdown also verifies that the
+local chat up to its cut requires no further masking. A complete masked turn prefix, including an
 unused peer's verified startup cut, can be sealed for cold History after
 credential revision changes. Cold reads serve the original masked receipts.
 A cold-only cut cannot be resumed.
