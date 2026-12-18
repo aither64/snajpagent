@@ -11,6 +11,7 @@
 #include "context.h"
 #include "credential.h"
 #include "json.h"
+#include "managed_cold.h"
 #include "provider.h"
 #include "provider_retry.h"
 #include "render.h"
@@ -12937,6 +12938,119 @@ managed_typed_subscription_current(struct app_state *app)
 
 #ifdef __linux__
 static bool
+managed_cold_identity(int fd, const snag_file_info *named, bool directory, snag_file_info *info)
+{
+    return snag_fstat(fd, info) == 0 && snag_file_unchanged(info, named) &&
+        (directory ? S_ISDIR(info->st_mode) : S_ISREG(info->st_mode)) &&
+        info->st_uid == getuid() && !(info->st_mode & 077u);
+}
+
+static bool
+managed_cold_files(const struct snag_session *session, snag_file_info files[3])
+{
+    snag_file_info named;
+    return session->dir_path && snag_lstat(session->dir_path, &named) == 0 &&
+        managed_cold_identity(session->dir_fd, &named, true, &files[0]) &&
+        snag_lstat_at(session->dir_fd, "lock", &named) == 0 &&
+        managed_cold_identity(session->lock_fd, &named, false, &files[1]) &&
+        snag_lstat_at(session->dir_fd, "journal.bin", &named) == 0 &&
+        managed_cold_identity(session->log_fd, &named, false, &files[2]) &&
+        files[2].st_size == session->log_end;
+}
+
+static json_t *
+managed_cold_file_id(const snag_file_info *file)
+{
+    char device[32], inode[32];
+    (void)snprintf(device, sizeof(device), "%" PRIuMAX, (uintmax_t)file->st_dev);
+    (void)snprintf(inode, sizeof(inode), "%" PRIuMAX, (uintmax_t)file->st_ino);
+    return json_pack("{s:s,s:s}", "dev", device, "ino", inode);
+}
+
+static int
+managed_cold_witness(struct app_state *app)
+{
+    const struct snag_session *session = &app->session;
+    const char *instance = app->ui.view_instance;
+    char revision[SNAG_AUTH_REVISION_MAX + 1u] = "";
+    snag_file_info before[3];
+    if (!snag_hex_is_lower(session->id, SNAG_ID_HEX_LEN) ||
+        !snag_hex_is_lower(instance, SNAG_ID_HEX_LEN) || session->next_seq < 2u ||
+        session->next_seq - 1u > INT64_MAX || !prepare_shutdown_binary_settled(session) ||
+        !managed_cold_files(session, before) ||
+        (app->managed_subscription_primary &&
+            !managed_subscription_auth_current(app, revision))) {
+        return snag_errno(ESTALE);
+    }
+
+    uint64_t seq = session->next_seq - 1u;
+    char frontier[SNAG_SHA256_HEX_LEN + 1u];
+    memcpy(frontier, session->prev_sha256, sizeof(frontier));
+    json_t *witness = json_pack("{s:i,s:s,s:s,s:o,s:o,s:o,s:{s:I,s:I,s:s}}",
+        "schema", 1, "session", session->id, "instance", instance,
+        "directory", managed_cold_file_id(&before[0]), "lock", managed_cold_file_id(&before[1]),
+        "journal", managed_cold_file_id(&before[2]), "startup", "seq", (json_int_t)seq,
+        "end", (json_int_t)session->log_end, "sha256", frontier);
+    if (!witness) return -1;
+    if (revision[0] && json_object_set_new(witness, "auth_revision", json_string(revision)) < 0) {
+        json_decref(witness);
+        return -1;
+    }
+    char *bytes = json_dumps(witness, JSON_COMPACT);
+    json_decref(witness);
+    if (!bytes) return -1;
+
+    char stage[sizeof(SNAG_MANAGED_COLD_STAGE_PREFIX SNAG_MANAGED_COLD_STAGE_SUFFIX) +
+        SNAG_ID_HEX_LEN];
+    (void)snprintf(stage, sizeof(stage),
+        SNAG_MANAGED_COLD_STAGE_PREFIX "%s" SNAG_MANAGED_COLD_STAGE_SUFFIX, instance);
+    size_t length = strlen(bytes);
+    snag_file_info named;
+    bool replace = snag_lstat_at(session->dir_fd, SNAG_MANAGED_COLD_FILE, &named) == 0;
+    if (length >= SNAG_MANAGED_COLD_WITNESS_BYTES ||
+        (!replace && errno != ENOENT) ||
+        (replace && (!app->managed_resume || !S_ISREG(named.st_mode) ||
+            named.st_uid != getuid() || (named.st_mode & 077u) || named.st_nlink != 1))) {
+        free(bytes);
+        return snag_errno(ESTALE);
+    }
+    int fd = snag_create_private_at(session->dir_fd, stage, true);
+    bool staged = fd >= 0;
+    bool saved = staged && snag_write_full(fd, bytes, length) == 0 &&
+        snag_write_full(fd, "\n", 1u) == 0 && snag_sync_file(fd) == 0;
+    free(bytes);
+    if (saved && snag_rename_at(session->dir_fd, stage, session->dir_fd,
+            SNAG_MANAGED_COLD_FILE) == 0) {
+        staged = false;
+        saved = snag_sync_dir(session->dir_fd) == 0;
+    } else {
+        saved = false;
+    }
+    snag_file_info installed;
+    saved = saved && snag_lstat_at(session->dir_fd, SNAG_MANAGED_COLD_FILE, &named) == 0 &&
+        managed_cold_identity(fd, &named, false, &installed) && installed.st_nlink == 1;
+    if (fd >= 0 && close(fd) < 0) saved = false;
+    if (staged) (void)snag_unlink_at(session->dir_fd, stage, false);
+    if (!saved) return -1;
+
+    snag_file_info after[3];
+    char current[SNAG_AUTH_REVISION_MAX + 1u];
+    if (snag_lstat_at(session->dir_fd, SNAG_MANAGED_COLD_FILE, &named) < 0 ||
+        !snag_file_unchanged(&installed, &named) || !managed_cold_files(session, after) ||
+        seq != session->next_seq - 1u || strcmp(frontier, session->prev_sha256) ||
+        !prepare_shutdown_binary_settled(session) ||
+        (revision[0] && (!managed_subscription_auth_current(app, current) ||
+            strcmp(current, revision)))) {
+        return snag_errno(ESTALE);
+    }
+    for (size_t i = 0u; i < 3u; ++i) {
+        if (before[i].st_dev != after[i].st_dev || before[i].st_ino != after[i].st_ino)
+            return snag_errno(ESTALE);
+    }
+    return 0;
+}
+
+static bool
 managed_subscription_revision_admitted(void *opaque)
 {
     const struct app_state *app = opaque;
@@ -13641,6 +13755,14 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         rc = snag_ui_leaving(&app.ui) ? 0 : 6;
         goto out;
     }
+#if defined(__linux__) && SNAJPAGENT_VM
+    if (managed && report_fd >= 0 &&
+        (managed->initial_sha256 || managed->peer || managed->resume) &&
+        managed_cold_witness(&app) < 0) {
+        invalid_message = "Cannot retain managed owner startup evidence";
+        goto report;
+    }
+#endif
     if (!app.managed_irc_v2) owner_report(&report_fd, app.session.id, NULL);
 #if defined(__linux__) && SNAJPAGENT_VM
     if (app.irc_supervised) {
