@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Keep masked managed gateway Messages readable after an accepted operator
+  Steer during follow-up work.
+
 - Recover masked public Team room history from a verified managed lead
   journal after first-turn compaction.
 
