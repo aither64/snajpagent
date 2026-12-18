@@ -429,6 +429,10 @@ An earlier cursor keeps the same boundary as the writer appends and closes
 later groups. A verified first page can be empty before any eligible group.
 A missing required receipt at the current close still holds the read.
 
+Provider-hosted search activity may occur within a matched open response.
+It contributes no protected rows. The paired reader accepts the surrounding
+public text with the original writer's proof.
+
 ### Authenticated fixed gateway display
 
 On Linux, `--internal-history-v1 ABS_DOTDIR FULL_NATIVE_ID display` is a

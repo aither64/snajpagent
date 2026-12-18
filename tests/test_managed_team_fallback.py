@@ -41,6 +41,7 @@ OAUTH_PATH = "/oauth/token"
 ACCOUNT = "fixture-native-team-account"
 REVISION = "3" * 32
 WATERMARK = ("seq", "end", "sha256")
+HOSTED_SEARCH_DETAIL = "private hosted search fixture detail"
 
 
 def long_tool_response():
@@ -144,6 +145,27 @@ class Provider(BaseHTTPRequestHandler):
         self.server.gateway_seen.set()
         self.server.gateway_release.wait(8)
 
+    def reply_held_search(self):
+        body = response(text=f"Public final {CODEX_KEY} then {GATEWAY_KEY}")
+        opening, terminal = body.removesuffix(b"\n\n").rsplit(b"\n\n", 1)
+        opening += b"\n\n"
+        terminal += b"\n\n"
+        search = {"id": "fixture-search", "type": "web_search_call",
+                  "action": {"type": "search", "query": HOSTED_SEARCH_DETAIL}}
+        opening += event("response.output_item.added", output_index=1,
+                         item=dict(search, status="in_progress"))
+        opening += event("response.output_item.done", output_index=1,
+                         item=dict(search, status="completed"))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(opening) + len(terminal)))
+        self.end_headers()
+        self.wfile.write(opening)
+        self.wfile.flush()
+        self.server.gateway_seen.set()
+        if self.server.gateway_release.wait(8):
+            self.wfile.write(terminal)
+
     def do_CONNECT(self):
         if (self.path not in ("chatgpt.com:443", "auth.openai.com:443") or
                 isinstance(self.connection, ssl.SSLSocket)):
@@ -203,6 +225,8 @@ class Provider(BaseHTTPRequestHandler):
             return
         count = self.record(packet)
         if self.path == GATEWAY_PATH and self.credential(subscription=False):
+            if self.server.hosted_search:
+                return self.reply_held_search()
             if self.server.page_budget_body is not None:
                 return self.reply(self.server.page_budget_body if count == 1 else response())
             if self.server.long_tools:
@@ -281,6 +305,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.direct = False
         self.server.page_budget_body = None
         self.server.long_tools = False
+        self.server.hosted_search = False
         self.server.long_action = None
         self.server.held_prefix_items = 1
         self.server.direct_tool = "irc_state"
@@ -965,6 +990,40 @@ operator_nick = operator_{name}
     def test_public_display_reads_active_and_closed_long_turn(self):
         self.assert_public_display_retains_history(failed=False)
 
+    def test_strict_history_keeps_hosted_search_out_of_the_projection(self):
+        self.server.hosted_search = True
+        self.server.gateway_release.clear()
+        lead, _, initial, _ = self.start_team()
+        view, journal, *_ = lead
+        anchor = {"initial": {"seq": initial, "id": lead[5]}}
+
+        self.assertTrue(self.server.gateway_seen.wait(7))
+        finish = ProtectedHistoryTests.wait_event(self, journal, "hosted_search_finished")
+        active = view.until("state", lambda row: row["state"]["active"] and
+                            row["state"]["seq"] >= finish["seq"])["state"]
+        search_events = [record for record in read_events(journal)
+                         if record["type"].startswith("hosted_search_")]
+        self.assertEqual([record["type"] for record in search_events],
+                         ["hosted_search_started", "hosted_search_finished"])
+        self.assertIn(HOSTED_SEARCH_DETAIL, json.dumps(search_events))
+        working = self.protected(lead, self.watermark(active), anchor, live=True, timing=True)
+        self.assertEqual((working["type"], working["rows"]), ("protected_turns_page", []))
+        self.assert_turn_timing(journal, working)
+
+        self.server.gateway_release.set()
+        idle = view.until("state", lambda row: not row["state"]["active"] and
+                          row["state"]["seq"] > active["seq"])["state"]
+        bound = self.watermark(idle)
+        closed = self.protected(lead, bound, anchor, final=True, timing=True)
+        self.assertEqual(closed["type"], "protected_turns_page", closed)
+        self.assertEqual([proof["v"] for proof in closed["proofs"]], [4])
+        self.assertEqual([row["text"] for row in closed["rows"] if row["role"] != "tool"], [
+            "fixture Team input <redacted:secret> then <redacted:secret>",
+            "Public final <redacted:secret> then <redacted:secret>",
+        ])
+        self.assertNotIn(HOSTED_SEARCH_DETAIL, json.dumps(closed))
+        self.assert_turn_timing(journal, closed, "turn_completed")
+
     def test_public_display_reads_earlier_page_after_provider_failure(self):
         self.assert_public_display_retains_history(failed=True)
 
@@ -1611,6 +1670,7 @@ if __name__ == "__main__":
         "test_exact_fallback_then_gateway_and_covered_peer_cut",
         "test_legacy_enrollment_gets_one_revision_on_fresh_lead",
         "test_strict_history_keeps_messages_in_a_long_tool_turn",
+        "test_strict_history_keeps_hosted_search_out_of_the_projection",
         "test_public_display_reads_active_and_closed_long_turn",
         "test_public_display_reads_earlier_page_after_provider_failure",
         "test_public_display_reads_frozen_page_after_overflow_and_cancel",
