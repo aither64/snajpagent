@@ -1302,9 +1302,12 @@ exact_token_count = false
             self.assertEqual(receipt["status"], "committed", receipt)
             self.assertNotIn("private_input_sha256", receipt["expected"])
             close = self.wait_event(journal, "turn_completed", after=receipt["seq"])
-            controller.until("state", lambda message: not message["state"]["active"] and
-                             message["state"]["seq"] == close["seq"] + 1)
-            return read_boundary(journal)
+            projection_and_upkeep = 2 if prompt == at_threshold else 1
+            idle = controller.until("state", lambda message: not message["state"]["active"] and
+                                    message["state"]["seq"] == close["seq"] + projection_and_upkeep)
+            bound = read_boundary(journal)
+            self.assertEqual({key: idle["state"][key] for key in ("seq", "end", "sha256")}, bound)
+            return bound
 
         starting = self.scope["watermark"]["seq"]
         completed = plain_turn(owner, measured)["seq"]
@@ -1315,21 +1318,37 @@ exact_token_count = false
         for seq in range(completed, threshold - span):
             renamed = owner.result(owner.command(f"/session name Fixture {seq}"))
             self.assertEqual((renamed["status"], renamed["outcome"]), ("completed", "ok"))
-        bound = plain_turn(owner, at_threshold)
-        self.assertEqual(bound["seq"], threshold)
-        self.assertEqual(history.ProtectedHistoryTests.checkpoint_sequence(journal), checkpoint)
-
-        events = read_events(journal)
-        attempt = owner.direct_request(suffix, bound, private_input=annotation)
-        owner.send(**attempt)
-        refused = owner.result(attempt["id"])
-        self.assertEqual((refused["status"], refused["seq"], refused["draft_cleared"]),
-                         ("rejected", 0, 0), refused)
-        cut = read_boundary(journal)
+        # Observe an exact earlier cursor under the same controller. The managed
+        # close now publishes due upkeep before the next idle input frontier.
+        stale = read_boundary(journal)
+        self.assertEqual(stale["seq"], threshold - span)
+        identity = (owner.capabilities["session"], owner.capabilities["instance"], owner.generation)
+        cut = plain_turn(owner, at_threshold)
         self.assertEqual(cut["seq"], threshold + 1)
         self.assertEqual(history.ProtectedHistoryTests.checkpoint_sequence(journal), cut["seq"])
+
+        journal_before = journal.read_bytes()
+        events = read_events(journal)
+        provider_calls = len(self.provider.requests)
+        self.assertEqual(provider_calls, 3)
+        attempt = owner.direct_request(suffix, stale, private_input=annotation)
+        self.assertEqual(tuple(attempt[key] for key in ("session", "instance", "generation")),
+                         identity)
+        owner.send(**attempt)
+        refused = owner.result(attempt["id"])
+        self.assertEqual((refused["operation"], refused["status"], refused["seq"],
+                          refused["draft_cleared"], refused["event"]),
+                         ("submit_direct", "rejected", 0, 0, "stale direct input frontier"), refused)
+        expected = {key: attempt[key] for key in ("session", "instance", "generation", "watermark")}
+        expected["text_sha256"] = digest(suffix)
+        expected["private_input_sha256"] = private_digest(annotation)
+        self.assertEqual(refused["expected"], expected)
+        self.assertEqual(owner.receipt(attempt["id"]), refused)
+        self.assertEqual(journal.read_bytes(), journal_before)
+        self.assertEqual(read_boundary(journal), cut)
+        self.assertEqual(history.ProtectedHistoryTests.checkpoint_sequence(journal), cut["seq"])
         self.assertEqual(read_events(journal), events)
-        self.assertEqual(len(self.provider.requests), 3)
+        self.assertEqual(len(self.provider.requests), provider_calls)
 
         shown = owner.result(owner.command("/history 1"))
         self.assertEqual((shown["status"], shown["outcome"]), ("completed", "ok"), shown)
