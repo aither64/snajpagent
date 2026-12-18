@@ -4,8 +4,11 @@
 
 import json
 import unittest
+import uuid
 
+from test_managed_irc import ManagedIRCTests
 import test_managed_team_fallback as mixed
+from tmux_terminal import FakeResponses
 
 
 ROOM_MESSAGE = "Team progress before compaction"
@@ -55,7 +58,7 @@ class CompactProvider(mixed.Provider):
 
 class FirstCompactTests(mixed.ManagedTeamFallback):
     def launch(self, name, **options):
-        if name == "lead":
+        if name == "lead" and options.get("resume") is None:
             source = options["root"] / "frozen.ini"
             source.write_text(source.read_text().replace(
                 "[provider codex-lb]\n", "[provider codex-lb]\nauto_compact_input_tokens = 10000\n"))
@@ -103,21 +106,66 @@ class FirstCompactTests(mixed.ManagedTeamFallback):
         for hidden in (SUMMARY, mixed.SEARCH_DETAIL, mixed.SEARCH_SOURCE, ROOM_MESSAGE):
             self.assertNotIn(hidden, json.dumps(page["rows"]))
 
-        send = view.direct_request("Next Send after compact", self.watermark(idle))
+        self.release_team(lead, peer)
+        _, cut, proof, _ = self.seal(lead)
+        self.assertIs(proof["direct_covered"], True)
+        self.assertEqual((proof["initial_seq"], proof["initial_request_id"]), (initial, lead[5]))
+        files = [path.stat() for path in (journal.parent, journal.with_name("lock"), journal)]
+        identities = ":".join(str(value) for info in files for value in (info.st_dev, info.st_ino))
+        resume_cut = (identities + ":{seq}:{end}:{sha256}".format(**cut) +
+                      f":{initial}:{lead[5]}:{proof['auth_revision']}")
+        original = journal.read_bytes()
+        original_calls = list(self.server.calls)
+        old_instance = view.capabilities["instance"]
+        restored = self.launch("lead", root=journal.parents[3],
+                               resume=(journal.parent.name, resume_cut), auth_dir=self.auth,
+                               environment=self.environment, goal_policy=True, fixed_primary=True)
+        view, resumed_journal, *_ = restored
+        self.assertEqual(resumed_journal, journal)
+        self.assertNotEqual(view.capabilities["instance"], old_instance)
+        self.assertEqual(self.watermark(view.states[-1]), cut)
+        self.assertEqual(journal.read_bytes(), original)
+        self.assertEqual(self.server.calls, original_calls)
+
+        self.attach(restored, peer, 1, 2)
+        self.joined_room(restored)
+        mixed.command(self, peer, mixed.RUN, mixed.CLIENT, 0, mixed.RUNNING)
+        mixed.command(self, restored, mixed.RUN, mixed.HOST, 0, mixed.RUNNING)
+        state = view.states[-1]
+        self.assertEqual(state["managed_goal_policy_v1"]["phase"], "held")
+        for action, generation in (("hold", 0), ("install", 1), ("activate", 1)):
+            operation = uuid.uuid4().hex
+            view.send(type="goal_policy", action=action, enabled=False, id=operation,
+                      generation=view.generation, policy_generation=generation,
+                      **view.goal_scope(state))
+            policy = view.result(operation)
+            self.assertEqual(policy["status"], "committed", policy)
+        self.assertEqual(policy["managed_goal_policy_v1"]["phase"], "active")
+        self.assertEqual(self.server.calls, original_calls)
+        followup = "Next Send after compact"
+        send = view.direct_request(followup, policy["watermark"])
         view.send(**send)
         receipt = view.result(send["id"])
-        self.assertEqual(receipt["status"], "committed", receipt)
-        later = view.until("state", lambda envelope: not envelope["state"]["active"] and
+        self.assertEqual((receipt["status"], receipt["event"]), ("committed", "input_received"))
+        view.until("state", lambda envelope: not envelope["state"]["active"] and
                           envelope["state"].get("last_completed_response", {}).get("seq", 0) >
-                          receipt["seq"])["state"]
-        newest = self.protected(lead, self.watermark(later), anchor)
+                          receipt["seq"])
+        newest = ManagedIRCTests.protected_turns(self, view, journal, initial, lead[5], sealed=cut)
+        self.assertEqual(newest["type"], "protected_turns_page", newest.get("reason"))
         self.assertEqual([proof["v"] for proof in newest["proofs"]], [4, 4])
         self.assertEqual(newest["proofs"][0], page["proofs"][0])
+        self.assertEqual(newest["proofs"][1]["instance"], view.capabilities["instance"])
         self.assertEqual(newest["rows"][:-2], page["rows"])
         self.assertEqual([row["text"] for row in newest["rows"][-2:]],
-                         ["Next Send after compact", "Answer after the next Send <redacted:secret>"])
-        self.assertEqual(len([body for _, body in self.server.calls if body is not None]), 4)
-        self.release_team(lead, peer)
+                         [followup, "Answer after the next Send <redacted:secret>"])
+        self.assertEqual(journal.read_bytes()[:len(original)], original)
+        self.assertEqual([event["seq"] for event in mixed.read_events(journal)
+                          if event["type"] == "input_received"], [initial, receipt["seq"]])
+        sent, = [(path, body) for path, body in self.server.calls[len(original_calls):]
+                 if body is not None]
+        self.assertEqual(sent[0], mixed.GATEWAY_PATH)
+        self.assertEqual(FakeResponses.latest_user(sent[1]), followup)
+        self.release_team(restored, peer)
 
 
 if __name__ == "__main__":
