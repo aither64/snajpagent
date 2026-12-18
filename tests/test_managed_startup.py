@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Exercise held managed startup and its peer History anchor."""
 
+import fcntl
 import hashlib
 import json
+import os
 import socket
 import struct
 import subprocess
@@ -36,7 +38,7 @@ class ManagedStartupTests(unittest.TestCase):
 
     def launch(self, name, *, peer=False, root=None, resume=None, context=None, refused=False,
                provider_options="", prompt="actual fixture user task", environment=None,
-               auth_dir=None, goal_policy=False, irc_v2=True, fixed_primary=False):
+               auth_dir=None, goal_policy=False, irc_v2=True, fixed_primary=False, fork=None):
         provider = None
         if root is None:
             temporary = tempfile.TemporaryDirectory(prefix="sjstartup-")
@@ -69,9 +71,19 @@ operator_nick = operator_{name}
         config = root / "frozen.ini"
         request = uuid.uuid4().hex
         session = ["--name", name]
+        seed_fd = None
         if resume:
             session = ["--resume", resume[0]]
             startup = ["--resume-cut", resume[1]]
+        elif fork:
+            data = json.dumps(fork, separators=(",", ":")).encode()
+            seed_fd = os.memfd_create("managed-role-seed", os.MFD_ALLOW_SEALING)
+            os.write(seed_fd, data)
+            os.lseek(seed_fd, 0, os.SEEK_SET)
+            fcntl.fcntl(seed_fd, fcntl.F_ADD_SEALS,
+                        fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK |
+                        fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE)
+            startup = ["--fork-sha256", sha256(data), "--fork-address", name]
         elif peer:
             startup = ["--peer"]
         else:
@@ -95,9 +107,14 @@ operator_nick = operator_{name}
             args.extend(["--host-context-v1", sha256(context), "--irc-control-v2"])
         else:
             args.append("--irc-control-v1")
-        launched = self.managed_new_frontend(root, args,
-            auxiliary_fd=context_rx.fileno() if irc_v2 else None,
-            irc_fd=child_control.fileno(), expected_failure=refused, environment=environment)
+        try:
+            launched = self.managed_new_frontend(root, args,
+                auxiliary_fd=context_rx.fileno() if irc_v2 else None,
+                irc_fd=child_control.fileno(), expected_failure=refused, environment=environment,
+                seed_fd=seed_fd)
+        finally:
+            if seed_fd is not None:
+                os.close(seed_fd)
         context_rx.close()
         child_control.close()
         if refused:
@@ -124,11 +141,15 @@ operator_nick = operator_{name}
                          (2 if irc_v2 else 1, irc.REGISTER, 0, *ids, 0, bytes(256), 0, 0, 0, 0))
         return view, journal, control, creds, ids, request, prompt, provider
 
-    def peer_history(self, view, journal, startup, watermark, sealed=None):
+    def peer_history(self, view, journal, startup, watermark, sealed=None, *, fork=None):
         identify = history.ProtectedHistoryTests.file_identity
         scope = dict(watermark=watermark, through=watermark["seq"], before=0, turns=1,
-                     instance=view.capabilities["instance"], startup=startup,
+                     instance=view.capabilities["instance"],
                      directory=identify(journal.parent), journal=identify(journal))
+        if fork:
+            scope["fork"] = fork
+        else:
+            scope["startup"] = startup
         if sealed is not None:
             scope["sealed"] = sealed
         root = journal.parents[3]

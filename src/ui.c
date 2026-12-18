@@ -5541,6 +5541,31 @@ history_collect(void *opaque, const struct snag_session *state, uint64_t seq, co
 }
 
 static int
+history_inherited(struct history_replay *history, const json_t *fork)
+{
+    const json_t *rows = json_object_get(fork, "rows");
+    if (!rows) {
+        struct snag_history_turn inherited = {
+            .user = (char *)snag_json_string(fork, "user"),
+            .assistant = (char *)snag_json_string(fork, "assistant"),
+            .inherited = true,
+        };
+        return history_display(history, &inherited);
+    }
+
+    size_t i;
+    const json_t *row;
+    json_array_foreach((json_t *)rows, i, row) {
+        struct snag_history_turn inherited = {.inherited = true};
+        char *text = (char *)snag_json_string(row, "text");
+        if (!strcmp(snag_json_string(row, "role"), "user")) inherited.user = text;
+        else inherited.assistant = text;
+        if (history_display(history, &inherited) < 0) return -1;
+    }
+    return 0;
+}
+
+static int
 history_show(
     struct snag_ui *ui, struct snag_session *session, uint64_t count, struct snag_render *report,
     const struct snag_irc_conversation_target *conversation)
@@ -5568,14 +5593,8 @@ history_show(
             (void)snag_ui_text(ui, SNAG_UI_ERROR, message);
             errno = saved;
         }
-        if (!rc && !conversation && session->fork && count > session->turn_count && !before) {
-            struct snag_history_turn inherited = {
-                .user = (char *)snag_json_string(session->fork, "user"),
-                .assistant = (char *)snag_json_string(session->fork, "assistant"),
-                .inherited = true,
-            };
-            rc = history_display(&history, &inherited);
-        }
+        if (!rc && !conversation && session->fork && count > session->turn_count && !before)
+            rc = history_inherited(&history, session->fork);
         bool first = true;
         for (size_t i = json_array_size(window.events); !rc && i; --i) {
             const json_t *entry = json_array_get(window.events, i - 1u);

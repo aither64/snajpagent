@@ -781,8 +781,8 @@ context_cache_get(struct snag_session *session, struct snag_context_capture **ou
 void
 snag_context_start_new(struct snag_session *session)
 {
-    /* session_created carries no provider conversation. A fork has one inert
-     * inherited exchange at seq 2; retain it in the same live event seam that
+    /* session_created carries no provider conversation. A fork can carry
+     * inherited rows at seq 2; retain them in the same live event seam that
      * subsequent committed events use, without rereading the journal. */
     if (!session || session->on_commit ||
         (session->next_seq != 2u && !(session->next_seq == 3u && session->fork)))
@@ -2417,6 +2417,17 @@ context_event(void *opaque, const struct snag_session *state, uint64_t seq, cons
     if (!strcmp(type, "input_received")) builder->irc_input_pending = false;
     if (!strcmp(type, "session_forked")) {
         if (summarized) return 0;
+        const json_t *rows = json_object_get(data, "rows");
+        if (rows) {
+            size_t i;
+            const json_t *row;
+            json_array_foreach((json_t *)rows, i, row) {
+                if (append_message(builder, snag_json_string(row, "role"),
+                        snag_json_string(row, "text")) < 0)
+                    return -1;
+            }
+            return 0;
+        }
         const char *user = snag_json_string(data, "user");
         const char *assistant = snag_json_string(data, "assistant");
         return user && assistant && append_message(builder, "user", user) == 0

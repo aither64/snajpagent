@@ -7397,6 +7397,7 @@ struct managed_resume_scan {
 };
 
 static bool managed_fork_fields_safe(const struct snag_config *, const json_t *);
+static bool managed_fork_rows_safe(const json_t *, const struct snag_secret_set *, uint64_t);
 static bool managed_protected_masks(const struct app_state *, struct snag_secret_set *);
 
 static bool
@@ -7683,7 +7684,8 @@ managed_resume_record(void *opaque, const struct snag_binary_record *record, uin
 static bool
 managed_typed_resume_lane(const struct app_state *app)
 {
-    return !app->managed_primary_selection && (app->host_tool || app->irc_supervised);
+    return !app->managed_primary_selection &&
+        (app->host_tool || app->irc_supervised || json_object_get(app->session.fork, "rows"));
 }
 
 static bool
@@ -7779,6 +7781,12 @@ member_typed_prefix(struct app_state *app, const struct managed_resume *resume,
     const struct snag_wire_secrets *chat_masks, const struct snag_secret_set *base_masks,
     struct snag_secret_set *file_masks, struct snag_protected_turn *restored)
 {
+    const json_t *fork = app->session.fork;
+    if (json_object_get(fork, "rows") &&
+        ((app->ui.goal_policy.phase != SNAG_GOAL_POLICY_ABSENT) != app->session.goal_work_enabled ||
+            !base_masks || !managed_fork_rows_safe(fork, base_masks,
+            snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS)))
+        return false;
     struct snag_journal_cursor cut = {
         .offset = (int64_t)resume->cut.end, .next_seq = resume->cut.seq + 1u,
     };
@@ -7913,7 +7921,9 @@ managed_resume_restore_protection(struct app_state *app, const struct managed_re
     char *error, size_t error_size)
 {
     if (managed_typed_resume_lane(app)) {
-        if (!app->session.fork && member_resume_restore(app, resume)) return 0;
+        if ((!app->session.fork || json_object_get(app->session.fork, "rows")) &&
+            member_resume_restore(app, resume))
+            return 0;
     } else {
         struct managed_resume_scan scan = {0};
         struct snag_secret_set masks = {0};
@@ -8121,6 +8131,23 @@ protected_literal_unchanged(const struct snag_secret_set *protection, const char
         preview.len == bytes && !memcmp(preview.data, value, bytes);
     snag_buf_free(&preview);
     return safe;
+}
+
+static bool
+managed_fork_rows_safe(const json_t *fork, const struct snag_secret_set *protection,
+    uint64_t deadline)
+{
+    size_t i;
+    const json_t *row;
+    json_array_foreach((json_t *)json_object_get(fork, "rows"), i, row) {
+        if (!protected_literal_unchanged(protection, snag_json_string(row, "text"), deadline))
+            return false;
+    }
+    json_array_foreach((json_t *)json_object_get(fork, "goals"), i, row) {
+        if (!protected_literal_unchanged(protection, snag_json_string(row, "objective"), deadline))
+            return false;
+    }
+    return true;
 }
 
 static bool
@@ -10823,8 +10850,9 @@ prepare_shutdown_prefix_covered(struct app_state *app, const struct snag_wire_se
         sizeof(resume.initial_request));
 
     if (managed_typed_resume_lane(app)) {
-        if (session->fork || !app->protected_turn.enabled ||
-            (!app->protected_turn.covered_turns && !app->ui.managed_peer_startup) ||
+        bool rows = json_object_get(session->fork, "rows") != NULL;
+        if ((session->fork && !rows) || !app->protected_turn.enabled ||
+            (!rows && !app->protected_turn.covered_turns && !app->ui.managed_peer_startup) ||
             app->protected_turn.covered_turns != session->turn_count ||
             app->protected_turn.turn.compact[0])
             return false;
@@ -12803,6 +12831,17 @@ snag_app_managed_direct_qualify(struct app_state *app, const struct snag_provide
 }
 
 static int
+managed_fork_direct_start(struct app_state *app)
+{
+    /* The first explicit input performs ordinary provider qualification. */
+    if (!managed_direct_credential_current(app, NULL, app->managed_direct_start_revision))
+        return -1;
+    app->provider_transport.subscription_current = managed_direct_dispatch_current;
+    app->provider_transport.subscription_owner = app;
+    return 0;
+}
+
+static int
 managed_direct_start(struct app_state *app, char *error, size_t error_size)
 {
     char revision[SNAG_AUTH_REVISION_MAX + 1u];
@@ -13255,6 +13294,9 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     struct snag_model_selection selection = {0};
     bool signal_handlers_installed = false;
     bool managed_subscription = false;
+#if SNAJPAGENT_VM
+    bool fork_rows = managed && json_object_get(managed->fork, "rows");
+#endif
     int rc = 3;
     memset(&app, 0, sizeof(app));
     app.program = program;
@@ -13361,6 +13403,10 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         if (rc < 0) {
             goto fail;
         }
+#if SNAJPAGENT_VM
+        if (managed && managed->resume)
+            fork_rows = json_object_get(app.session.fork, "rows") != NULL;
+#endif
         if (!(managed && managed->resume) && snag_app_restore_resume_options(
                 &effective, &saved, &app.session, &saved_options, error, sizeof(error)) < 0)
             goto invalid;
@@ -13373,8 +13419,8 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         bool team_fallback = managed->irc_v2 && config.fallback_model[0];
         bool direct_primary = false;
 #if defined(__linux__) && SNAJPAGENT_VM
-        direct_primary = app.irc_supervised && !managed->allow_primary_selection &&
-            (managed->irc_v2 || !managed->host_tool) && !managed->fork &&
+        direct_primary = (app.irc_supervised || fork_rows) && !managed->allow_primary_selection &&
+            (managed->irc_v2 || !managed->host_tool) && (!managed->fork || fork_rows) &&
             managed_direct_config(&config, managed->irc_v2);
 #endif
         if (!direct_primary && (!(managed->allow_primary_selection || team_fallback ?
@@ -13438,7 +13484,8 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
 #endif
     if (snag_app_typed_subscription(&app) && !managed_typed_subscription_current(&app))
         goto invalid;
-    if (managed && managed->fork && !managed_fork_fields_safe(&config, managed->fork)) {
+    if (managed && managed->fork && !fork_rows &&
+        !managed_fork_fields_safe(&config, managed->fork)) {
         invalid_message = "managed fork snapshot cannot be inherited safely";
         goto invalid;
     }
@@ -13446,9 +13493,15 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         app.protected_turn.enabled =
             managed_protected_masks(&app, &app.protected_turn.secrets);
         if (!app.protected_turn.enabled) protected_turn_hold(&app);
-        if (managed->irc_v2) app.protected_turn.rich = true;
+        if (managed->irc_v2 || fork_rows) app.protected_turn.rich = true;
         app.protected_turn.turn.mixed = app.managed_team_fallback;
         app.protected_turn.turn.direct_subscription = app.managed_direct;
+    }
+    if (fork_rows && !managed->resume && (!app.protected_turn.enabled ||
+            !managed_fork_rows_safe(managed->fork, &app.protected_turn.secrets,
+                snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS))) {
+        invalid_message = "managed fork snapshot cannot be inherited safely";
+        goto invalid;
     }
     if (app.managed_resume &&
         (app.managed_subscription_primary != (managed->resume->auth_revision[0] != '\0') ||
@@ -13462,9 +13515,13 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         app.provider_transport.expected_account = app.managed_subscription_account;
         app.provider_transport.private_mixed_diagnostics = true;
     }
-    if (app.managed_direct && !app.managed_resume &&
-        managed_direct_start(&app, error, sizeof(error)) != 0)
-        goto invalid;
+    if (app.managed_direct && !app.managed_resume) {
+        if (fork_rows) {
+            if (managed_fork_direct_start(&app) < 0) goto invalid;
+        } else if (managed_direct_start(&app, error, sizeof(error)) != 0) {
+            goto invalid;
+        }
+    }
 #endif
 #ifdef __linux__
     if (managed) capture_managed_auth_directory(&app, &config);
@@ -13621,7 +13678,8 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
                 invalid_message = error;
                 goto invalid;
             }
-            if (app.managed_direct && managed_direct_start(&app, error, sizeof(error)) != 0)
+            if (app.managed_direct && (fork_rows ? managed_fork_direct_start(&app) :
+                    managed_direct_start(&app, error, sizeof(error))) != 0)
                 goto invalid;
             app.managed_resume_hold_seq = app.session.next_seq;
 #endif
@@ -13687,11 +13745,13 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
             app.managed_original_input_sequence = 2u;
             memcpy(app.managed_original_input_request, snag_json_string(managed->fork, "operation"),
                 sizeof(app.managed_original_input_request));
-            app.direct_history.armed = true;
             app.protected_turn.turn.last_close = 2u;
-            direct_protection_pair(app.direct_history.covered_pairs,
-                snag_json_string(managed->fork, "user"),
-                snag_json_string(managed->fork, "assistant"));
+            if (!fork_rows) {
+                app.direct_history.armed = true;
+                direct_protection_pair(app.direct_history.covered_pairs,
+                    snag_json_string(managed->fork, "user"),
+                    snag_json_string(managed->fork, "assistant"));
+            }
 #endif
         }
         if (cli->session_name &&
@@ -13795,7 +13855,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     }
 #if defined(__linux__) && SNAJPAGENT_VM
     if (managed && report_fd >= 0 &&
-        (managed->initial_sha256 || managed->peer || managed->resume) &&
+        (managed->initial_sha256 || managed->peer || managed->resume || fork_rows) &&
         managed_cold_witness(&app) < 0) {
         invalid_message = "Cannot retain managed owner startup evidence";
         goto report;
@@ -14345,7 +14405,46 @@ managed_fork_id(const char *id)
 }
 
 static json_t *
-managed_fork_read(int fd, const char *expected_sha256)
+managed_fork_remap_goals(const json_t *seed)
+{
+    const json_t *source = json_object_get(seed, "goals");
+    if (!snag_fork_goals_valid(source, false)) return NULL;
+    json_t *goals = json_deep_copy(source);
+    if (!goals) return NULL;
+    size_t i;
+    json_t *row;
+    json_array_foreach(goals, i, row) {
+        char child_id[SNAG_ID_HEX_LEN + 1u];
+        if (snag_random_id(child_id) < 0 ||
+            snag_json_set_new(row, "child_id", json_string(child_id)) < 0) {
+            json_decref(goals);
+            return NULL;
+        }
+    }
+    return goals;
+}
+
+static json_t *
+managed_fork_rows(const json_t *seed, const char *address, const char *digest)
+{
+    if (!snag_session_fork_seed_valid(seed, address)) return NULL;
+    char snapshot[SNAG_SHA256_HEX_LEN + 1u];
+    snag_session_fork_rows_hash(json_object_get(seed, "rows"), snapshot);
+    json_t *fork = json_deep_copy(seed);
+    if (!fork) return NULL;
+    bool valid = snag_json_set_new(fork, "seed_sha256", json_string(digest)) == 0 &&
+        snag_json_set_new(fork, "snapshot_sha256", json_string(snapshot)) == 0;
+    if (valid && json_object_get(seed, "goals")) {
+        json_t *goals = managed_fork_remap_goals(seed);
+        valid = goals && json_object_set_new(fork, "goals", goals) == 0;
+    }
+    if (valid && snag_session_fork_valid(fork, NULL)) return fork;
+    json_decref(fork);
+    return NULL;
+}
+
+static json_t *
+managed_fork_read(int fd, const char *expected_sha256, const char *address)
 {
     struct stat st;
     struct snag_buf bytes = {.max = SNAG_FORK_SEED_BYTES};
@@ -14376,6 +14475,10 @@ managed_fork_read(int fd, const char *expected_sha256)
     snag_sha256_hex(bytes.data, bytes.len, actual);
     if (strcmp(actual, expected_sha256)) goto out;
     seed = json_loadb((const char *)bytes.data, bytes.len, JSON_REJECT_DUPLICATES, NULL);
+    if (address) {
+        fork = managed_fork_rows(seed, address, actual);
+        goto out;
+    }
     const char *child = snag_json_string(seed, "child");
     const char *source = snag_json_string(seed, "source");
     const char *operation = snag_json_string(seed, "operation");
@@ -14401,20 +14504,11 @@ managed_fork_read(int fd, const char *expected_sha256)
         strlen(assistant) != json_string_length(json_object_get(seed, "assistant")))
         goto out;
     if (version == 2u) {
-        const json_t *seed_goals = json_object_get(seed, "goals");
         if (snag_json_integer_u64(seed, "goal_set_revision", &revision) < 0 || !revision ||
-            revision > seq || !snag_fork_goals_valid(seed_goals, false))
+            revision > seq)
             goto out;
-        goals = json_deep_copy(seed_goals);
+        goals = managed_fork_remap_goals(seed);
         if (!goals) goto out;
-        size_t i;
-        json_t *row;
-        json_array_foreach(goals, i, row) {
-            char child_id[SNAG_ID_HEX_LEN + 1u];
-            if (snag_random_id(child_id) < 0 ||
-                snag_json_set_new(row, "child_id", json_string(child_id)) < 0)
-                goto out;
-        }
     }
     do {
         if (snag_random_id(request) < 0 || snag_random_id(turn) < 0 ||
@@ -14478,8 +14572,11 @@ snag_app_managed_new_main(int argc, char **argv)
         --argc;
     }
     bool selection = argc == 15 && !strcmp(argv[14], "--allow-primary-selection");
-    bool fixed_selection = argc == 15 && irc_v2 &&
-        !strcmp(argv[14], "--allow-fixed-primary-selection");
+    bool addressed_fork = (argc == 16 || argc == 17) &&
+        !strcmp(argv[12], "--fork-sha256") && !strcmp(argv[14], "--fork-address");
+    bool fixed_selection = irc_v2 &&
+        ((argc == 15 && !strcmp(argv[14], "--allow-fixed-primary-selection")) ||
+            (addressed_fork && argc == 17 && !strcmp(argv[16], "--allow-fixed-primary-selection")));
     bool resuming = (argc == 14 || selection || fixed_selection) && !strcmp(argv[8], "--resume") &&
         !strcmp(argv[12], "--resume-cut") && snag_hex_is_lower(argv[9], SNAG_ID_HEX_LEN) &&
         managed_resume_parse(argv[13], &resume);
@@ -14489,12 +14586,21 @@ snag_app_managed_new_main(int argc, char **argv)
     bool peer = argc == 13 && !strcmp(argv[8], "--name") &&
         !strcmp(argv[12], "--peer") && snag_session_name_valid(argv[9]);
     bool fork_input = argc == 14 && !strcmp(argv[12], "--fork-sha256");
-    bool forking = fork_input && !host_definition && !context_sha256 && !supervised_irc &&
+    const char *fork_address = addressed_fork ? argv[15] : NULL;
+    bool fork_rows_input = addressed_fork && (argc == 16 || fixed_selection) &&
+        ((!supervised_irc && !strcmp(fork_address, "lead")) || irc_v2);
+    int fork_fd = fork_rows_input && irc_v2 ? 6 : 4;
+    bool compatible_fork = fork_input && !context_sha256 && !supervised_irc;
+    bool forking = (compatible_fork || fork_rows_input) && !host_definition &&
         !strcmp(argv[8], "--name") &&
         snag_session_name_valid(argv[9]) &&
         snag_hex_is_lower(argv[13], SNAG_SHA256_HEX_LEN) &&
-        (fork = managed_fork_read(4, argv[13])) != NULL &&
+        (fork = managed_fork_read(fork_fd, argv[13], fork_address)) != NULL &&
         (goal_policy || !json_object_get(fork, "goals"));
+    if (fork_rows_input) {
+        (void)close(fork_fd);
+        peer = forking && strcmp(fork_address, "lead");
+    }
     if ((creating || resuming || forking || (irc_v2 && peer)) && !strcmp(argv[2], "--dotdir") &&
         !strcmp(argv[4], "--config") &&
         !strcmp(argv[6], "--auth-dir") &&
@@ -14502,7 +14608,7 @@ snag_app_managed_new_main(int argc, char **argv)
             (!goal_policy || (!peer && !resume.peer_end)))) &&
         (!resume.peer_end || (irc_v2 && !strcmp(context_sha256, resume.peer_context_sha256))) &&
         (!host_definition || !goal_policy) &&
-        (!supervised_irc || ((creating || resuming || peer) &&
+        (!supervised_irc || ((creating || resuming || peer || (forking && irc_v2)) &&
             snag_irc_custody_prepare(irc_control) == 0)) &&
         !strcmp(argv[10], "--config-sha256") &&
         managed_report_socket(report_fd) && snag_session_host_supported() &&
