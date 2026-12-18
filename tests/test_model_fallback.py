@@ -147,6 +147,36 @@ class ModelFallbackTests(unittest.TestCase):
         self.assertEqual(self.provider.requests[-1]['body']['service_tier'], 'ultrafast')
         self.assertEqual(self.provider.catalog_requests, ['/v1/models'])
 
+    def test_ultrafast_status_uses_completion_label_not_requested_tier(self):
+        names = {1: 'default', 2: 'ultrafast'}
+
+        def reply(handler, request, sequence):
+            chunks = []
+            for block in self.provider.response_body(sequence, 'tier-check-done').split('\n\n'):
+                if not block:
+                    continue
+                event = json.loads(block.split('\ndata: ', 1)[1])
+                if event['type'] == 'response.created':
+                    event['response']['service_tier'] = 'auto'
+                elif event['type'] == 'response.completed' and sequence in names:
+                    event['response']['service_tier'] = names[sequence]
+                chunks.append(self.provider.event(event['type'], event))
+            self.provider.reply(handler, ''.join(chunks).encode(), close_header=True)
+
+        self.provider.runtime_handler = reply
+        self.command('/fast ultra', 'Fast mode: ULTRA')
+        child = self.owner.initial
+        for i, label in enumerate(('default', 'ultrafast', 'not reported'), 1):
+            child.output.clear()
+            os.write(child.master, f'tier probe {i}\r'.encode())
+            child.until(b'tier-check-done')
+            if i == 1:
+                child.until(b'Provider reported tier default; requested ultrafast')
+            child.until_after(b'tier-check-done', '›'.encode())
+            self.command('/status', 'requested=ultrafast · reported=' + label)
+            self.assertEqual(len(self.provider.requests), i)
+            self.assertEqual(self.provider.requests[-1]['body']['service_tier'], 'ultrafast')
+
     def test_bare_retry_keeps_configuration_default_reloadable(self):
         self.inspect_setting('/retry auto', 'Automatic retry: ON (configuration)')
         config = self.owner.config
