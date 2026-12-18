@@ -672,6 +672,9 @@ const struct snag_wire_secrets *snag_app_managed_chat_secrets(
     struct app_state *, uint64_t deadline);
 bool snag_app_managed_chat_masks(struct app_state *, struct snag_secret_set *, uint64_t deadline,
     char *revision);
+/* Verify present sources and copy existing masks without capturing another literal. */
+bool snag_app_managed_chat_snapshot(const struct app_state *, struct snag_secret_set *,
+    uint64_t deadline, char *revision);
 #endif
 void snag_app_irc_fence(struct app_state *);
 #if defined(__linux__) && SNAJPAGENT_VM

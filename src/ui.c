@@ -5454,7 +5454,7 @@ irc_history_file(const struct snag_session *session, snag_file_info *opened)
 json_t *
 snag_ui_irc_history_read(struct snag_session *session,
     const struct snag_irc_conversation_target *target, const json_t *request,
-    const struct snag_wire_secrets *secrets, uint64_t deadline)
+    const struct snag_wire_secrets *secrets, uint64_t exclusive, uint64_t deadline)
 {
     const json_t *bound = json_object_get(request, "watermark");
     uint64_t before, seq, end;
@@ -5469,6 +5469,7 @@ snag_ui_irc_history_read(struct snag_session *session,
         !irc_history_file(session, &opened)) {
         return NULL;
     }
+    if (exclusive && (!before || before > exclusive)) before = exclusive;
     struct irc_history_page page = {.target = target, .secrets = secrets,
         .rows = json_array(), .deadline = deadline,
         .retained = json_integer_value(json_object_get(request, "retained")) == 1};

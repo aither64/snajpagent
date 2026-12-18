@@ -886,6 +886,12 @@ compaction inject bounded room history.  The runtime reconnects outgoing links a
 The operator connection supplies history for a shared room, including while its
 first join is pending. After that join, the agent connection supplies live
 messages during operator reconnects. Rooms joined only by the agent use the agent connection.
+.PP
+In supervised Team rooms with Codex subscription access or fallback,
+protected room history shows messages from before the current turn while a
+provider response is open. Messages from the current turn become available
+when the response settles.
+.PP
 Pending room messages and notices retain their original journal event across
 compaction and resume, including on plain IRC servers without catch-up stream IDs.
 Later admission presents each saved input once.
