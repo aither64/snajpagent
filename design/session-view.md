@@ -942,7 +942,9 @@ A supervisor paired with the qualified History helper can request `activity:1`
 when reading the newest protected turns or qualified public display page. The
 request and reply use the same verified journal cut as the page. Timing remains
 an independent request. Earlier pages and IRC room requests keep their existing
-wire format.
+wire format. The public display reader tracks fixed model-facing response
+corrections as inputs to the following response in the same turn. The correction
+text and discarded fragments stay outside the transcript.
 
 The reply includes `activity: null` when a latest-turn sample is unavailable.
 A sample identifies the `turn_id` and carries `assistant_messages`, `tool_calls`
