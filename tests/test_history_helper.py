@@ -3919,7 +3919,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
                                            second_bound, direct, receipt)
             held(read_boundary(journal))
             self.assertEqual(read(second_bound), second)
-            self.direct_checkpoint_refusal(journal, owner, provider)
+            self.direct_checkpoint_after_close(journal, owner, provider)
             self.direct_checkpoint_after_input(journal, owner, provider)
             self.direct_uncertain_append(journal, owner, provider)
         if mode in ("repeat", "repeat-gap"):
@@ -4172,9 +4172,8 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             offset += size
         return latest
 
-    def direct_checkpoint_refusal(self, journal, owner, provider):
-        # Measure a plain turn, then position the next turn so its final
-        # closure reaches the maintenance threshold without running upkeep.
+    def direct_checkpoint_after_close(self, journal, owner, provider):
+        # Position a turn so its final closure reaches the maintenance threshold.
         starting = read_boundary(journal)
         self.assertEqual(owner.result(owner.submit("measure a plain turn"))["status"], "committed")
         completed = self.wait_event(journal, "turn_completed", starting["seq"])
@@ -4188,47 +4187,43 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         self.assertEqual(read_boundary(journal)["seq"], threshold - span)
         self.assertEqual(owner.result(owner.submit("close at the checkpoint threshold"))["status"],
                          "committed")
-        self.wait_event(journal, "turn_completed", threshold - span)
-        before = read_boundary(journal)
-        self.assertEqual(before["seq"], threshold)
-        self.assertEqual(self.checkpoint_sequence(journal), checkpoint)
+        close = self.wait_event(journal, "turn_completed", threshold - span)
+        self.assertEqual(close["seq"], threshold)
+        idle = owner.until("state", lambda msg: not msg["state"]["active"] and
+                           msg["state"]["seq"] >= close["seq"])["state"]
+        offered = {key: idle[key] for key in ("seq", "end", "sha256")}
+        self.assertEqual(offered, read_boundary(journal))
+        checkpoint_before = self.checkpoint_sequence(journal)
 
         draft = owner.draft()
         count = len(provider.requests)
-        events = read_events(journal)
-        request = owner.direct_request("input held by checkpoint", before)
+        request = owner.direct_request("input after checkpoint upkeep", offered)
         owner.send(**request)
-        rejected = owner.result(request["id"])
-        self.assertEqual((rejected["status"], rejected["seq"], rejected["draft_cleared"]),
-                         ("rejected", 0, 0))
+        committed = owner.result(request["id"])
+        self.assertEqual((committed["status"], committed["seq"], committed["event"]),
+                         ("committed", offered["seq"] + 1, "input_received"),
+                         (offered["seq"], checkpoint_before, self.checkpoint_sequence(journal)))
+        self.assertEqual((checkpoint_before, offered["seq"]), (threshold + 1, threshold + 1))
+        event = self.wait_event(journal, "input_received", offered["seq"])
+        self.assertEqual((event["seq"], event["data"]["text"]),
+                         (committed["seq"], request["text"]))
+        completed = self.wait_event(journal, "turn_completed", committed["seq"])
+        idle = owner.until("state", lambda msg: not msg["state"]["active"] and
+                           msg["state"]["seq"] >= completed["seq"])["state"]
         after = read_boundary(journal)
-        self.assertEqual(after["seq"], before["seq"] + 1)
-        self.assertEqual(self.checkpoint_sequence(journal), after["seq"])
-        self.assertEqual(read_events(journal), events)
-        self.assertEqual(owner.draft(), draft)
-        self.assertEqual(len(provider.requests), count)
+        self.assertEqual(after["seq"], idle["seq"])
         passive = View(journal.parent)
         self.addCleanup(passive.close)
-        self.assertEqual(passive.receipt(request["id"]), rejected)
+        self.assertEqual(passive.receipt(request["id"]), committed)
         owner.send(**request)
-        self.assertEqual(owner.result(request["id"]), rejected)
+        self.assertEqual(owner.result(request["id"]), committed)
+        stale = owner.direct_request("input at a superseded frontier", offered)
+        owner.send(**stale)
+        rejected = owner.result(stale["id"])
+        self.assertEqual((rejected["status"], rejected["seq"], rejected["draft_cleared"]),
+                         ("rejected", 0, 0))
+        self.assertEqual(passive.receipt(stale["id"]), rejected)
         self.assertEqual(read_boundary(journal), after)
-
-        idle = next((state for state in reversed(owner.states) if state["seq"] == after["seq"]),
-                    None)
-        if idle is None:
-            idle = owner.until("state", lambda msg: msg["state"]["seq"] == after["seq"])["state"]
-        self.assertFalse(idle["active"])
-        observed = {key: idle[key] for key in ("seq", "end", "sha256")}
-        self.assertEqual(observed, after)
-        fresh = owner.direct_request("fresh authorized input after upkeep", observed)
-        owner.send(**fresh)
-        committed = owner.result(fresh["id"])
-        self.assertEqual((committed["status"], committed["seq"], committed["event"]),
-                         ("committed", after["seq"] + 1, "input_received"))
-        self.assertEqual(self.wait_event(journal, "input_received", after["seq"])["data"]["text"],
-                         fresh["text"])
-        self.wait_event(journal, "turn_completed", committed["seq"])
         self.assertEqual(len(provider.requests), count + 1)
         self.assertEqual(owner.draft(), draft)
 

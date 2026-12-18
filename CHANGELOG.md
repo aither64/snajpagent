@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Finish due checkpoint upkeep before publishing the idle state after a
+  managed turn, so the next Send can use the current journal watermark.
+
 - Allow supervisors to change the model and reasoning effort of a qualified
   managed Team lead within its original provider profile.
 
