@@ -1087,6 +1087,21 @@ prefix is capped at 32 MiB and the interval at 4 MiB and 100 records. The
 five-second deadline is cooperative. The caller can impose an earlier
 process deadline and rechecks custody and authority before using a reply.
 
+For an unprepared stop, set `operation` to `settled_eof` and send the
+expected `instance_id` and the `directory`, `lock`, and `journal` identities.
+The caller proves the exact stopped owner on a changed boot and keeps
+writer exclusion through use of the result. The helper also holds a
+shared read lock on the named private lock file during discovery.
+
+The current native witness in `.managed-cold.json` binds the expected
+session and instance, file identities and startup frontier. The helper
+loads a read-only native snapshot, verifies the chain from the startup
+frontier through physical EOF and requires settled state. A `settled_eof`
+reply contains `session_id`, `instance_id`, the three identities and
+`through`. It includes the saved private `auth_revision` only when
+the witness includes it. The caller separately verifies the protected
+prefix and original input or peer startup proof before issuing a resume.
+
 ## Verification
 
 `tests/test_session_view.py` drives real native owners and the local fake provider.
