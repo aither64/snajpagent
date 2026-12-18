@@ -407,7 +407,7 @@ An exact private Resume can carry a fresh host-tool definition on FD 4 and
 an independent inert IRC control on FD 5. The final options are
 `--host-tool-v1 SHA256` followed by `--irc-control-v1` when supplied.
 FD 3 continues to report READY and close. A host-tool member uses its
-frozen selection. Fork reserves FD 4 for the seed.
+frozen selection. Managed Fork descriptor modes are specified below.
 
 A fixed gateway owner with either descriptor uses the typed coding-turn
 proof at preparation and restart. It requires the complete protected journal
@@ -751,10 +751,13 @@ request context and the source owner remains unchanged.
 
 For an ordered per-role seed, append `--fork-address ADDRESS` after the
 digest. The address begins with a lowercase ASCII letter and contains up to
-64 lowercase ASCII letters or digits. Solo uses address `lead` and FD 4.
-Full uses the existing host-context suffix on FD 4 and IRC control on FD 5.
-Each Full owner reads its own sealed seed on FD 6 and closes it before
-publishing Ready. The legacy command continues to use seed versions 1 and 2.
+64 lowercase ASCII letters or digits. Solo uses address `lead`. For Solo
+without IRC control, pass the sealed seed on FD 4. For fixed Solo Direct with
+`--irc-control-v1`, leave FD 4 vacant, pass IRC control on FD 5 and pass the
+seed on FD 6. Verify v1 control registration against the reported child and
+its owner instance before using custody. Full uses host context on FD 4, IRC
+v2 control on FD 5 and each role's seed on FD 6. The owner closes its seed
+descriptor before reporting Ready. The legacy command uses seed versions 1 and 2.
 
 Version 3 has exact fields `version`, `child`, `source`, `watermark`,
 `operation`, `address` and `rows`. Each row has exact `role` and `text`

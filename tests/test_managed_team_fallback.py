@@ -544,7 +544,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         os.setxattr(credential, "user.snajpagent.auth-revision", revision.encode())
 
     def owner(self, name, peer=False, *, direct=None, refused=False, irc_v2=True, goal_policy=False,
-              fixed_primary=False,
+              fixed_primary=False, fork=None,
               prompt=f"fixture Team input {GATEWAY_KEY} then {CODEX_KEY}", read_agents=False):
         root = self.root / name
         root.mkdir(mode=0o700)
@@ -594,7 +594,7 @@ operator_nick = operator_{name}
         return self.launch(name, peer=peer, root=root, auth_dir=self.auth,
                            prompt=prompt,
                            environment=self.environment, refused=refused, irc_v2=irc_v2,
-                           goal_policy=goal_policy, fixed_primary=fixed_primary)
+                           goal_policy=goal_policy, fixed_primary=fixed_primary, fork=fork)
 
     @staticmethod
     def watermark(state):
@@ -4001,6 +4001,74 @@ operator_nick = operator_{name}
                             for _, body in requests))
         self.assertEqual(tail["last_completed_response"]["provider"], "codex")
 
+    def test_direct_solo_role_fork_keeps_irc_v1_and_resumes(self):
+        self.server.direct = True
+        rows = [dict(role="user", text="Inherited Solo Direct prompt"),
+                dict(role="assistant", text="Inherited Solo Direct answer")]
+        seed = dict(version=3, child=uuid.uuid4().hex, source=uuid.uuid4().hex,
+                    operation=uuid.uuid4().hex, address="lead",
+                    watermark=dict(seq=6, end=800, sha256="a" * 64), rows=rows)
+        self.launch("lead", fork=seed, irc_v2=False, refused=True)
+        self.owner("peer0", direct=False, irc_v2=False,
+                   fork=dict(seed, address="peer0", rows=[]), refused=True)
+        solo = self.owner("lead", direct=False, irc_v2=False, fork=seed)
+        view, journal, *_ = solo
+        self.assertEqual(journal.parent.name, seed["child"])
+        state = view.states[-1]
+        self.assertFalse(state["active"])
+        self.assertFalse(any(row["joined"] for row in state.get("channels", [])))
+        self.assertEqual(self.server.calls, [])
+        events = read_events(journal)
+        self.assertEqual([(event["seq"], event["type"]) for event in events[:2]],
+                         [(1, "session_created"), (2, "session_forked")])
+        self.assertFalse(any(event["type"] in ("input_received", "turn_started")
+                             for event in events))
+        fork = events[1]["data"]
+        anchor = {"fork": {key: fork[key] for key in ("version", "source", "watermark",
+                                                     "operation", "seed_sha256")}}
+        inherited = [dict(row, id=f"fork/{seed['child']}/{i}")
+                     for i, row in enumerate(rows, 1)]
+        page = self.protected(solo, self.watermark(state), anchor)
+        self.assertEqual(page["rows"], inherited)
+
+        stopped, cut, proof, _ = self.seal(solo)
+        self.assertTrue(proof["direct_covered"])
+        self.assertEqual((proof["initial_seq"], proof["initial_request_id"]),
+                         (2, seed["operation"]))
+        self.assertEqual(self.protected(stopped, cut, anchor, sealed=cut)["rows"], inherited)
+        files = [path.stat() for path in (journal.parent, journal.with_name("lock"), journal)]
+        identities = ":".join(str(value) for info in files for value in (info.st_dev, info.st_ino))
+        resume_cut = (identities + ":{seq}:{end}:{sha256}".format(**cut) +
+                      f":2:{seed['operation']}:{proof['auth_revision']}")
+        restored = self.launch("lead", root=journal.parents[3], irc_v2=False,
+                               resume=(seed["child"], resume_cut), auth_dir=self.auth,
+                               environment=self.environment)
+        view = restored[0]
+        self.assertNotEqual(view.capabilities["instance"], stopped[0].capabilities["instance"])
+        self.assertEqual(self.watermark(view.states[-1]), cut)
+        self.assertEqual(self.protected(restored, cut, anchor)["rows"], inherited)
+        self.assertEqual(self.server.calls, [])
+
+        send = view.direct_request("Explicit Solo Direct follow-up", cut)
+        view.send(**send)
+        receipt = view.result(send["id"])
+        self.assertEqual((receipt["status"], receipt["event"]), ("committed", "input_received"))
+        end = view.until("state", lambda envelope:
+            not envelope["state"]["active"] and
+            envelope["state"].get("last_completed_response", {}).get("seq", 0) > receipt["seq"]
+        )["state"]
+        responses = [body for path, body in self.server.calls if path == CODEX_PATH + "/responses"]
+        self.assertTrue(responses)
+        context = json.dumps(responses[0]["input"])
+        for row in rows:
+            self.assertEqual(context.count(row["text"]), 1)
+        self.assertEqual(context.count(send["text"]), 1)
+        events = read_events(journal)
+        self.assertEqual([event["seq"] for event in events if event["type"] == "input_received"],
+                         [receipt["seq"]])
+        page = self.protected(restored, self.watermark(end), anchor)
+        self.assertEqual(page["rows"][:len(inherited)], inherited)
+
     def test_legacy_enrollment_gets_one_revision_on_fresh_lead(self):
         tag = "user.snajpagent.auth-revision"
         login = self.auth / "codex.chatgpt.json"
@@ -4355,6 +4423,7 @@ if __name__ == "__main__":
              "test_fixed_primary_refuses_login_expiry_during_catalog",
              ) if fixed_primary else (
              "test_direct_standard", "test_direct_daybreak", "test_direct_solo",
+             "test_direct_solo_role_fork_keeps_irc_v1_and_resumes",
              "test_direct_missing_program", "test_direct_start_with_legacy_enrollment",
              "test_live_history_keeps_only_receipted_turns_at_the_frozen_bound",
              "test_direct_rotation_during_catalog_holds_dispatch",
