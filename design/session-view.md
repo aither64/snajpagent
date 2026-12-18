@@ -936,6 +936,30 @@ Accept only a complete reply with all four matching scope fields. The protocol
 defines no persisted IRC proof or raw history fallback.
 
 
+## Protected turn activity
+
+A supervisor paired with the qualified History helper can request `activity:1`
+when reading the newest protected turns or qualified public display page. The
+request and reply use the same verified journal cut as the page. Timing remains
+an independent request. Earlier pages and IRC room requests keep their existing
+wire format.
+
+The reply includes `activity: null` when a latest-turn sample is unavailable.
+A sample identifies the `turn_id` and carries `assistant_messages`, `tool_calls`
+and `tool_rows`. Counts cover the verified turn through the page cut. Each
+committed public assistant item contributes once. Each local call contributes
+once when its validated start commits, including a call still running. Provider
+search, reasoning, and private messages contribute no activity. A supervisor
+can display the sample with a matching observation of the same owner, turn and
+cut.
+
+Protected open turns can return up to 16 tool rows in `tool_rows`, subject to
+the page limit. Closed protected groups and qualified public display use the
+ordinary page rows. Tool rows carry the `event/<seq>/tool_started` or
+`event/<seq>/tool_finished` ID and its corresponding fixed label. The open
+rows convey display evidence only. Adjacent protected receipts remain the
+proof for sealed groups and for recovery.
+
 ## Retained session presentation
 
 New owners publish an optional `presentation` position alongside the independently
