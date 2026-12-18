@@ -578,6 +578,16 @@ managed scope. This annotation confers no file access.
 
 ### Managed shutdown and resume
 
+Before reporting Ready, a qualified Linux managed owner records its current
+instance and the startup boundary in `.managed-cold.json` in the native
+session directory. The private file binds the session, directory, writer lock
+and binary journal. An owner that uses subscription enrollment also records
+the exact qualified revision in the existing Resume suffix format. On a
+successor, the new witness replaces the predecessor under the writer lock.
+The host must independently verify a changed boot and the absence of the old
+owner. Resuming requires the settled, protected journal and matching original
+provider and input evidence.
+
 A managed owner can advertise `prepare_shutdown` after it has consumed its
 initial input. The request names the bound controller generation, the live
 session and instance, and an exact idle `watermark` with `seq`, `end`, and

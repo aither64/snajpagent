@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import select
 import shlex
+import signal
 import ssl
 import subprocess
 import sys
@@ -20,7 +21,7 @@ import time
 import unittest
 import uuid
 
-from store_history import journal_frames, read_events
+from store_history import journal_frames, read_boundary, read_events
 from test_history_helper import ProtectedHistoryTests
 from test_managed_irc import RELEASE, RELEASED
 from test_managed_team_irc import CLIENT, HOST, RUN, RUNNING, ManagedTeamIRCTests, command
@@ -545,6 +546,112 @@ operator_nick = operator_{name}
 
     def test_fixed_daybreak_hosted_search_keeps_full_protection(self):
         self.assert_hosted_search_keeps_full_protection(True)
+
+    def cold_owner_witness(self, owner, *, enrolled=True):
+        view, journal, *_ = owner
+        instance = view.capabilities["instance"]
+        path = journal.with_name(".managed-cold.json")
+        raw = path.read_text()
+        witness = json.loads(raw)
+        self.assertEqual(raw, json.dumps(witness, separators=(",", ":")) + "\n")
+        fields = {"schema", "session", "instance", "directory", "lock", "journal", "startup"}
+        if enrolled:
+            fields.add("auth_revision")
+        self.assertEqual(set(witness), fields)
+        self.assertEqual((witness["schema"], witness["session"], witness["instance"]),
+                         (1, journal.parent.name, instance))
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assert_masked(raw)
+        for field, inode in (("directory", journal.parent), ("lock", journal.with_name("lock")),
+                             ("journal", journal)):
+            self.assertEqual(witness[field], ProtectedHistoryTests.file_identity(inode))
+        return witness
+
+    def test_gateway_only_cold_witness_has_no_enrollment(self):
+        peer = self.launch("gateway-peer", peer=True)
+        witness = self.cold_owner_witness(peer, enrolled=False)
+        self.assertEqual(witness["startup"], read_boundary(peer[1]))
+        self.assertFalse(peer[-1].requests)
+
+    def test_cold_owner_enrollment_survives_an_unprepared_stop(self):
+        self.server.hosted_search = True
+        lead, peer, initial, tail = self.start_fixed_primary(None)
+        view, journal, *_ = lead
+        peer_view, peer_journal, *_ = peer
+        witness = self.cold_owner_witness(lead)
+        peer_witness = self.cold_owner_witness(peer)
+        self.assertLess(witness["startup"]["seq"], initial)
+        revision = witness["auth_revision"]
+        self.assertEqual(peer_witness["auth_revision"], revision)
+        startup = peer_view.states[-1]["startup"]
+        calls = len(self.server.calls)
+
+        def memberships(state):
+            return {row["route"]["identity"]: row["route"]["membership"]
+                    for row in state["channels"] if row["joined"] and
+                    row["connected"][row["route"]["identity"]]}
+
+        prior_rooms = []
+        for path in (journal, peer_journal):
+            with closing(View(path.parent)) as observer:
+                prior = memberships(observer.until("state")["state"])
+                self.assertEqual(set(prior), {"agent", "operator"})
+                prior_rooms.append(prior)
+
+        for owner in (view, peer_view):
+            signal.pidfd_send_signal(owner.fixture_pidfd, signal.SIGKILL)
+        for owner in (view, peer_view):
+            self.assertTrue(select.select([owner.fixture_pidfd], [], [], 5)[0])
+
+        def prefix(path, proof):
+            files = [proof[name][key] for name in ("directory", "lock", "journal")
+                     for key in ("dev", "ino")]
+            return ":".join(files) + ":{seq}:{end}:{sha256}".format(**read_boundary(path))
+
+        lead_cut = prefix(journal, witness) + f":{initial}:{lead[5]}"
+        peer_cut = (prefix(peer_journal, peer_witness) +
+                    ":peer:{end}:{sha256}:{context_sha256}".format(**startup))
+        launch = dict(root=journal.parents[3], auth_dir=self.auth, environment=self.environment,
+                      goal_policy=True, fixed_primary=True)
+        wrong_revision = ("4" if revision[0] != "4" else "5") + revision[1:]
+        for cut in (lead_cut, f"{lead_cut}:{wrong_revision}"):
+            self.launch("lead", resume=(journal.parent.name, cut), refused=True, **launch)
+        self.assertEqual(self.cold_owner_witness(lead), witness)
+        restored = self.launch("lead", resume=(journal.parent.name, f"{lead_cut}:{revision}"),
+                               **launch)
+        peer_restored = self.launch("peer", root=peer_journal.parents[3], auth_dir=self.auth,
+                                    environment=self.environment,
+                                    resume=(peer_journal.parent.name, f"{peer_cut}:{revision}"))
+        self.assertEqual(len(self.server.calls), calls)
+        for original, successor in ((witness, restored), (peer_witness, peer_restored)):
+            next_witness = self.cold_owner_witness(successor)
+            self.assertEqual(next_witness["session"], original["session"])
+            self.assertNotEqual(next_witness["instance"], original["instance"])
+            self.assertEqual(next_witness["auth_revision"], revision)
+
+        self.attach(restored, peer_restored, 1, 1)
+        for successor, prior in zip((restored, peer_restored), prior_rooms):
+            with closing(View(successor[1].parent)) as observer:
+                observer.until("state", lambda row: (current := memberships(row["state"])) and
+                               current.keys() == prior.keys() and
+                               all(current[key] != prior[key] for key in current))
+        command(self, peer_restored, RUN, CLIENT, 0, RUNNING)
+        command(self, restored, RUN, HOST, 0, RUNNING)
+        new_view = restored[0]
+        scope = new_view.goal_scope(new_view.states[-1])
+        enabled = tail["managed_goal_policy_v1"]["enabled"]
+        for action, generation in (("hold", 0), ("install", 1), ("activate", 1)):
+            operation = uuid.uuid4().hex
+            new_view.send(type="goal_policy", action=action, enabled=enabled, id=operation,
+                          generation=new_view.generation, policy_generation=generation, **scope)
+            self.assertEqual(new_view.result(operation)["status"], "committed")
+        received = new_view.result(new_view.submit("One new request after cold rejoin"))
+        self.assertEqual(received["status"], "committed", received)
+        self.completed(new_view, received["seq"])
+        self.assertEqual(len(self.server.calls), calls + 1)
+        events = read_events(journal)
+        self.assertEqual([row["seq"] for row in events if row["type"] == "input_received"],
+                         [initial, received["seq"]])
 
     def test_substantive_rows_keep_the_projection_limit(self):
         self.server.fill_with_messages = True
@@ -1496,6 +1603,8 @@ if __name__ == "__main__":
         "test_malformed_daybreak_advertisement_cannot_prove_withdrawal",
         "test_fixed_gateway_primary_selection",
         "test_fixed_gateway_hosted_search_keeps_full_protection",
+        "test_cold_owner_enrollment_survives_an_unprepared_stop",
+        "test_gateway_only_cold_witness_has_no_enrollment",
     )
     suite = unittest.TestSuite(ManagedTeamFallback(name) for name in cases)
     result = unittest.TextTestRunner(verbosity=2).run(suite)

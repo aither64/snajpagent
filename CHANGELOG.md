@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Record a private native startup witness for managed recovery after host loss.
+
 - Keep protected History, follow-up messages and teamwork available after
   hosted search in a managed Team.
 
