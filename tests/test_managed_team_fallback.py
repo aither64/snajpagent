@@ -45,11 +45,11 @@ WATERMARK = ("seq", "end", "sha256")
 HOSTED_SEARCH_DETAIL = "private hosted search fixture detail"
 
 
-def long_tool_response(hosted_search=False, *, input_tokens=None, tools=50):
+def long_tool_response(hosted_search=False, *, input_tokens=None, tools=50, text=None):
     if input_tokens is None:
         input_tokens = 20000 if hosted_search else 1
     identifier = "fixture-many-tools"
-    text = f"Public commentary {GATEWAY_KEY} then {CODEX_KEY}"
+    text = text or f"Public commentary {GATEWAY_KEY} then {CODEX_KEY}"
     part = {"type": "output_text", "text": text, "annotations": []}
     message = {"id": "public-comment", "type": "message", "role": "assistant",
                "phase": "commentary", "status": "in_progress", "content": []}
@@ -255,7 +255,8 @@ class Provider(BaseHTTPRequestHandler):
                     if self.server.compacting_goal is not None:
                         return self.reply(tool_response(count, name="create_goal",
                             arguments={"objective": self.server.compacting_goal}))
-                    return self.reply(long_tool_response(hosted_search=True))
+                    return self.reply(long_tool_response(hosted_search=True,
+                        text=self.server.snapshot_commentary))
                 if self.server.compacting_goal is not None and count == 2:
                     return self.reply(long_tool_response(hosted_search=True))
                 if self.server.room_release is not None:
@@ -269,8 +270,10 @@ class Provider(BaseHTTPRequestHandler):
                     return self.reply(tool_response(count, name="update_goal", arguments={
                         "action": "block", "text": "wait for fixture operator", "wait_for": "operator"}))
                 if self.server.steered_followup and count == 4:
-                    return self.reply(long_tool_response(input_tokens=20000))
-                return self.reply(response(text=f"Public final {CODEX_KEY} then {GATEWAY_KEY}"))
+                    return self.reply(long_tool_response(input_tokens=20000,
+                        text=self.server.snapshot_commentary))
+                return self.reply(response(text=self.server.snapshot_final or
+                    f"Public final {CODEX_KEY} then {GATEWAY_KEY}"))
         if self.path == GATEWAY_PATH and self.credential(subscription=False):
             if self.server.hosted_search:
                 return self.reply_held_search()
@@ -324,7 +327,8 @@ class Provider(BaseHTTPRequestHandler):
                         arguments = {"cmd": f"exec {shlex.quote(sys.executable)} -c {shlex.quote(process)}",
                                      "yield_time_ms": 200}
                     return self.reply(tool_response(11, name=self.server.direct_tool, arguments=arguments))
-                return self.reply(response(text=f"direct answer {GATEWAY_KEY} then {CODEX_KEY}"))
+                return self.reply(response(text=self.server.snapshot_final or
+                    f"direct answer {GATEWAY_KEY} then {CODEX_KEY}"))
             return self.reply(tool_response(11, name="irc_state", arguments={}))
         self.send_error(404)
 
@@ -343,6 +347,8 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(cert, key)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+        self.server.snapshot_commentary = None
+        self.server.snapshot_final = None
         self.server.daemon_threads = False
         self.server.tls = tls
         self.server.lock = threading.Lock()
@@ -531,8 +537,8 @@ operator_nick = operator_{name}
         for literal in (GATEWAY_KEY, CODEX_KEY, RENEWED_KEY, REFRESH_KEY, ACCOUNT):
             self.assertFalse(literal in value, "credential in protected readback")
 
-    def start_team(self):
-        lead, peer = self.owner("lead"), self.owner("peer", peer=True)
+    def start_team(self, **lead_options):
+        lead, peer = self.owner("lead", **lead_options), self.owner("peer", peer=True)
         for owner in (lead, peer):
             self.assertEqual(owner[0].states[-1]["managed_new_off_v1"], 1)
         receipt = lead[0].result(lead[0].submit(lead[6], request=lead[5]))
@@ -1227,6 +1233,9 @@ operator_nick = operator_{name}
         self.assert_turn_timing(journal, closed, "turn_completed")
         strict = self.protected(lead, latest, {"initial": {"seq": initial, "id": lead[5]}})
         self.assertEqual(strict["type"], "coverage_hold")
+        snapshot = self.role_snapshot(lead, latest, {"initial": {"seq": initial, "id": lead[5]}},
+                                      setup=setup, inputs=inputs)
+        self.assertEqual(snapshot["type"], "coverage_hold")
         older = self.public_display(journal, setup, inputs, latest, frozen=cut, before=cut["seq"])
         self.assertEqual(older["rows"], page["rows"])
 
@@ -1584,6 +1593,173 @@ operator_nick = operator_{name}
         self.assertNotIn("/fixture steering", json.dumps(public_room))
         strict = self.protected(lead, bound, {"initial": {"seq": initial, "id": lead[5]}})
         self.assertEqual(strict["type"], "coverage_hold")
+
+    def role_snapshot(self, owner, bound, anchor, *, setup=None, inputs=()):
+        view, journal, *_ = owner
+        identify = ProtectedHistoryTests.file_identity
+        request = dict(snapshot=3, instance=view.capabilities["instance"], watermark=bound,
+                       directory=identify(journal.parent), journal=identify(journal), **anchor)
+        mode = "display" if setup else "protected"
+        frames = []
+        if setup:
+            frames.append(setup)
+            request["input_sha256"] = hashlib.sha256("".join(inputs).encode()).hexdigest()
+        frames.append(request)
+        root = journal.parents[3]
+        helper = subprocess.run(
+            [str(BINARY), "--internal-history-v1", str(root / "state"), journal.parent.name, mode],
+            input="".join(json.dumps(frame) + "\n" for frame in frames).encode(),
+            capture_output=True, timeout=10, cwd=root, env={"HOME": str(root)})
+        self.assertEqual(helper.returncode, 0)
+        self.assert_masked(helper.stdout.decode())
+        ready, snapshot = map(json.loads, helper.stdout.splitlines())
+        self.assertEqual(ready, {"type": f"{mode}_ready", "session": journal.parent.name})
+        if snapshot["type"] == "protected_role_snapshot":
+            self.assertEqual(set(snapshot), {"type", "session", "request", "rows"})
+            self.assertEqual((snapshot["session"], snapshot["request"]),
+                             (journal.parent.name, request))
+        return snapshot
+
+    def test_role_snapshot_strict_ready_direct(self):
+        self.server.direct = True
+        self.server.snapshot_final = "Direct fixture answer."
+        solo = self.owner("solo", direct=True, irc_v2=False, prompt="Direct operator prompt.")
+        view = solo[0]
+        receipt = view.result(view.submit(solo[6], request=solo[5]))
+        self.assertEqual(receipt["status"], "committed")
+        tail = view.until("state", lambda envelope:
+            not envelope["state"]["active"] and
+            envelope["state"].get("last_completed_response", {}).get("seq", 0) >
+            receipt["seq"])["state"]
+        anchor = {"initial": dict(seq=receipt["seq"], id=solo[5])}
+        snapshot = self.role_snapshot(solo, self.watermark(tail), anchor)
+        self.assertEqual(snapshot["type"], "protected_role_snapshot", snapshot)
+        user, assistant = snapshot["rows"]
+        self.assertEqual(user["text"], solo[6])
+        self.assertEqual(user["input"]["id"], solo[5])
+        self.assertEqual(assistant, dict(role="assistant", text="Direct fixture answer."))
+
+    def test_role_snapshot_strict_fixed_fallback(self):
+        lead, _, initial, _ = self.start_team(prompt="Original operator prompt.")
+        tail = self.assert_exchange(lead, initial)
+        bound = self.watermark(tail)
+        anchor = {"initial": dict(seq=initial, id=lead[5])}
+        snapshot = self.role_snapshot(lead, bound, anchor)
+        self.assertEqual(snapshot["type"], "protected_role_snapshot", snapshot)
+        user, assistant = snapshot["rows"]
+        self.assertEqual(user["text"], lead[6])
+        self.assertEqual(user["input"]["id"], lead[5])
+        self.assertEqual(assistant, dict(role="assistant", text="HTTPS answer once"))
+
+    def test_role_snapshot_retained_compact_and_received_steer(self):
+        self.check_role_snapshot_compact(retained=True)
+
+    def test_role_snapshot_strict_compact_and_received_steer(self):
+        self.check_role_snapshot_compact(retained=False)
+
+    def check_role_snapshot_compact(self, *, retained):
+        self.server.display_compaction = self.server.steered_followup = True
+        self.server.snapshot_commentary = "Fixture commentary."
+        self.server.snapshot_final = "Fixture final."
+        self.server.gateway_release.clear()
+        self.server.compaction_release.set()
+        lead, peer, initial, _ = self.start_team(prompt="Original operator prompt.")
+        view, journal, *_ = lead
+        setup = self.public_display_setup(journal, initial) if retained else None
+        inputs = [f"{initial}:{hashlib.sha256(lead[6].encode()).hexdigest()}\n"]
+        anchor = {"initial": dict(seq=initial, id=lead[5])}
+        self.assertTrue(self.server.gateway_seen.wait(7))
+        self.send_room(peer, "@lead private snapshot channel context", self.joined_room(peer))
+        active = read_boundary(journal)
+        self.assertEqual(self.role_snapshot(lead, active, anchor, setup=setup, inputs=inputs)["type"],
+                         "coverage_hold")
+        self.server.gateway_release.set()
+        first_close = ProtectedHistoryTests.wait_event(self, journal, "turn_completed")
+        first_compact = ProtectedHistoryTests.wait_event(self, journal, "compaction_completed")
+        self.assertLess(first_compact["seq"], first_close["seq"])
+        view.until("state", lambda row: not row["state"]["active"] and
+                   row["state"]["seq"] >= first_close["seq"])
+        first = read_boundary(journal)
+        before = self.role_snapshot(lead, first, anchor, setup=setup, inputs=inputs)
+        self.assertEqual(before["type"], "protected_role_snapshot", before)
+        self.assertEqual([(row["role"], row["text"]) for row in before["rows"]],
+                         [("user", lead[6]), ("assistant", "Fixture commentary."),
+                          ("assistant", "Fixture final.")])
+        self.assertEqual(before["rows"][0]["input"], dict(seq=initial, event="input_received",
+                            turn_id=first_close["data"]["turn_id"], id=lead[5]))
+
+        self.server.room_release = threading.Event()
+        self.addCleanup(self.server.room_release.set)
+        plain = "Follow-up operator prompt."
+        send = view.direct_request(plain, first)
+        view.send(**send)
+        accepted = view.result(send["id"])
+        self.assertEqual(accepted["status"], "committed")
+        digest = hashlib.sha256(plain.encode()).hexdigest()
+        inputs.append(f"{accepted['seq']}:{first['end']}:{first['sha256']}:{digest}\n")
+        self.assertTrue(self.server.room_response_seen.wait(7))
+        state = view.until("state", lambda row: row["state"]["active"])["state"]
+        steer = dict(type="steer", id=uuid.uuid4().hex, turn_id=state["active_turn_id"],
+                     generation=view.generation, text="Follow-up operator steering.")
+        view.send(**steer)
+        receipt = view.result(steer["id"])
+        self.assertEqual(receipt["status"], "committed")
+        digest = hashlib.sha256(steer["text"].encode()).hexdigest()
+        inputs.append(f"steer:{receipt['seq']}:{steer['turn_id']}:{steer['id']}:{digest}\n")
+        self.server.room_release.set()
+        terminal = ProtectedHistoryTests.wait_event(self, journal, "turn_completed",
+                                                    after=receipt["seq"])
+        view.until("state", lambda row: not row["state"]["active"] and
+                   row["state"]["seq"] >= terminal["seq"])
+        current = read_boundary(journal)
+        closed = self.role_snapshot(lead, current, anchor, setup=setup, inputs=inputs)
+        self.assertEqual(closed["type"], "protected_role_snapshot", closed)
+        self.assertEqual(closed["rows"][:len(before["rows"])], before["rows"])
+        direct, steered = [row for row in closed["rows"][len(before["rows"]):]
+                           if row["role"] == "user"]
+        direct_proof = dict(seq=accepted["seq"], event="input_received", turn_id=steer["turn_id"])
+        if not retained:
+            direct_proof["id"] = send["id"]
+        self.assertEqual(direct, dict(role="user", text=plain, input=direct_proof))
+        self.assertEqual(steered, dict(role="user", text=steer["text"], input=dict(
+            seq=receipt["seq"], event="steering_added", turn_id=steer["turn_id"], id=steer["id"])))
+        self.assertNotIn(HOSTED_SEARCH_DETAIL, json.dumps(closed))
+        self.assertNotIn("private snapshot channel context", json.dumps(closed))
+        self.assertEqual(self.role_snapshot(lead, first, anchor, setup=setup,
+                                            inputs=inputs[:1])["type"], "coverage_hold")
+        if retained:
+            self.assertEqual(self.role_snapshot(lead, current, anchor, setup=setup,
+                                                inputs=inputs[:-1])["type"], "coverage_hold")
+        else:
+            wrong = {"initial": dict(seq=initial, id=uuid.uuid4().hex)}
+            self.assertEqual(self.role_snapshot(lead, current, wrong)["type"], "coverage_hold")
+
+        peer_view, peer_journal, *_ = peer
+        peer_bound = read_boundary(peer_journal)
+        peer_anchor = {"startup": peer_view.states[-1]["startup"]}
+        peer_snapshot = self.role_snapshot(peer, peer_bound, peer_anchor)
+        self.assertEqual((peer_snapshot["type"], peer_snapshot["rows"]),
+                         ("protected_role_snapshot", []))
+        crossed = {"startup": {**peer_anchor["startup"], "sha256": "0" * 64}}
+        self.assertEqual(self.role_snapshot(peer, peer_bound, crossed)["type"], "coverage_hold")
+
+        if not retained:
+            peer_text = "Independent peer operator prompt."
+            send = peer_view.direct_request(peer_text, peer_bound)
+            peer_view.send(**send)
+            receipt = peer_view.result(send["id"])
+            self.assertEqual(receipt["status"], "committed")
+            terminal = ProtectedHistoryTests.wait_event(self, peer_journal, "turn_completed",
+                                                        after=receipt["seq"])
+            peer_view.until("state", lambda row: not row["state"]["active"] and
+                            row["state"]["seq"] >= terminal["seq"])
+            snapshot = self.role_snapshot(peer, read_boundary(peer_journal), peer_anchor)
+            self.assertEqual(snapshot["type"], "protected_role_snapshot", snapshot)
+            self.assertEqual(snapshot["rows"], [
+                dict(role="user", text=peer_text, input=dict(seq=receipt["seq"],
+                     event="input_received", turn_id=terminal["data"]["turn_id"], id=send["id"])),
+                dict(role="assistant", text="Fixture final."),
+            ])
 
     def test_public_display_reads_earlier_page_after_provider_failure(self):
         self.assert_public_display_retains_history(failed=True)
@@ -2232,6 +2408,7 @@ operator_nick = operator_{name}
 if __name__ == "__main__":
     direct = sys.argv[1:] == ["direct"]
     activity = sys.argv[1:] == ["activity"]
+    snapshot = sys.argv[1:] == ["fork-source"]
     cases = ("test_direct_standard", "test_direct_daybreak", "test_direct_solo",
              "test_direct_missing_program", "test_direct_start_with_legacy_enrollment",
              "test_live_history_keeps_only_receipted_turns_at_the_frozen_bound",
@@ -2266,6 +2443,11 @@ if __name__ == "__main__":
     )
     if activity:
         cases = ("test_history_activity_counts_actual_tools_at_the_verified_cut",)
+    if snapshot:
+        cases = ("test_role_snapshot_retained_compact_and_received_steer",
+                 "test_role_snapshot_strict_compact_and_received_steer",
+                 "test_role_snapshot_strict_fixed_fallback",
+                 "test_role_snapshot_strict_ready_direct")
     suite = unittest.TestSuite(ManagedTeamFallback(name) for name in cases)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if result.wasSuccessful() and not result.skipped:
