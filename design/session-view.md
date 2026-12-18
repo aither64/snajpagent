@@ -315,6 +315,14 @@ committed boundary. A response end clears the preview. Successful turn close
 returns to ordinary paging. A proved interrupted or failed turn can retain the
 prompt until displaced by new work. This snapshot supplies no durable close.
 
+A managed Startup peer with fixed gateway primary and Team fallback can serve
+one masked user row for a committed plain `submit_direct` after RUN. Its tail
+uses the actual predecessor watermark, the original request and input sequence,
+and the first protected primary response ID for that turn. The `active` row
+uses the same masking as its eventual v4 History row. It advances across
+verified response cycles, tool work and compaction, with `preview: null`.
+The row clears when the turn closes, is displaced or loses its proof.
+
 The snapshot is immutable at equal journal watermarks while authority remains
 valid. The owner revokes it on proof loss, including a reload attempt or an
 uncertain write, even at the same watermark. The owner closes access before
@@ -1371,10 +1379,10 @@ ambiguous account, overflow, reload or uncertain transition erases the private
 union and permanently holds the later suffix. The mixed mode and original
 account fence remain in force, so later provider diagnostics stay withheld.
 Local capture, matching and rescanning share one five-second pair budget;
-provider waits do not consume it. The owner erases the union at exit. It does
-not publish `direct_tail` for this form and does not arm a live assistant
-preview, including after switching back to the API-key profile. These
-restrictions do not alter the ordinary terminal input or raw provider context.
+provider waits do not consume it. The owner erases the union at exit. The
+mixed form reserves `direct_tail` for the masked Startup-peer caption described
+under protected live direct text. Assistant text enters protected History after
+verified closure.
 
 After a protected pair closes, the owner can publish
 `protected_direct_revision` for the currently selected primary. It does so after

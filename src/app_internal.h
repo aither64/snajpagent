@@ -141,6 +141,7 @@ struct app_state {
         bool ineligible, armed, terminal_input;
     } direct_history;
     struct snag_app_direct_tail direct_tail;
+    bool peer_direct_tail;
     struct {
         struct snag_protected_turn turn;
         struct snag_secret_set secrets;
