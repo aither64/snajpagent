@@ -534,6 +534,8 @@ int snag_session_append_public_turn(struct snag_session *, uint64_t close_seq,
     const char *instance, json_t *turn);
 /* Receipt-pinned native image, or one indexed checkpoint record in the legacy log. */
 int snag_session_checkpoint(struct snag_session *, char *error, size_t error_size);
+/* Return true only after a due checkpoint is acknowledged on the settled writer. */
+bool snag_session_checkpoint_after_turn(struct snag_session *);
 /* Capture the existing voice import operation's current durable destination
  * cursor. Native admission retains its identity/count proof until adoption or
  * explicit abandonment; copied source-data records remain inert. */

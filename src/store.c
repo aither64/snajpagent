@@ -7595,6 +7595,38 @@ snag_session_checkpoint(struct snag_session *session, char *error, size_t error_
 }
 
 static bool
+checkpoint_due(const struct snag_session *session)
+{
+    return session->next_seq - 1u - session->checkpoint_seq >= 128u;
+}
+
+static bool
+checkpoint_after_commit(struct snag_session *session)
+{
+    int64_t start = session->committed_start;
+    int64_t end = session->committed_end;
+    char ignored[128];
+    int rc = snag_session_checkpoint(session, ignored, sizeof(ignored));
+    session->committed_start = start;
+    session->committed_end = end;
+    return rc == 0;
+}
+
+bool
+snag_session_checkpoint_after_turn(struct snag_session *session)
+{
+    const struct snag_binary_session *binary = session->binary;
+    if (!binary || !binary->checkpoint_configured || !checkpoint_due(session) ||
+        session->snapshot_read_only || session->pending_log || session->lock_fd < 0 ||
+        session->active_turn || session->response_open || session->pending_input ||
+        session->append_rollback_pending || binary->faulted || binary->candidate ||
+        binary->io_pending || binary->checkpoint_pending || binary->checkpoint_failed ||
+        binary->checkpoint_published)
+        return false;
+    return checkpoint_after_commit(session);
+}
+
+static bool
 commit_cursor_changed(const struct snag_session *session,
     const struct snag_journal_cursor *expected)
 {
@@ -7617,7 +7649,7 @@ session_commit(struct snag_session *session, const char *type, json_t *data,
         bool maintenance = type && data && binary->checkpoint_configured &&
                            strcmp(type, "session_checkpoint") && !session_closure_event(type);
         if (maintenance && (!binary->candidate || binary->receipt_candidate) &&
-            session->next_seq - 1u - session->checkpoint_seq >= 128u &&
+            checkpoint_due(session) &&
             snag_session_checkpoint(session, error, error_size) < 0) {
             json_decref(data);
             return -1;
@@ -7632,14 +7664,7 @@ session_commit(struct snag_session *session, const char *type, json_t *data,
         }
         int rc = commit_binary_session(session, type, data, active_ms, written_seq, error,
             error_size);
-        if (!rc && maintenance && session->next_seq - 1u - session->checkpoint_seq >= 128u) {
-            int64_t start = session->committed_start;
-            int64_t end = session->committed_end;
-            char ignored[128];
-            (void)snag_session_checkpoint(session, ignored, sizeof(ignored));
-            session->committed_start = start;
-            session->committed_end = end;
-        }
+        if (!rc && maintenance && checkpoint_due(session)) (void)checkpoint_after_commit(session);
         json_decref(data);
         return rc;
     }
@@ -7667,7 +7692,7 @@ session_commit(struct snag_session *session, const char *type, json_t *data,
     }
     if (strcmp(type, "session_checkpoint") && !session_closure_event(type) &&
         !session->pending_log && session->lock_fd >= 0 &&
-        session->next_seq - 1u - session->checkpoint_seq >= 128u &&
+        checkpoint_due(session) &&
         snag_session_checkpoint(session, error, error_size) < 0) {
         json_decref(data);
         return -1;
@@ -7705,7 +7730,7 @@ session_commit(struct snag_session *session, const char *type, json_t *data,
          * checkpoint prevents the next admission from growing its tail. */
         if (strcmp(type, "session_checkpoint") && !session_closure_event(type) &&
             !session->pending_log && session->lock_fd >= 0 &&
-            session->next_seq - 1u - session->checkpoint_seq >= 128u) {
+            checkpoint_due(session)) {
             char ignored[128];
             (void)snag_session_checkpoint(session, ignored, sizeof(ignored));
         }
