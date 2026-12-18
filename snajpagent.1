@@ -3273,8 +3273,10 @@ input after startup and room join.
 .PP
 A supervisor can prepare a fixed-provider child for shutdown before its
 first local turn or once protected history covers all its direct turns.
-Use sequence 2 and the fork operation ID from the shutdown receipt in the
-restart cut. The inherited rows keep their own display IDs. On restart,
+For the lead's restart cut, use sequence 2 and the fork operation ID from
+the lead's shutdown receipt. For each peer, use the sequence-1 Startup
+proof from that peer's shutdown receipt.
+The inherited rows keep their own display IDs. On restart,
 the owner verifies the sealed child journal and checks that the current
 credentials remain protected. It then waits for explicit input.
 .PP
