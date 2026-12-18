@@ -458,12 +458,18 @@ Request `watermark`, `directory`, `journal`, `through`, `before` and
 the current watermark. The original New line concatenates the decimal input
 sequence and the lowercase SHA-256 of its exact UTF-8 text with a colon.
 Each later line uses sequence, previous byte end, previous journal SHA-256
-and text SHA-256 in that order. Each line ends with a newline.
+and text SHA-256 in that order. An accepted plain operator Steer adds
+`steer:<seq>:<turn_id>:<steering_id>:<text_sha256>` in the same journal
+order. Use the actual committed text after native slash handling. The
+supervisor proves the exact issued and accepted Steer against its owner,
+request, turn and journal record. Each line ends with a newline.
 
 The `protected_public_page` response echoes the request and identifies the
 exact `page_watermark` at the frozen `through` ancestor. Rows have stable
 native IDs and masked user, assistant or refusal text. User rows carry
 the input event ID and exact committed plain text after native masking.
+A proved operator Steer uses `event/<seq>/steering_added` and the same
+masking. Room uses the same witness digest and includes channel rows only.
 The supervisor verifies accepted input custody and renders the native row.
 Older pages keep the frozen cut and use `next_before` as an exclusive event
 boundary. A non-null `final_id`

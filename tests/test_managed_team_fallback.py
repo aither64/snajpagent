@@ -22,7 +22,7 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-from store_history import journal_frames, read_events
+from store_history import journal_frames, read_boundary, read_events
 from test_history_helper import ProtectedHistoryTests, event_timestamp
 from test_managed_irc import RELEASE, RELEASED
 from test_managed_team_irc import CLIENT, HOST, RUN, RUNNING, ManagedTeamIRCTests, command
@@ -45,7 +45,9 @@ WATERMARK = ("seq", "end", "sha256")
 HOSTED_SEARCH_DETAIL = "private hosted search fixture detail"
 
 
-def long_tool_response(hosted_search=False):
+def long_tool_response(hosted_search=False, *, input_tokens=None):
+    if input_tokens is None:
+        input_tokens = 20000 if hosted_search else 1
     identifier = "fixture-many-tools"
     text = f"Public commentary {GATEWAY_KEY} then {CODEX_KEY}"
     part = {"type": "output_text", "text": text, "annotations": []}
@@ -79,9 +81,8 @@ def long_tool_response(hosted_search=False):
         body += event("response.output_item.done", output_index=len(items), item=search)
         items.append(search)
     return body + event("response.completed", response={"id": identifier, "status": "completed",
-        "output": items, "usage": {"input_tokens": 20000 if hosted_search else 1,
-                                    "output_tokens": 3,
-                                    "total_tokens": 20003 if hosted_search else 4}})
+        "output": items, "usage": {"input_tokens": input_tokens, "output_tokens": 3,
+                                    "total_tokens": input_tokens + 3}})
 
 
 def page_budget_response(texts):
@@ -256,6 +257,8 @@ class Provider(BaseHTTPRequestHandler):
                     self.server.room_response_seen.set()
                     if not self.server.room_release.wait(10):
                         return self.send_error(500)
+                if self.server.steered_followup and count == 4:
+                    return self.reply(long_tool_response(input_tokens=20000))
                 return self.reply(response(text=f"Public final {CODEX_KEY} then {GATEWAY_KEY}"))
         if self.path == GATEWAY_PATH and self.credential(subscription=False):
             if self.server.hosted_search:
@@ -340,6 +343,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.long_tools = False
         self.server.hosted_search = False
         self.server.display_compaction = False
+        self.server.steered_followup = False
         self.server.room_release = None
         self.server.room_response_seen = threading.Event()
         self.server.compaction_seen = threading.Event()
@@ -1228,6 +1232,122 @@ operator_nick = operator_{name}
                          [first, second, late])
         self.assertNotIn("Public final", json.dumps(closed))
 
+    def test_public_display_checks_steering_after_a_compacted_turn(self):
+        self.server.display_compaction = True
+        self.server.steered_followup = True
+        self.server.gateway_release.clear()
+        self.server.compaction_release.set()
+        endpoint = b"team/0123456789abcdef0123456789abcdef".ljust(256, b"\0")
+        with patch("test_managed_team_irc.ENDPOINT", endpoint):
+            lead, peer, initial, route = self.start_team()
+        view, journal, *_ = lead
+        setup = self.public_display_setup(journal, initial)
+        inputs = [f"{initial}:{hashlib.sha256(lead[6].encode()).hexdigest()}\n"]
+
+        self.assertTrue(self.server.gateway_seen.wait(7))
+        self.send_room(peer, "@lead prior fixture channel update", self.joined_room(peer))
+        self.server.gateway_release.set()
+        close = ProtectedHistoryTests.wait_event(self, journal, "turn_completed")
+        first_compact = ProtectedHistoryTests.wait_event(self, journal, "compaction_completed")
+        self.assertLess(first_compact["seq"], close["seq"])
+        view.until("state", lambda row: not row["state"]["active"] and
+                   row["state"]["seq"] >= close["seq"])
+        first = read_boundary(journal)
+        original = self.public_display(journal, setup, inputs, first)
+        self.assertEqual(original["type"], "protected_public_page")
+        self.assertIsNotNone(original["final_id"])
+
+        self.server.compaction_seen.clear()
+        self.server.compaction_release.clear()
+        self.server.room_release = threading.Event()
+        self.addCleanup(self.server.room_release.set)
+        self.addCleanup(self.server.compaction_release.set)
+        plain = f"Second fixture prompt {GATEWAY_KEY}"
+        send = view.direct_request(plain, first)
+        view.send(**send)
+        accepted = view.result(send["id"])
+        self.assertEqual(accepted["status"], "committed", accepted)
+        seq = accepted["seq"]
+        digest = hashlib.sha256(plain.encode()).hexdigest()
+        inputs.append(f"{seq}:{first['end']}:{first['sha256']}:{digest}\n")
+        self.assertTrue(self.server.room_response_seen.wait(7))
+        state = view.until("state", lambda row: row["state"]["active"] and
+                           row["state"]["seq"] > seq)["state"]
+        before = self.public_display(journal, setup, inputs, self.watermark(state))
+        self.assertEqual(before["type"], "protected_public_page", before)
+        self.assertEqual(before["rows"][:-1], original["rows"])
+        self.assertEqual(before["rows"][-1]["text"], "Second fixture prompt <redacted:secret>")
+
+        steer = dict(type="steer", id=uuid.uuid4().hex, turn_id=state["active_turn_id"],
+                     generation=view.generation, text=f"//fixture steering {CODEX_KEY}")
+        view.send(**steer)
+        receipt = view.result(steer["id"])
+        self.assertEqual((receipt["status"], receipt["event"], receipt["turn_id"]),
+                         ("committed", "steering_added", steer["turn_id"]))
+        steered = read_boundary(journal)
+        digest = hashlib.sha256(steer["text"][1:].encode()).hexdigest()
+        line = f"steer:{receipt['seq']}:{steer['turn_id']}:{steer['id']}:{digest}\n"
+        room = dict(setup, room=dict(instance=view.capabilities["instance"], route=route))
+        for lane in (setup, room):
+            for bad in (inputs, inputs + [line.replace(digest, "0" * 64)],
+                        inputs + [line.replace(steer["turn_id"], "f" * 32)], inputs + [line, line]):
+                self.assertEqual(self.public_display(journal, lane, bad, steered)["type"],
+                                 "coverage_hold")
+        inputs.append(line)
+        active = self.public_display(journal, setup, inputs, steered)
+        self.assertEqual(active["type"], "protected_public_page", active)
+        self.assertEqual(active["rows"][:-1], before["rows"])
+        self.assertEqual(active["rows"][-1]["id"], f"event/{receipt['seq']}/steering_added")
+        self.assertEqual(active["rows"][-1]["text"], "/fixture steering <redacted:secret>")
+        self.assert_turn_timing(journal, active)
+        self.assertEqual(active["final_id"], original["final_id"])
+        self.assertEqual(self.public_display(journal, room, inputs, steered)["type"], "irc_read")
+
+        self.server.room_release.set()
+        try:
+            self.assertTrue(self.server.compaction_seen.wait(10))
+            compact = ProtectedHistoryTests.wait_event(self, journal, "compaction_started",
+                                                       after=first_compact["seq"])
+            events = read_events(journal)
+            interrupted = next(row for row in events if row["type"] == "response_interrupted" and
+                               row["seq"] > receipt["seq"])
+            arrived = next(row for row in events if row["type"] == "response_completed" and
+                           row["seq"] > interrupted["seq"])
+            self.assertLess(interrupted["seq"], arrived["seq"])
+            self.assertLess(arrived["seq"], compact["seq"])
+            self.assertEqual(compact["data"]["predecessor_compact_id"],
+                             first_compact["data"]["compact_id"])
+            during = self.public_display(journal, setup, inputs, read_boundary(journal))
+            self.assertEqual(during["type"], "protected_public_page", during)
+            self.assertEqual(during["rows"][:len(active["rows"])], active["rows"])
+        finally:
+            self.server.compaction_release.set()
+
+        terminal = ProtectedHistoryTests.wait_event(self, journal, "turn_completed",
+                                                    after=receipt["seq"])
+        view.until("state", lambda row: not row["state"]["active"] and
+                   row["state"]["seq"] >= terminal["seq"])
+        bound = read_boundary(journal)
+        closed = self.public_display(journal, setup, inputs, bound)
+        self.assertEqual(closed["type"], "protected_public_page", closed)
+        self.assertEqual(closed["rows"][:-1], during["rows"])
+        self.assertEqual(closed["final_id"], closed["rows"][-1]["id"])
+        self.assert_turn_timing(journal, closed, "turn_completed")
+        older = self.public_display(journal, setup, inputs, bound, frozen=steered,
+                                    before=receipt["seq"])
+        self.assertEqual(older["rows"], before["rows"])
+        public_room = self.public_display(journal, room, inputs, bound)
+        self.assertEqual(public_room["type"], "irc_read", public_room)
+        channel, = [row for row in public_room["rows"]
+                    if row["text"] == "@lead prior fixture channel update"]
+        older_room = self.public_display(journal, room, inputs, bound, before=channel["seq"])
+        self.assertEqual(older_room["type"], "irc_read", older_room)
+        self.assertEqual(older_room["watermark"], bound)
+        self.assertTrue(all(row["seq"] < channel["seq"] for row in older_room["rows"]))
+        self.assertNotIn("/fixture steering", json.dumps(public_room))
+        strict = self.protected(lead, bound, {"initial": {"seq": initial, "id": lead[5]}})
+        self.assertEqual(strict["type"], "coverage_hold")
+
     def test_public_display_reads_earlier_page_after_provider_failure(self):
         self.assert_public_display_retains_history(failed=True)
 
@@ -1878,6 +1998,7 @@ if __name__ == "__main__":
         "test_public_display_reads_active_and_closed_long_turn",
         "test_public_display_reads_first_turn_during_compaction_with_team_steering",
         "test_compacted_room_reads_the_same_public_stream_at_the_active_cut",
+        "test_public_display_checks_steering_after_a_compacted_turn",
         "test_public_display_reads_earlier_page_after_provider_failure",
         "test_public_display_reads_frozen_page_after_overflow_and_cancel",
         "test_shared_renewal_retains_masked_chat_and_cold_proofs",
