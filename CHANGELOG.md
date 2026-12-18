@@ -110,6 +110,9 @@
 
 - Include verified event times in protected History pages for the supervisor.
 
+- Keep protected History, follow-up messages and teamwork available after
+  hosted search in a managed Team.
+
 - Finish due checkpoint upkeep before publishing the idle state after a
   managed turn, so the next Send can use the current journal watermark.
 
