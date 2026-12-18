@@ -412,22 +412,47 @@ irc_history_route(const struct app_state *app, struct snag_irc_conversation_targ
 }
 
 static bool
-irc_history_masks(struct app_state *app, struct snag_secret_set *secrets, uint64_t deadline,
-    char *revision)
+irc_history_cut(const struct app_state *app, const struct snag_irc_conversation_target *target,
+    bool retained, uint64_t *exclusive)
 {
-    /* A provider call can still be capturing literals for this journal. */
-    return app->protected_turn.enabled && app->protected_turn.rich &&
-        !app->provider_active && !app->session.response_open &&
-        snag_app_managed_chat_masks(app, secrets, deadline, revision);
+    if (!app->protected_turn.enabled || !app->protected_turn.rich ||
+        app->irc_history_sources_changed) {
+        return false;
+    }
+    *exclusive = 0u;
+    const struct snag_session *session = &app->session;
+    if (!app->provider_active && !session->response_open) return true;
+
+    /* A provider call can still add literals. Only earlier, already masked
+     * shared room records can be read while that capture is in progress. */
+    const struct snag_protected_turn *turn = &app->protected_turn.turn;
+    if (!app->managed_irc_v2 || retained || target->kind != SNAG_IRC_CHANNEL ||
+        target->identity != SNAG_IRC_OPERATOR || snag_irc_contact_endpoint(target->endpoint) ||
+        !session->active_turn || !turn->turn_started || turn->turn_started >= session->next_seq ||
+        strcmp(turn->turn, session->active_turn_id) ||
+        turn->response_open != session->response_open ||
+        (session->response_open && strcmp(turn->response, session->active_response_id))) {
+        return false;
+    }
+    *exclusive = turn->turn_started;
+    return true;
+}
+
+static bool
+irc_history_masks(struct app_state *app, struct snag_secret_set *secrets, uint64_t deadline,
+    char *revision, uint64_t exclusive)
+{
+    return exclusive ? snag_app_managed_chat_snapshot(app, secrets, deadline, revision)
+        : snag_app_managed_chat_masks(app, secrets, deadline, revision);
 }
 
 static bool
 irc_history_masks_current(struct app_state *app, const struct snag_secret_set *before,
-    uint64_t deadline, const char *revision)
+    uint64_t deadline, const char *revision, uint64_t exclusive)
 {
     struct snag_secret_set after = {0};
     char current[SNAG_AUTH_REVISION_MAX + 1u];
-    bool same = irc_history_masks(app, &after, deadline, current) &&
+    bool same = irc_history_masks(app, &after, deadline, current, exclusive) &&
         !strcmp(revision, current) && before->wire.count == after.wire.count;
     for (size_t i = 0u; same && i < after.wire.count; ++i) {
         same = !strcmp(before->wire.values[i], after.wire.values[i]);
@@ -461,15 +486,19 @@ snag_app_irc_history_read(void *opaque, const json_t *request)
     struct snag_secret_set secrets = {0};
     json_t *result = NULL;
     char revision[SNAG_AUTH_REVISION_MAX + 1u];
+    uint64_t exclusive = 0u, current_exclusive;
     /* Remasking is authorized by the original writer's continuous set. */
-    bool covered = mixed ? irc_history_masks(app, &secrets, deadline, revision)
+    bool covered = mixed ? irc_history_cut(app, &target, retained, &exclusive) &&
+            irc_history_masks(app, &secrets, deadline, revision, exclusive)
         : snag_secret_set_build_retained_until(&secrets, app->config, NULL, deadline, NULL, 0u) ==
             0 && secrets.checked_config && !secrets.unresolved_sources && secrets.wire.count;
     if (covered) {
         result = snag_ui_irc_history_read(
-            &app->session, &target, request, &secrets.wire, deadline);
+            &app->session, &target, request, &secrets.wire, exclusive, deadline);
     }
-    if (result && ((mixed && !irc_history_masks_current(app, &secrets, deadline, revision)) ||
+    if (result && ((mixed && (!irc_history_cut(app, &target, retained, &current_exclusive) ||
+            current_exclusive != exclusive ||
+            !irc_history_masks_current(app, &secrets, deadline, revision, exclusive))) ||
         (target.kind == SNAG_IRC_QUERY &&
             !snag_irc_saved_query(app->session.irc_conversations, &target)) ||
         (!retained && (!snag_app_irc_admitting(app) || !irc_history_route(app, &target))))) {

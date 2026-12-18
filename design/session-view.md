@@ -959,12 +959,26 @@ live access. A retained request cannot open a query, send, acquire control
 or change the draft. A verified fixed-gateway Resume can serve the restored
 catalog from its own journal with fresh owner scope and the original masks.
 
-The managed writer uses the complete retained credential
-snapshots from a key-only launch. Eligibility ends at the first configuration
-reload attempt. The owner returns `{"type":"irc_read","status":"unavailable"}`
-for mixed authentication, incomplete masks, malformed or stale scope, an
-unsettled or replaced journal, or a failed or oversized scan. A live read
-also requires an active stream pair.
+The managed writer uses the complete retained credential snapshots from a
+key-only launch or verifies the current subscription sources and continuous
+chat masks. Eligibility ends at the first configuration reload attempt. A live
+read also requires an active stream pair.
+
+During provider activity on a managed v2 subscription or fallback session,
+the joined operator route for the shared Team channel can read committed
+room history from before the active protected turn. The owner verifies the
+active turn and open response, when present, and checks the same protection,
+source revision and literals before and after the read. The read uses the
+writer's existing mask set. An open direct subscription response also
+requires the dispatch revision. The page echoes the
+original current watermark. Its reverse scan uses the earlier of the
+validated cursor and the turn start, with zero selecting the turn start.
+The channel uses the ordinary current page when the provider and response are
+settled. Active contact and private query reads remain unavailable.
+
+The owner returns `{"type":"irc_read","status":"unavailable"}` for unsupported
+authentication, incomplete masks, malformed or stale scope, an unsettled or
+replaced journal, or a failed or oversized scan.
 The owner closes an in-progress reply if its state changes during transmission.
 Accept only a complete reply with all four matching scope fields. The protocol
 defines no persisted IRC proof or raw history fallback.

@@ -13343,6 +13343,33 @@ snag_app_managed_chat_masks(
     return retained;
 }
 
+bool
+snag_app_managed_chat_snapshot(
+    const struct app_state *app, struct snag_secret_set *masks, uint64_t deadline, char *revision)
+{
+    const struct snag_secret_set *live = &app->managed_subscription_secrets;
+    if (!snag_app_typed_subscription(app) || app->managed_subscription_protection_failed ||
+        !checked_direct_literals(live, deadline)) {
+        return false;
+    }
+
+    struct snag_auth_tokens tokens;
+    bool retained = false;
+    if (managed_subscription_sample(app, &tokens, revision) &&
+        (!app->managed_direct || !app->session.response_open ||
+            !strcmp(revision, app->managed_direct_dispatch_revision))) {
+        for (size_t i = 0u; i < live->wire.count; ++i)
+            retained |= !strcmp(live->wire.values[i], tokens.credential.value);
+    }
+    snag_auth_clear(&tokens);
+    if (!retained || snag_secret_set_limit(masks, SNAG_WIRE_BODY_MAX) < 0 ||
+        snag_secret_set_merge_until(masks, live, deadline, NULL, 0u) < 0) {
+        return false;
+    }
+    masks->checked_config = true;
+    return true;
+}
+
 void
 managed_subscription_protection_lost(struct app_state *app)
 {
