@@ -72,6 +72,28 @@ def long_tool_response():
         "output": items, "usage": {"input_tokens": 1, "output_tokens": 3, "total_tokens": 4}})
 
 
+def page_budget_response(texts):
+    identifier = "page-budget"
+    body = event("response.created", response={"id": identifier, "status": "in_progress",
+                                               "output": []})
+    items = []
+    for ordinal, text in enumerate(texts):
+        phase = "final_answer" if ordinal + 1 == len(texts) else "commentary"
+        item = {"id": f"budget-{ordinal}", "type": "message", "status": "in_progress",
+                "role": "assistant", "phase": phase, "content": []}
+        position = {"item_id": item["id"], "output_index": ordinal, "content_index": 0}
+        part = {"type": "output_text", "text": text, "annotations": []}
+        body += event("response.output_item.added", output_index=ordinal, item=item)
+        body += event("response.content_part.added", **position, part=dict(part, text=""))
+        body += event("response.output_text.delta", **position, delta=text)
+        body += event("response.output_text.done", **position, text=text)
+        item = dict(item, status="completed", content=[part])
+        body += event("response.output_item.done", output_index=ordinal, item=item)
+        items.append(item)
+    return body + event("response.completed", response={"id": identifier, "status": "completed",
+        "output": items, "usage": {"input_tokens": 1, "output_tokens": 3, "total_tokens": 4}})
+
+
 class Provider(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -181,6 +203,8 @@ class Provider(BaseHTTPRequestHandler):
             return
         count = self.record(packet)
         if self.path == GATEWAY_PATH and self.credential(subscription=False):
+            if self.server.page_budget_body is not None:
+                return self.reply(self.server.page_budget_body if count == 1 else response())
             if self.server.long_tools:
                 if count == 1:
                     return self.reply(long_tool_response())
@@ -255,6 +279,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.failure = "service_unavailable"
         self.server.renew = False
         self.server.direct = False
+        self.server.page_budget_body = None
         self.server.long_tools = False
         self.server.long_action = None
         self.server.held_prefix_items = 1
@@ -949,51 +974,127 @@ operator_nick = operator_{name}
     def test_public_display_preserves_row_times_across_pages(self):
         self.assert_public_display_retains_history(failed=False, pages_only=True)
 
-    def assert_public_display_retains_history(self, *, failed, preview_items=1, pages_only=False):
-        self.server.long_tools = True
-        self.server.held_prefix_items = preview_items
-        self.server.gateway_release.clear()
+    def public_display_setup(self, journal, initial):
         login = self.auth / "codex.chatgpt.json"
         stat = login.stat()
         sec, nanos = divmod(stat.st_ctime_ns, 1_000_000_000)
         revision = f"{REVISION}.{stat.st_dev}.{stat.st_ino}.{sec}.{nanos}"
         login_witness = hashlib.sha256(revision.encode()).hexdigest()
-        lead, _, initial, _ = self.start_team()
-        view, journal, *_ = lead
-        identify = ProtectedHistoryTests.file_identity
         root = journal.parents[3]
         configuration = root / "frozen.ini"
-        setup = dict(config=str(configuration),
-                     config_sha256=hashlib.sha256(configuration.read_bytes()).hexdigest(),
-                     auth_dir=str(self.auth), auth_directory=identify(self.auth),
-                     auth_revision_sha256=login_witness, initial_seq=initial)
+        return dict(config=str(configuration),
+                    config_sha256=hashlib.sha256(configuration.read_bytes()).hexdigest(),
+                    auth_dir=str(self.auth),
+                    auth_directory=ProtectedHistoryTests.file_identity(self.auth),
+                    auth_revision_sha256=login_witness, initial_seq=initial)
+
+    def public_display(self, journal, setup, inputs, bound, *, frozen=None, before=0):
+        identify = ProtectedHistoryTests.file_identity
+        root = journal.parents[3]
+        frozen = frozen or bound
+        request = dict(watermark=bound, directory=identify(journal.parent),
+                       journal=identify(journal), through=frozen["seq"], before=before,
+                       input_sha256=hashlib.sha256("".join(inputs).encode()).hexdigest())
+        if not before:
+            request["timing"] = 1
+        helper = subprocess.run(
+            [str(BINARY), "--internal-history-v1", str(root / "state"), journal.parent.name,
+             "display"], input=(json.dumps(setup) + "\n" + json.dumps(request) + "\n").encode(),
+            capture_output=True, timeout=10, cwd=root, env={"HOME": str(root)})
+        self.assertEqual(helper.returncode, 0)
+        self.assert_masked(helper.stdout.decode())
+        reply = [json.loads(line) for line in helper.stdout.splitlines()]
+        if reply == [{"type": "error", "code": "unavailable"}]:
+            return reply[0]
+        ready, page = reply
+        self.assertEqual(ready, {"type": "display_ready", "session": journal.parent.name})
+        if page["type"] == "protected_public_page":
+            self.assertEqual((page["request"], page["page_watermark"]), (request, frozen))
+        return page
+
+    def test_large_protected_groups_keep_text_when_timestamps_fill_the_page(self):
+        rows = 30
+        # Size the response for the existing HTML-escaped public page budget.
+        # The same large response and its input also cross the strict budget
+        # once all optional timestamps are present.
+        empty_rows = [dict(id="0" * 32 + f"/{i}", role="assistant", text="")
+                      for i in range(rows)]
+        metadata = sum(len(json.dumps(row, separators=(",", ":"))) + 65 for row in empty_rows)
+        text_bytes = (512 * 1024 - 1024 - 160 - 96 - metadata) // 6
+        width, extra = divmod(text_bytes, rows)
+        texts = ["<" * (width + (i < extra)) for i in range(rows)]
+        self.server.page_budget_body = page_budget_response(texts)
+        lead, _, initial, _ = self.start_team()
+        view, journal, *_ = lead
+        setup = self.public_display_setup(journal, initial)
+        digest = hashlib.sha256(lead[6].encode()).hexdigest()
+        inputs = [f"{initial}:{digest}\n"]
+        anchor = {"initial": {"seq": initial, "id": lead[5]}}
+
+        def finish(seq):
+            state = view.until("state", lambda row: not row["state"]["active"] and
+                               row["state"].get("last_completed_response", {}).get("seq", 0) >
+                               seq)["state"]
+            return self.watermark(state)
+
+        def assert_rows(page):
+            answers = [row for row in page["rows"] if row["role"] == "assistant"]
+            self.assertEqual([row["text"] for row in answers], texts)
+            dated = [row for row in answers if "timestamp" in row]
+            self.assertGreater(len(dated), 0)
+            self.assertLess(len(dated), rows)
+            return dated
+
+        bound = finish(initial)
+        strict = self.protected(lead, bound, anchor, timing=True, final=True)
+        display = self.public_display(journal, setup, inputs, bound)
+        self.assertEqual([(page["type"], page.get("reason")) for page in (strict, display)],
+                         [("protected_turns_page", None), ("protected_public_page", None)])
+        strict_dated, display_dated = assert_rows(strict), assert_rows(display)
+        self.assertEqual(self.protected(lead, bound, anchor)["rows"], strict["rows"])
+        self.assertEqual(self.public_display(journal, setup, inputs, bound)["rows"], display["rows"])
+
+        send = view.direct_request("Next bounded page", bound)
+        view.send(**send)
+        receipt = view.result(send["id"])
+        self.assertEqual(receipt["status"], "committed")
+        seq = receipt["seq"]
+        digest = hashlib.sha256(send["text"].encode()).hexdigest()
+        inputs.append(f"{seq}:{bound['end']}:{bound['sha256']}:{digest}\n")
+        latest = finish(seq)
+        strict_new = self.protected(lead, latest, anchor)
+        display_new = self.public_display(journal, setup, inputs, latest)
+        self.assertTrue(strict_new["more"])
+        self.assertTrue(display_new["more"])
+        older = self.protected(lead, latest, anchor, through=latest["seq"],
+                               before=strict_new["next_before"])
+        public_older = self.public_display(journal, setup, inputs, latest,
+                                          before=display_new["next_before"])
+        self.assertEqual(older["rows"], strict["rows"])
+        self.assertEqual(public_older["rows"], display["rows"])
+        events = read_events(journal)
+        self.assert_row_timestamps(events, dict(strict, rows=strict_dated))
+        self.assert_row_timestamps(events, dict(display, rows=display_dated))
+
+    def assert_public_display_retains_history(self, *, failed, preview_items=1, pages_only=False):
+        self.server.long_tools = True
+        self.server.held_prefix_items = preview_items
+        self.server.gateway_release.clear()
+        login = self.auth / "codex.chatgpt.json"
+        lead, _, initial, _ = self.start_team()
+        view, journal, *_ = lead
+        root = journal.parents[3]
+        setup = self.public_display_setup(journal, initial)
+        login_witness = setup["auth_revision_sha256"]
 
         text_sha = hashlib.sha256(lead[6].encode()).hexdigest()
         inputs = [f"{initial}:{text_sha}\n"]
         displayed = []
 
         def display(bound, *, frozen=None, before=0, valid_inputs=True):
-            input_sha = hashlib.sha256("".join(inputs).encode()).hexdigest() if valid_inputs else (
-                "0" * 64)
-            frozen = frozen or bound
-            request = dict(watermark=bound, directory=identify(journal.parent),
-                           journal=identify(journal), through=frozen["seq"], before=before,
-                           input_sha256=input_sha)
-            if not before:
-                request["timing"] = 1
-            helper = subprocess.run(
-                [str(BINARY), "--internal-history-v1", str(root / "state"), journal.parent.name,
-                 "display"], input=(json.dumps(setup) + "\n" + json.dumps(request) + "\n").encode(),
-                capture_output=True, timeout=10, cwd=root, env={"HOME": str(root)})
-            self.assertEqual(helper.returncode, 0)
-            self.assert_masked(helper.stdout.decode())
-            reply = [json.loads(line) for line in helper.stdout.splitlines()]
-            if reply == [{"type": "error", "code": "unavailable"}]:
-                return reply[0]
-            ready, page = reply
-            self.assertEqual(ready, {"type": "display_ready", "session": journal.parent.name})
+            witnessed = inputs if valid_inputs else []
+            page = self.public_display(journal, setup, witnessed, bound, frozen=frozen, before=before)
             if page["type"] == "protected_public_page":
-                self.assertEqual((page["request"], page["page_watermark"]), (request, frozen))
                 displayed.append(page)
             return page
 

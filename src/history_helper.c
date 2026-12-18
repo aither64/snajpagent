@@ -2073,6 +2073,21 @@ set_row_timestamp(json_t *row, uint64_t milliseconds)
     return json_object_set_new(row, "timestamp", json_string(timestamp));
 }
 
+static size_t
+omit_row_timestamps(json_t *rows, size_t excess)
+{
+    size_t saved = 0u;
+    for (size_t i = json_array_size(rows); i && saved < excess; --i) {
+        json_t *row = json_array_get(rows, i - 1u);
+        const char *time = snag_json_string(row, "timestamp");
+        if (!time) continue;
+        /* The generated timestamp is plain ASCII in both JSON encodings. */
+        saved += sizeof(",\"timestamp\":\"\"") - 1u + strlen(time);
+        json_object_del(row, "timestamp");
+    }
+    return saved;
+}
+
 static int
 protected_row_time(struct protected_pager *pager, uint64_t sequence, struct snag_buf *scratch,
     uint64_t *milliseconds)
@@ -2305,12 +2320,30 @@ protected_pairs_json(struct protected_pager *pager, const json_t *request,
         goto done;
     if (json_dump_callback(result, append_json, reply, JSON_COMPACT) < 0) goto done;
     size_t wire = reply->len + 1u, shared = 512u, first = end;
+    /* A group's times must agree across cursor and timing/final variants.
+     * Reserve the largest request, fixed reply fields (including final)
+     * and timing independently of this page's actual envelope. */
+    const size_t timestamp_wire = SNAG_HISTORY_PAGE_BYTES - SNAG_HISTORY_REQUEST_BYTES -
+        SNAG_HISTORY_FORK_SEALED_REQUEST_BYTES - SNAG_HISTORY_TIMING_REQUEST_BYTES -
+        SNAG_HISTORY_TIMING_REPLY_BYTES;
+    const size_t timestamp_shared = SNAG_HISTORY_PAGE_BYTES - shared;
     while (first && end - first < SNAG_HISTORY_ROWS) {
         json_t *proof = NULL, *group = NULL;
         size_t group_wire = 0u, group_shared = 0u;
         int selected = protected_page_group(pager, &pager->pairs[first - 1u], &scratch,
             &proof, &group);
-        if (!selected) selected = protected_group_size(proof, group, &group_wire, &group_shared);
+        if (!selected) {
+            selected = protected_group_size(proof, group, &group_wire, &group_shared);
+            if (!selected) {
+                size_t wire_excess = group_wire > timestamp_wire ? group_wire - timestamp_wire : 0u;
+                size_t shared_excess = group_shared > timestamp_shared ?
+                    group_shared - timestamp_shared : 0u;
+                size_t saved = omit_row_timestamps(group,
+                    wire_excess > shared_excess ? wire_excess : shared_excess);
+                group_wire -= saved;
+                group_shared -= saved;
+            }
+        }
         bool fits = !selected && group_wire <= SNAG_HISTORY_PAGE_BYTES - wire &&
             group_shared <= SNAG_HISTORY_PAGE_BYTES - shared &&
             json_array_size(group) <= SNAG_HISTORY_ROWS - json_array_size(rows);
@@ -2989,7 +3022,11 @@ display_add(struct display_page *page, uint64_t seq, json_t *rows)
     }
     snag_buf_free(&bytes);
     size_t budget = SNAG_HISTORY_PAGE_BYTES - SNAG_HISTORY_REQUEST_BYTES * 2u;
-    if (page->timed) budget -= SNAG_HISTORY_TIMING_REPLY_BYTES;
+    /* Use the timed allowance on every request to keep Older rows stable. */
+    size_t timestamp_budget = budget - SNAG_HISTORY_TIMING_REPLY_BYTES;
+    if (size > timestamp_budget)
+        size -= omit_row_timestamps(rows, size - timestamp_budget);
+    if (page->timed) budget = timestamp_budget;
     if (size > budget || count > SNAG_HISTORY_ROWS) return snag_errno(E2BIG);
     while (page->rows + count > SNAG_HISTORY_ROWS || page->bytes + size > budget) {
         struct display_group *first = &page->groups[0];
