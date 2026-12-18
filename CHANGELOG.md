@@ -109,7 +109,8 @@
 - Include verified event times in protected History pages for the supervisor.
 
 - Let a supervisor start a managed Fork with ordered, independent inherited
-  conversations for the lead and each peer.
+  conversations for the lead and each peer. Solo Direct keeps its existing
+  IRC control when starting from inherited history.
 
 - Show a masked direct input while a qualified managed Team peer is working,
   including during protected compaction.
