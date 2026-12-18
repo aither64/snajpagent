@@ -487,6 +487,26 @@ turn leaves previously verified rows and their final selection available.
 Diagnostic text, correction instructions and incomplete terminal payloads
 stay inside the reader.
 
+#### Retained public Team room
+
+The private display setup can bind a `room` with exactly `instance` and
+the ordinary SV/1 operator channel `route` for `#team` on a managed
+`team/` endpoint. The caller verifies the exact joined owner and route
+through publication. The helper keeps this selection until exit. Room
+requests use the same source stamps and input issuance digest, with
+`through` at the request watermark sequence and `before` zero or an
+exclusive lead journal sequence. Omit timing.
+
+The authenticated prefix must show the selected channel and a completed
+compaction of the active turn's own history. During work the page shows
+public stream echoes preceding the last verified gateway completion.
+After a turn closes, the same source proof also covers later public rows.
+The reader remasks nick and body, carries native stream and gap evidence
+and omits queries and outgoing local receipts. Its ordinary `irc_read`
+reply echoes the exact request watermark even when working rows stop
+earlier. Rows remain ordered by journal sequence with exclusive Older
+cursors. Display supplies read access only.
+
 ### Protected row timestamps
 
 Protected pairs, coding-turn and public display pages may include a row

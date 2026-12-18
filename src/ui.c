@@ -5358,12 +5358,12 @@ irc_history_expired(void *opaque)
 }
 
 static json_t *
-irc_history_text(const char *text, const struct irc_history_page *page)
+irc_history_text(const char *text, const struct snag_wire_secrets *secrets, uint64_t deadline)
 {
     struct snag_buf preview = {.max = SNAG_VM_PREVIEW_BYTES};
     json_t *result = NULL;
     if (snag_vm_terminal_preview(
-            &preview, text, strlen(text), page->secrets, page->deadline) == 0) {
+            &preview, text, strlen(text), secrets, deadline) == 0) {
         result = json_stringn(preview.data ? (const char *)preview.data : "", preview.len);
     }
     snag_buf_free(&preview);
@@ -5375,6 +5375,26 @@ irc_history_field(const json_t *data, const char *name)
 {
     const char *value = snag_json_string(data, name);
     return value ? value : "";
+}
+
+json_t *
+snag_ui_irc_history_row(const struct snag_irc_event *event, const json_t *data, uint64_t seq,
+    const struct snag_wire_secrets *secrets, uint64_t deadline)
+{
+    bool chat = event->kind == SNAG_IRC_MESSAGE || event->kind == SNAG_IRC_NOTICE;
+    json_t *nick = irc_history_text(chat ? event->nick : "", secrets, deadline);
+    json_t *text = irc_history_text(chat ? event->text : "", secrets, deadline);
+    const json_t *route = json_object_get(data, "routing");
+    bool gap = event->kind == SNAG_IRC_HISTORY_READY && !strncmp(event->text, "history gap", 11u);
+    json_t *row = nick && text ? json_pack("{s:I,s:s,s:s,s:I,s:O,s:O,s:s,s:s,s:s,s:b}",
+        "seq", (json_int_t)seq, "kind", snag_irc_kind_name(event->kind), "stream", event->stream,
+        "sequence", (json_int_t)event->sequence, "nick", nick, "text", text,
+        "direction", irc_history_field(route, "direction"), "send_id",
+        irc_history_field(route, "send_id"), "state", irc_history_field(route, "state"), "gap",
+        gap) : NULL;
+    json_decref(nick);
+    json_decref(text);
+    return row;
 }
 
 static int
@@ -5408,18 +5428,7 @@ irc_history_collect(void *opaque, const struct snag_session *state, uint64_t seq
                 return step;
         }
     }
-    json_t *nick = irc_history_text(chat ? event.nick : "", page);
-    json_t *text = irc_history_text(chat ? event.text : "", page);
-    const json_t *route = json_object_get(data, "routing");
-    bool gap = event.kind == SNAG_IRC_HISTORY_READY && !strncmp(event.text, "history gap", 11u);
-    json_t *row = nick && text ? json_pack("{s:I,s:s,s:s,s:I,s:O,s:O,s:s,s:s,s:s,s:b}",
-        "seq", (json_int_t)seq, "kind", snag_irc_kind_name(event.kind), "stream", event.stream,
-        "sequence", (json_int_t)event.sequence, "nick", nick, "text", text,
-        "direction", irc_history_field(route, "direction"), "send_id",
-        irc_history_field(route, "send_id"), "state", irc_history_field(route, "state"), "gap",
-        gap) : NULL;
-    json_decref(nick);
-    json_decref(text);
+    json_t *row = snag_ui_irc_history_row(&event, data, seq, page->secrets, page->deadline);
     return row && json_array_insert_new(page->rows, 0u, row) == 0 ? step : -1;
 }
 

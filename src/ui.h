@@ -186,6 +186,8 @@ int snag_ui_session_direct(struct snag_ui *, struct snag_view_channel *);
 int snag_ui_session_listen(struct snag_ui *, const struct snag_session *);
 #if defined(__linux__) && SNAJPAGENT_VM
 struct snag_wire_secrets;
+json_t *snag_ui_irc_history_row(const struct snag_irc_event *, const json_t *, uint64_t,
+    const struct snag_wire_secrets *, uint64_t deadline);
 json_t *snag_ui_irc_history_read(struct snag_session *,
     const struct snag_irc_conversation_target *, const json_t *,
     const struct snag_wire_secrets *, uint64_t deadline);
