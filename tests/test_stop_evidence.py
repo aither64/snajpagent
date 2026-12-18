@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Verify exact turn-ending metadata against disposable native and JSONL sources."""
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -197,11 +198,17 @@ class StopEvidenceTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         return Journal(Path(temporary.name).resolve(), native)
 
-    def reply(self, journal, request, *, terminal=None, error=None, wire=None):
+    def reply(self, journal, request, *, terminal=None, error=None, wire=None, expected=None,
+              lock=None):
         before = journal.inventory()
-        result = subprocess.run(journal.command(),
-                                input=json.dumps(request).encode() if wire is None else wire,
-                                capture_output=True, env={"HOME": str(journal.root)}, timeout=8)
+        with ((journal.directory / "lock").open("rb+") if lock else nullcontext()) as fd:
+            if lock:
+                # Reading the inventory closes an fd on this inode, so take
+                # the process lock only after that snapshot.
+                fcntl.lockf(fd, lock | fcntl.LOCK_NB)
+            result = subprocess.run(journal.command(),
+                                    input=json.dumps(request).encode() if wire is None else wire,
+                                    capture_output=True, env={"HOME": str(journal.root)}, timeout=8)
         self.assertEqual(journal.inventory(), before)
         self.assertEqual(result.stderr, b"")
         self.assertNotIn(PRIVATE.encode(), result.stdout)
@@ -212,11 +219,86 @@ class StopEvidenceTests(unittest.TestCase):
             self.assertEqual(json.loads(result.stdout), {"type": "error", "code": error})
             return
         self.assertEqual(result.returncode, 0, result.stdout)
-        expected = {"type": "verified", "session_id": journal.session,
-                    **{key: request[key] for key in ("directory", "journal", "from", "through")}}
-        if terminal is not None:
-            expected["terminal"] = terminal
+        if expected is None:
+            expected = {"type": "verified", "session_id": journal.session,
+                        **{key: request[key] for key in ("directory", "journal", "from", "through")}}
+            if terminal is not None:
+                expected["terminal"] = terminal
         self.assertEqual(json.loads(result.stdout), expected)
+
+    def cold_request(self, source, instance, revision=None):
+        bounds = source.request()
+        lock = (source.directory / "lock").stat()
+        files = dict(directory=bounds["directory"], lock=dict(device=lock.st_dev, inode=lock.st_ino),
+                     journal=bounds["journal"])
+        witness = dict(schema=1, session=source.session, instance=instance, **{
+            name: dict(dev=str(info["device"]), ino=str(info["inode"]))
+            for name, info in files.items()}, startup=source.lower)
+        if revision is not None:
+            witness["auth_revision"] = revision
+        path = source.directory / ".managed-cold.json"
+        pending = path.with_suffix(".tmp")
+        pending.write_text(json.dumps(witness, separators=(",", ":")) + "\n")
+        pending.chmod(0o600)
+        pending.replace(path)
+        request = dict(operation="settled_eof", instance_id=instance, **files)
+        return request, path, witness
+
+    def test_settled_eof_reads_exact_stopped_witness(self):
+        source = self.journal(True)
+        source.append(("turn_cancel_requested", {"turn_id": TURN}), ending("turn_interrupted"))
+        (source.directory / "history.idx").unlink()
+        prior = None
+        for instance, revision in ((TURN, None), (OTHER, "3" * 32 + ".1.2.3.4")):
+            with self.subTest(instance=instance):
+                request, _, _ = self.cold_request(source, instance, revision)
+                expected = dict(request)
+                del expected["operation"]
+                expected.update(type="settled_eof", session_id=source.session,
+                                through=read_boundary(source.path))
+                if revision is not None:
+                    expected["auth_revision"] = revision
+                self.reply(source, request, expected=expected, lock=fcntl.LOCK_SH)
+                if prior:
+                    self.reply(source, prior, error="custody")
+                prior = request
+                source.lower = source.bound.copy()
+
+    def test_settled_eof_refuses_wrong_owner_busy_or_unsettled(self):
+        source = self.journal(True)
+        request, witness_path, witness = self.cold_request(source, TURN)
+        self.reply(source, request, error="unsupported")
+        source.append(("turn_cancel_requested", {"turn_id": TURN}), ending("turn_interrupted"))
+
+        self.reply(source, dict(request, instance_id=OTHER), error="custody")
+        foreign_lock = dict(request["lock"], inode=request["lock"]["inode"] + 1)
+        self.reply(source, dict(request, lock=foreign_lock), error="custody")
+        self.reply(source, request, error="custody", lock=fcntl.LOCK_EX)
+        witness_path.chmod(0o644)
+        self.reply(source, request, error="custody")
+        witness_path.chmod(0o600)
+
+        moved = witness_path.with_suffix(".saved")
+        witness_path.replace(moved)
+        self.reply(source, request, error="custody")
+        witness_path.symlink_to(moved.name)
+        self.reply(source, request, error="custody")
+        moved.replace(witness_path)
+
+        witness_path.write_text(json.dumps(dict(witness, auth_revision="invalid")) + "\n")
+        self.reply(source, request, error="custody")
+        startup = dict(witness["startup"], sha256="0" * 64)
+        witness_path.write_text(json.dumps(dict(witness, startup=startup)) + "\n")
+        self.reply(source, request, error="invalid_chain")
+        witness_path.write_text(json.dumps(witness) + "\n")
+        with source.path.open("ab") as journal:
+            journal.write(b"uncommitted-tail")
+        self.reply(source, request, error="invalid_chain")
+        moved = source.path.with_suffix(".saved")
+        source.path.replace(moved)
+        source.path.write_bytes(moved.read_bytes())
+        source.path.chmod(0o600)
+        self.reply(source, request, error="custody")
 
     def test_exact_terminal_kinds_and_later_turn(self):
         for native in (False, True):
@@ -252,11 +334,9 @@ class StopEvidenceTests(unittest.TestCase):
                 before = read_events(source.path)
                 self.assertEqual(before[-1]["data"]["message"], PRIVATE)
                 self.assertEqual(read_boundary(source.path), source.bound)
-                with (source.directory / "lock").open("rb+") as writer:
-                    fcntl.lockf(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    self.reply(source, source.request(TURN), terminal=dict(
-                        turn_id=TURN, kind="turn_failed", sequence=terminal_bound["seq"],
-                        origin="", reason=""))
+                self.reply(source, source.request(TURN), lock=fcntl.LOCK_EX, terminal=dict(
+                    turn_id=TURN, kind="turn_failed", sequence=terminal_bound["seq"],
+                    origin="", reason=""))
                 self.assertEqual(read_events(source.path), before)
                 self.assertEqual(read_boundary(source.path), source.bound)
 
