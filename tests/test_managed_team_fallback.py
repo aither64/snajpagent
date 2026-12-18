@@ -252,11 +252,22 @@ class Provider(BaseHTTPRequestHandler):
                     self.server.gateway_seen.set()
                     if not self.server.gateway_release.wait(10):
                         return self.send_error(500)
+                    if self.server.compacting_goal is not None:
+                        return self.reply(tool_response(count, name="create_goal",
+                            arguments={"objective": self.server.compacting_goal}))
+                    return self.reply(long_tool_response(hosted_search=True))
+                if self.server.compacting_goal is not None and count == 2:
                     return self.reply(long_tool_response(hosted_search=True))
                 if self.server.room_release is not None:
                     self.server.room_response_seen.set()
                     if not self.server.room_release.wait(10):
                         return self.send_error(500)
+                if self.server.compacting_goal is not None and count == 4:
+                    self.server.compacted_goal_work.set()
+                    if not self.server.compacted_goal_release.wait(10):
+                        return self.send_error(500)
+                    return self.reply(tool_response(count, name="update_goal", arguments={
+                        "action": "block", "text": "wait for fixture operator", "wait_for": "operator"}))
                 if self.server.steered_followup and count == 4:
                     return self.reply(long_tool_response(input_tokens=20000))
                 return self.reply(response(text=f"Public final {CODEX_KEY} then {GATEWAY_KEY}"))
@@ -345,6 +356,10 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.long_tool_count = 50
         self.server.hosted_search = False
         self.server.display_compaction = False
+        self.server.compacting_goal = None
+        self.server.compacted_goal_work = threading.Event()
+        self.server.compacted_goal_release = threading.Event()
+        self.addCleanup(self.server.compacted_goal_release.set)
         self.server.steered_followup = False
         self.server.room_release = None
         self.server.room_response_seen = threading.Event()
@@ -1215,6 +1230,139 @@ operator_nick = operator_{name}
         older = self.public_display(journal, setup, inputs, latest, frozen=cut, before=cut["seq"])
         self.assertEqual(older["rows"], page["rows"])
 
+    def test_compacted_public_display_reads_only_the_selected_goal_objective(self):
+        objective = "fixture-build-objective"
+        self.server.display_compaction = True
+        self.server.compacting_goal = objective
+        self.server.room_release = threading.Event()
+        self.addCleanup(self.server.room_release.set)
+        lead = self.owner("lead", goal_policy=True, prompt=objective)
+        peer = self.owner("peer", peer=True)
+        view, journal, *_ = lead
+        self.enable_goal_policy(view)
+        receipt = view.result(view.submit(objective, request=lead[5]))
+        self.assertEqual(receipt["status"], "committed")
+        self.attach(lead, peer, 1, 1)
+        self.joined_room(lead)
+        command(self, peer, RUN, CLIENT, 0, RUNNING)
+        command(self, lead, RUN, HOST, 0, RUNNING)
+
+        self.assertTrue(self.server.compaction_seen.wait(7))
+        created = ProtectedHistoryTests.wait_event(self, journal, "goal_started")
+        first_compact = ProtectedHistoryTests.wait_event(self, journal, "compaction_started")
+        self.assertLess(created["seq"], first_compact["seq"])
+        self.server.compaction_release.set()
+        self.assertTrue(self.server.room_response_seen.wait(7))
+        compact = ProtectedHistoryTests.wait_event(self, journal, "compaction_completed")
+        active = view.until("state", lambda envelope: envelope["state"]["active"] and
+                            envelope["state"]["seq"] > compact["seq"])["state"]
+        cut = self.watermark(active)
+        scope = view.goal_scope(active)
+        goal, = view.goal_page(scope)["goals"]
+        self.assertEqual(scope["goal_set_revision"], created["seq"])
+        self.assertEqual(view.goal_field(scope, goal["id"], "objective")["status"], "unavailable")
+        setup = self.public_display_setup(journal, receipt["seq"])
+        inputs = [f"{receipt['seq']}:{hashlib.sha256(objective.encode()).hexdigest()}\n"]
+
+        def selected(goal, scope):
+            return {key: goal[key] for key in ("id", "status", "revision", "parent", "replaced_by")} | {
+                "goal_set_revision": scope["goal_set_revision"]}
+
+        def read(selection, bound=cut, setup=setup):
+            return self.public_display(journal, setup, inputs, bound, goal_objective=selection)
+
+        selection = selected(goal, scope)
+        ordinary = self.public_display(journal, setup, inputs, cut)
+        self.assertEqual(ordinary["type"], "protected_public_page", ordinary)
+        expected = read(selection)
+        self.assertEqual(expected["type"], "protected_goal_objective", expected)
+        self.assertEqual(expected["objective"], objective)
+        self.assertEqual(expected.keys(), {"type", "session", "request", "page_watermark", "objective"})
+        self.assertEqual(expected["page_watermark"], cut)
+        for key, changed in (("id", "f" * 32), ("status", "paused"), ("revision", goal["revision"] + 1),
+                             ("goal_set_revision", created["seq"] - 1), ("parent", "e" * 32)):
+            with self.subTest(field=key):
+                self.assertEqual(read(dict(selection, **{key: changed}))["type"], "coverage_hold")
+        self.assertEqual(read(selection, dict(cut, end=cut["end"] - 1))["type"], "coverage_hold")
+        mixed = self.public_display(journal, setup, inputs, cut, goal_objective=selection, activity=True)
+        self.assertEqual(mixed["type"], "coverage_hold")
+
+        self.server.room_release.set()
+        self.assertTrue(self.server.compacted_goal_work.wait(7))
+        with closing(View(journal.parent)) as observer:
+            work = observer.until("state")["state"]
+            self.assertTrue(work["active"])
+            self.assertGreater(work["goal_set_revision"], scope["goal_set_revision"])
+            work_scope = observer.goal_scope(work)
+            observed = observer.goal_page(work_scope)
+            self.assertEqual(observed["status"], "ok", observed)
+            work_goal, = observed["goals"]
+        self.assertEqual(work_goal["revision"], goal["revision"])
+        self.assertEqual(read(selected(work_goal, work_scope), self.watermark(work))["objective"],
+                         objective)
+        self.assertEqual(read(selection, self.watermark(work))["type"], "coverage_hold")
+        self.server.compacted_goal_release.set()
+        blocked = ProtectedHistoryTests.wait_event(self, journal, "goal_blocked")
+        idle = view.until("state", lambda envelope: not envelope["state"]["active"] and
+                          envelope["state"]["seq"] > blocked["seq"])["state"]
+
+        revised = "Review the fixture test scripts as well."
+        scope = view.goal_scope(idle)
+        op = uuid.uuid4().hex
+        view.send(type="goal_mutate", action="edit", id=op, goal_id=goal["id"], objective=revised,
+                  generation=view.generation, policy_generation=1, **scope)
+        edited = view.result(op)
+        self.assertEqual(edited["status"], "committed", edited)
+        edited_state = view.until("state", lambda envelope:
+            envelope["state"]["goal_set_revision"] == edited["seq"])["state"]
+        edited_scope = view.goal_scope(edited_state)
+        edited_goal, = view.goal_page(edited_scope)["goals"]
+        self.assertGreater(edited_goal["revision"], goal["revision"])
+        setup = self.public_display_setup(journal, receipt["seq"])
+        self.assertEqual(read(selected(edited_goal, edited_scope), self.watermark(edited_state), setup)["objective"],
+                         revised)
+        self.assertEqual(read(selection, self.watermark(edited_state), setup)["type"], "coverage_hold")
+
+        replaced_text = "fixture-result-objective"
+        view.close()
+        terminal = ProtectedHistoryTests.managed_attach(self, journal.parents[3] / "frozen.ini", journal)
+        terminal.until("›".encode(), 8)
+        os.write(terminal.master, f"/goal set {goal['id']} {replaced_text}\r".encode())
+        replacement = ProtectedHistoryTests.wait_event(self, journal, "goal_replaced")
+        with closing(View(journal.parent)) as observer:
+            final = observer.until("state")["state"]
+            self.assertGreaterEqual(final["goal_set_revision"], replacement["seq"])
+            final_scope = observer.goal_scope(final)
+            old, successor = observer.goal_page(final_scope)["goals"]
+        self.assertEqual((old["status"], old["replaced_by"], successor["parent"]),
+                         ("replaced", successor["id"], old["id"]))
+        self.assertEqual(read(selected(old, final_scope), self.watermark(final), setup)["objective"], revised)
+        successor_selection, latest = selected(successor, final_scope), self.watermark(final)
+        self.assertEqual(read(successor_selection, latest, setup)["objective"], replaced_text)
+
+        gateway = journal.parents[3] / "key"
+        gateway.write_text(replaced_text + "\n")
+        try:
+            masked = read(successor_selection, latest, setup)
+            self.assertEqual(masked["type"], "coverage_hold")
+            self.assertNotIn(replaced_text, json.dumps(masked))
+        finally:
+            gateway.write_text(GATEWAY_KEY + "\n")
+        self.assertEqual(read(successor_selection, latest, setup)["objective"], replaced_text)
+        self.write_credential(7200, access=replaced_text)
+        try:
+            masked_setup = self.public_display_setup(journal, receipt["seq"])
+            masked = read(successor_selection, latest, masked_setup)
+            self.assertEqual(masked["type"], "coverage_hold")
+            self.assertNotIn(replaced_text, json.dumps(masked))
+        finally:
+            self.write_credential(7200)
+        restored = self.public_display_setup(journal, receipt["seq"])
+        self.assertEqual(read(successor_selection, latest, restored)["objective"], replaced_text)
+        terminal.close()
+        command(self, lead, RELEASE, HOST, 0, RELEASED)
+        command(self, peer, RELEASE, CLIENT, 0, RELEASED)
+
     def test_compacted_room_reads_the_same_public_stream_at_the_active_cut(self):
         self.server.display_compaction = True
         self.server.gateway_release.clear()
@@ -1464,14 +1612,17 @@ operator_nick = operator_{name}
                     auth_directory=ProtectedHistoryTests.file_identity(self.auth),
                     auth_revision_sha256=login_witness, initial_seq=initial)
 
-    def public_display(self, journal, setup, inputs, bound, *, frozen=None, before=0, activity=False):
+    def public_display(self, journal, setup, inputs, bound, *, frozen=None, before=0, activity=False,
+                       goal_objective=None):
         identify = ProtectedHistoryTests.file_identity
         root = journal.parents[3]
         frozen = frozen or bound
         request = dict(watermark=bound, directory=identify(journal.parent),
                        journal=identify(journal), through=frozen["seq"], before=before,
                        input_sha256=hashlib.sha256("".join(inputs).encode()).hexdigest())
-        if not before and "room" not in setup:
+        if goal_objective is not None:
+            request["goal_objective"] = goal_objective
+        elif not before and "room" not in setup:
             request["timing"] = 1
         if activity:
             request["activity"] = 1
@@ -1486,7 +1637,7 @@ operator_nick = operator_{name}
             return reply[0]
         ready, page = reply
         self.assertEqual(ready, {"type": "display_ready", "session": journal.parent.name})
-        if page["type"] == "protected_public_page":
+        if page["type"] in ("protected_public_page", "protected_goal_objective"):
             self.assertEqual((page["request"], page["page_watermark"]), (request, frozen))
         return page
 
@@ -2101,6 +2252,7 @@ if __name__ == "__main__":
         "test_strict_history_keeps_hosted_search_out_of_the_projection",
         "test_public_display_reads_active_and_closed_long_turn",
         "test_public_display_reads_first_turn_during_compaction_with_team_steering",
+        "test_compacted_public_display_reads_only_the_selected_goal_objective",
         "test_compacted_room_reads_the_same_public_stream_at_the_active_cut",
         "test_public_display_checks_steering_after_a_compacted_turn",
         "test_public_display_reads_earlier_page_after_provider_failure",
