@@ -1282,6 +1282,10 @@ the gateway failure and pending fallback are proved.
 The original live writer retains credentials used by the transports for
 masking. It masks the local copy of IRC messages and notices before
 recording them and checks current sources and routes around each IRC read.
+The protected turn reducer accepts native hosted-search observations for the
+matching turn during an open response. Native storage validates their payloads.
+Protected turn receipts omit the search rows, actions and sources. The
+observations leave the ordinary tool calls and response state intact.
 Covered shutdown verifies the original reconstructible sources and the
 displayed text through the sealed watermark. A settled owner with a
 complete masked typed prefix can also prepare a shutdown without a resume
