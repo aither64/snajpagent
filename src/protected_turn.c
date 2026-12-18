@@ -650,6 +650,13 @@ snag_protected_turn_event(struct snag_protected_turn *turn, uint64_t seq, const 
     if (!strcmp(type, "turn_model_changed")) return fallback_return(turn, data);
     if (!strcmp(type, "response_started")) return start_response(turn, seq, data);
     if (!strcmp(type, "response_output")) return response_output(turn, data);
+    if (snag_string_in(type, "hosted_search_started hosted_search_finished")) {
+        /* The native store validates the payload. It belongs to the currently
+         * open response and contributes no protected rows or local calls. */
+        if (!turn->response_open || !same(data, "turn_id", turn->turn))
+            return snag_errno(ENOTSUP);
+        return 0;
+    }
     if (snag_string_in(type, "response_completed response_interrupted"))
         return end_response(turn, seq, type, data);
     if (snag_string_in(type, "response_failed response_capacity_rejected"))
