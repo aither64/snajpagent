@@ -443,6 +443,54 @@ class ModelFallbackTests(unittest.TestCase):
         switches = [e for e in self.owner.events() if e['type'] == 'turn_model_changed']
         self.assertEqual(len(switches), 1)
 
+    def selection_during_command_wait(self, command, notice, expected_model, hard_limit=None):
+        provider = self.provider
+        handle = None
+
+        def respond(handler, request, sequence):
+            if sequence == 1:
+                body = provider.function_body(sequence, 'start', 'exec_command', {
+                    'command': 'echo started >> launches; read line && echo "$line" > received',
+                    'yield_ms': 10,
+                })
+            elif sequence == 2:
+                body = provider.response_body(sequence, 'WAITING_FOR_INPUT')
+            elif sequence == 3:
+                body = provider.function_body(sequence, 'finish', 'write_stdin', {
+                    'handle': handle, 'data': 'same-command\n', 'eof': True, 'yield_ms': 5000,
+                })
+            else:
+                body = provider.response_body(sequence, 'SELECTION_SETTLED')
+            provider.reply(handler, body.encode(), close_header=True)
+
+        provider.runtime_handler = respond
+        self.command('/retry auto off', 'Automatic retry: OFF')
+        self.command('Start a command and ask for input.', 'WAITING_FOR_INPUT')
+        self.assertEqual(self.models(), ['host-model', 'host-model'])
+        result, = [event['data']['result'] for event in self.owner.events()
+                   if event['type'] == 'tool_finished']
+        self.assertEqual(result['status'], 'running')
+        handle = result['handle']
+        self.command(command, notice)
+        self.owner.initial.until(b'SELECTION_SETTLED', 5)
+        self.completed()
+        self.assertEqual(self.models(), ['host-model', 'host-model', expected_model, expected_model])
+        self.assertEqual((self.owner.root / 'launches').read_text(), 'started\n')
+        self.assertEqual((self.owner.root / 'received').read_text(), 'same-command\n')
+        events = self.owner.events()
+        self.assertFalse(any(event['type'] == 'process_closed' for event in events))
+        self.assertEqual(sum(event['type'] == 'turn_started' for event in events), 1)
+        if hard_limit is not None:
+            requests = [event['data'] for event in events if event['type'] == 'response_started']
+            self.assertEqual(requests[2]['hard_input_tokens'], hard_limit)
+
+    def test_model_selection_wakes_ordinary_command_wait(self):
+        self.selection_during_command_wait('/model fake/two-model/high',
+                                           'model for next response', 'two-model')
+
+    def test_context_selection_wakes_ordinary_command_wait(self):
+        self.selection_during_command_wait('/context 60000', 'selected=60000', 'host-model', 54000)
+
     def test_explicit_context_clears_same_model_fallback_context(self):
         self.explicit_selection('/context 60000', 'selected=60000')
 
