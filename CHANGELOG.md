@@ -70,6 +70,8 @@
   backoff when automatic retry is enabled. Switching to fallback leaves the
   turn retry budget intact across restart.
 
+- Include verified event times in protected History pages for the supervisor.
+
 - On Linux, new managed sessions can reuse an older Codex login for subscription
   access or fallback when the original login lock is available.
 

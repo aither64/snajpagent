@@ -473,6 +473,23 @@ turn leaves previously verified rows and their final selection available.
 Diagnostic text, correction instructions and incomplete terminal payloads
 stay inside the reader.
 
+### Protected row timestamps
+
+Protected pairs, coding-turn and public display pages may include a row
+`timestamp`. It is the UTC RFC3339 representation of the authenticated
+journal event's time, with millisecond precision. Pair rows use the accepted
+input and terminal response events. Coding-turn rows use the source event
+verified by the receipt, including the original event for queued or steered
+input. Public display rows use the accepted input or completed response
+event. Provisional text, inherited Fork rows and events without a usable
+time omit the field. Newest, Older and refresh use the same event time for
+each verified row.
+
+Select the timestamp-capable reader together with its matching adapter.
+The adapter also accepts pages from an older reader that omits the field.
+Requests, proofs, the journal format, and the ordinary and legacy page
+shapes remain as defined above.
+
 ### Latest turn timing
 
 The matched live reader and adapter can request integer `timing: 1` on
