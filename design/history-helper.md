@@ -483,7 +483,10 @@ verified by the receipt, including the original event for queued or steered
 input. Public display rows use the accepted input or completed response
 event. Provisional text, inherited Fork rows and events without a usable
 time omit the field. Newest, Older and refresh use the same event time for
-each verified row.
+each verified row. If an indivisible group would exceed the page budget with
+timestamps, the reader omits times from the end of that group until the
+optional fields fit. This group decision is independent of the page cursor
+and timing request. The existing text and row limits still apply.
 
 Select the timestamp-capable reader together with its matching adapter.
 The adapter also accepts pages from an older reader that omits the field.
