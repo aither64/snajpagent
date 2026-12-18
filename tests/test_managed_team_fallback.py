@@ -45,7 +45,7 @@ WATERMARK = ("seq", "end", "sha256")
 HOSTED_SEARCH_DETAIL = "private hosted search fixture detail"
 
 
-def long_tool_response(hosted_search=False, *, input_tokens=None):
+def long_tool_response(hosted_search=False, *, input_tokens=None, tools=50):
     if input_tokens is None:
         input_tokens = 20000 if hosted_search else 1
     identifier = "fixture-many-tools"
@@ -63,7 +63,7 @@ def long_tool_response(hosted_search=False, *, input_tokens=None):
     message = dict(message, status="completed", content=[part])
     body += event("response.output_item.done", output_index=0, item=message)
     items = [message]
-    for ordinal in range(1, 51):
+    for ordinal in range(1, tools + 1):
         item = {"id": f"tool-{ordinal}", "type": "function_call", "status": "completed",
                 "call_id": f"call-{ordinal}", "name": "irc_state", "arguments": "{}"}
         items.append(item)
@@ -266,8 +266,8 @@ class Provider(BaseHTTPRequestHandler):
             if self.server.page_budget_body is not None:
                 return self.reply(self.server.page_budget_body if count == 1 else response())
             if self.server.long_tools:
-                if count == 1:
-                    return self.reply(long_tool_response())
+                if count == self.server.long_tool_start:
+                    return self.reply(long_tool_response(tools=self.server.long_tool_count))
                 if self.server.long_action == "cancel":
                     return self.reply_held_prefix()
                 if self.server.long_action == "fail":
@@ -341,6 +341,8 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.direct = False
         self.server.page_budget_body = None
         self.server.long_tools = False
+        self.server.long_tool_start = 1
+        self.server.long_tool_count = 50
         self.server.hosted_search = False
         self.server.display_compaction = False
         self.server.steered_followup = False
@@ -440,7 +442,7 @@ operator_nick = operator_{name}
         return {key: state[key] for key in WATERMARK}
 
     def protected(self, owner, bound, anchor, *, sealed=None, live=False, through=None, before=0,
-                  timing=False, final=False, prior_bound=None):
+                  timing=False, final=False, prior_bound=None, activity=False):
         view, journal, *_ = owner
         identify = ProtectedHistoryTests.file_identity
         # A sealed-only reader is distinct from the original journal producer.
@@ -459,6 +461,8 @@ operator_nick = operator_{name}
             request["timing"] = 1
         if final:
             request["final"] = 1
+        if activity:
+            request["activity"] = 1
         requests.append(request)
         root = journal.parents[3]
         helper = subprocess.run(
@@ -1034,6 +1038,83 @@ operator_nick = operator_{name}
     def test_public_display_reads_active_and_closed_long_turn(self):
         self.assert_public_display_retains_history(failed=False)
 
+    def test_history_activity_counts_actual_tools_at_the_verified_cut(self):
+        self.server.long_tools = True
+        self.server.long_tool_count = 2
+        self.server.gateway_release.clear()
+        lead, peer, initial, route = self.start_team()
+        view, journal, *_ = lead
+        anchor = {"initial": {"seq": initial, "id": lead[5]}}
+        setup = self.public_display_setup(journal, initial)
+        inputs = [f"{initial}:{hashlib.sha256(lead[6].encode()).hexdigest()}\n"]
+
+        self.assertTrue(self.server.gateway_seen.wait(7))
+        last_finish = max(row["seq"] for row in read_events(journal)
+                          if row["type"] == "tool_finished")
+        active = view.until("state", lambda row: row["state"]["active"] and
+                            row["state"]["seq"] >= last_finish)["state"]
+        bound = self.watermark(active)
+        strict = self.protected(lead, bound, anchor, live=True, timing=True, activity=True)
+        self.assertEqual(strict["type"], "protected_turns_page", strict)
+        self.assertEqual((strict["rows"], strict["proofs"]), ([], []))
+        working = strict["activity"]
+        self.assertEqual(working["turn_id"], strict["timing"]["turn_id"])
+        self.assertEqual((working["assistant_messages"], working["tool_calls"]), (1, 2))
+        markers = working["tool_rows"]
+        self.assertEqual([row["text"] for row in markers], ["Tool started", "Tool finished"] * 2)
+        self.assert_row_timestamps(read_events(journal), dict(strict, rows=markers))
+        display = self.public_display(journal, setup, inputs, bound, activity=True)
+        self.assertEqual(display["type"], "protected_public_page", display)
+        self.assertEqual(display["activity"], dict(working, tool_rows=[]))
+        self.assertEqual([row for row in display["rows"] if row["role"] == "tool"], markers)
+        self.assertNotIn("activity", self.protected(lead, bound, anchor, live=True))
+
+        self.server.gateway_release.set()
+        idle = view.until("state", lambda row: not row["state"]["active"] and
+                          row["state"]["seq"] > bound["seq"])["state"]
+        newest = self.watermark(idle)
+        closed = self.protected(lead, newest, anchor, timing=True, activity=True,
+                                prior_bound=bound)
+        self.assertEqual(closed["type"], "protected_turns_page", closed)
+        self.assertEqual(closed["activity"], dict(working, assistant_messages=2, tool_rows=[]))
+        self.assertEqual([row for row in closed["rows"] if row["role"] == "tool"], markers)
+        public = self.public_display(journal, setup, inputs, newest, activity=True)
+        self.assertEqual(public["activity"], closed["activity"])
+        self.assertEqual([row for row in public["rows"] if row["role"] == "tool"], markers)
+        self.assertEqual(self.protected(lead, newest, anchor, before=bound["seq"], activity=True),
+                         {"type": "error", "code": "invalid"})
+
+        peer_view, peer_journal, *_ = peer
+        startup = {"startup": peer_view.states[-1]["startup"]}
+        empty = self.protected(peer, read_boundary(peer_journal), startup, live=True, activity=True)
+        self.assertIsNone(empty["activity"])
+        self.assertEqual(empty["rows"], [])
+
+        self.server.long_tool_start = 3
+        self.server.gateway_seen.clear()
+        self.server.gateway_release.clear()
+        self.send_room(lead, "@peer synthetic scoped task", route)
+        self.assertTrue(self.server.gateway_seen.wait(7))
+        last_finish = max(row["seq"] for row in read_events(peer_journal)
+                          if row["type"] == "tool_finished")
+        active = peer_view.until("state", lambda row: row["state"]["active"] and
+                                 row["state"]["seq"] >= last_finish)["state"]
+        peer_page = self.protected(peer, self.watermark(active), startup, live=True, activity=True)
+        sample = peer_page["activity"]
+        self.assertEqual(sample["turn_id"], active["active_turn_id"])
+        self.assertNotEqual(sample["turn_id"], working["turn_id"])
+        self.assertEqual((sample["assistant_messages"], sample["tool_calls"]), (1, 2))
+        self.assertEqual([row["text"] for row in sample["tool_rows"]],
+                         ["Tool started", "Tool finished"] * 2)
+        self.assertNotIn("synthetic scoped task", json.dumps(peer_page))
+
+        self.server.gateway_release.set()
+        peer_idle = peer_view.until("state", lambda row: not row["state"]["active"] and
+                                    row["state"]["seq"] > active["seq"])["state"]
+        peer_closed = self.protected(peer, self.watermark(peer_idle), startup, activity=True)
+        self.assertEqual(peer_closed["activity"], dict(sample, assistant_messages=2, tool_rows=[]))
+        self.assertTrue(all(row["role"] != "user" for row in peer_closed["rows"]))
+
     def test_strict_history_keeps_hosted_search_out_of_the_projection(self):
         self.server.hosted_search = True
         self.server.gateway_release.clear()
@@ -1050,15 +1131,19 @@ operator_nick = operator_{name}
         self.assertEqual([record["type"] for record in search_events],
                          ["hosted_search_started", "hosted_search_finished"])
         self.assertIn(HOSTED_SEARCH_DETAIL, json.dumps(search_events))
-        working = self.protected(lead, self.watermark(active), anchor, live=True, timing=True)
+        working = self.protected(lead, self.watermark(active), anchor,
+                                 live=True, timing=True, activity=True)
         self.assertEqual((working["type"], working["rows"]), ("protected_turns_page", []))
         self.assert_turn_timing(journal, working)
+        self.assertEqual(working["activity"], {"turn_id": working["timing"]["turn_id"],
+                                               "assistant_messages": 0, "tool_calls": 0,
+                                               "tool_rows": []})
 
         self.server.gateway_release.set()
         idle = view.until("state", lambda row: not row["state"]["active"] and
                           row["state"]["seq"] > active["seq"])["state"]
         bound = self.watermark(idle)
-        closed = self.protected(lead, bound, anchor, final=True, timing=True)
+        closed = self.protected(lead, bound, anchor, final=True, timing=True, activity=True)
         self.assertEqual(closed["type"], "protected_turns_page", closed)
         self.assertEqual([proof["v"] for proof in closed["proofs"]], [4])
         self.assertEqual([row["text"] for row in closed["rows"] if row["role"] != "tool"], [
@@ -1067,6 +1152,7 @@ operator_nick = operator_{name}
         ])
         self.assertNotIn(HOSTED_SEARCH_DETAIL, json.dumps(closed))
         self.assert_turn_timing(journal, closed, "turn_completed")
+        self.assertEqual(closed["activity"], dict(working["activity"], assistant_messages=1))
 
     def test_public_display_reads_first_turn_during_compaction_with_team_steering(self):
         self.server.display_compaction = True
@@ -1093,7 +1179,7 @@ operator_nick = operator_{name}
             start, = (row for row in events if row["type"] == "turn_started")
             self.assertLess(start["seq"], compact["data"]["source_seq"])
             self.assertTrue(any(row["type"] == "hosted_search_finished" for row in events))
-            page = self.public_display(journal, setup, inputs, cut)
+            page = self.public_display(journal, setup, inputs, cut, activity=True)
             self.assertEqual(page["type"], "protected_public_page")
             self.assertEqual([(row["role"], row["text"]) for row in page["rows"]
                               if row["role"] != "tool"], [
@@ -1102,6 +1188,8 @@ operator_nick = operator_{name}
             ])
             self.assert_turn_timing(journal, page)
             self.assertIsNone(page["final_id"])
+            self.assertEqual((page["activity"]["assistant_messages"],
+                              page["activity"]["tool_calls"]), (1, 50))
             self.assertNotIn(HOSTED_SEARCH_DETAIL, json.dumps(page))
             self.assertNotIn("private fixture steering marker", json.dumps(page))
             self.assertEqual(self.public_display(journal, setup, ["wrong digest"], cut)["type"],
@@ -1275,7 +1363,7 @@ operator_nick = operator_{name}
                            row["state"]["seq"] > seq)["state"]
         before = self.public_display(journal, setup, inputs, self.watermark(state))
         self.assertEqual(before["type"], "protected_public_page", before)
-        self.assertEqual(before["rows"][:-1], original["rows"])
+        self.assertEqual(self.display_messages(before)[:-1], self.display_messages(original))
         self.assertEqual(before["rows"][-1]["text"], "Second fixture prompt <redacted:secret>")
 
         steer = dict(type="steer", id=uuid.uuid4().hex, turn_id=state["active_turn_id"],
@@ -1296,7 +1384,7 @@ operator_nick = operator_{name}
         inputs.append(line)
         active = self.public_display(journal, setup, inputs, steered)
         self.assertEqual(active["type"], "protected_public_page", active)
-        self.assertEqual(active["rows"][:-1], before["rows"])
+        self.assertEqual(self.display_messages(active)[:-1], self.display_messages(before))
         self.assertEqual(active["rows"][-1]["id"], f"event/{receipt['seq']}/steering_added")
         self.assertEqual(active["rows"][-1]["text"], "/fixture steering <redacted:secret>")
         self.assert_turn_timing(journal, active)
@@ -1319,7 +1407,8 @@ operator_nick = operator_{name}
                              first_compact["data"]["compact_id"])
             during = self.public_display(journal, setup, inputs, read_boundary(journal))
             self.assertEqual(during["type"], "protected_public_page", during)
-            self.assertEqual(during["rows"][:len(active["rows"])], active["rows"])
+            active_messages = self.display_messages(active)
+            self.assertEqual(self.display_messages(during)[:len(active_messages)], active_messages)
         finally:
             self.server.compaction_release.set()
 
@@ -1330,7 +1419,7 @@ operator_nick = operator_{name}
         bound = read_boundary(journal)
         closed = self.public_display(journal, setup, inputs, bound)
         self.assertEqual(closed["type"], "protected_public_page", closed)
-        self.assertEqual(closed["rows"][:-1], during["rows"])
+        self.assertEqual(self.display_messages(closed)[:-1], self.display_messages(during))
         self.assertEqual(closed["final_id"], closed["rows"][-1]["id"])
         self.assert_turn_timing(journal, closed, "turn_completed")
         older = self.public_display(journal, setup, inputs, bound, frozen=steered,
@@ -1357,6 +1446,10 @@ operator_nick = operator_{name}
     def test_public_display_preserves_row_times_across_pages(self):
         self.assert_public_display_retains_history(failed=False, pages_only=True)
 
+    @staticmethod
+    def display_messages(page):
+        return [row for row in page["rows"] if row["role"] != "tool"]
+
     def public_display_setup(self, journal, initial):
         login = self.auth / "codex.chatgpt.json"
         stat = login.stat()
@@ -1371,7 +1464,7 @@ operator_nick = operator_{name}
                     auth_directory=ProtectedHistoryTests.file_identity(self.auth),
                     auth_revision_sha256=login_witness, initial_seq=initial)
 
-    def public_display(self, journal, setup, inputs, bound, *, frozen=None, before=0):
+    def public_display(self, journal, setup, inputs, bound, *, frozen=None, before=0, activity=False):
         identify = ProtectedHistoryTests.file_identity
         root = journal.parents[3]
         frozen = frozen or bound
@@ -1380,6 +1473,8 @@ operator_nick = operator_{name}
                        input_sha256=hashlib.sha256("".join(inputs).encode()).hexdigest())
         if not before and "room" not in setup:
             request["timing"] = 1
+        if activity:
+            request["activity"] = 1
         helper = subprocess.run(
             [str(BINARY), "--internal-history-v1", str(root / "state"), journal.parent.name,
              "display"], input=(json.dumps(setup) + "\n" + json.dumps(request) + "\n").encode(),
@@ -1500,7 +1595,7 @@ operator_nick = operator_{name}
             "id": f"event/{initial}/input_received", "role": "user",
             "text": "fixture Team input <redacted:secret> then <redacted:secret>"})
         self.assertIsNone(working["final_id"])
-        self.assertEqual([row["text"] for row in working["rows"][1:]],
+        self.assertEqual([row["text"] for row in self.display_messages(working)[1:]],
                          ["Public commentary <redacted:secret> then <redacted:secret>"])
         self.server.gateway_release.set()
         idle = view.until("state", lambda row:
@@ -1510,8 +1605,8 @@ operator_nick = operator_{name}
         self.assertEqual(closed["type"], "protected_public_page", closed)
         self.assert_turn_timing(journal, closed, "turn_completed")
         self.assertEqual(working["timing"]["started_at_ms"], closed["timing"]["started_at_ms"])
-        self.assertEqual(closed["rows"][:2], working["rows"])
-        self.assertEqual([row["text"] for row in closed["rows"][2:]],
+        self.assertEqual(self.display_messages(closed)[:2], self.display_messages(working))
+        self.assertEqual([row["text"] for row in self.display_messages(closed)[2:]],
                          ["Public final <redacted:secret> then <redacted:secret>"])
         self.assertEqual(closed["final_id"], closed["rows"][-1]["id"])
         markers = [record for record in read_events(journal)
@@ -1533,13 +1628,14 @@ operator_nick = operator_{name}
         inputs.append(witness)
         latest = display(followed)
         self.assertEqual(latest["type"], "protected_public_page", latest)
-        self.assertEqual(latest["rows"][:3], closed["rows"])
-        self.assertEqual({key: value for key, value in latest["rows"][3].items() if key != "timestamp"}, {
+        latest_messages = self.display_messages(latest)
+        self.assertEqual(latest_messages[:3], self.display_messages(closed))
+        self.assertEqual({key: value for key, value in latest_messages[3].items() if key != "timestamp"}, {
             "id": f"event/{seq}/input_received", "role": "user",
             "text": "Next public request <redacted:secret> then <redacted:secret>"})
         self.assert_turn_timing(journal, latest, "turn_completed")
         self.assertNotEqual(latest["timing"]["turn_id"], closed["timing"]["turn_id"])
-        self.assertEqual(len({row["id"] for row in latest["rows"]}), 5)
+        self.assertEqual(len({row["id"] for row in latest_messages}), 5)
         self.assertEqual(latest["final_id"], latest["rows"][-1]["id"])
         self.assertEqual(display(followed, valid_inputs=False)["type"], "coverage_hold")
 
@@ -1573,7 +1669,7 @@ operator_nick = operator_{name}
             if preview_items == 1:
                 self.assertEqual(preview["rows"][-1]["text"], "Pending <redacted:secret>")
             else:
-                self.assertEqual(preview["rows"][:-1], latest["rows"])
+                self.assertEqual(self.display_messages(preview)[:-1], latest_messages)
                 self.assertEqual({key: value for key, value in preview["rows"][-1].items() if key != "timestamp"}, {
                     "id": f"event/{seq}/input_received", "role": "user",
                     "text": "Unsuccessful public request"})
@@ -1591,7 +1687,7 @@ operator_nick = operator_{name}
         self.assertEqual((older["rows"], older["final_id"]), (closed["rows"], closed["final_id"]))
         newest = display(after_close)
         self.assertEqual(newest["type"], "protected_public_page", newest)
-        self.assertEqual(newest["rows"][:-1], latest["rows"])
+        self.assertEqual(self.display_messages(newest)[:-1], latest_messages)
         self.assertEqual({key: value for key, value in newest["rows"][-1].items() if key != "timestamp"}, {
             "id": f"event/{seq}/input_received", "role": "user",
             "text": "Unsuccessful public request"})
@@ -1978,6 +2074,7 @@ operator_nick = operator_{name}
 
 if __name__ == "__main__":
     direct = sys.argv[1:] == ["direct"]
+    activity = sys.argv[1:] == ["activity"]
     cases = ("test_direct_standard", "test_direct_daybreak", "test_direct_solo",
              "test_direct_missing_program", "test_direct_start_with_legacy_enrollment",
              "test_live_history_keeps_only_receipted_turns_at_the_frozen_bound",
@@ -1994,6 +2091,7 @@ if __name__ == "__main__":
         "test_exact_fallback_then_gateway_and_covered_peer_cut",
         "test_legacy_enrollment_gets_one_revision_on_fresh_lead",
         "test_strict_history_keeps_messages_in_a_long_tool_turn",
+        "test_history_activity_counts_actual_tools_at_the_verified_cut",
         "test_strict_history_keeps_hosted_search_out_of_the_projection",
         "test_public_display_reads_active_and_closed_long_turn",
         "test_public_display_reads_first_turn_during_compaction_with_team_steering",
@@ -2008,6 +2106,8 @@ if __name__ == "__main__":
         "test_missing_daybreak_entitlement_never_sends_response",
         "test_malformed_daybreak_advertisement_cannot_prove_withdrawal",
     )
+    if activity:
+        cases = ("test_history_activity_counts_actual_tools_at_the_verified_cut",)
     suite = unittest.TestSuite(ManagedTeamFallback(name) for name in cases)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if result.wasSuccessful() and not result.skipped:
