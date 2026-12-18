@@ -3287,6 +3287,7 @@ protected_pager_source(struct protected_pager *pager, const struct protected_ini
 
 struct protected_restore {
     struct protected_pager *pager;
+    const json_t *fork;
     snag_protected_scope_fn scope;
     void *opaque;
     const struct snag_wire_secrets *chat_masks;
@@ -3354,6 +3355,8 @@ protected_restore_record(void *opaque, const struct snag_binary_record *record, 
     const char *type, json_t *data)
 {
     struct protected_restore *restore = opaque;
+    if (restore->fork && seq == 2u && !json_equal(restore->fork, data))
+        return snag_errno(ENOTSUP);
     bool bound = restore->pager->turn.mixed || restore->pager->turn.direct_subscription;
     if (restore->chat_masks && snag_string_in(type, "irc_event irc_event_v2") &&
         !protected_chat_record(restore, type, data)) {
@@ -3422,32 +3425,46 @@ snag_history_restore_protected_turns(struct snag_store *store, struct snag_sessi
     snag_protected_scope_fn scope, void *opaque, struct snag_protected_turn *restored)
 {
     snag_file_info directory, journal;
+    const json_t *event = writer->fork;
+    bool fork_rows = number_is(event, "version", 3u);
     if (!writer_at_cut(writer, cut) || !scope || (startup && !startup_valid(startup, cut)) ||
         (restored_masks && (!base_masks || !base_masks->checked_config || startup)) ||
         snag_fstat(writer->dir_fd, &directory) < 0 ||
         snag_fstat(writer->log_fd, &journal) < 0 || journal.st_size != cut->offset)
         return snag_errno(ESTALE);
+    if (fork_rows && ((startup != NULL) == string_is(event, "address", "lead") ||
+            (!startup && (original != 2u || !request || !string_is(event, "operation", request)))))
+        return snag_errno(ESTALE);
+    json_t *fork = fork_rows ? json_pack("{s:i,s:O,s:O,s:O,s:O}", "version", 3,
+        "source", json_object_get(event, "source"),
+        "watermark", json_object_get(event, "watermark"),
+        "operation", json_object_get(event, "operation"),
+        "seed_sha256", json_object_get(event, "seed_sha256")) : NULL;
+    if (fork_rows && !fork) return -1;
     struct protected_initial input = {
-        .seq = original, .next = 1u, .request = request, .turn_number = 1u,
+        .seq = fork_rows ? 2u : original, .next = 1u,
+        .request = fork_rows ? NULL : request, .turn_number = fork_rows ? 0u : 1u,
         .directory = {(uint64_t)directory.st_dev, (uint64_t)directory.st_ino},
         .journal = {(uint64_t)journal.st_dev, (uint64_t)journal.st_ino},
         .streamed = {.max = SNAG_MAX_PUBLIC_ITEM},
     };
     char instance[SNAG_ID_HEX_LEN + 1u] = "";
     struct protected_pager *pager = protected_pager_open(store, writer->id, instance,
-        &input, NULL, NULL, startup, true);
+        &input, NULL, fork, startup, true);
+    json_decref(fork);
     if (!pager) return -1;
     pager->turn.mixed = mixed;
     pager->turn.direct_subscription = direct_subscription;
     bool bound = mixed || direct_subscription;
-    if (bound) pager->clean_possible = false;
+    if (bound && !fork_rows) pager->clean_possible = false;
     pager->read.restoring = true;
     pager->base_masks = base_masks;
     pager->file_masks = restored_masks;
     pager->read.deadline = snag_monotonic_ms() + 5000u;
     pager->read.last = cut->next_seq - 1u;
     struct protected_restore restore = {
-        .pager = pager, .scope = scope, .opaque = opaque, .chat_masks = chat_masks,
+        .pager = pager, .fork = fork_rows ? event : NULL,
+        .scope = scope, .opaque = opaque, .chat_masks = chat_masks,
     };
     if (fixed_primary) {
         restore.fixed_provider = fixed_primary->provider;
@@ -3468,10 +3485,12 @@ snag_history_restore_protected_turns(struct snag_store *store, struct snag_sessi
         if (!rc) break;
     }
     bool empty = startup && pager->startup_verified && pager->startup_passive && !pager->count;
+    if (fork_rows) empty = pager->fork_seen && !writer->turn_count;
     bool closed = rc == 0 && (empty || ((bound || restore.completed) && pager->count)) &&
+        (!fork_rows || (pager->fork_seen && (!startup || pager->startup_verified))) &&
         pager->turn_possible && !pager->turn_close &&
         !pager->turn.start && !pager->turn.input && !pager->turn.compact[0] &&
-        pager->count == writer->turn_count && checked == cut->next_seq - 1u &&
+        pager->count == writer->turn_count + fork_rows && checked == cut->next_seq - 1u &&
         writer_at_cut(writer, cut) && protected_pager_source(pager, &input, cut) &&
         (!restore.fixed_provider || (!strcmp(restore.fixed_provider, writer->default_provider) &&
             !strcmp(restore.fixed_model, writer->default_model) &&

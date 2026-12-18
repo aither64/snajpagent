@@ -16,6 +16,7 @@ import time
 import unittest
 import uuid
 
+from store_history import read_events
 from test_managed_irc import (
     ACCEPTED, ACTIVATE, ACTIVATED, OFFER, RECORD, RELEASE, RELEASED, ManagedIRCTests,
 )
@@ -143,6 +144,70 @@ class ManagedTeamIRCTests(ManagedStartupTests):
                 reply = provider.response_body(sequence, "synthetic completion")
             provider.reply(handler, reply.encode(), close_header=True)
         provider.runtime_handler = respond
+
+    def test_role_fork_keeps_empty_peer_and_room_run_inert(self):
+        operation = uuid.uuid4().hex
+        lead_seed = dict(version=3, child=uuid.uuid4().hex, source=uuid.uuid4().hex,
+                         operation=operation, address="lead",
+                         watermark=dict(seq=6, end=800, sha256="a" * 64),
+                         rows=[dict(role="user", text="Lead-only inherited prompt"),
+                               dict(role="assistant", text="Lead-only inherited answer")])
+        peer_seed = dict(lead_seed, child=uuid.uuid4().hex, source=uuid.uuid4().hex,
+                         address="peer0", rows=[])
+        lead = self.launch("lead", fork=lead_seed)
+        peer = self.launch("peer0", fork=peer_seed)
+        lead_view, lead_journal, *_, lead_provider = lead
+        lead_state = lead_view.states[-1]
+        lead_cut = {key: lead_state[key] for key in ("seq", "end", "sha256")}
+        prepared = self.prepare_resume(lead_view, lead_journal, lead_cut)
+        self.assertEqual((prepared["status"], prepared["direct_covered"],
+                          prepared["initial_seq"], prepared["initial_request_id"]),
+                         ("prepared", True, 2, operation))
+        lead_view.fixture_frontend.close()
+        files = [path.stat() for path in (lead_journal.parent, lead_journal.with_name("lock"),
+                                          lead_journal)]
+        cut_prefix = ":".join(str(value) for info in files for value in (info.st_dev, info.st_ino))
+        resume_cut = cut_prefix + ":{seq}:{end}:{sha256}".format(**lead_cut) + ":2:" + operation
+        restored_lead = self.launch("lead", root=lead_journal.parents[3],
+                                    resume=(lead_seed["child"], resume_cut))
+        self.assertNotEqual(restored_lead[0].capabilities["instance"],
+                            lead_view.capabilities["instance"])
+        lead = (*restored_lead[:-1], lead_provider)
+        startup = peer[0].states[-1]["startup"]
+        cut = {key: peer[0].states[-1][key] for key in ("seq", "end", "sha256")}
+        self.assertEqual(startup["seq"], 1)
+        self.assertLess(startup["end"], cut["end"])
+        self.assertEqual(peer[0].result(peer[0].submit("Work before RUN"))["status"], "rejected")
+        peer = self.resume_peer("peer0", peer, cut)
+        self.assertEqual(peer[0].states[-1]["startup"], startup)
+        inherited = read_events(peer[1])[1]["data"]
+        origin = {key: inherited[key] for key in ("version", "source", "watermark",
+                                                 "operation", "seed_sha256")}
+        page = self.peer_history(peer[0], peer[1], startup, cut, sealed=cut, fork=origin)
+        self.assertEqual(page["type"], "protected_turns_page", page)
+        self.assertEqual((page["rows"], page["proofs"], page["more"]),
+                         ([], [dict(fork=3, seq=2, first=0, total=0)], False))
+        self.attach(lead, peer, 1, 1)
+        self.joined_room(lead)
+        command(self, peer, RUN, CLIENT, 0, RUNNING)
+        command(self, lead, RUN, HOST, 0, RUNNING)
+        for owner, seed in ((lead, lead_seed), (peer, peer_seed)):
+            self.assertEqual(owner[-1].requests, [])
+            events = read_events(owner[1])
+            self.assertEqual([(event["seq"], event["type"]) for event in events[:2]],
+                             [(1, "session_created"), (2, "session_forked")])
+            self.assertEqual(events[1]["data"]["rows"], seed["rows"])
+            self.assertFalse(any(event["type"] in ("input_received", "turn_started")
+                                 for event in events))
+        peer_view = peer[0]
+        self.finish_with_text(peer[-1])
+        request = peer_view.submit("Explicit work for the peer")
+        receipt = peer_view.result(request)
+        self.assertEqual((receipt["status"], receipt["event"]), ("committed", "input_received"))
+        self.completed(peer_view, receipt["seq"])
+        self.assert_role_context(peer[-1], "peer0")
+        self.assertNotIn("Lead-only inherited", json.dumps(peer[-1].requests))
+        self.assertEqual(lead[-1].requests, [])
 
     def test_multiple_peers_share_room_and_reconnect(self):
         lead = self.launch("lead")
@@ -613,6 +678,7 @@ if __name__ == "__main__":
         ManagedStartupTests("test_idle_peer_history_and_resume"),
         ManagedStartupTests("test_context_on_compaction_retry"),
         ManagedStartupTests("test_leading_only_profile_refuses_context_owner"),
+        ManagedTeamIRCTests("test_role_fork_keeps_empty_peer_and_room_run_inert"),
         ManagedTeamIRCTests("test_multiple_peers_share_room_and_reconnect"),
         ManagedTeamIRCTests("test_run_then_immediate_withdrawal"),
     ]

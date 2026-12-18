@@ -110,6 +110,9 @@
 
 - Include verified event times in protected History pages for the supervisor.
 
+- Let a supervisor start a managed Fork with ordered, independent inherited
+  conversations for the lead and each peer.
+
 - Keep protected History and follow-up messages available when a managed Team
   compacts its first turn between responses.
 

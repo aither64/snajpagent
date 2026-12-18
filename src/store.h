@@ -391,6 +391,8 @@ int snag_session_prepare_fork(struct snag_session *, const char *id, const char 
     const char *provider, const char *model, const char *effort, const json_t *, char *, size_t);
 void snag_session_fork_pair_hash(
     const char *user, const char *assistant, char[SNAG_SHA256_HEX_LEN + 1u]);
+void snag_session_fork_rows_hash(const json_t *, char[SNAG_SHA256_HEX_LEN + 1u]);
+bool snag_session_fork_seed_valid(const json_t *, const char *address);
 bool snag_session_fork_valid(const json_t *, const char *child);
 size_t snag_session_fork_goals_offset(const json_t *);
 int snag_session_persist(
