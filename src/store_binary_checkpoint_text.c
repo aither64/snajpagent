@@ -406,7 +406,9 @@ snag_binary_checkpoint_texts_read(int fd, const struct snag_binary_anchor *throu
             if (decoded > 0) errno = EINVAL;
             goto done;
         }
-        if (i == SNAG_BINARY_TEXT_GOAL_PROMPT && event.kind == SNAG_BINARY_SESSION_FORKED_GOALS &&
+        if (i == SNAG_BINARY_TEXT_GOAL_PROMPT &&
+            (event.kind == SNAG_BINARY_SESSION_FORKED_GOALS ||
+                event.kind == SNAG_BINARY_SESSION_FORKED_ROWS) &&
             source->declaration == 2u) {
             size_t offset = 0u;
             struct snag_binary_fork_goal goal;

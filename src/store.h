@@ -235,7 +235,7 @@ struct snag_session {
     json_t *pending_input;       /* Accepted direct input awaiting turn preparation. */
     json_t *active_instructions; /* Original path metadata for same-turn recovery. */
     json_t *response_public;     /* Reconstructed public prefix of the current response. */
-    /* One inert inherited user/assistant pair. It is the exact session_forked
+    /* Inert inherited conversation. It is the exact session_forked
      * event projection and never represents child execution or a receipt. */
     json_t *fork;
     /* The one-file journal checkpoint's persisted provider view is consumed
@@ -392,6 +392,7 @@ int snag_session_prepare_fork(struct snag_session *, const char *id, const char 
 void snag_session_fork_pair_hash(
     const char *user, const char *assistant, char[SNAG_SHA256_HEX_LEN + 1u]);
 bool snag_session_fork_valid(const json_t *, const char *child);
+size_t snag_session_fork_goals_offset(const json_t *);
 int snag_session_persist(
     struct snag_store *store, struct snag_session *session, char *error, size_t error_size);
 int snag_session_create(struct snag_store *store, struct snag_session *session, const char *cwd,
