@@ -5,6 +5,7 @@
 #include "fs.h"
 #include "base.h"
 #include "json.h"
+#include "managed_cold.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -169,8 +170,24 @@ unlink_expected_file(int dir_fd, const char *name, bool optional, char *error, s
         error, error_size, "cannot remove deleted-session %s: %s", name, strerror(errno));
 }
 
+static bool
+managed_cold_stage_name(const char *name)
+{
+    size_t prefix = sizeof(SNAG_MANAGED_COLD_STAGE_PREFIX) - 1u;
+    size_t suffix = prefix + SNAG_ID_HEX_LEN;
+    if (strlen(name) != suffix + sizeof(SNAG_MANAGED_COLD_STAGE_SUFFIX) - 1u ||
+        strncmp(name, SNAG_MANAGED_COLD_STAGE_PREFIX, prefix) ||
+        strcmp(name + suffix, SNAG_MANAGED_COLD_STAGE_SUFFIX)) {
+        return false;
+    }
+    char instance[SNAG_ID_HEX_LEN + 1u];
+    memcpy(instance, name + prefix, SNAG_ID_HEX_LEN);
+    instance[SNAG_ID_HEX_LEN] = '\0';
+    return snag_hex_is_lower(instance, SNAG_ID_HEX_LEN);
+}
+
 static int
-remove_view_reports(int dir_fd, char *error, size_t error_size)
+remove_session_sidecars(int dir_fd, char *error, size_t error_size)
 {
     int fd = snag_open_read_security_at(dir_fd, ".", true);
     if (fd < 0) return -1;
@@ -194,6 +211,7 @@ remove_view_reports(int dir_fd, char *error, size_t error_size)
         bool output_stage = !strncmp(name, ".view-presentation-stage-", 25u) &&
             strlen(name + 25u) == SNAG_ID_HEX_LEN && snag_hex_is_lower(name + 25u, SNAG_ID_HEX_LEN);
         if (!catalog_temporary && !output_recovery && !output_stage &&
+            strcmp(name, SNAG_MANAGED_COLD_FILE) && !managed_cold_stage_name(name) &&
             strcmp(name, ".view-presentation.snb") &&
             strcmp(name, ".view-reports.jsonl") &&
             (strncmp(name, ".view-report-", 13u) || strlen(name + 13u) != SNAG_ID_HEX_LEN ||
@@ -204,7 +222,7 @@ remove_view_reports(int dir_fd, char *error, size_t error_size)
             rc = -1;
             break;
         }
-        rc = snag_store_verify_private_fd(file, false, "command report", error, error_size);
+        rc = snag_store_verify_private_fd(file, false, "session sidecar", error, error_size);
         int saved = errno;
         if (close(file) < 0 && !rc) {
             rc = -1;
@@ -221,7 +239,7 @@ remove_view_reports(int dir_fd, char *error, size_t error_size)
     errno = saved;
     if (!rc) rc = snag_sync_dir(dir_fd);
     if (rc < 0 && error_size && !*error)
-        (void)snag_errorf(error, error_size, "cannot remove command reports: %s", strerror(errno));
+        (void)snag_errorf(error, error_size, "cannot remove session sidecars: %s", strerror(errno));
     return rc;
 }
 
@@ -236,7 +254,7 @@ remove_deleted_session(
     if (snag_media_work_remove(session->dir_fd, error, error_size) != 0) return -1;
     if (snag_store_remove_upload_staging(session->dir_fd, error, error_size) < 0) return -1;
     if (snag_media_remove(session->dir_fd, error, error_size) < 0) return -1;
-    if (remove_view_reports(session->dir_fd, error, error_size) < 0) return -1;
+    if (remove_session_sidecars(session->dir_fd, error, error_size) < 0) return -1;
     /* Keep the durable delete intent until other content is gone. The private
      * trash name remains the deletion marker after the final log unlink. */
     if (unlink_expected_file(session->dir_fd, "prompt_history", true, error, error_size) < 0 ||
