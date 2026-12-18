@@ -20,7 +20,7 @@ import time
 import unittest
 import uuid
 
-from store_history import journal_frames
+from store_history import journal_frames, read_events
 from test_history_helper import ProtectedHistoryTests
 from test_managed_irc import RELEASE, RELEASED
 from test_managed_team_irc import CLIENT, HOST, RUN, RUNNING, ManagedTeamIRCTests, command
@@ -41,6 +41,26 @@ OAUTH_PATH = "/oauth/token"
 ACCOUNT = "fixture-native-team-account"
 REVISION = "3" * 32
 WATERMARK = ("seq", "end", "sha256")
+SEARCH_DETAIL = "private hosted search fixture detail"
+SEARCH_SOURCE = "https://example.test/hidden-search-source"
+
+
+def hosted_search_response(sequence):
+    if sequence == 1:
+        return tool_response(1, name="irc_state", arguments={})
+    body = response(text=f"hosted search answer {sequence} {CODEX_KEY}")
+    if sequence != 2:
+        return body
+
+    completion = b'data: {"type": "response.completed"'
+    opening, _, terminal = body.partition(completion)
+    search = {"id": "search", "type": "web_search_call",
+              "action": {"type": "search", "query": SEARCH_DETAIL}}
+    activity = event("response.output_item.added", output_index=1,
+                     item=dict(search, status="in_progress"))
+    activity += event("response.output_item.done", output_index=1,
+                      item=dict(search, status="completed", sources=[SEARCH_SOURCE]))
+    return opening + activity + completion + terminal
 
 
 def assistant_rows(count):
@@ -153,6 +173,8 @@ class Provider(BaseHTTPRequestHandler):
             return
         count = self.record(packet)
         if self.path == GATEWAY_PATH and self.credential(subscription=False):
+            if self.server.hosted_search:
+                return self.reply(hosted_search_response(count))
             if self.server.fill_with_messages:
                 return self.reply(assistant_rows(98 + count))
             if self.server.long_tool_cycles:
@@ -178,6 +200,9 @@ class Provider(BaseHTTPRequestHandler):
             answer = f"answer {CODEX_KEY} and {RENEWED_KEY}" if self.server.renew else None
             return self.reply(response(text=answer) if answer else response())
         if self.path == CODEX_PATH + "/responses" and self.credential(subscription=True):
+            if self.server.hosted_search:
+                sequence = sum(path == self.path for path, _ in self.server.calls)
+                return self.reply(hosted_search_response(sequence))
             if self.server.direct:
                 if self.server.direct_partial:
                     return self.reply(response(partial=True))
@@ -222,6 +247,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.fill_with_messages = False
         self.server.renew = False
         self.server.direct = False
+        self.server.hosted_search = False
         self.server.fixed_primary = False
         self.server.other_programs = ["standard", "daybreak_blue"]
         self.server.direct_tool = "irc_state"
@@ -461,6 +487,64 @@ operator_nick = operator_{name}
                                environment=self.environment)
         self.assertFalse(restored[0].states[-1]["active"])
         self.assertEqual(len(self.server.calls), len(paths))
+
+    def assert_hosted_search_keeps_full_protection(self, direct):
+        self.server.hosted_search = True
+        lead, peer, initial, tail = self.start_fixed_primary(direct)
+        view, journal, *_ = lead
+        anchor = {"initial": {"seq": initial, "id": lead[5]}}
+        events = read_events(journal)
+        self.assertEqual([row["type"] for row in events if row["type"].startswith("hosted_")],
+                         ["hosted_search_started", "hosted_search_finished"])
+        self.assertIn(SEARCH_DETAIL, json.dumps(events))
+        self.assertIn(SEARCH_SOURCE, json.dumps(events))
+        page = self.protected(lead, self.watermark(tail), anchor)
+        self.assertEqual(page["type"], "protected_turns_page", page)
+        self.assertEqual([proof["v"] for proof in page["proofs"]], [4])
+        self.assertEqual([row["text"] for row in page["rows"][1:]],
+                         ["Tool started", "Tool finished",
+                          "hosted search answer 2 <redacted:secret>"])
+        self.assertNotIn(SEARCH_DETAIL, json.dumps(page))
+        self.assertNotIn(SEARCH_SOURCE, json.dumps(page))
+
+        send = view.direct_request("Follow up after hosted search", self.watermark(tail))
+        view.send(**send)
+        receipt = view.result(send["id"])
+        self.assertEqual(receipt["status"], "committed", receipt)
+        later = view.until("state", lambda envelope:
+            not envelope["state"]["active"] and
+            envelope["state"].get("last_completed_response", {}).get("seq", 0) > receipt["seq"]
+        )["state"]
+        newest = self.protected(lead, self.watermark(later), anchor)
+        self.assertEqual([proof["v"] for proof in newest["proofs"]], [4, 4])
+        self.assertEqual(newest["proofs"][0], page["proofs"][0])
+        self.assertEqual(newest["rows"][:-2], page["rows"])
+        self.assertEqual([row["text"] for row in newest["rows"][-2:]],
+                         ["Follow up after hosted search", "hosted search answer 3 <redacted:secret>"])
+        requests = [(path, body) for path, body in self.server.calls if body is not None]
+        self.assertEqual([path for path, _ in requests],
+                         [CODEX_PATH + "/responses" if direct else GATEWAY_PATH] * 3)
+        self.assertEqual(sum(row.get("type") == "function_call_output" and
+                             row.get("call_id") == "call-1" for row in requests[1][1]["input"]), 1)
+
+        self.send_room(lead, f"Room after hosted search {CODEX_KEY}", self.joined_room(lead))
+        self.room_message(peer, "Room after hosted search <redacted:secret>")
+        request = "lead: Check the hosted search follow-up"
+        self.send_room(peer, request, self.joined_room(peer))
+        view.until("state", lambda envelope:
+            not envelope["state"]["active"] and
+            envelope["state"].get("last_completed_response", {}).get("seq", 0) > later["seq"])
+        self.room_message(lead, request)
+        self.assertIn(request, json.dumps(self.server.calls[-1][1]))
+        self.release_team(lead, peer)
+        _, _, proof, _ = self.seal(lead)
+        self.assertTrue(proof["direct_covered"])
+
+    def test_fixed_gateway_hosted_search_keeps_full_protection(self):
+        self.assert_hosted_search_keeps_full_protection(None)
+
+    def test_fixed_daybreak_hosted_search_keeps_full_protection(self):
+        self.assert_hosted_search_keeps_full_protection(True)
 
     def test_substantive_rows_keep_the_projection_limit(self):
         self.server.fill_with_messages = True
@@ -1375,7 +1459,10 @@ operator_nick = operator_{name}
 if __name__ == "__main__":
     direct = sys.argv[1:] == ["direct"]
     fixed_primary = sys.argv[1:] == ["fixed-primary"]
-    cases = ("test_fixed_gateway_primary_selection", "test_fixed_daybreak_primary_selection",
+    hosted_search = sys.argv[1:] == ["hosted-search"]
+    cases = ("test_fixed_gateway_hosted_search_keeps_full_protection",
+             "test_fixed_daybreak_hosted_search_keeps_full_protection") if hosted_search else (
+             "test_fixed_gateway_primary_selection", "test_fixed_daybreak_primary_selection",
              "test_fixed_primary_expired_login_refuses_without_renewal",
              "test_fixed_primary_catalog_allows_detach_and_rebind",
              "test_fixed_primary_refuses_login_expiry_during_catalog",
@@ -1391,6 +1478,7 @@ if __name__ == "__main__":
              "test_direct_irc_compaction_is_unavailable",
              "test_direct_terminal_readonly_preserves_history",
              "test_direct_changed_account_stays_held", "test_direct_partial_response_stays_held",
+             "test_fixed_daybreak_hosted_search_keeps_full_protection",
              "test_fixed_daybreak_primary_selection",
              "test_fixed_primary_expired_login_refuses_without_renewal",
              "test_fixed_primary_catalog_allows_detach_and_rebind",
@@ -1407,11 +1495,14 @@ if __name__ == "__main__":
         "test_missing_daybreak_entitlement_never_sends_response",
         "test_malformed_daybreak_advertisement_cannot_prove_withdrawal",
         "test_fixed_gateway_primary_selection",
+        "test_fixed_gateway_hosted_search_keeps_full_protection",
     )
     suite = unittest.TestSuite(ManagedTeamFallback(name) for name in cases)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if result.wasSuccessful() and not result.skipped:
-        if fixed_primary:
+        if hosted_search:
+            print("managed Full hosted search package proof passed")
+        elif fixed_primary:
             print("managed Team fixed primary selection package proof passed")
         else:
             print("managed direct subscription package proof passed" if direct else "managed Team fallback: ok")
