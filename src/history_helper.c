@@ -424,7 +424,7 @@ forward_start(struct forward_history *forward, const json_t *data)
     memcpy(forward->turn_id, turn, sizeof(forward->turn_id));
     forward->cycle = cycle;
 
-    /* Only the zero-IRC lane is eligible in this managed projection. */
+    /* Only the zero-IRC lane has an eligible streaming preview. */
     forward->private_response = snag_json_integer_u64(data, "irc_seq", &irc_seq) < 0 || irc_seq;
     return 0;
 }
@@ -2994,6 +2994,8 @@ struct display_page {
     const struct display_source *source;
     struct forward_history response;
     struct history_turn_timing timing;
+    struct snag_protected_turn irc;
+    json_t *admitted;
     struct display_group groups[SNAG_HISTORY_ROWS];
     struct snag_binary_anchor boundary;
     struct snag_sha256 inputs;
@@ -3001,6 +3003,9 @@ struct display_page {
     size_t count, rows, bytes;
     char turn[SNAG_ID_HEX_LEN + 1u], final_item[SNAG_ID_HEX_LEN + 1u];
     char completed_response[SNAG_ID_HEX_LEN + 1u];
+    char compact[SNAG_ID_HEX_LEN + 1u], summary[SNAG_ID_HEX_LEN + 1u];
+    char compact_source[SNAG_SHA256_HEX_LEN + 1u], compact_scope[SNAG_SHA256_HEX_LEN + 1u];
+    uint64_t compact_source_seq, summary_seq;
     char candidate_final[SNAG_ID_HEX_LEN + 24u], final_id[SNAG_ID_HEX_LEN + 24u];
     bool more, gateway_proved, input_seen, cancelled, timed;
 };
@@ -3043,15 +3048,22 @@ display_add(struct display_page *page, uint64_t seq, json_t *rows)
     return 0;
 }
 
+static bool
+display_gateway_scope(const struct display_page *page, const json_t *data, const char *model)
+{
+    char scope[SNAG_SHA256_HEX_LEN + 1u];
+    return model && !strcmp(model, page->source->config.model) &&
+        snag_context_continuation_scope(&page->source->config.providers[0], model,
+            &page->source->gateway, scope) == 0 && string_is(data, "continuation_scope", scope);
+}
+
 static int
 display_terminal(struct display_page *page, uint64_t seq, uint64_t milliseconds, const json_t *data)
 {
     struct forward_history *response = &page->response;
     const struct snag_config *config = &page->source->config;
-    char scope[SNAG_SHA256_HEX_LEN + 1u];
     if (!forward_same_response(response, data) ||
-        snag_context_continuation_scope(&config->providers[0], config->model,
-            &page->source->gateway, scope) < 0 || !string_is(data, "continuation_scope", scope))
+        !display_gateway_scope(page, data, config->model))
         return snag_errno(ENOTSUP);
     page->gateway_proved = true;
     page->final_item[0] = '\0';
@@ -3107,7 +3119,7 @@ display_input(struct display_page *page, uint64_t seq, uint64_t milliseconds,
     const char *text = json_string_value(value);
     if (page->input || page->turn[0] || !text || strlen(text) != json_string_length(value) ||
         json_object_get(data, "origin") || json_object_get(data, "content") ||
-        json_is_true(json_object_get(data, "read_only")) ||
+        json_object_get(data, "voice") || json_is_true(json_object_get(data, "read_only")) ||
         (!page->input_seen && seq != page->source->initial) ||
         (page->input_seen && before->next_seq != seq))
         return snag_errno(ENOTSUP);
@@ -3166,6 +3178,108 @@ display_preview(struct display_page *page, uint64_t seq)
     return rc;
 }
 
+static bool
+display_summary_is(const struct display_page *page, const json_t *data, const char *key)
+{
+    return page->summary[0] ? string_is(data, key, page->summary) :
+                              json_is_null(json_object_get(data, key));
+}
+
+static int
+display_compaction(struct display_page *page, uint64_t seq, const char *type, const json_t *data)
+{
+    const char *id = protected_id(data, "compact_id");
+    if (!id || page->response.response_id[0]) return snag_errno(ENOTSUP);
+    if (!strcmp(type, "compaction_started")) {
+        uint64_t source_seq;
+        const char *source = snag_json_string(data, "source_sha256");
+        const char *scope = snag_json_string(data, "continuation_scope");
+        if (page->compact[0] || !display_summary_is(page, data, "predecessor_compact_id") ||
+            !display_gateway_scope(page, data, snag_json_string(data, "compaction_model")) ||
+            !string_is(data, "model", page->source->config.model) ||
+            !source || !snag_hex_is_lower(source, SNAG_SHA256_HEX_LEN) ||
+            snag_json_integer_u64(data, "source_seq", &source_seq) < 0 ||
+            !source_seq || source_seq >= seq ||
+            (source_seq <= page->summary_seq && !string_is(data, "reason", "reduce")))
+            return snag_errno(ENOTSUP);
+        page->compact_source_seq = source_seq;
+        memcpy(page->compact, id, sizeof(page->compact));
+        memcpy(page->compact_source, source, sizeof(page->compact_source));
+        memcpy(page->compact_scope, scope, sizeof(page->compact_scope));
+        return 0;
+    }
+    if (strcmp(id, page->compact)) return snag_errno(EBADMSG);
+    if (!strcmp(type, "compaction_completed")) {
+        char digest[SNAG_SHA256_HEX_LEN + 1u];
+        if (!string_is(data, "source_sha256", page->compact_source) ||
+            !string_is(data, "continuation_scope", page->compact_scope) ||
+            snag_json_digest_bounded(json_object_get(data, "output"),
+                SNAG_CONTEXT_MAX_COMPACT, digest, NULL) < 0 ||
+            !string_is(data, "output_sha256", digest))
+            return snag_errno(EBADMSG);
+        page->summary_seq = page->compact_source_seq;
+        memcpy(page->summary, page->compact, sizeof(page->summary));
+    }
+    page->compact[0] = '\0';
+    return 0;
+}
+
+static int
+display_irc_record(struct display_page *page, uint64_t seq, const char *type, const json_t *data)
+{
+    if (strcmp(type, "irc_admitted")) {
+        struct snag_irc_event event;
+        if (snag_irc_event_record_read(type, data, &event) < 0 ||
+            (event.input && (!event.routed || event.route.kind != SNAG_IRC_CHANNEL)))
+            return snag_errno(ENOTSUP);
+        return snag_protected_turn_event(&page->irc, seq, type, data);
+    }
+    const json_t *steer = json_object_get(data, "steering");
+    const json_t *input = json_object_get(data, "input");
+    if ((steer && (!page->turn[0] || !string_is(steer, "turn_id", page->turn) ||
+                       json_object_get(steer, "content") || json_object_get(steer, "voice") ||
+                       json_object_get(steer, "origin") ||
+                       json_is_true(json_object_get(steer, "read_only")))) ||
+        (input && (!page->input_seen || page->input || page->turn[0])) ||
+        snag_protected_turn_event(&page->irc, seq, type, data) < 0)
+        return snag_errno(ENOTSUP);
+    if (input) page->input = seq;
+    if (!page->admitted) {
+        page->admitted = json_object();
+        if (!page->admitted) return -1;
+    }
+    const json_t *sequences = json_object_get(data, "sequences");
+    size_t i;
+    json_t *item;
+    json_array_foreach((json_t *)sequences, i, item) {
+        char source[32];
+        (void)snprintf(source, sizeof(source), "%" JSON_INTEGER_FORMAT, json_integer_value(item));
+        if (json_object_set_new(page->admitted, source, json_true()) < 0) return -1;
+    }
+    return 0;
+}
+
+static bool
+display_response_source(const struct display_page *page, const json_t *data)
+{
+    uint64_t irc;
+    if (snag_json_integer_u64(data, "irc_seq", &irc) < 0) return false;
+    if (irc) {
+        char source[32];
+        (void)snprintf(source, sizeof(source), "%" PRIu64, irc);
+        if (!json_object_get(page->admitted, source)) return false;
+    }
+    const json_t *steers = json_object_get(data, "steering_ids");
+    if (!json_is_array(steers)) return false;
+    size_t i;
+    json_t *item;
+    json_array_foreach((json_t *)steers, i, item) {
+        const char *id = json_string_value(item);
+        if (!id || !json_object_get(page->irc.steers, id)) return false;
+    }
+    return true;
+}
+
 static int
 display_record(void *opaque, const struct snag_binary_record *record, uint64_t seq,
     const struct snag_binary_cursor *before, const struct snag_binary_cursor *after,
@@ -3178,22 +3292,40 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
     if (!type) return 0;
     if (!strcmp(type, "input_received")) {
         if (display_input(page, seq, record->timestamp_ms, &before->before, data) < 0) return -1;
+    } else if (snag_string_in(type, "irc_event irc_event_v2 irc_admitted")) {
+        if (display_irc_record(page, seq, type, data) < 0) return -1;
+    } else if (!strcmp(type, "irc_reply_reminder")) {
+        if (!page->turn[0] || !string_is(data, "turn_id", page->turn) ||
+            !string_is(data, "text", SNAG_IRC_REPLY_REMINDER_TEXT) ||
+            snag_protected_turn_event(&page->irc, seq, type, data) < 0)
+            return snag_errno(ENOTSUP);
     } else if (!strcmp(type, "input_cancelled")) {
         if (!page->input || page->turn[0]) return snag_errno(ENOTSUP);
         page->input = 0u;
+        if (snag_protected_turn_event(&page->irc, seq, type, data) < 0) return -1;
     } else if (!strcmp(type, "turn_started")) {
         const char *turn = protected_id(data, "turn_id");
-        if (!turn || page->turn[0] || !page->input || !string_is(data, "input_kind", "direct"))
+        if (!turn || page->turn[0] || page->compact[0] ||
+            !(page->input ? string_is(data, "input_kind", "direct") :
+                            (page->input_seen && string_is(data, "input_kind", "goal"))) ||
+            (page->irc.input &&
+                !string_is(data, "text", snag_json_string(page->irc.input, "text"))))
             return snag_errno(ENOTSUP);
         memcpy(page->turn, turn, sizeof(page->turn));
         page->input = 0u;
         page->cancelled = false;
+        json_decref(page->irc.input);
+        page->irc.input = NULL;
+    } else if (snag_string_in(type,
+                   "compaction_started compaction_interrupted compaction_completed")) {
+        if (display_compaction(page, seq, type, data) < 0) return -1;
     } else if (!strcmp(type, "response_started")) {
         const struct snag_config *config = &page->source->config;
-        if (!page->turn[0] || !string_is(data, "turn_id", page->turn) ||
+        if (!page->turn[0] || page->compact[0] || !string_is(data, "turn_id", page->turn) ||
             !string_is(data, "provider", config->provider) ||
             !string_is(data, "model", config->model) ||
-            forward_start(response, data) < 0 || response->private_response)
+            !display_summary_is(page, data, "compact_id") || !display_response_source(page, data) ||
+            forward_start(response, data) < 0)
             return snag_errno(ENOTSUP);
         page->final_item[0] = '\0';
     } else if (!strcmp(type, "response_output")) {
@@ -3219,7 +3351,8 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
         if (strcmp(type, "turn_recovery")) page->turn[0] = '\0';
     } else if (snag_string_in(type, "turn_completed turn_completed_silent")) {
         bool silent = !strcmp(type, "turn_completed_silent");
-        if (!page->turn[0] || response->response_id[0] || !string_is(data, "turn_id", page->turn) ||
+        if (!page->turn[0] || page->compact[0] || response->response_id[0] ||
+            !string_is(data, "turn_id", page->turn) ||
             (silent ? page->final_item[0] ||
                     !string_is(data, "response_id", page->completed_response) :
                 !page->final_item[0] ||
@@ -3231,14 +3364,14 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
             else memcpy(page->final_id, page->candidate_final, sizeof(page->final_id));
         }
         page->turn[0] = '\0';
+        if (page->irc.steers && json_object_clear(page->irc.steers) < 0) return -1;
     } else if (snag_string_in(type, "control_requested control_started control_finished")) {
         uint64_t control;
         if (snag_json_integer_u64(data, "control", &control) < 0 ||
             (control & (SNAG_CONTROL_CONFIG | SNAG_CONTROL_RELOAD)))
             return snag_errno(ENOTSUP);
     } else if (snag_string_in(type, "turn_fallback_started turn_model_changed "
-                                    "model_selection_changed session_forked steering_added "
-                                    "irc_admitted")) {
+                                    "model_selection_changed session_forked steering_added")) {
         return snag_errno(ENOTSUP);
     }
     if (page->timed) history_timing_record(&page->timing, record, data);
@@ -3331,6 +3464,8 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
     json_decref(rows);
 done:
     forward_clear(&page->response, FORWARD_OK);
+    snag_protected_turn_close(&page->irc);
+    json_decref(page->admitted);
     for (size_t i = 0u; i < page->count; ++i) json_decref(page->groups[i].rows);
     free(page);
     snag_history_scan_close(scan);

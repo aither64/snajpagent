@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Keep completed public messages visible in managed gateway History during
+  first-turn compaction with Team activity.
+
 - Preserve protected managed History across provider-hosted search.
 
 - Include verified event times in protected History pages for the supervisor.
