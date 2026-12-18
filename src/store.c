@@ -1415,32 +1415,119 @@ snag_fork_goals_valid(const json_t *rows, bool mapped)
     return valid;
 }
 
+static void
+fork_hash_field(struct snag_sha256 *sha, const char *text)
+{
+    uint64_t length = strlen(text);
+    unsigned char be[8];
+    for (size_t i = 0u; i < sizeof(be); ++i)
+        be[sizeof(be) - 1u - i] = (unsigned char)(length >> (8u * i));
+    snag_sha256_update(sha, be, sizeof(be));
+    snag_sha256_update(sha, text, (size_t)length);
+}
+
 void
 snag_session_fork_pair_hash(const char *user, const char *assistant,
     char out[SNAG_SHA256_HEX_LEN + 1u])
 {
-    static const char *const role[] = {"user", "assistant"};
-    const char *text[] = {user, assistant};
     struct snag_sha256 sha;
     snag_sha256_init(&sha);
-    for (size_t i = 0u; i < 2u; ++i) {
-        const char *part[] = {role[i], text[i]};
-        for (size_t j = 0u; j < 2u; ++j) {
-            uint64_t length = strlen(part[j]);
-            unsigned char be[8];
-            for (size_t k = 0u; k < sizeof(be); ++k)
-                be[sizeof(be) - 1u - k] = (unsigned char)(length >> (8u * k));
-            snag_sha256_update(&sha, be, sizeof(be));
-            snag_sha256_update(&sha, part[j], (size_t)length);
-        }
+    fork_hash_field(&sha, "user");
+    fork_hash_field(&sha, user);
+    fork_hash_field(&sha, "assistant");
+    fork_hash_field(&sha, assistant);
+    snag_sha256_final_hex(&sha, out);
+}
+
+static void
+fork_rows_hash(const json_t *rows, char out[SNAG_SHA256_HEX_LEN + 1u])
+{
+    struct snag_sha256 sha;
+    snag_sha256_init(&sha);
+    size_t i;
+    const json_t *row;
+    json_array_foreach((json_t *)rows, i, row) {
+        fork_hash_field(&sha, snag_json_string(row, "role"));
+        fork_hash_field(&sha, snag_json_string(row, "text"));
     }
     snag_sha256_final_hex(&sha, out);
+}
+
+static bool
+fork_rows_valid(const json_t *data, const char *child)
+{
+    const char *fields =
+        "version child source watermark operation address rows seed_sha256 snapshot_sha256";
+    if (!snag_json_arg_keys(data, fields, "goal_set_revision goals", NULL, 0u) ||
+        json_integer_value(json_object_get(data, "version")) != 3)
+        return false;
+    const char *seat = snag_json_bounded_string(json_object_get(data, "address"), 64u);
+    if (!seat || seat[0] < 'a' || seat[0] > 'z' ||
+        strspn(seat, "abcdefghijklmnopqrstuvwxyz0123456789") != strlen(seat))
+        return false;
+    bool lead = !strcmp(seat, "lead");
+    const char *dst = snag_json_bounded_string(json_object_get(data, "child"), SNAG_ID_HEX_LEN);
+    const char *src = snag_json_bounded_string(json_object_get(data, "source"), SNAG_ID_HEX_LEN);
+    const char *op = snag_json_bounded_string(json_object_get(data, "operation"), SNAG_ID_HEX_LEN);
+    if (!dst || !src || !op || !snag_hex_is_lower(dst, SNAG_ID_HEX_LEN) ||
+        !snag_hex_is_lower(src, SNAG_ID_HEX_LEN) || !snag_hex_is_lower(op, SNAG_ID_HEX_LEN) ||
+        !strcmp(dst, src) || !strcmp(dst, op) || !strcmp(src, op) || (child && strcmp(dst, child)))
+        return false;
+
+    const json_t *watermark = json_object_get(data, "watermark");
+    const char *sha = snag_json_bounded_string(json_object_get(watermark, "sha256"),
+        SNAG_SHA256_HEX_LEN);
+    uint64_t seq, end;
+    if (!snag_json_exact_keys(watermark, "seq end sha256") ||
+        snag_json_integer_u64(watermark, "seq", &seq) < 0 || seq < (lead ? 2u : 1u) ||
+        snag_json_integer_u64(watermark, "end", &end) < 0 ||
+        end < SNAG_BINARY_HEADER_SIZE || end > INT64_MAX ||
+        !sha || !snag_hex_is_lower(sha, SNAG_SHA256_HEX_LEN))
+        return false;
+
+    const json_t *rows = json_object_get(data, "rows");
+    const json_t *goals = json_object_get(data, "goals");
+    const json_t *goal_revision = json_object_get(data, "goal_set_revision");
+    if (!json_is_array(rows) || (lead && !json_array_size(rows)) ||
+        ((goals == NULL) != (goal_revision == NULL)))
+        return false;
+    uint64_t revision;
+    if (goals && (!lead || snag_json_integer_u64(data, "goal_set_revision", &revision) < 0 ||
+            !revision || revision > seq || !snag_fork_goals_valid(goals, true)))
+        return false;
+    size_t i, bytes = 0u;
+    const json_t *row;
+    json_array_foreach((json_t *)rows, i, row) {
+        const char *role = snag_json_bounded_string(json_object_get(row, "role"), 9u);
+        const char *text = snag_json_bounded_string(json_object_get(row, "text"), 16u * 1024u);
+        size_t length = json_string_length(json_object_get(row, "text"));
+        if (!snag_json_exact_keys(row, "role text") || !snag_string_in(role, "user assistant") ||
+            !text ||
+            length + 5u > SNAG_FORK_SEED_BYTES - bytes)
+            return false;
+        bytes += length + 5u;
+    }
+    const char *seed = snag_json_bounded_string(json_object_get(data, "seed_sha256"),
+        SNAG_SHA256_HEX_LEN);
+    const char *snapshot = snag_json_bounded_string(json_object_get(data, "snapshot_sha256"),
+        SNAG_SHA256_HEX_LEN);
+    if (!seed || !snag_hex_is_lower(seed, SNAG_SHA256_HEX_LEN) || !snapshot) return false;
+    char digest[SNAG_SHA256_HEX_LEN + 1u];
+    fork_rows_hash(rows, digest);
+    if (strcmp(snapshot, digest)) return false;
+    json_array_foreach((json_t *)goals, i, row) {
+        const char *id = snag_json_string(row, "child_id");
+        if (!strcmp(id, dst) || !strcmp(id, src) || !strcmp(id, op)) return false;
+    }
+    return true;
 }
 
 bool
 snag_session_fork_valid(const json_t *data, const char *child)
 {
     uint64_t version;
+    if (json_integer_value(json_object_get(data, "version")) == 3)
+        return fork_rows_valid(data, child);
     const char *fields = "version child source watermark operation user assistant snapshot_sha256 "
         "request_id turn_id response_id item_id";
     const char *goal_fields = "version child source watermark operation user assistant "
@@ -1495,6 +1582,24 @@ snag_session_fork_valid(const json_t *data, const char *child)
         strlen(assistant) == json_string_length(json_object_get(data, "assistant"));
 }
 
+size_t
+snag_session_fork_goals_offset(const json_t *event)
+{
+    const json_t *rows = json_object_get(event, "rows");
+    if (!rows) {
+        return SNAG_BINARY_FORK_GOALS_OFFSET +
+            json_string_length(json_object_get(event, "user")) +
+            json_string_length(json_object_get(event, "assistant"));
+    }
+    size_t result = SNAG_BINARY_FORK_ROW_GOALS_OFFSET +
+        json_string_length(json_object_get(event, "address"));
+    size_t i;
+    const json_t *row;
+    json_array_foreach((json_t *)rows, i, row)
+        result += 5u + json_string_length(json_object_get(row, "text"));
+    return result;
+}
+
 static int
 restore_fork_goals(struct snag_session *s, const json_t *event)
 {
@@ -1509,9 +1614,7 @@ restore_fork_goals(struct snag_session *s, const json_t *event)
         if (json_object_set(ids, snag_json_string(row, "id"), json_object_get(row, "child_id")) < 0)
             goto done;
     }
-    size_t offset = SNAG_BINARY_FORK_GOALS_OFFSET +
-        json_string_length(json_object_get(event, "user")) +
-        json_string_length(json_object_get(event, "assistant"));
+    size_t offset = snag_session_fork_goals_offset(event);
     json_array_foreach((json_t *)rows, i, row) {
         const char *child_id = snag_json_string(row, "child_id");
         const char *status = snag_json_string(row, "status");

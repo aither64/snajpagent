@@ -331,9 +331,7 @@ goals_read(int fd, const struct snag_binary_anchor *through,
     if (!goals || (rows && !seed_sources)) goto invalid;
     size_t i;
     const json_t *row;
-    size_t offset = SNAG_BINARY_FORK_GOALS_OFFSET +
-        json_string_length(json_object_get(s->fork, "user")) +
-        json_string_length(json_object_get(s->fork, "assistant"));
+    size_t offset = snag_session_fork_goals_offset(s->fork);
     json_array_foreach((json_t *)rows, i, row) {
         json_t *objective = json_object_get(row, "objective");
         offset += SNAG_BINARY_FORK_GOAL_OBJECTIVE_OFFSET;
