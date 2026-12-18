@@ -70,6 +70,8 @@
   backoff when automatic retry is enabled. Switching to fallback leaves the
   turn retry budget intact across restart.
 
+- Keep masked public History readable after a model-facing response correction.
+
 - Show tool starts, finishes and per-turn counts in paired managed History.
   The counts include running calls and completed public assistant messages.
 

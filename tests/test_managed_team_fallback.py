@@ -1656,7 +1656,11 @@ operator_nick = operator_{name}
         inputs.append(witness)
         if not failed:
             self.assertTrue(self.server.gateway_seen.wait(7))
-            ProtectedHistoryTests.wait_event(self, journal, "response_output_correction", after=seq)
+            correction = ProtectedHistoryTests.wait_event(self, journal,
+                "response_output_correction", after=seq)
+            continued = ProtectedHistoryTests.wait_event(self, journal, "response_started",
+                                                        after=correction["seq"])
+            self.assertIn(correction["data"]["correction_id"], continued["data"]["steering_ids"])
             prefix = ProtectedHistoryTests.wait_event(self, journal, "response_output", after=seq)
             last = prefix if preview_items == 1 else ProtectedHistoryTests.wait_event(
                 self, journal, "response_output", after=prefix["seq"] + preview_items - 2)
@@ -1666,6 +1670,8 @@ operator_nick = operator_{name}
                                 row["state"]["seq"] >= last["seq"])["state"]
             preview = display(self.watermark(active))
             self.assertEqual(preview["type"], "protected_public_page", preview)
+            for row in preview["rows"]:
+                self.assertNotIn(correction["data"]["text"], row["text"])
             if preview_items == 1:
                 self.assertEqual(preview["rows"][-1]["text"], "Pending <redacted:secret>")
             else:
