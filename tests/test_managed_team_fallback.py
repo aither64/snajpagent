@@ -1616,7 +1616,11 @@ operator_nick = operator_{name}
             capture_output=True, timeout=10, cwd=root, env={"HOME": str(root)})
         self.assertEqual(helper.returncode, 0)
         self.assert_masked(helper.stdout.decode())
-        ready, snapshot = map(json.loads, helper.stdout.splitlines())
+        frames = [json.loads(line) for line in helper.stdout.splitlines()]
+        unavailable = {"type": "error", "code": "unavailable"}
+        if setup and frames == [unavailable]:
+            return unavailable
+        ready, snapshot = frames
         self.assertEqual(ready, {"type": f"{mode}_ready", "session": journal.parent.name})
         if snapshot["type"] == "protected_role_snapshot":
             self.assertEqual(set(snapshot), {"type", "session", "request", "rows"})
@@ -1765,7 +1769,7 @@ operator_nick = operator_{name}
                 dict(role="assistant", text="Fixture final."),
             ])
 
-    def test_public_display_reads_compacted_startup_peer(self):
+    def start_compacting_startup_peer(self):
         self.server.display_compaction = True
         self.server.extra_compact_responses = (2, 4)
         self.server.compaction_release.set()
@@ -1785,6 +1789,13 @@ operator_nick = operator_{name}
             command(self, peer, RUN, CLIENT, 0, RUNNING)
             command(self, lead, RUN, HOST, 0, RUNNING)
         self.completed(lead[0], receipt["seq"])
+
+        return lead, peer, route, setup
+
+    def test_public_display_reads_compacted_startup_peer(self):
+        lead, peer, route, setup = self.start_compacting_startup_peer()
+        view, journal, *_ = peer
+        startup, witness = setup["startup"], setup["witness"]
 
         self.send_room(lead, "peer: First private fixture question", route)
         first = ProtectedHistoryTests.wait_event(self, journal, "turn_completed")
@@ -1871,6 +1882,79 @@ operator_nick = operator_{name}
         self.write_credential(3600, revision="4" * 32)
         self.assertEqual(self.public_display(journal, setup, [], latest),
                          {"type": "error", "code": "unavailable"})
+
+    def test_role_snapshot_retained_compact_startup_peer(self):
+        self.server.snapshot_commentary = "Peer fixture commentary."
+        self.server.snapshot_final = "Peer fixture final."
+        lead, peer, route, setup = self.start_compacting_startup_peer()
+        view, journal, *_ = peer
+        startup = setup["startup"]
+        anchor = dict(startup=startup)
+
+        def wait_close(after=0):
+            close = ProtectedHistoryTests.wait_event(self, journal, "turn_completed", after=after)
+            view.until("state", lambda row: not row["state"]["active"] and
+                       row["state"]["seq"] >= close["seq"])
+            return close["seq"], read_boundary(journal)
+
+        def transfer(bound, *, source=setup, origin=anchor, inputs=()):
+            return self.role_snapshot(peer, bound, origin, setup=source, inputs=inputs)
+
+        self.send_room(lead, "peer: Internal IRC prompt fixture", route)
+        first, bound = wait_close()
+        events = read_events(journal)
+        started = next(row for row in events if row["type"] == "turn_started")
+        compact = next(row for row in events if row["type"] == "compaction_completed")
+        self.assertTrue(started["data"]["instructions"])
+        self.assertLess(started["seq"], compact["seq"])
+        self.assertLess(compact["seq"], first)
+        self.assertEqual(self.role_snapshot(peer, bound, anchor)["type"], "coverage_hold")
+        original = transfer(bound)
+        self.assertEqual(original["type"], "protected_role_snapshot", original)
+        rows = [dict(role="assistant", text="Peer fixture commentary."),
+                dict(role="assistant", text="Peer fixture final.")]
+        self.assertEqual(original["rows"], rows)
+
+        crossed = dict(startup=dict(startup, context_sha256="f" * 64))
+        bad_witness = dict(setup, witness=dict(setup["witness"], sha256="0" * 64))
+        for denied in (transfer(bound, origin=crossed), transfer(bound, source=bad_witness),
+                       transfer(bound, inputs=["not empty"]),
+                       transfer(bound, origin=dict(anchor, before=1))):
+            self.assertEqual(denied["type"], "coverage_hold")
+            self.assertEqual(denied["rows"], [])
+
+        self.server.compaction_seen.clear()
+        self.server.compaction_release.clear()
+        try:
+            self.send_room(lead, "peer: Another internal IRC prompt", route)
+            self.assertTrue(self.server.compaction_seen.wait(7))
+            second = ProtectedHistoryTests.wait_event(self, journal, "compaction_started",
+                                                     after=first)
+            active = view.until("state", lambda row: row["state"]["active"] and
+                                row["state"]["seq"] >= second["seq"])["state"]
+            self.assertEqual(transfer(self.watermark(active))["type"], "coverage_hold")
+            self.assertEqual(transfer(bound)["type"], "coverage_hold")
+        finally:
+            self.server.compaction_release.set()
+        close, tip = wait_close(after=second["seq"])
+        full = transfer(tip)
+        self.assertEqual(full["type"], "protected_role_snapshot", full)
+        self.assertEqual(full["rows"], rows + rows)
+        self.assertEqual(read_boundary(journal), tip)
+        changed_auth = dict(setup, auth_revision_sha256="0" * 64)
+        self.assertEqual(transfer(tip, source=changed_auth),
+                         {"type": "error", "code": "unavailable"})
+
+        self.server.snapshot_final = f"Masked fixture final {GATEWAY_KEY} then {CODEX_KEY}"
+        self.send_room(lead, "peer: Check masked synthetic completion", route)
+        _, masked_cut = wait_close(after=close)
+        display = self.public_display(journal, setup, [], masked_cut)
+        self.assertEqual(display["type"], "protected_public_page", display)
+        self.assertEqual(display["rows"][-1]["text"],
+                         "Masked fixture final <redacted:secret> then <redacted:secret>")
+        denied = transfer(masked_cut)
+        self.assertEqual(denied["type"], "coverage_hold")
+        self.assertEqual(denied["rows"], [])
 
     def test_public_display_reads_earlier_page_after_provider_failure(self):
         self.assert_public_display_retains_history(failed=True)
@@ -2557,6 +2641,7 @@ if __name__ == "__main__":
         cases = ("test_history_activity_counts_actual_tools_at_the_verified_cut",)
     if snapshot:
         cases = ("test_role_snapshot_retained_compact_and_received_steer",
+                 "test_role_snapshot_retained_compact_startup_peer",
                  "test_role_snapshot_strict_compact_and_received_steer",
                  "test_role_snapshot_strict_fixed_fallback",
                  "test_role_snapshot_strict_ready_direct")
