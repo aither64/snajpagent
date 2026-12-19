@@ -921,17 +921,21 @@ test_capacity(void)
     wait_wire(server, overflow, wire, sizeof(wire),
         "ERROR :Server full (1024 client connections)\r\n");
     assert(snag_socket_close(overflow) == 0);
+    /* Check every connection while the room is still full. Closing peers
+     * here would queue a growing backlog of QUIT broadcasts before each PONG. */
     for (size_t i = 0; i < 1024u; ++i) {
         drain_ready(server, capacity[i], wire, sizeof(wire));
         assert(strstr(wire, "PONG"));
-        assert(snag_socket_close(capacity[i]) == 0);
     }
-    tick(server, 5u);
+    assert(snag_socket_close(capacity[0]) == 0);
+    wait_wire(server, capacity[1], wire, sizeof(wire), " QUIT ");
+    assert(strstr(wire, ":capacity0000!capacity0000@"));
     overflow = connect_local(port, false);
     send_text(overflow, "PING :reused-slot\r\n");
     wait_wire(server, overflow, wire, sizeof(wire), " :reused-slot\r\n");
     assert(snag_socket_close(overflow) == 0);
     snag_irc_close(server);
+    for (size_t i = 1u; i < 1024u; ++i) assert(snag_socket_close(capacity[i]) == 0);
     snag_config_free(&config);
 }
 
