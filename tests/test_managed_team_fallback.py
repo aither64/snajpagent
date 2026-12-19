@@ -241,7 +241,7 @@ class Provider(BaseHTTPRequestHandler):
     def record(self, body=None):
         with self.server.lock:
             self.server.calls.append((self.path, body))
-            return sum(path == GATEWAY_PATH for path, _ in self.server.calls)
+            return sum(path == self.path for path, _ in self.server.calls)
 
     def credential(self, subscription):
         wanted = self.server.codex_key if subscription else GATEWAY_KEY
@@ -369,6 +369,8 @@ class Provider(BaseHTTPRequestHandler):
                 return self.reply(response(text=self.server.snapshot_final or
                     f"Public final {CODEX_KEY} then {GATEWAY_KEY}"))
         if self.path == GATEWAY_PATH and self.credential(subscription=False):
+            if self.server.runtime_response:
+                return self.reply(self.server.runtime_response(count))
             if self.server.hosted_search_full:
                 return self.reply(hosted_search_response(count))
             if self.server.fill_with_messages:
@@ -418,6 +420,8 @@ class Provider(BaseHTTPRequestHandler):
             answer = f"answer {CODEX_KEY} and {RENEWED_KEY}" if self.server.renew else None
             return self.reply(response(text=answer) if answer else response())
         if self.path == CODEX_PATH + "/responses" and self.credential(subscription=True):
+            if self.server.runtime_response:
+                return self.reply(self.server.runtime_response(count))
             if self.server.hosted_search_full:
                 sequence = sum(path == self.path for path, _ in self.server.calls)
                 return self.reply(hosted_search_response(sequence))
@@ -464,6 +468,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.lock = threading.Lock()
         self.server.calls = []
         self.server.failure = "service_unavailable"
+        self.server.runtime_response = None
         self.server.long_tool_cycles = 0
         self.server.fill_with_messages = False
         self.server.renew = False
@@ -544,7 +549,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         os.setxattr(credential, "user.snajpagent.auth-revision", revision.encode())
 
     def owner(self, name, peer=False, *, direct=None, refused=False, irc_v2=True, goal_policy=False,
-              fixed_primary=False, fork=None,
+              fixed_primary=False, fork=None, recovery=False,
               prompt=f"fixture Team input {GATEWAY_KEY} then {CODEX_KEY}", read_agents=False):
         root = self.root / name
         root.mkdir(mode=0o700)
@@ -558,7 +563,8 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         primary = "codex-lb" if direct is None else "codex"
         model = "gpt-6.2-sol" if direct is None else FALLBACK_MODEL
         effort = "high" if direct is None else "low"
-        fallback = f"fallback_model = codex/{FALLBACK_MODEL}/low\n" if direct is None else ""
+        fallback = f"fallback_model = codex/{FALLBACK_MODEL}/low\n" if direct is None and irc_v2 else ""
+        retry = "retry_auto = true\nmax_turn_retries = 1" if recovery else "retry_auto = false"
         daybreak = ("fallback_daybreak = true\n" if direct is None else
                     "primary_daybreak = true\n" if direct else "")
         private_pair = (f'[model-limit codex-lb/{FALLBACK_MODEL}]\nreasoning_efforts = ["low"]\n'
@@ -571,7 +577,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
 provider = {primary}
 model = {model}
 reasoning_effort = {effort}
-{fallback}retry_auto = false
+{fallback}{retry}
 auto_update = false
 read_agents_md = {str(read_agents).lower()}
 [provider codex-lb]
@@ -743,6 +749,189 @@ operator_nick = operator_{name}
         old_view.fixture_frontend.close()
         self.assertTrue(select.select([old_view.fixture_pidfd], [], [], 5)[0])
         return (view, journal, *transport), cut, proof, idle_state
+
+    def idle_after_terminal(self, view, journal, receipt, terminal="turn_completed"):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            for row in read_events(journal):
+                if row["seq"] > receipt["seq"] and row["type"] == terminal:
+                    return view.until("state", lambda message: not message["state"]["active"] and
+                                      message["state"]["seq"] >= row["seq"])["state"]
+            time.sleep(.02)
+        self.fail(f"missing {terminal} after input {receipt['seq']}")
+
+    @staticmethod
+    def turn_receipts(journal):
+        # Optional public projections occupy a batch of their own. The semantic
+        # decoder omits these records, including their input and close proofs.
+        for _, _, batch in journal_frames(journal):
+            first = int.from_bytes(batch[20:24], "little")
+            if batch[first + 24:first + 28] == b"\x02\x80\x04\x00":
+                size = int.from_bytes(batch[first:first + 8], "little")
+                yield json.loads(batch[first + 32:first + size])
+
+    def test_fresh_direct_goal_after_settled_provider_failure(self):
+        failed_prompt = "Check the first fixture configuration."
+        goal_prompt = "Verify the next fixture configuration."
+        lost_prompt = "Check the fixture with partial output."
+        denied_prompt = "Verify the fixture after protection loss."
+        failure = event("response.failed", response={"error": {
+            "code": "no_accounts", "message": "fixture provider unavailable",
+        }})
+
+        def respond(sequence):
+            if sequence in (2, 3):
+                return failure
+            if sequence == 4:
+                return tool_response(sequence, name="create_goal",
+                                     arguments={"source": "current_request"})
+            if sequence == 6:
+                return tool_response(sequence, name="update_goal", arguments={"action": "complete"})
+            if sequence in (8, 9):
+                return response(partial=True) + failure
+            if sequence == 10:
+                return tool_response(sequence, name="create_goal",
+                                     arguments={"source": "current_request"})
+            return response(text=f"fixture answer {sequence} {GATEWAY_KEY} {CODEX_KEY}")
+
+        self.server.runtime_response = respond
+        self.server.fixed_primary = True
+        lead = self.owner("lead", goal_policy=True, fixed_primary=True, recovery=True)
+        peer = self.owner("peer", peer=True)
+        view, journal, _, _, _, request, prompt, _ = lead
+        self.enable_goal_policy(view)
+        initial = view.result(view.submit(prompt, request=request))
+        self.assertEqual((initial["status"], initial["event"]), ("committed", "input_received"))
+        self.attach(lead, peer, 1, 1)
+        self.joined_room(lead)
+        command(self, peer, RUN, CLIENT, 0, RUNNING)
+        command(self, lead, RUN, HOST, 0, RUNNING)
+
+        def submit(text, state):
+            cut = self.watermark(state)
+            self.assertEqual(cut, read_boundary(journal))
+            self.assertNotIn("protected_direct_revision", state)
+            packet = view.direct_request(text, cut)
+            view.send(**packet)
+            receipt = view.result(packet["id"])
+            self.assertEqual((receipt["status"], receipt["event"], receipt["seq"]),
+                             ("committed", "input_received", cut["seq"] + 1), receipt)
+            return receipt
+
+        anchor = {"initial": {"seq": initial["seq"], "id": request}}
+        settled = self.idle_after_terminal(view, journal, initial)
+        before = self.protected(lead, self.watermark(settled), anchor)
+        self.assertEqual(before["type"], "protected_turns_page", before)
+        pair = {key: settled[key] for key in ("provider", "model", "effort")}
+        selection = self.send_primary_selection(view, pair["provider"], pair["model"],
+                                                pair["effort"], settled["settings_revision"])
+        selected = view.result(selection)
+        self.assertEqual((selected["status"], selected["changed"], selected["applied"],
+                          selected["boundary"]),
+                         ("committed", False, pair, self.watermark(settled)), selected)
+        failed_input = submit(failed_prompt, settled)
+        failed = self.idle_after_terminal(view, journal, failed_input, "turn_failed")
+        failed_events = [event for event in read_events(journal) if event["seq"] > failed_input["seq"]]
+        self.assertEqual([event["type"] for event in failed_events if event["type"] in
+                          ("response_failed", "turn_recovery", "turn_failed", "goal_started")],
+                         ["response_failed", "turn_recovery", "response_failed", "turn_failed"])
+        self.assertEqual(failed["active_goal_count"], 0)
+        self.assertEqual(len(self.server.calls), 3)
+        self.assertEqual([row["start"] for row in self.turn_receipts(journal)], [initial["seq"]])
+
+        fresh = submit(goal_prompt, failed)
+        goal_state = view.until("state", lambda message:
+            not message["state"]["active"] and not message["state"]["active_goal_count"] and
+            message["state"]["goal_set_revision"] > fresh["seq"] and
+            message["state"].get("last_completed_response", {}).get("seq", 0) > fresh["seq"])["state"]
+        scope = view.goal_scope(goal_state)
+        goal, = view.goal_page(scope)["goals"]
+        self.assertEqual(goal["status"], "completed")
+        self.assertEqual(view.goal_field(scope, goal["id"], "objective")["value"], goal_prompt)
+        self.assertEqual([path for path, _ in self.server.calls], [GATEWAY_PATH] * 7)
+        create, = [tool for tool in self.server.calls[3][1]["tools"]
+                   if tool.get("name") == "create_goal"]
+        self.assertEqual(create["parameters"]["required"], ["source"])
+        self.assertEqual(self.protected(lead, self.watermark(goal_state), anchor)["type"],
+                         "coverage_hold")
+        initial_turn, fresh_turn, goal_turn = self.turn_receipts(journal)
+        self.assertEqual(initial_turn["start"], initial["seq"])
+        self.assertEqual(fresh_turn["input"], dict(source="submit", request=fresh["id"], seq=fresh["seq"]))
+        self.assertEqual(goal_turn["kind"], "goal")
+        self.assert_masked(json.dumps([initial_turn, fresh_turn, goal_turn]))
+
+        lost = self.idle_after_terminal(view, journal, submit(lost_prompt, goal_state), "turn_failed")
+        denied = self.idle_after_terminal(view, journal, submit(denied_prompt, lost))
+        self.assertEqual(denied["goal_set_revision"], goal_state["goal_set_revision"])
+        self.assertEqual([path for path, _ in self.server.calls], [GATEWAY_PATH] * 11)
+        create, = [tool for tool in self.server.calls[9][1]["tools"]
+                   if tool.get("name") == "create_goal"]
+        self.assertEqual(create["parameters"]["required"], ["objective"])
+        events = read_events(journal)
+        self.assertEqual([event["data"]["text"] for event in events if
+                          event["type"] == "input_received"],
+                         [prompt, failed_prompt, goal_prompt, lost_prompt, denied_prompt])
+        self.assertTrue(any(event["type"] == "response_failed" and
+                            goal_state["seq"] < event["seq"] <= lost["seq"] and
+                            event["data"]["partial_public"] for event in events))
+        self.release_team(lead, peer)
+        view.close()
+        with closing(View(journal.parent)) as owner:
+            state = owner.until("state")["state"]
+            owner.bind()
+            proof = self.prepare_resume(owner, journal, self.watermark(state))
+            self.assertEqual(proof["status"], "rejected", proof)
+            self.assertEqual(proof["event"], "protected Team history is unavailable")
+
+    def test_solo_v1_fresh_direct_after_settled_provider_failure(self):
+        self.assert_solo_v1_failure_continuity(direct=False)
+
+    def test_gateway_solo_v1_fresh_direct_after_settled_provider_failure(self):
+        self.assert_solo_v1_failure_continuity(direct=None)
+
+    def assert_solo_v1_failure_continuity(self, direct):
+        self.server.direct = direct is not None
+        path, secret = (CODEX_PATH + "/responses", CODEX_KEY) if self.server.direct else (
+            GATEWAY_PATH, GATEWAY_KEY)
+        failure = event("response.failed", response={"error": {
+            "code": "no_accounts", "message": "fixture provider unavailable",
+        }})
+        self.server.runtime_response = lambda sequence: (
+            failure if sequence <= 2 else response(text=f"fresh answer {secret}"))
+        solo = self.owner("solo", direct=direct, irc_v2=False, goal_policy=True, recovery=True)
+        view, journal, _, _, _, request, prompt, _ = solo
+        self.enable_goal_policy(view)
+        initial = view.result(view.submit(prompt, request=request))
+        self.assertEqual(initial["status"], "committed")
+        failed = self.idle_after_terminal(view, journal, initial, "turn_failed")
+        self.assertEqual([row["type"] for row in read_events(journal) if row["type"] in
+                          ("response_failed", "turn_recovery", "turn_failed")],
+                         ["response_failed", "turn_recovery", "response_failed", "turn_failed"])
+        self.assertEqual(list(self.turn_receipts(journal)), [])
+        cut = self.watermark(failed)
+        self.assertEqual(cut, read_boundary(journal))
+        self.assertNotIn("protected_direct_revision", failed)
+        send = view.direct_request("Fresh Solo request after a closed failure", cut)
+        view.send(**send)
+        fresh = view.result(send["id"])
+        self.assertEqual((fresh["status"], fresh["event"], fresh["seq"]),
+                         ("committed", "input_received", cut["seq"] + 1), fresh)
+        done = self.idle_after_terminal(view, journal, fresh)
+        turn, = self.turn_receipts(journal)
+        self.assertEqual(turn["input"], dict(source="submit", request=send["id"], seq=fresh["seq"]))
+        self.assertEqual(turn["rows"][-1]["text"], "fresh answer <redacted:secret>")
+        self.assertEqual([endpoint for endpoint, body in self.server.calls if body is not None],
+                         [path] * 3)
+        self.assertNotIn("protected_direct_revision", done)
+        anchor = {"initial": {"seq": initial["seq"], "id": request}}
+        self.assertEqual(self.protected(solo, self.watermark(done), anchor)["type"], "coverage_hold")
+        stopped = self.prepare_resume(view, journal, self.watermark(done))
+        if self.server.direct:
+            self.assertEqual((stopped["status"], stopped["event"]),
+                             ("rejected", "protected Team history is unavailable"))
+        else:
+            self.assertEqual(stopped["status"], "prepared", stopped)
+            self.assertFalse(stopped["direct_covered"])
 
     def test_long_tool_turn_keeps_history_fallback_and_resume(self):
         cycles = 51
@@ -4423,6 +4612,7 @@ if __name__ == "__main__":
              "test_fixed_primary_refuses_login_expiry_during_catalog",
              ) if fixed_primary else (
              "test_direct_standard", "test_direct_daybreak", "test_direct_solo",
+             "test_solo_v1_fresh_direct_after_settled_provider_failure",
              "test_direct_solo_role_fork_keeps_irc_v1_and_resumes",
              "test_direct_missing_program", "test_direct_start_with_legacy_enrollment",
              "test_live_history_keeps_only_receipted_turns_at_the_frozen_bound",
@@ -4442,6 +4632,8 @@ if __name__ == "__main__":
              "test_fixed_primary_refuses_login_expiry_during_catalog",
              ) if direct else (
         "test_exact_fallback_then_gateway_and_covered_peer_cut",
+        "test_fresh_direct_goal_after_settled_provider_failure",
+        "test_gateway_solo_v1_fresh_direct_after_settled_provider_failure",
         "test_long_tool_turn_keeps_history_fallback_and_resume",
         "test_substantive_rows_keep_the_projection_limit",
         "test_legacy_enrollment_gets_one_revision_on_fresh_lead",

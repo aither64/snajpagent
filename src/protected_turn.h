@@ -25,8 +25,9 @@ struct snag_protected_turn {
 };
 
 void snag_protected_turn_close(struct snag_protected_turn *);
-/* Reset after the preceding exchange has its exact durable receipt. Inputs
- * that have not yet been consumed retain their original admission sequence. */
+/* Reset after a durable close. A receipt can extend the sealed prefix. A live
+ * writer can also advance past a qualified failure with no outcome or receipt.
+ * Pending queued inputs retain their original admission sequence. */
 void snag_protected_turn_advance(struct snag_protected_turn *);
 int snag_protected_turn_event(struct snag_protected_turn *, uint64_t sequence,
     const char *type, const json_t *data);
