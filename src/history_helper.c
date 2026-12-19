@@ -5265,7 +5265,7 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
     snag_sha256_final_hex(&page->inputs, actual_inputs);
     if (rc || !page->gateway_proved ||
         !(source->startup ? page->witness_verified : page->input_seen) ||
-        (source->room && (!page->room.endpoint_seen || !page->room.compacted_inside)) ||
+        (source->room && (!page->room.endpoint_seen || !page->summary[0])) ||
         page->next_private_input != json_array_size(source->private_inputs) ||
         strcmp(input_sha, actual_inputs) || page->boundary.next_seq != page->through + 1u ||
         (page->timers && page->timers->pending_input)) {

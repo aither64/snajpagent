@@ -672,9 +672,11 @@ requests use the same source stamps and input issuance digest, with
 `through` at the request watermark sequence and `before` zero or an
 exclusive lead journal sequence. Omit timing.
 
-The authenticated prefix must show the selected channel and a completed
-compaction of the active turn's own history. During work the page shows
-public stream echoes preceding the last verified gateway completion.
+The authenticated prefix must show the selected channel and a verified
+compaction completion. Its source may precede the current turn. An
+interrupted compaction supplies no completion proof. During work the
+page shows public stream echoes preceding the last verified gateway
+completion.
 After a turn closes, the same source proof also covers later public rows.
 The reader remasks nick and body, carries native stream and gap evidence
 and omits queries and outgoing local receipts. Its ordinary `irc_read`
