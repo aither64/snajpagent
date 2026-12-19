@@ -71,6 +71,9 @@
 - Show the selected objective in protected managed gateway goal details
   before the first compaction.
 
+- Show verified Team instructions and authored channel messages in a
+  selected managed peer's masked public History.
+
 - Keep masked public History readable after a model-facing response correction.
 
 - Show tool starts, finishes and per-turn counts in paired managed History.

@@ -1927,7 +1927,9 @@ operator_nick = operator_{name}
         peer = self.owner("peer", peer=True, read_agents=True)
         view, journal, *_ = peer
         startup = view.states[-1]["startup"]
-        witness = json.loads((journal.parent / ".managed-cold.json").read_text())["startup"]
+        # The reader fixture captures the already settled Startup boundary
+        # before IRC Attach. The paired production writer's witness is external.
+        witness = self.watermark(view.states[-1])
         self.assertEqual((startup["seq"], witness["seq"]), (1, 4))
         setup = self.public_display_setup(journal, startup=startup, witness=witness)
         receipt = lead[0].result(lead[0].submit(lead[6], request=lead[5]))
@@ -1947,7 +1949,9 @@ operator_nick = operator_{name}
         view, journal, *_ = peer
         startup, witness = setup["startup"], setup["witness"]
 
-        self.send_room(lead, "peer: First private fixture question", route)
+        self.send_room(lead, "Shared fixture chatter", route)
+        first_text = f"peer: First fixture question {GATEWAY_KEY}"
+        self.send_room(lead, first_text, route)
         first = ProtectedHistoryTests.wait_event(self, journal, "turn_completed")
         events = read_events(journal)
         started = next(row for row in events if row["type"] == "turn_started")
@@ -1965,8 +1969,20 @@ operator_nick = operator_{name}
         first_page = self.public_display(journal, setup, [], first_cut, activity=True)
         self.assertEqual(first_page["type"], "protected_public_page", first_page)
         self.assert_turn_timing(journal, first_page, "turn_completed")
-        self.assertEqual(self.display_messages(first_page), [
-            row for row in first_page["rows"] if row["role"] == "assistant"])
+        admission = next(row for row in events if row["type"] == "irc_admitted")
+        source, = admission["data"]["sequences"]
+        original = next(row["data"] for row in events if row["seq"] == source)
+        shared = next(row["data"] for row in read_events(lead[1])
+                      if row["type"] == "irc_event_v2" and
+                      row["data"]["stream"] == original["stream"] and
+                      row["data"]["sequence"] == original["sequence"])
+        self.assertEqual(shared["text"], "peer: First fixture question <redacted:secret>")
+        participant, = [row for row in first_page["rows"] if row["role"] == "team"]
+        self.assertEqual(participant, dict(
+            id=f"event/{admission['seq']}/irc_admitted/{source}", role="team",
+            text="peer: First fixture question <redacted:secret>",
+            timestamp=event_timestamp(next(row for row in events if row["seq"] == source)),
+            irc={key: original[key] for key in ("endpoint", "stream", "sequence", "nick")}))
         self.assertTrue(any(row["role"] == "tool" for row in first_page["rows"]))
 
         self.server.compaction_seen.clear()
@@ -2001,14 +2017,15 @@ operator_nick = operator_{name}
         self.assertEqual(closed["type"], "protected_public_page", closed)
         self.assert_turn_timing(journal, closed, "turn_completed")
         self.assertIsNotNone(closed["final_id"])
-        self.assertEqual([row["text"] for row in self.display_messages(closed)], [
+        self.assertEqual([row["text"] for row in closed["rows"] if row["role"] == "assistant"], [
             "Public commentary <redacted:secret> then <redacted:secret>",
             "Public final <redacted:secret> then <redacted:secret>",
             "Public commentary <redacted:secret> then <redacted:secret>",
             "Public final <redacted:secret> then <redacted:secret>",
         ])
-        self.assertTrue(all(row["role"] in ("assistant", "tool") for row in closed["rows"]))
-        for text in ("private fixture question", "Scope for fixture role", "AGENTS.md",
+        self.assertEqual([row["text"] for row in closed["rows"] if row["role"] == "team"],
+                         [participant["text"], "peer: Second private fixture question"])
+        for text in ("Shared fixture chatter", "Scope for fixture role", "AGENTS.md",
                      "Internal fixture instruction marker", HOSTED_SEARCH_DETAIL):
             self.assertNotIn(text, json.dumps([active, closed, earlier]))
         wrong = dict(setup, startup=dict(startup, sha256="0" * 64))
@@ -2995,6 +3012,7 @@ if __name__ == "__main__":
         "test_history_activity_counts_actual_tools_at_the_verified_cut",
         "test_strict_history_keeps_hosted_search_out_of_the_projection",
         "test_public_display_reads_active_and_closed_long_turn",
+        "test_public_display_reads_compacted_startup_peer",
         "test_public_display_keeps_verified_file_captions_and_masks",
         "test_retained_provider_failure_proof_and_ordinary_submit",
         "test_public_display_reads_first_turn_during_compaction_with_team_steering",
