@@ -4673,7 +4673,10 @@ can create a goal from an actionable direct request. The lead uses your
 request as written. It can do this alongside other tool calls or in a later
 response to the same request. To change the scope of an active, unlocked goal,
 send an explicit amendment. The lead appends your request to the saved wording.
-Questions and room messages leave goals alone. Use
+The model decides whether a direct request calls for work.
+It should leave goals unchanged for questions.
+Room messages cannot start a goal.
+Automatic creation skips requests that match an unfinished goal word for word. Use
 .B /goal resume ID
 to continue a paused or blocked goal.
 After restoring the session, the supervisor must confirm the policy before

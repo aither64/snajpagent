@@ -112,6 +112,8 @@ objective or appends it to the saved wording after a blank line. The objective
 must meet the existing wording limits and masking checks. One successful
 creation or amendment is allowed per input. The goal call may accompany other
 tools in a completed response, including in a later cycle of that input.
+An exact match to an active, paused or blocked objective prevents automatic
+creation. A distinct authorized task can start while another goal is blocked.
 
 ## Continuation and recovery
 

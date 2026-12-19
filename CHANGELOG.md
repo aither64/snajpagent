@@ -6,6 +6,7 @@
 
 - Let an opted-in managed lead create or amend a goal from the exact
   direct request, including in a later response or alongside other tools.
+  Automatic creation skips wording that exactly matches an unfinished goal.
 
 - Accept a new Direct message after a failed turn closes on the idle owner.
 

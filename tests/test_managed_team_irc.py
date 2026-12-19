@@ -514,6 +514,83 @@ class ManagedTeamIRCTests(ManagedStartupTests):
         command(self, restored, RELEASE, HOST, 0, RELEASED)
         command(self, peer, RELEASE, CLIENT, 2, RELEASED)
 
+    def test_managed_goal_does_not_duplicate_blocked_objective(self):
+        lead = self.launch("lead", goal_policy=True, prompt="Review the build scripts.")
+        peer = self.launch("peer", peer=True)
+        view, _, _, _, _, request, original, provider = lead
+        self.enable_goal_policy(view)
+        distinct = "Check the test scripts."
+
+        def result_of(body, call_id):
+            output, = [item["output"] for item in body["input"] if
+                       item.get("type") == "function_call_output" and item["call_id"] == call_id]
+            return output
+
+        def respond(handler, body, sequence):
+            if sequence in (1, 5, 8):
+                reply = provider.function_body(sequence, f"create-{sequence}", "create_goal", {
+                    "source": "current_request"})
+            elif sequence == 3:
+                reply = provider.function_body(sequence, "block", "update_goal", {
+                    "action": "block", "text": "wait for operator", "wait_for": "operator"})
+            elif sequence == 6:
+                created = re.fullmatch(r"goal ([0-9a-f]{32}) started; .*", result_of(body, "create-5"))
+                if created:
+                    reply = provider.function_body(sequence, "block-duplicate", "update_goal", {
+                        "action": "block", "id": created.group(1), "text": "wait for operator",
+                        "wait_for": "operator"})
+                else:
+                    reply = provider.function_body(sequence, "literal", "create_goal", {
+                        "objective": original})
+            elif sequence == 10:
+                created = result_of(body, "create-8")
+                goal_id = re.fullmatch(r"goal ([0-9a-f]{32}) started; .*", created).group(1)
+                reply = provider.function_body(sequence, "complete", "update_goal", {
+                    "action": "complete", "id": goal_id})
+            else:
+                reply = provider.response_body(sequence, "Fixture turn returned.")
+            provider.reply(handler, reply.encode(), close_header=True)
+
+        def settled_after(receipt):
+            return view.until("state", lambda envelope:
+                not envelope["state"]["active"] and not envelope["state"]["active_goal_count"] and
+                envelope["state"].get("last_completed_response", {}).get("seq", 0) > receipt
+            )["state"]
+
+        def send_fresh(text, state):
+            direct = view.direct_request(text, {key: state[key] for key in ("seq", "end", "sha256")})
+            view.send(**direct)
+            outcome = view.result(direct["id"])
+            self.assertEqual((outcome["status"], outcome["event"]), ("committed", "input_received"))
+            return outcome["seq"]
+
+        provider.runtime_handler = respond
+        receipt = view.result(view.submit(original, request=request))
+        self.assertEqual((receipt["status"], receipt["event"]), ("committed", "input_received"))
+        self.attach(lead, peer, 1, 1)
+        self.joined_room(lead)
+        command(self, peer, RUN, CLIENT, 0, RUNNING)
+        command(self, lead, RUN, HOST, 0, RUNNING)
+        blocked = settled_after(receipt["seq"])
+        goal, = view.goal_page(view.goal_scope(blocked))["goals"]
+        self.assertEqual(goal["status"], "blocked")
+
+        repeated = send_fresh(original, blocked)
+        unchanged = settled_after(repeated)
+        self.assertIn("eligible response", result_of(provider.requests[5]["body"], "create-5"))
+        self.assertIn("eligible response", result_of(provider.requests[6]["body"], "literal"))
+        self.assertEqual(unchanged["goal_set_revision"], blocked["goal_set_revision"])
+
+        final = settled_after(send_fresh(distinct, unchanged))
+        scope = view.goal_scope(final)
+        goals = view.goal_page(scope)["goals"]
+        self.assertEqual(len(goals), 2)
+        old, = [entry for entry in goals if entry["id"] == goal["id"]]
+        new, = [entry for entry in goals if entry["id"] != goal["id"]]
+        self.assertEqual((old["status"], new["status"], new["turns"]), ("blocked", "completed", 1))
+        self.assertEqual(view.goal_field(scope, old["id"], "objective")["value"], original)
+        self.assertEqual(view.goal_field(scope, new["id"], "objective")["value"], distinct)
+
     def assert_managed_goal_schema(self, body):
         create, = [tool for tool in body["tools"] if tool.get("name") == "create_goal"]
         rewrite, = [tool for tool in body["tools"] if tool.get("name") == "update_goal"]
@@ -807,6 +884,7 @@ if __name__ == "__main__":
     cases = [ManagedTeamIRCTests(name) for name in (
         "test_managed_lead_goal_policy", "test_managed_goal_requires_original_unsteered_request",
         "test_managed_goal_amendment_keeps_original_wording", "test_solo_v1_goals_from_direct_requests",
+        "test_managed_goal_does_not_duplicate_blocked_objective",
     )] if goals else [
         ManagedStartupTests("test_idle_peer_history_and_resume"),
         ManagedStartupTests("test_context_on_compaction_retry"),
