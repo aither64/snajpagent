@@ -1976,6 +1976,95 @@ operator_nick = operator_{name}
     def test_public_display_reads_earlier_page_after_provider_failure(self):
         self.assert_public_display_retains_history(failed=True)
 
+    def test_retained_provider_failure_proof_and_ordinary_submit(self):
+        self.server.long_tools = True
+        self.server.long_tool_count = 1
+        lead, _, initial, _ = self.start_team()
+        view, journal, *_ = lead
+        setup = self.public_display_setup(journal, initial)
+        inputs = [f"{initial}:{digest(lead[6])}\n"]
+
+        def idle_after(seq):
+            view.until("state", lambda envelope:
+                not envelope["state"]["active"] and envelope["state"]["seq"] >= seq)
+            return read_boundary(journal)
+
+        first = ProtectedHistoryTests.wait_event(self, journal, "turn_completed")
+        before = idle_after(first["seq"])
+        self.server.long_action = "fail"
+        failed_text = "Fixture prompt for provider failure"
+        direct = view.direct_request(failed_text, before)
+        view.send(**direct)
+        accepted = view.result(direct["id"])
+        self.assertEqual((accepted["status"], accepted["event"], accepted["seq"]),
+                         ("committed", "input_received", before["seq"] + 1))
+        seq = accepted["seq"]
+        wire_sha = digest(failed_text)
+        inputs.append(f"{seq}:{before['end']}:{before['sha256']}:{wire_sha}\n")
+        terminal = ProtectedHistoryTests.wait_event(self, journal, "turn_failed", after=seq)
+        self.assertEqual(terminal["data"]["class"], "provider")
+        failed = idle_after(terminal["seq"])
+        query = dict(seq=seq, predecessor=before, wire_sha256=wire_sha)
+
+        def prove(bound, **changes):
+            return self.public_display(journal, setup, inputs, bound,
+                                       failed_direct=dict(query, **changes))
+
+        proof = prove(failed)
+        self.assertEqual(set(proof),
+                         {"type", "session", "request", "page_watermark", "turn_id", "failed_seq"})
+        self.assertEqual((proof["type"], proof["turn_id"], proof["failed_seq"]),
+                         ("protected_failed_direct", terminal["data"]["turn_id"], terminal["seq"]))
+        for bad in (dict(wire_sha256="0" * 64),
+                    dict(predecessor=dict(before, sha256="0" * 64)), dict(seq=initial)):
+            self.assertEqual(prove(failed, **bad)["type"], "coverage_hold")
+        self.assertEqual(self.public_display(journal, setup, inputs[:-1], failed,
+                                             failed_direct=query)["type"], "coverage_hold")
+        self.assertEqual(self.public_display(journal, setup, inputs, failed, failed_direct=query,
+                                             activity=True)["type"], "coverage_hold")
+
+        for text in ("First conditional refusal", "Second conditional refusal"):
+            refused = view.direct_request(text, failed)
+            view.send(**refused)
+            denied = view.result(refused["id"])
+            self.assertEqual((denied["status"], denied["seq"], denied["event"]),
+                             ("rejected", 0, "owner is busy"))
+        self.assertEqual(read_boundary(journal), failed)
+
+        self.server.long_action = None
+        ordinary = f"New ordinary prompt with {GATEWAY_KEY}"
+        request = view.submit(ordinary)
+        received = view.result(request)
+        self.assertEqual((received["status"], received["event"], received["seq"]),
+                         ("committed", "input_received", failed["seq"] + 1))
+        self.assertNotIn("expected", received)
+        self.assertEqual(view.receipt(request), received)
+        seq = received["seq"]
+        closed = ProtectedHistoryTests.wait_event(self, journal, "turn_completed", after=seq)
+        latest = idle_after(closed["seq"])
+        self.assertEqual(prove(failed)["type"], "coverage_hold")
+        self.assertEqual(prove(latest)["type"], "coverage_hold")
+        self.assertEqual(self.public_display(journal, setup, inputs, latest)["type"],
+                         "coverage_hold")
+        inputs.append(f"{seq}:{failed['end']}:{failed['sha256']}:{digest(ordinary)}\n")
+        newest = self.public_display(journal, setup, inputs, latest)
+        masked = [row for row in newest["rows"] if row["id"] == f"event/{seq}/input_received"]
+        self.assertEqual([row["text"] for row in masked], ["New ordinary prompt with <redacted:secret>"])
+        self.assertEqual(self.public_display(journal, setup, inputs, latest), newest)
+
+        follow = view.direct_request("Fresh conditional follow-up", latest)
+        view.send(**follow)
+        direct_again = view.result(follow["id"])
+        seq = direct_again["seq"]
+        self.assertEqual((direct_again["status"], direct_again["event"], seq),
+                         ("committed", "input_received", latest["seq"] + 1))
+        inputs.append(f"{seq}:{latest['end']}:{latest['sha256']}:{digest(follow['text'])}\n")
+        terminal = ProtectedHistoryTests.wait_event(self, journal, "turn_completed", after=seq)
+        grown = idle_after(terminal["seq"])
+        older = self.public_display(journal, setup, inputs, grown,
+                                    frozen=latest, before=latest["seq"])
+        self.assertEqual(older["rows"], newest["rows"])
+
     def test_public_display_keeps_verified_file_captions_and_masks(self):
         self.server.long_tools = True
         self.server.long_tool_count = 1
@@ -2125,14 +2214,16 @@ operator_nick = operator_{name}
                     auth_revision_sha256=login_witness, **anchor)
 
     def public_display(self, journal, setup, inputs, bound, *, frozen=None, before=0, activity=False,
-                       goal_objective=None):
+                       goal_objective=None, failed_direct=None):
         identify = ProtectedHistoryTests.file_identity
         root = journal.parents[3]
         frozen = frozen or bound
         request = dict(watermark=bound, directory=identify(journal.parent),
                        journal=identify(journal), through=frozen["seq"], before=before,
                        input_sha256=hashlib.sha256("".join(inputs).encode()).hexdigest())
-        if goal_objective is not None:
+        if failed_direct is not None:
+            request["failed_direct"] = failed_direct
+        elif goal_objective is not None:
             request["goal_objective"] = goal_objective
         elif not before and "room" not in setup:
             request["timing"] = 1
@@ -2149,7 +2240,8 @@ operator_nick = operator_{name}
             return reply[0]
         ready, page = reply
         self.assertEqual(ready, {"type": "display_ready", "session": journal.parent.name})
-        if page["type"] in ("protected_public_page", "protected_goal_objective"):
+        if page["type"] in ("protected_public_page", "protected_goal_objective",
+                            "protected_failed_direct"):
             self.assertEqual((page["request"], page["page_watermark"]), (request, frozen))
         return page
 
@@ -2765,6 +2857,7 @@ if __name__ == "__main__":
         "test_strict_history_keeps_hosted_search_out_of_the_projection",
         "test_public_display_reads_active_and_closed_long_turn",
         "test_public_display_keeps_verified_file_captions_and_masks",
+        "test_retained_provider_failure_proof_and_ordinary_submit",
         "test_public_display_reads_first_turn_during_compaction_with_team_steering",
         "test_compacted_public_display_reads_only_the_selected_goal_objective",
         "test_compacted_room_reads_the_same_public_stream_at_the_active_cut",
