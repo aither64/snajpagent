@@ -628,6 +628,7 @@ endif
 	python3 tests/test_interaction_sync.py ./$(BIN)
 	python3 tests/test_command_wait.py ./$(BIN)
 	python3 tests/test_token_preflight.py ./$(BIN)
+	python3 tests/test_lmstudio_catalog.py ./$(BIN)
 	./tests/test_context
 	./tests/test_model_cache
 	./tests/test_render
