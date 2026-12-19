@@ -110,7 +110,7 @@
 
 - Include verified event times in protected History pages for the supervisor.
 
-- Let an opted-in managed Full lead create or amend a goal from the exact
+- Let an opted-in managed lead create or amend a goal from the exact
   direct request, including in a later response or alongside other tools.
 
 - Accept a new Direct message after a failed turn closes on the idle owner.

@@ -573,7 +573,7 @@ snag_app_goal_tool(struct app_state *app, const struct snag_response_item *call,
     *result = NULL;
     size_t limit = app->config->max_goal_prompt_bytes;
     const char *maintenance_off = "Automatic goal maintenance is off.";
-    bool maintenance_enabled = app->managed_irc_v2 && app->ui.goal_policy.enabled;
+    bool maintenance_enabled = app->ui.goal_policy.enabled;
     if (!strcmp(call->name, "create_goal")) {
         if (app->managed_config_sha256 && !snag_app_managed_model_goal(app))
             return tool_result(false, maintenance_enabled ?

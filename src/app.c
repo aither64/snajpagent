@@ -778,7 +778,8 @@ snag_app_managed_model_goal(const struct app_state *app)
     const json_t *input = app->protected_turn.input;
     const struct snag_session *session = &app->session;
     uint64_t input_seq;
-    return app->managed_irc_v2 && app->ui.goal_policy.phase == SNAG_GOAL_POLICY_ACTIVE &&
+    return app->managed_owner && app->managed_config_sha256 && !app->ui.managed_peer_startup &&
+        session->goal_work_enabled && app->ui.goal_policy.phase == SNAG_GOAL_POLICY_ACTIVE &&
         app->ui.goal_policy.enabled && snag_app_managed_goal_room_ready(app) &&
         session->active_turn && !session->active_read_only && !session->active_queued &&
         !session->cancel_requested && !session->policy_stopped &&
@@ -12319,6 +12320,9 @@ interactive_loop(struct app_state *app, const char *initial)
                             error, sizeof(error)) < 0 ? 3 : 0;
                     } else {
                         rc = run_tracked_turn(app, owned, NULL, false, false, NULL, false);
+                        if ((rc == 0 || rc == SNAG_APP_INPUT_READY) && app->goal_armed &&
+                            snag_app_scoped_goal_armed(app))
+                            rc = run_ready_chains(app);
                     }
                     if (app->managed_initial_sha256 && app->ui.view_request[0] &&
                         snag_ui_view_result(&app->ui, app->ui.view_request,

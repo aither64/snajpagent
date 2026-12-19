@@ -506,7 +506,9 @@ On a fixed managed IRC v2 lead, goal mutations other than safety pause
 require current RUN custody. Room loss and RELEASE revoke goal arming.
 With an active enabled policy, the model can create a goal or replace
 the wording of an exact active unlocked goal in a protected direct Submit
-or terminal turn. Creation uses the whole original operator request as written.
+or terminal turn. The same rules apply to a managed Solo with goal policy
+support, including a Solo with IRC v1 control. Creation uses the whole
+original operator request as written.
 An amendment appends the whole new request after a blank line, preserving the
 previous wording. The full wording must pass the owner's protection unchanged.
 The advertised create and rewrite forms use `source: "current_request"`.
