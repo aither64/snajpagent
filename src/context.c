@@ -4234,7 +4234,7 @@ snag_context_build(struct snag_session *session, const char *model, const char *
         "Retain completed work across recovery. A failed attempt is not completion or a task "
         "blocker. "
         "Use host response corrections to repair empty or invalid output within the original "
-        "scope."
+        "scope. "
         "Interrupted turns have no completed final answer. Closed process handles are invalid; "
         "inspect live state before repeating work. "
         "Use the current host display snapshot to provide meaningful progress when details are "
