@@ -646,6 +646,12 @@ operator input digest and the conversation rows. Timer identities and
 prompts remain masked in the visible response. Format, ownership and
 the other display checks still apply.
 
+The selected objective request accepts the same explicit `timer_wakes: 1`
+when the caller qualifies the lead for this projection. The reader also
+reduces the goal at that cut and returns only the exact, unchanged
+selected objective. Scheduled prompts and timer identities join the
+existing masks before the objective is checked.
+
 The private Newest proof instead uses `future_timer: 1` without timing,
 Activity or another proof selection. The reader verifies the complete
 input inventory and settled state at the physical journal EOF, including

@@ -70,6 +70,8 @@
   backoff when automatic retry is enabled. Switching to fallback leaves the
   turn retry budget intact across restart.
 
+- Show the selected protected objective after verified scheduled work.
+
 - Keep managed gateway lead History readable after verified scheduled work
   while keeping timer prompts private.
 
