@@ -468,6 +468,12 @@ class MultipleControllersTests(unittest.TestCase):
         self.assertEqual(len(self.requests), 1)
         self.stop(child)
         if resume:
+            retry = subprocess.run([str(fixture.BINARY), '--dotdir', str(self.state),
+                '--no-listen', '--no-client', '--resume', journal.parent.name, '-e', '--',
+                '/retry'], cwd=self.root, input='', text=True, capture_output=True, timeout=15)
+            self.assertEqual(len(self.requests), 1, 'one-shot retry must honor a policy stop')
+            self.assertNotEqual(retry.returncode, 0)
+            self.assertIn('policy-stopped turn cannot be retried', retry.stderr)
             child = self.start('--resume', journal.parent.name)
             self.send(child, '/goal', 'external: provider policy stop')
             self.send(child, '/retry', 'policy-stopped turn cannot be retried')
