@@ -235,7 +235,9 @@ def run(binary, history_records=0, debug=False, root=None, reject_attach=False,
                     break
 
         try:
-            collect(10, "› ".encode())
+            # Replay of 1,600 saved transcripts precedes the prompt. Give it
+            # the conversion budget, separate from the voice startup deadline.
+            collect(30 if history_records else 10, "› ".encode())
             assert "› ".encode() in output, output[-1000:]
             os.write(terminal, b"/voice on\r")
             started = time.monotonic()
