@@ -97,6 +97,51 @@ class MultipleControllersTests(unittest.TestCase):
         self.assertIn(b'completed', output)
         self.stop(resumed)
 
+    def test_independent_goal_does_not_inherit_held_skill_arguments(self):
+        package = self.state / 'skills' / 'worksheet'
+        package.mkdir(parents=True)
+        (package / 'SKILL.md').write_text('---\nname: worksheet\ndescription: Check a worksheet\n'
+                                         '---\nReview the sheet: $ARGUMENTS\n')
+        self.steps = [
+            ('create_goal', {'objective': 'Check worksheet A'}),
+            ('create_goal', {'objective': 'Check worksheet B'}),
+            (None, 'GOALS_RECORDED'),
+            ('work_context', {'action': 'enter', 'path': str(self.root), 'task': 'TASK_A_ONLY'}),
+            ('skills', {'action': 'activate', 'id': 'worksheet', 'arguments': 'PRIVATE_SHEET_A'}),
+            (None, 'unused'),
+            ('work_context', {'action': 'status'}),
+            ('skills', {'action': 'deactivate', 'id': 'worksheet'}),
+            ('skills', {'action': 'activate', 'id': 'worksheet', 'arguments': 'SEPARATE_SHEET_B'}),
+            (None, 'CHECK_B_AGAIN'),
+            ('update_goal', {'action': 'complete'}),
+            (None, 'WORKSHEET_B_DONE'),
+        ]
+
+        def respond(handler, request, sequence):
+            if sequence != 6:
+                return self.respond(handler, request, sequence)
+            self.requests.append(request)
+            body = self.provider.event('response.failed', {'response': {'error': {
+                'code': 'content_policy_violation', 'message': 'fixture terminal refusal'}}})
+            self.provider.reply(handler, body.encode(), close_header=True)
+
+        self.provider.runtime_handler = respond
+        child = self.start()
+        self.send(child, 'Create both independent fixture goals.', 'WORKSHEET_B_DONE')
+        child.until(b'READY>', 10)
+        self.assertEqual(len(self.requests), 12)
+        self.assertIn('TASK_A_ONLY', request_text(self.requests[5]))
+        self.assertIn('Review the sheet: PRIVATE_SHEET_A', request_text(self.requests[5]))
+        self.assertIn('Shared project visits are unavailable', request_text(self.requests[7]))
+        self.assertIn('"removed":0', request_text(self.requests[8]))
+        for request in self.requests[9:11]:
+            self.assertIn('Review the sheet: SEPARATE_SHEET_B', request_text(request))
+        for request in self.requests[6:]:
+            self.assertNotIn('work_context', {tool.get('name') for tool in request['tools']})
+            self.assertNotIn('TASK_A_ONLY', request_text(request))
+            self.assertNotIn('PRIVATE_SHEET_A', request_text(request))
+        self.stop(child)
+
     def test_independent_goals_finish_across_restart_after_a_policy_stop(self):
         config = self.state / 'config.ini'
         config.write_text(config.read_text().replace('max_turn_retries=0',
