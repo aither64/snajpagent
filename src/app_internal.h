@@ -120,6 +120,8 @@ struct app_state {
     uint64_t managed_subscription_local_ms;
 #endif
     uint64_t managed_goal_command, managed_goal_generation;
+    /* The admitted response item stays live through the synchronous goal append. */
+    const struct snag_response_item *managed_goal_call;
     uint64_t managed_goal_turn_generation, managed_goal_work_generation;
     json_t *pinned_errors;
     /* Informational output from one command is shown in one pager invocation. */
@@ -656,7 +658,10 @@ bool snag_app_provider_retry_allowed(const void *opaque);
 bool snag_app_goal_policy_pending(const struct app_state *);
 bool snag_app_scoped_goal_armed(const struct app_state *);
 bool snag_app_managed_model_goal(const struct app_state *);
-bool snag_app_managed_goal_intent(const struct app_state *, const char *goal_id, const char *text);
+const char *snag_app_managed_goal_request(
+    const struct app_state *, const struct snag_response_item *, const char *goal_id);
+bool snag_app_managed_goal_intent(const struct app_state *, const struct snag_response_item *,
+    const char *goal_id, const char *text);
 bool snag_app_managed_goal_room_ready(const struct app_state *);
 bool snag_app_goal_wording_valid(const struct app_state *, const char *);
 bool snag_app_hold_lost_goal_lease(struct app_state *app);
