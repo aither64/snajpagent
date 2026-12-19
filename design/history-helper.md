@@ -590,8 +590,10 @@ display request at the exact Newest cut. The selection supplies `id`,
 `goal_set_revision`, `revision`, `status`, `parent` and `replaced_by` from
 the authorized goal. Use `before: 0` and omit timing and Activity. The
 reader checks the same named sources, input digest and journal cut as a
-display page. It requires a verified compaction, verifies the current goal
-metadata and rejects objective text that would change under either mask.
+display page. It verifies the current goal metadata from the full journal
+before, during and after a compaction. Any recorded compaction still needs
+valid proof. The reader rejects objective text that would change under either
+mask.
 
 A match returns `protected_goal_objective` with `session`, the exact
 `request`, `page_watermark` and the selected `objective` text. The caller
