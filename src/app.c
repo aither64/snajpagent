@@ -11391,7 +11391,7 @@ direct_input_refusal(struct app_state *app, bool submit_origin)
         (app->interrupt_requested &&
             (app->interrupt_requested != SNAG_INTERRUPT_CANCEL_CLOSED ||
                 atomic_load(&pending_shutdown_signal))) ||
-        app->recovery_wait || session->last_turn_failed || session->policy_stopped ||
+        app->recovery_wait || session->policy_stopped ||
         session->response_open ||
         session->pending_queue_count || session->pending_steering_count ||
         session->pending_call_count || session->process_count || session->timer_id[0] ||
