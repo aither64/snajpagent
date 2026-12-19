@@ -275,6 +275,16 @@ scope and exact text under both source masks. A changed cut, unresolved work,
 an unsupported source or a row that needs redaction or clipping holds the
 whole transfer. The verified source and its journal format stay read-only.
 
+An independently qualified original Startup peer uses the same private
+transfer with `startup` and `input_sha256` for empty input. The display
+setup uses the matching Startup anchor and original credential `witness`.
+Use a separate transfer helper slot at the exact idle pin, after a typed
+strict coverage refusal. The full scan verifies both anchors, channel
+admission, fixed provider and closed turns before the settled EOF check.
+The scan consumes typed instruction references without opening their files.
+Only unchanged assistant text goes into the peer snapshot. Public pages
+can apply masking or clipping and carry their own paging proof.
+
 The reply contains exactly `type` (`protected_role_snapshot`), `session`,
 the complete echoed `request` and a private `rows` array in conversation
 order. Assistant rows contain `role` and `text`. User rows add an `input`
