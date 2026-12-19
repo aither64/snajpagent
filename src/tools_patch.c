@@ -940,7 +940,8 @@ workdir_valid(
 }
 
 int
-snag_tools_patch_counts(const char *patch, const char *workdir, struct snag_patch_counts *counts)
+snag_tools_patch_targets(const char *patch, const char *workdir, struct snag_patch_counts *counts,
+    json_t *paths)
 {
     char *normalized = NULL;
     struct line_vec lines = {0};
@@ -952,6 +953,10 @@ snag_tools_patch_counts(const char *patch, const char *workdir, struct snag_patc
     if (!rc) {
         struct snag_patch_counts result = {0};
         for (size_t i = 0u; i < set.count; ++i) {
+            if (json_array_append_new(paths, json_string(set.ops[i].path)) < 0) {
+                rc = -1;
+                break;
+            }
             switch (set.ops[i].type) {
             case OP_ADD: ++result.added; break;
             case OP_UPDATE: ++result.updated; break;
