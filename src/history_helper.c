@@ -4015,6 +4015,7 @@ struct display_page {
     struct history_turn_timing timing;
     struct history_turn_activity activity;
     struct snag_protected_turn irc;
+    struct snag_history_scan *peer_scan;
     json_t *admitted, *corrections;
     struct role_snapshot *snapshot;
     json_t *snapshot_input;
@@ -4404,8 +4405,107 @@ display_compaction(struct display_page *page, uint64_t seq, const char *type, co
     return 0;
 }
 
+static bool
+display_peer_channel(const struct snag_irc_event *event)
+{
+    return event->routed && event->route.kind == SNAG_IRC_CHANNEL &&
+        !strcmp(event->room, "#team") && !strncmp(event->endpoint, "team/", 5u) &&
+        snag_hex_is_lower(event->endpoint + 5u, SNAG_ID_HEX_LEN);
+}
+
+static bool
+display_peer_cut(const struct display_page *page, uint64_t seq)
+{
+    return page->peer_scan && page->witness_verified && seq <= page->through &&
+        (!page->before || seq < page->before);
+}
+
 static int
-display_irc_record(struct display_page *page, uint64_t seq, const char *type, const json_t *data)
+display_peer_irc_row(struct display_page *page, json_t *rows, const struct snag_irc_event *event,
+    const json_t *data, uint64_t source, uint64_t admission, uint64_t milliseconds)
+{
+    json_t *masked = snag_ui_irc_history_row(event, data, source, page->response.secrets,
+        page->response.deadline);
+    if (!masked) return -1;
+    char id[80];
+    if (admission) {
+        (void)snprintf(id, sizeof(id), "event/%" PRIu64 "/irc_admitted/%" PRIu64, admission,
+            source);
+    } else {
+        (void)snprintf(id, sizeof(id), "event/%" PRIu64 "/irc_authored", source);
+    }
+    json_t *row = json_pack("{s:s,s:s,s:O,s:{s:s,s:s,s:I,s:O}}", "id", id, "role", "team",
+        "text", json_object_get(masked, "text"), "irc", "endpoint", event->endpoint,
+        "stream", event->stream, "sequence", (json_int_t)event->sequence,
+        "nick", json_object_get(masked, "nick"));
+    json_decref(masked);
+    int rc = row && set_row_timestamp(row, milliseconds) == 0 ? json_array_append(rows, row) : -1;
+    json_decref(row);
+    return rc;
+}
+
+static int
+display_peer_authored(struct display_page *page, const struct snag_irc_event *event,
+    const json_t *data, uint64_t seq, uint64_t milliseconds)
+{
+    /* The canonical local echo carries the room identity. The outgoing send
+     * state's separate send ID cannot be joined to another owner's stream. */
+    if (!display_peer_cut(page, seq) || !display_peer_channel(event) || !event->local ||
+        event->historical || !event->sequence || event->route.direction != SNAG_IRC_INCOMING ||
+        (event->kind != SNAG_IRC_MESSAGE && event->kind != SNAG_IRC_NOTICE)) return 0;
+    json_t *rows = json_array();
+    int rc = rows && display_peer_irc_row(page, rows, event, data, seq, 0u, milliseconds) == 0 ?
+        display_add(&page->visible, seq, rows, page->timed || page->sampled) : -1;
+    json_decref(rows);
+    return rc;
+}
+
+static int
+display_peer_admission(struct display_page *page, uint64_t seq, const json_t *sequences)
+{
+    if (!display_peer_cut(page, seq)) return 0;
+    struct snag_buf scratch = {.max = SNAG_BINARY_BATCH_MAX};
+    json_t *rows = json_array();
+    if (!rows) return -1;
+    int rc = 0;
+    size_t i;
+    json_t *item;
+    /* The main reducer already matched these references to admissible sources.
+     * Resolve their original lines through the same staged index and file. */
+    json_array_foreach((json_t *)sequences, i, item) {
+        uint64_t source = (uint64_t)json_integer_value(item);
+        struct snag_binary_record record;
+        struct snag_binary_anchor before, after;
+        const char *type = NULL;
+        json_t *data = NULL;
+        struct snag_irc_event event;
+        if (snag_history_scan_record(page->peer_scan, source, &scratch, &record, &before,
+                &after) < 0 || snag_binary_legacy_decode(&record, &type, &data) != 0 ||
+            !snag_string_in(type, "irc_event irc_event_v2") ||
+            snag_irc_event_record_read(type, data, &event) < 0 || !event.input ||
+            !display_peer_channel(&event) || strcmp(page->peer_endpoint, event.endpoint)) {
+            rc = snag_errno(ENOTSUP);
+        } else if (event.route.direction == SNAG_IRC_INCOMING) {
+            if (!event.sequence ||
+                (event.kind != SNAG_IRC_MESSAGE && event.kind != SNAG_IRC_NOTICE)) {
+                rc = snag_errno(ENOTSUP);
+            } else if (!event.local || event.historical) {
+                rc = display_peer_irc_row(page, rows, &event, data, source, seq,
+                    record.timestamp_ms);
+            }
+        }
+        json_decref(data);
+        if (rc < 0) break;
+    }
+    if (!rc) rc = display_add(&page->visible, seq, rows, page->timed || page->sampled);
+    snag_buf_free(&scratch);
+    json_decref(rows);
+    return rc;
+}
+
+static int
+display_irc_record(struct display_page *page, uint64_t seq, uint64_t milliseconds,
+    const char *type, const json_t *data)
 {
     if (strcmp(type, "irc_admitted")) {
         struct snag_irc_event event;
@@ -4413,14 +4513,14 @@ display_irc_record(struct display_page *page, uint64_t seq, const char *type, co
             (event.input && (!event.routed || event.route.kind != SNAG_IRC_CHANNEL)))
             return snag_errno(ENOTSUP);
         if (page->source->startup && event.input) {
-            if (strcmp(event.room, "#team") || strncmp(event.endpoint, "team/", 5u) ||
-                !snag_hex_is_lower(event.endpoint + 5u, SNAG_ID_HEX_LEN) ||
+            if (!display_peer_channel(&event) ||
                 (page->peer_endpoint[0] && strcmp(page->peer_endpoint, event.endpoint)))
                 return snag_errno(ENOTSUP);
             memcpy(page->peer_endpoint, event.endpoint, sizeof(page->peer_endpoint));
         }
         if (page->source->room && display_room_event(page, &event, data, seq) < 0) return -1;
-        return snag_protected_turn_event(&page->irc, seq, type, data);
+        if (snag_protected_turn_event(&page->irc, seq, type, data) < 0) return -1;
+        return display_peer_authored(page, &event, data, seq, milliseconds);
     }
     const json_t *steer = json_object_get(data, "steering");
     const json_t *input = json_object_get(data, "input");
@@ -4445,7 +4545,7 @@ display_irc_record(struct display_page *page, uint64_t seq, const char *type, co
         (void)snprintf(source, sizeof(source), "%" JSON_INTEGER_FORMAT, json_integer_value(item));
         if (json_object_set_new(page->admitted, source, json_true()) < 0) return -1;
     }
-    return 0;
+    return display_peer_admission(page, seq, sequences);
 }
 
 static int
@@ -4618,7 +4718,7 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
     } else if (!strcmp(type, "steering_added")) {
         if (display_steering(page, seq, record->timestamp_ms, data) < 0) return -1;
     } else if (snag_string_in(type, "irc_event irc_event_v2 irc_admitted")) {
-        if (display_irc_record(page, seq, type, data) < 0) return -1;
+        if (display_irc_record(page, seq, record->timestamp_ms, type, data) < 0) return -1;
     } else if (!strcmp(type, "irc_reply_reminder")) {
         if (!page->turn[0] || !string_is(data, "turn_id", page->turn) ||
             !string_is(data, "text", SNAG_IRC_REPLY_REMINDER_TEXT) ||
@@ -4632,8 +4732,6 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
         const char *turn = protected_id(data, "turn_id");
         const struct snag_config *config = &page->source->config;
         const json_t *selection = json_object_get(data, "config");
-        /* The native turn decoder validates instruction source references.
-         * Display does not dereference them or include them in its rows. */
         if (!turn || page->turn[0] || page->compact[0] || failure->turn[0] ||
             !(page->input ? string_is(data, "input_kind", "direct") :
                             (page->input_seen && string_is(data, "input_kind", "goal"))) ||
@@ -5017,6 +5115,9 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
         page->goals->goal_work_enabled = true;
         page->goals->strings = json_object();
         if (!page->goals->strings) goto done;
+    }
+    if (source->startup && !source->room && !transfer && !objective && !failure) {
+        page->peer_scan = scan;
     }
     uint64_t staged, checked;
     int rc;
