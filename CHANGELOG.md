@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- Discover loaded context windows, model maxima and reasoning options when
+  refreshing the `lmstudio` model catalog. Budget against the loaded instance
+  by default, even when the model advertises a larger maximum.
+
 - Set `protocol_version` to start MCP discovery with an initialization
   handshake on servers that require it. Set `public_client = true` for a
   registered public PKCE client when the issuer lists only confidential clients.

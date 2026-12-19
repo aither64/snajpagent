@@ -73,8 +73,7 @@ catalog refresh is introduced.
 
 `/model cache` discovers models from every configured provider, records all of
 them in `DOTDIR/models.json`, and reports the refresh timestamp. `/model list`
-displays the catalog. Discovery is selected by the normalized configured API
-path, never the provider name:
+displays the catalog. The normalized API path selects the base catalog:
 
 - a path ending in the exact case-sensitive `/backend-api/codex` component
   sequence uses authenticated
@@ -94,6 +93,13 @@ Hidden, `none`, missing, and unknown visibility values do not become selectable.
 Other providers read `data[].id`, including optional model metadata, in
 response order. Structural bounds, valid JSON/UTF-8, and required cache fields
 are checked for safe storage, but model identifiers are not judged by name.
+The OpenAI-compatible provider named `lmstudio` also reads `/api/v1/models`
+on the same origin and path prefix. The compatible catalog controls which IDs
+are visible; the native catalog supplies the loaded context and model maximum
+for matching IDs and any supported reasoning metadata. A model key with
+several loaded instances uses the smallest context; a distinct instance ID
+uses its own. If the native route is unavailable (404, 405 or 501), the
+compatible catalog still works. Refresh after load changes.
 Both decoders retain provider-advertised context, input, output, automatic-
 compaction, and effective-window limits when present. The OpenAI-compatible
 decoder accepts bounded integral snake-case and camel-case aliases at the

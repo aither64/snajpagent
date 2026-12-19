@@ -3332,7 +3332,12 @@ uses
 .BR /models?client_version=0.159.2 ;
 other providers use
 .BR /v1/models .
-There is no automatic catalog refresh or protocol fallback.  Failure leaves
+The OpenAI-compatible provider named
+.B lmstudio
+also reads
+.BR /api/v1/models .
+If the native route is unavailable, the compatible catalog is used alone.
+Refresh is explicit. Failure leaves
 the previous cache intact.  During active work the refresh starts at the next
 safe request boundary.  See
 .BR "Model selection and context" .
@@ -4610,6 +4615,19 @@ counting capabilities and observed ceilings apply only to their original provide
 model.  An explicit
 .B [model-limit PROVIDER/MODEL]
 overrides advertised capacities.  Missing capacities remain unknown.
+.PP
+For
+.BR "[provider lmstudio]" ,
+the refresh also reads LM Studio's native model catalog. The default budget
+uses the loaded instance's context when available and lists the model's
+advertised maximum separately. Refresh after changing the load settings.
+Reasoning options use Responses names, including
+.B none
+for LM Studio's native
+.BR off .
+If the loaded context is too small for a turn, load the model with a larger
+context in LM Studio before refreshing; changing snajpagent's budget alone
+does not resize the loaded model.
 .PP
 The direct DeepSeek catalog currently supplies model IDs without capacity or
 reasoning-effort metadata. Its Flash API model ID is

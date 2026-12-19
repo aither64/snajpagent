@@ -449,6 +449,9 @@ provider_endpoint_url(const struct snag_provider_config *provider, const char *p
     if (base_len >= 3u && memcmp(base + base_len - 3u, "/v1", 3u) == 0 &&
         strncmp(path, "/v1/", 4u) == 0)
         append_path = path + 3u;
+    if (base_len >= 3u && memcmp(base + base_len - 3u, "/v1", 3u) == 0 &&
+        !strcmp(path, "/api/v1/models"))
+        base_len -= 3u;
     written = snprintf(buffer, buffer_size, "%.*s%s", (int)base_len, base, append_path);
     if (written <= 0 || (size_t)written >= buffer_size)
         return snag_fail(error, error_size, ENAMETOOLONG, "provider endpoint is too long");
@@ -1650,11 +1653,155 @@ provider_models_list(const struct snag_provider_connection *connection, json_t *
     return provider_ctx_finish(&ctx, rc, error, error_size);
 }
 
+static const char *
+lmstudio_responses_effort(const char *effort)
+{
+    if (snag_string_in(effort, "off")) return "none";
+    if (snag_string_in(effort, "on")) return "high";
+    return snag_string_in(effort, "none minimal low medium high xhigh") ? effort : NULL;
+}
+
+static int
+lmstudio_limits(json_t *model, json_t *maximum, json_t *loaded, const json_t *reasoning)
+{
+    if (!model) return 0;
+    json_t *limits = json_object_get(model, "limits");
+    if ((maximum && json_object_set(limits, "max_context_window_tokens", maximum) < 0) ||
+        (loaded && json_object_set(limits, "context_window_tokens", loaded) < 0) ||
+        !snag_model_limits_valid(limits))
+        return -1;
+
+    const json_t *options = json_object_get(reasoning, "allowed_options");
+    if (!options || !snag_config_efforts_valid(options)) return 0;
+    const char *preferred = lmstudio_responses_effort(snag_json_string(reasoning, "default"));
+    const char *default_effort = NULL;
+    json_t *efforts = json_array();
+    if (!efforts) return -1;
+
+    /* Native model settings use off/on; Responses accepts only its effort enum. */
+    size_t i;
+    json_t *option;
+    int rc = -1;
+    json_array_foreach(options, i, option) {
+        const char *effort = lmstudio_responses_effort(json_string_value(option));
+        if (!effort) continue;
+        if (preferred && !strcmp(effort, preferred)) default_effort = preferred;
+        bool seen = false;
+        size_t j;
+        json_t *entry;
+        json_array_foreach(efforts, j, entry) {
+            if (!strcmp(json_string_value(entry), effort)) seen = true;
+        }
+        if (!seen && json_array_append_new(efforts, json_string(effort)) < 0) goto out;
+    }
+    if (json_array_size(efforts) && (json_object_set(model, "efforts", efforts) < 0 ||
+            snag_json_set_new(model, "default_effort",
+                default_effort ? json_string(default_effort) : json_null()) < 0))
+        goto out;
+    rc = 0;
+out:
+    json_decref(efforts);
+    return rc;
+}
+
+static int
+lmstudio_model(json_t *visible, const json_t *native)
+{
+    const char *type = snag_json_string(native, "type");
+    const char *key = snag_json_string(native, "key");
+    const json_t *instances = json_object_get(native, "loaded_instances");
+    const json_t *reasoning = json_object_get(json_object_get(native, "capabilities"), "reasoning");
+    json_t *maximum = json_object_get(native, "max_context_length");
+    json_t *smallest = NULL;
+    size_t i;
+    json_t *instance;
+
+    if (!type || !key || !json_is_array(instances)) return -1;
+    if (strcmp(type, "llm")) return 0;
+    if (json_is_null(maximum)) maximum = NULL;
+    if (maximum && (!json_is_integer(maximum) || json_integer_value(maximum) <= 0)) return -1;
+    json_array_foreach(instances, i, instance) {
+        const char *id = snag_json_string(instance, "id");
+        json_t *loaded = json_object_get(json_object_get(instance, "config"), "context_length");
+        if (!id || !json_is_integer(loaded) || json_integer_value(loaded) <= 0 ||
+            (maximum && json_integer_value(loaded) > json_integer_value(maximum)))
+            return -1;
+        if (!smallest || json_integer_value(loaded) < json_integer_value(smallest)) {
+            smallest = loaded;
+        }
+        if (strcmp(id, key) && lmstudio_limits(json_object_get(visible, id), maximum, loaded,
+                reasoning) < 0)
+            return -1;
+    }
+    /* A bare model key can route to more than one loaded instance. */
+    return lmstudio_limits(json_object_get(visible, key), maximum, smallest, reasoning);
+}
+
+static int
+decode_lmstudio_models(struct provider_ctx *ctx, json_t *models, char *error, size_t error_size)
+{
+    if (ctx->body_failed)
+        return snag_fail(error, error_size, EOVERFLOW, "LM Studio model list is too large");
+    json_t *root = snag_json_load_strict(
+        ctx->error_body.data, ctx->error_body.len, SNAG_WIRE_BODY_MAX, NULL, 0u);
+    const json_t *native = json_object_get(root, "models");
+    json_t *visible = json_object();
+    int rc = -1;
+    size_t i;
+    json_t *model;
+
+    if (!visible || !json_is_array(native) || json_array_size(native) > SNAG_PROVIDER_MODELS_MAX)
+        goto out;
+    /* The compatible catalog controls visibility, including when JIT load is off. */
+    json_array_foreach(models, i, model) {
+        if (json_object_set(visible, snag_json_string(model, "id"), model) < 0) goto out;
+    }
+    json_array_foreach(native, i, model) {
+        if (lmstudio_model(visible, model) < 0) goto out;
+    }
+    rc = 0;
+out:
+    json_decref(visible);
+    json_decref(root);
+    return rc == 0 ? 0 : snag_fail(error, error_size, EPROTO, "invalid LM Studio model metadata");
+}
+
+static int
+enrich_lmstudio_models(const struct snag_provider_connection *connection, json_t *models,
+    char *error, size_t error_size)
+{
+    struct provider_ctx ctx;
+    provider_ctx_init(&ctx, connection, SNAG_WIRE_BODY_MAX, SNAG_WIRE_BODY_MAX);
+    int rc = provider_request_setup(&ctx, connection->credential, "/api/v1/models",
+        "application/json", NULL, NULL, count_write_cb, error, error_size);
+    if (rc == 0) {
+        rc = provider_request_perform(&ctx, "LM Studio model discovery failed", error,
+            error_size, NULL);
+        if (rc == 0) {
+            rc = decode_lmstudio_models(&ctx, models, error, error_size);
+        } else if (rc < 0 && !ctx.cancel_code &&
+            (ctx.http_status == 404 || ctx.http_status == 405 || ctx.http_status == 501)) {
+            if (error_size) error[0] = '\0';
+            rc = 0;
+        }
+    }
+    return provider_ctx_finish(&ctx, rc, error, error_size);
+}
+
 int
 snag_provider_models_list(const struct snag_provider_connection *connection, json_t **models,
     char *error, size_t error_size)
 {
-    return provider_models_list(connection, models, error, error_size, NULL, NULL);
+    int rc = provider_models_list(connection, models, error, error_size, NULL, NULL);
+    if (rc != 0 || !json_array_size(*models) || provider_uses_codex_catalog(connection->provider) ||
+        strcmp(connection->provider->name, "lmstudio") != 0)
+        return rc;
+    rc = enrich_lmstudio_models(connection, *models, error, error_size);
+    if (rc != 0) {
+        json_decref(*models);
+        *models = NULL;
+    }
+    return rc;
 }
 
 int
