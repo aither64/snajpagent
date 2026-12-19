@@ -601,7 +601,7 @@ endif
 	python3 tests/test_stream_completion.py ./$(BIN)
 	python3 tests/test_session_states.py ./$(BIN)
 	python3 tests/test_session_status_protocol.py ./$(BIN)
-	python3 tests/test_resume_options.py ./$(BIN)
+	python3 tests/test_resume_options.py ./$(BIN) $(if $(filter 0,$(WITH_VM)),--without-vm,)
 	python3 tests/test_store_conversion.py ./$(BIN)
 	python3 tests/test_store_optimization.py ./$(BIN)
 	./tests/test_provider_retry

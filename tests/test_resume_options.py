@@ -15,13 +15,13 @@ import threading
 from pathlib import Path
 
 # The imported view fixture consumes its executable argument during import.
-ARGUMENTS = sys.argv[1:]
+ARGUMENTS = [arg for arg in sys.argv[1:] if arg != "--without-vm"]
 
 import tmux_terminal as harness
 from store_history import create_legacy, journal_paths, read_events
 from test_remote_terminal import RemoteProcess
 from test_session_listing import append_event
-from test_session_view import View
+from test_session_view import OMITTED, View
 
 
 def check_model_none(binary):
@@ -284,7 +284,9 @@ def check_hosted_rename_resume(binary):
                     sid = next((state / "sessions").iterdir()).name
                     journal, = journal_paths(state)
                     assert journal.read_bytes().startswith(before)
-                    if options != ["--no-listen", "--no-client"]:
+                    if OMITTED:
+                        assert not (journal.parent / "view.sock").exists()
+                    elif options != ["--no-listen", "--no-client"]:
                         view = View(journal.parent)
                         try:
                             view.until('state', lambda message: any(
