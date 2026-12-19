@@ -64,7 +64,7 @@ snag_mcp_snapshot(struct snag_mcp *client, int dir, const char *turn, bool write
             server->generation = (uint64_t)json_integer_value(json_object_get(saved, "generation"));
             server->legacy = json_is_true(json_object_get(saved, "legacy"));
             const char *version = snag_mcp_string(saved, "version");
-            if (!snag_string_in(version, "2026-07-28 2025-03-26 2025-06-18 2025-11-25")) goto done;
+            if (!snag_string_in(version, SNAG_MCP_VERSIONS)) goto done;
             (void)snag_strcpy(server->version, sizeof(server->version), version);
         }
         rc = 1;

@@ -32,7 +32,10 @@ snag_mcp_open(int root_fd, struct snag_config *config)
         server->config = json_deep_copy(value);
         server->enabled = !json_is_false(json_object_get(value, "enabled"));
         server->dirty = true;
-        (void)snag_strcpy(server->version, sizeof(server->version), SNAG_MCP_CURRENT);
+        const char *version = snag_mcp_string(value, "protocol_version");
+        if (!*version) version = SNAG_MCP_CURRENT;
+        (void)snag_strcpy(server->version, sizeof(server->version), version);
+        server->legacy = strcmp(version, SNAG_MCP_CURRENT) != 0;
         if (!server->name || !server->config) goto fail;
         const char *url = snag_mcp_string(value, "url");
         if (!snag_mcp_url_valid(url)) {
@@ -42,6 +45,11 @@ snag_mcp_open(int root_fd, struct snag_config *config)
         json_t *identity = json_pack("[s,s,s,s,s]", name, url,
             snag_mcp_string(value, "resource"), snag_mcp_string(value, "issuer"),
             snag_mcp_string(value, "client_id"));
+        if (identity && json_is_true(json_object_get(value, "public_client")) &&
+            json_array_append_new(identity, json_string("public")) < 0) {
+            json_decref(identity);
+            identity = NULL;
+        }
         int hashed = identity ? snag_json_digest_bounded(identity, SNAG_CONFIG_FILE_MAX,
             server->binding, NULL) : -1;
         json_decref(identity);
@@ -303,7 +311,7 @@ call_remote(struct snag_mcp *client, const struct snag_response_item *call,
     uint64_t started = snag_monotonic_ms();
     int rc = snag_mcp_auth_refresh(client, server, pump, opaque);
     json_t *params = json_pack("{s:s,s:O}", "name", name, "arguments", call->arguments);
-    if (!rc && server->legacy && !server->session)
+    if (!rc && server->legacy && !server->metadata)
         rc = snag_mcp_initialize(server, pump, opaque);
     if (!rc && params) {
         rc = snag_mcp_rpc(server, "tools/call", params, headers, pump, opaque, &response, &sent);
