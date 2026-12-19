@@ -438,8 +438,8 @@ public text with the original writer's proof.
 On Linux, `--internal-history-v1 ABS_DOTDIR FULL_NATIVE_ID display` is a
 separate read-only reader for a retained fixed gateway lead with an original
 subscription fallback. The supervisor must authenticate the original
-writer and ordinary input issuances, including the absence of private input
-and additional masking sources, through publication.
+writer and the complete ordered input issuances and masking sources
+through publication.
 
 The private setup has `config`, `config_sha256`, `auth_dir`, `auth_directory`,
 `auth_revision_sha256` and `initial_seq`. The supervisor supplies the lowercase
@@ -464,10 +464,30 @@ order. Use the actual committed text after native slash handling. The
 supervisor proves the exact issued and accepted Steer against its owner,
 request, turn and journal record. Each line ends with a newline.
 
+For lead Messages with an accepted attached Direct, the private setup can
+include `private_inputs`, a sequence-ordered array of exact
+`{seq,private_input:{visible_bytes,literals}}` objects. The supervisor binds
+each annotation to the original accepted file claim and current catalog for
+the exact owner and input. For that Direct the issuance line is
+`file:<seq>:<predecessor_end>:<predecessor_sha256>:<wire_sha256>:<private_input_sha256>`.
+The helper validates the native annotation against the committed wire and
+requires every entry to be consumed in the pinned scan. The private setup
+retains its 32 KiB framing bound. Room, Startup peer and selected-objective
+reads use their own setup and request scopes.
+
+At each annotated input the reader adds the validated literals to both
+credential masks before projecting its visible caption. Subsequent
+display text retains the union. Earlier rows retain the masking verified
+at their own sequence. A proved file-only input carries an empty caption.
+Older scans validate the complete current input inventory while emitting
+the requested frozen page. The response carries the masked caption at
+the existing input event ID. The supervisor joins attachment metadata
+and rechecks access separately before publishing.
+
 The `protected_public_page` response echoes the request and identifies the
 exact `page_watermark` at the frozen `through` ancestor. Rows have stable
 native IDs and masked user, assistant or refusal text. User rows carry
-the input event ID and exact committed plain text after native masking.
+the input event ID and the committed text projection after native masking.
 A proved operator Steer uses `event/<seq>/steering_added` and the same
 masking. Room uses the same witness digest and includes channel rows only.
 The supervisor verifies accepted input custody and renders the native row.
