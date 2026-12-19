@@ -710,12 +710,54 @@ class ModelFallbackTests(unittest.TestCase):
         self.completed(2)
         self.assertEqual(self.models()[-1], 'host-model')
 
+    def disable_turn_retries(self):
+        config = self.owner.config
+        config.write_text(config.read_text().replace('[agent]\n', '[agent]\nmax_turn_retries=0\n'))
+        self.command('/configure', 'configuration reloaded:')
+
+    def test_temporary_fallback_failures_outlast_the_turn_budget(self):
+        self.disable_turn_retries()
+        self.command('/fallback fake/two-model/high')
+        fixture = self.owner.root / 'input.txt'
+        fixture.write_text('read exactly once')
+
+        def respond(handler, request, sequence):
+            if sequence == 1:
+                body = self.provider.function_body(sequence, 'once', 'read_file',
+                                                   {'path': str(fixture)})
+            elif sequence == 2:
+                return self.deny(handler, sequence)
+            elif sequence <= 5:
+                return self.deny(handler, sequence, yellow=True, code='rate_limit_exceeded')
+            elif sequence <= 8:
+                return self.provider.reply(handler, b'{}', 'application/json', status=503,
+                                           close_header=True)
+            else:
+                body = self.provider.response_body(sequence, 'worksheet recovered')
+            self.provider.reply(handler, body.encode(), close_header=True)
+
+        self.provider.runtime_handler = respond
+        child = self.owner.initial
+        child.output.clear()
+        os.write(child.master, b'Read the worksheet.\r')
+        child.until_after(b'Fallback for this API call:', '›'.encode(), 15)
+        self.assertEqual(self.models(), ['host-model'] * 2 + ['two-model'] * 7)
+        self.completed()
+        events = [event['type'] for event in self.owner.events()]
+        self.assertEqual(events.count('turn_recovery'), 2)
+        self.assertEqual(events.count('turn_fallback_started'), 1)
+        self.assertEqual(events.count('tool_started'), 1)
+        self.assertNotIn('turn_failed', events)
+        results = [item['output'] for item in self.provider.requests[-1]['body']['input']
+                   if item.get('type') == 'function_call_output']
+        self.assertTrue(any('read exactly once' in result for result in results))
+
     def test_ctrl_c_cancels_the_pending_fallback_after_overload(self):
         self.command('/fallback fake/two-model/high')
         self.command('/retry auto on', 'Automatic retry: ON')
         self.provider.runtime_handler = lambda handler, request, sequence: self.overload(handler)
         os.write(self.owner.initial.master, b'Finish the harmless worksheet fixture.\r')
-        self.owner.initial.until(b'Fallback overloaded; retrying the pending call', 10)
+        self.owner.initial.until(b'Fallback unavailable; retrying the pending call', 10)
         os.write(self.owner.initial.master, b'\x03')
         self.owner.wait_event('turn_interrupted')
         count = len(self.provider.requests)
@@ -751,6 +793,7 @@ class ModelFallbackTests(unittest.TestCase):
                               if event['type'] == 'turn_fallback_started']), 1)
 
     def resume_fallback(self):
+        self.disable_turn_retries()
         self.command('/fallback fake/two-model/high:100000')
 
         def respond(handler, request, sequence):
