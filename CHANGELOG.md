@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Accept a new Direct message after a failed turn closes on the idle owner.
+
 - Let a supervisor start a managed Fork with ordered, independent inherited
   conversations for the lead and each peer. Solo Direct keeps its existing
   IRC control when starting from inherited history.

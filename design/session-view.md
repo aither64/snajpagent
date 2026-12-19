@@ -364,6 +364,12 @@ it can advance the watermark. The owner rejects that stale request and
 retains the checkpoint alone.
 The operation preserves drafts and never falls through to steering or queueing.
 
+A committed terminal failure can be the latest event at the idle boundary.
+The next explicit Direct uses a fresh ID and compares that boundary through
+the ordinary append. The existing admission checks still govern work holds
+and unresolved work. The reducer clears the failure flag when the new turn
+starts.
+
 With the same capability, once the owner commits the cancellation and records
 the matching turn interruption, a controller can submit new input to that same
 live owner. Use a new request ID and the current idle watermark. Cancellation
