@@ -1341,6 +1341,7 @@ test_repeated_compaction_active_seam(struct snag_store *store, const char *cwd)
             char *request = json_dumps(projection.create_request.value, JSON_COMPACT);
             const char *text = request ? strstr(request, pending_text) : NULL;
             assert(text && !strstr(text + 1u, pending_text));
+            assert(strstr(request, "within the original scope. Interrupted turns"));
             if (kind == 2u) {
                 const char *partial = strstr(request, "partial output before correction");
                 assert(partial && !strstr(partial + 1u, "partial output before correction"));
