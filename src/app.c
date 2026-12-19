@@ -11524,6 +11524,12 @@ direct_input_refusal(struct app_state *app, bool submit_origin)
         return "direct submission reuses a fork identity";
 #endif
     resume_guard |= submit_origin && fork_resume_input(app);
+    bool timer_blocks_direct = false;
+    if (session->timer_id[0]) {
+        uint64_t now = snag_time_ms();
+        timer_blocks_direct = !now || session->timer_due_ms <= now ||
+            session->timer_due_ms > INT64_MAX;
+    }
     if (!owner_idle(app, resume_guard) ||
         (app->interrupt_requested &&
             (app->interrupt_requested != SNAG_INTERRUPT_CANCEL_CLOSED ||
@@ -11531,7 +11537,7 @@ direct_input_refusal(struct app_state *app, bool submit_origin)
         app->recovery_wait || session->policy_stopped ||
         session->response_open ||
         session->pending_queue_count || session->pending_steering_count ||
-        session->pending_call_count || session->process_count || session->timer_id[0] ||
+        session->pending_call_count || session->process_count || timer_blocks_direct ||
         app->queue_edit_id[0] || app->draft_content || snag_ui_active_goal_count(session))
         return "owner is busy";
     if (strcmp(snag_json_string(request, "session"), session->id) ||
