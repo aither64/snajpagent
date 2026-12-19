@@ -187,8 +187,13 @@ class SessionViewTests(unittest.TestCase):
                      '[model-limit gateway/configured-model]\nreasoning_efforts = ["high", "xhigh"]\n'
                      '[model-limit gateway/unlisted-*]\nreasoning_efforts = ["low"]\n')
             self.config.write_text(text)
-        binary = (TRANSPORT if self._testMethodName == 'test_submit_direct_on_supporting_standalone_owner'
-                  else BINARY)
+        if self._testMethodName == 'test_submit_direct_after_terminal_failure':
+            self.config.write_text(self.config.read_text().replace(
+                '[agent]\n', '[agent]\nmax_turn_retries = 1\n', 1))
+        binary = TRANSPORT if self._testMethodName in (
+            'test_submit_direct_on_supporting_standalone_owner',
+            'test_submit_direct_after_terminal_failure',
+        ) else BINARY
         self.prefix = [str(binary), '--config', str(self.config), '--dotdir',
                        str(self.root / 'state')]
         self.owner_options = []
@@ -1220,6 +1225,93 @@ class SessionViewTests(unittest.TestCase):
         self.assertEqual(len(self.provider.requests), 2)
         self.assertEqual(peer.draft(), draft)
         self.assertEqual(self.identity(), self.owner_identity)
+
+    @unittest.skipUnless(TRANSPORT.is_file(), 'standalone engine transport fixture required')
+    def test_submit_direct_after_terminal_failure(self):
+        original = 'original input with exhausted retries'
+        fresh = 'new question after the failure'
+        retrying = threading.Event()
+
+        def respond(handler, request, sequence):
+            if self.provider.latest_user(request) == original:
+                if sequence == 2:
+                    retrying.set()
+                    self.release.wait(8)
+                body = self.provider.event('response.failed', {'response': {'error': {
+                    'code': 'no_accounts', 'message': 'fixture provider unavailable',
+                }}})
+            else:
+                body = self.provider.response_body(sequence, 'new turn complete')
+            self.provider.reply(handler, body.encode(), close_header=True)
+
+        self.provider.runtime_handler = respond
+        self.detach()
+        peer = self.view(bind=True)
+        self.assertIn('submit_direct', peer.capabilities['features'])
+        observer = self.view()
+        old_cut = read_boundary(self.journal)
+        draft = peer.replace_draft(peer.draft()['revision'], 'unsent draft')['draft']
+        first = peer.direct_request(original, old_cut)
+        peer.send(**first)
+        first_receipt = peer.result(first['id'])
+        self.assertEqual((first_receipt['status'], first_receipt['event']),
+                         ('committed', 'input_received'))
+
+        recovery = self.wait_event('turn_recovery', first_receipt['seq'])
+        self.assertTrue(retrying.wait(5), 'provider retry did not begin')
+        blocked = peer.direct_request('must wait for the recovery', read_boundary(self.journal))
+        peer.send(**blocked)
+        blocked_receipt = peer.result(blocked['id'])
+        self.assertEqual((blocked_receipt['status'], blocked_receipt['seq']), ('rejected', 0))
+        self.assertIn('owner is busy', blocked_receipt['event'])
+        self.release.set()
+
+        failed = self.wait_event('turn_failed', recovery['seq'])
+        self.assertEqual(failed['data']['class'], 'provider')
+        state = observer.until('state', lambda row: not row['state']['active'] and
+                               row['state']['seq'] >= failed['seq'])['state']
+        current = {key: state[key] for key in ('seq', 'end', 'sha256')}
+        self.assertEqual(current, read_boundary(self.journal))
+        self.assertEqual(len(self.provider.requests), 2)
+        self.assertEqual(peer.draft(), draft)
+
+        old_generation = peer.generation
+        peer.send(type='detach', generation=old_generation)
+        peer.until('detached')
+        peer = self.view(bind=True)
+        self.assertEqual(peer.capabilities['instance'], first['instance'])
+        detached = peer.direct_request(fresh, current, generation=old_generation)
+        peer.send(**detached)
+        self.assertEqual(peer.until('error')['id'], detached['id'])
+        self.assertEqual(observer.receipt(detached['id'])['status'], 'unknown')
+        self.assertEqual(observer.receipt(first['id']), first_receipt)
+        self.assertEqual(observer.receipt(blocked['id']), blocked_receipt)
+
+        stale = peer.direct_request(fresh, old_cut)
+        peer.send(**stale)
+        stale_receipt = peer.result(stale['id'])
+        self.assertEqual((stale_receipt['status'], stale_receipt['seq']), ('rejected', 0))
+        self.assertEqual(read_boundary(self.journal), current)
+
+        request = peer.direct_request(fresh, current)
+        peer.send(**request)
+        settled = peer.result(request['id'])
+        self.assertEqual((settled['status'], settled['event'], settled['seq']),
+                         ('committed', 'input_received', current['seq'] + 1), settled)
+        self.assertEqual(settled['expected']['watermark'], current)
+        self.assertEqual(stale_receipt['event'], 'stale direct input frontier')
+        second = self.wait_event('turn_started', settled['seq'])
+        self.assertNotEqual(second['data']['turn_id'], failed['data']['turn_id'])
+        self.wait_event('turn_completed', second['seq'])
+        peer.send(**request)
+        self.assertEqual(peer.result(request['id']), settled)
+        self.assertEqual(observer.receipt(request['id']), settled)
+        self.assertEqual(peer.draft(), draft)
+        self.assertEqual(self.identity(), self.owner_identity)
+        self.assertEqual([call['latest'] for call in self.provider.requests],
+                         [original, original, fresh])
+        self.assertEqual([event['data']['text'] for event in self.events()
+                          if event['type'] == 'input_received'], [original, fresh])
 
     def test_lost_acknowledgement_is_queried_without_resubmission(self):
         self.detach()
