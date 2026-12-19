@@ -31,6 +31,7 @@
 #define SNAG_HISTORY_TIMING_REQUEST_BYTES 11u /* ,"timing":1 */
 #define SNAG_HISTORY_TIMING_REPLY_BYTES 160u
 #define SNAG_HISTORY_ACTIVITY_REQUEST_BYTES 13u /* ,"activity":1 */
+#define SNAG_HISTORY_TIMER_WAKES_REQUEST_BYTES 16u /* ,"timer_wakes":1 */
 #define SNAG_HISTORY_OBJECTIVE_REQUEST_BYTES 320u
 #define SNAG_HISTORY_FAILED_DIRECT_REQUEST_BYTES 1024u
 #define SNAG_HISTORY_ACTIVITY_REPLY_BYTES 160u
@@ -5213,8 +5214,8 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
         !snapshot_source_before(store, id, &identity, watermark.offset, &stamp)))
         goto done;
     if ((timer_wakes || future_timer) && (transfer || source->room || source->startup ||
-        failure || objective || (timer_wakes && !number_is(request, "timer_wakes", 1u)) ||
-        (future_timer && (timer_wakes || !number_is(request, "future_timer", 1u) ||
+        failure || (timer_wakes && !number_is(request, "timer_wakes", 1u)) ||
+        (future_timer && (objective || timer_wakes || !number_is(request, "future_timer", 1u) ||
             page->before || page->timed || page->sampled ||
             json_string_length(json_object_get(request, "input_sha256")) != SNAG_SHA256_HEX_LEN ||
             json_string_length(json_object_get(json_object_get(request, "watermark"), "sha256")) !=
@@ -5367,6 +5368,8 @@ run_display(struct snag_store *store, const char *dotdir, const char *id)
             SNAG_HISTORY_FORK_REQUEST_BYTES : SNAG_HISTORY_REQUEST_BYTES;
         if (number_is(request, "timing", 1u)) maximum += SNAG_HISTORY_TIMING_REQUEST_BYTES;
         if (number_is(request, "activity", 1u)) maximum += SNAG_HISTORY_ACTIVITY_REQUEST_BYTES;
+        if (number_is(request, "timer_wakes", 1u))
+            maximum += SNAG_HISTORY_TIMER_WAKES_REQUEST_BYTES;
         if (json_object_get(request, "goal_objective"))
             maximum += SNAG_HISTORY_OBJECTIVE_REQUEST_BYTES;
         rc = request && length < maximum ?
