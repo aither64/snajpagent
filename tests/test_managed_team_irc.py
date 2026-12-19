@@ -359,14 +359,17 @@ class ManagedTeamIRCTests(ManagedStartupTests):
 
         def respond(handler, body, sequence):
             if sequence == 1:
-                reply = provider.function_body(
-                    sequence, "create", "create_goal", {"objective": prompt})
+                reply = provider.functions_body(sequence, [
+                    ("list", "list_goals", {}),
+                    ("create", "create_goal", {"source": "current_request"}),
+                ])
             elif sequence == 2:
                 output, = [item["output"] for item in body["input"] if
                            item.get("type") == "function_call_output" and item["call_id"] == "create"]
-                goal = re.fullmatch(r"goal ([0-9a-f]{32}) started; .*", output).group(1)
-                reply = provider.function_body(sequence, "rewrite", "update_goal", {
-                    "action": "rewrite", "id": goal, "text": prompt})
+                started = re.fullmatch(r"goal ([0-9a-f]{32}) started; .*", output)
+                reply = (provider.function_body(sequence, "rewrite", "update_goal", {
+                    "action": "rewrite", "id": started.group(1), "source": "current_request"})
+                    if started else provider.response_body(sequence, "create was refused"))
             elif sequence == 3:
                 output, = [item["output"] for item in body["input"] if
                            item.get("type") == "function_call_output" and item["call_id"] == "rewrite"]
@@ -392,14 +395,23 @@ class ManagedTeamIRCTests(ManagedStartupTests):
         command(self, peer, RUN, CLIENT, 0, RUNNING)
         self.assertFalse(provider.requests)
         command(self, lead, RUN, HOST, 0, RUNNING)
+        deadline = time.monotonic() + 8
+        while not provider.requests and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertTrue(provider.requests)
+        self.assert_managed_goal_schema(provider.requests[0]["body"])
         self.assert_role_context(provider, "lead", 6)
         settled = view.until("state", lambda message: not message["state"]["active"] and
                              not message["state"]["active_goal_count"] and
                              message["state"]["goal_set_revision"] > receipt["seq"])["state"]
-        allowed = "operator enabled automatic goal maintenance"
+        allowed = "Automatic goals are enabled."
         for i, request_row in enumerate(provider.requests):
             self.assertEqual(i == 0, any(allowed in item.get("content", "") for item in
                              request_row["body"]["input"] if item.get("role") == "developer"))
+            if i:
+                create, = [tool for tool in request_row["body"]["tools"]
+                           if tool.get("name") == "create_goal"]
+                self.assertEqual(create["parameters"]["required"], ["objective"])
         denied, = [item["output"] for item in provider.requests[4]["body"]["input"] if
                    item.get("type") == "function_call_output" and item["call_id"] == "forbidden"]
         self.assertIn("unavailable for this turn", denied)
@@ -439,9 +451,11 @@ class ManagedTeamIRCTests(ManagedStartupTests):
 
         def respond_later(handler, body, sequence):
             if sequence == 7:
+                reply = provider.function_body(sequence, "later-list", "list_goals", {})
+            elif sequence == 8:
                 reply = provider.function_body(sequence, "later-create", "create_goal", {
-                    "objective": later_prompt})
-            elif sequence == 9:
+                    "source": "current_request"})
+            elif sequence == 10:
                 reply = provider.function_body(sequence, "later-complete", "update_goal", {
                     "action": "complete"})
             else:
@@ -454,10 +468,18 @@ class ManagedTeamIRCTests(ManagedStartupTests):
         view.send(**later)
         outcome = view.result(later["id"])
         self.assertEqual((outcome["status"], outcome["event"]), ("committed", "input_received"))
-        self.assert_role_context(provider, "lead", 10)
-        view.until("state", lambda message: not message["state"]["active"] and
-                   not message["state"]["active_goal_count"] and
-                   message["state"]["goal_set_revision"] > outcome["seq"])
+        self.assert_role_context(provider, "lead", 11)
+        for request_row in provider.requests[6:8]:
+            self.assert_managed_goal_schema(request_row["body"])
+        completed = view.until("state", lambda message: not message["state"]["active"] and
+                               not message["state"]["active_goal_count"] and
+                               message["state"]["goal_set_revision"] > outcome["seq"])["state"]
+        scope = view.goal_scope(completed)
+        goals = view.goal_page(scope)["goals"]
+        self.assertEqual(len(goals), 2)
+        newest, = [entry for entry in goals if entry["id"] != goal_id]
+        self.assertEqual(newest["status"], "completed")
+        self.assertEqual(view.goal_field(scope, newest["id"], "objective")["value"], later_prompt)
         command(self, lead, RELEASE, HOST, 0, RELEASED)
         command(self, peer, RELEASE, CLIENT, 1, RELEASED)
 
@@ -488,9 +510,26 @@ class ManagedTeamIRCTests(ManagedStartupTests):
         with closing(View(journal.parent)) as observer:
             self.assertEqual(observer.until("state")["state"][marker]["phase"], "held")
         self.assertEqual(restored[0].result(restored[0].submit("still held"))["status"], "rejected")
-        self.assertEqual(len(provider.requests), 10)
+        self.assertEqual(len(provider.requests), 11)
         command(self, restored, RELEASE, HOST, 0, RELEASED)
         command(self, peer, RELEASE, CLIENT, 2, RELEASED)
+
+    def assert_managed_goal_schema(self, body):
+        create, = [tool for tool in body["tools"] if tool.get("name") == "create_goal"]
+        rewrite, = [tool for tool in body["tools"] if tool.get("name") == "update_goal"]
+        parameters = create["parameters"]
+        self.assertFalse(parameters["additionalProperties"])
+        self.assertEqual(parameters["required"], ["source"])
+        self.assertEqual(set(parameters["properties"]), {"source"})
+        self.assertEqual(parameters["properties"]["source"]["enum"], ["current_request"])
+        self.assertEqual(rewrite["parameters"]["properties"]["source"]["enum"],
+                         ["current_request"])
+        self.assertFalse(rewrite["parameters"]["additionalProperties"])
+        self.assertIn("Required for rewrite",
+                      rewrite["parameters"]["properties"]["source"]["description"])
+        self.assertTrue(any("Automatic goals are enabled." in item.get("content", "") and
+                            "source=current_request" in item.get("content", "")
+                            for item in body["input"] if item.get("role") == "developer"))
 
     def test_managed_goal_requires_original_unsteered_request(self):
         lead = self.launch("lead", goal_policy=True, prompt="Inspect the build configuration.")
@@ -508,19 +547,30 @@ class ManagedTeamIRCTests(ManagedStartupTests):
                 reply = provider.function_body(sequence, "off-scope", "create_goal", {
                     "objective": "A peer's unrelated task"})
             elif sequence == 2:
-                reply = provider.response_body(sequence, "off-scope attempt finished")
+                reply = provider.functions_body(sequence, [
+                    ("competing-create", "create_goal", {"source": "current_request"}),
+                    ("competing-rewrite", "update_goal", {
+                        "action": "rewrite", "id": "0" * 32, "source": "current_request"}),
+                ])
             elif sequence == 3:
+                reply = provider.function_body(sequence, "crossed", "create_goal", {
+                    "source": "current_request", "objective": prompt})
+            elif sequence == 4:
+                reply = provider.response_body(sequence, "off-scope attempt finished")
+            elif sequence == 5:
+                reply = provider.response_body(sequence, "The build configuration is available.")
+            elif sequence == 6:
                 entered.set()
                 if not release.wait(5):
                     return
                 reply = provider.function_body(sequence, "mixed", "create_goal", {
-                    "objective": later_prompt})
+                    "source": "current_request"})
             else:
                 has_result = any(item.get("type") == "function_call_output" and
                                  item.get("call_id") == "mixed" for item in body["input"])
                 reply = (provider.response_body(sequence, "mixed attempt finished") if has_result
                          else provider.function_body(sequence, "mixed", "create_goal", {
-                             "objective": later_prompt}))
+                             "source": "current_request"}))
             provider.reply(handler, reply.encode(), close_header=True)
 
         provider.runtime_handler = respond
@@ -536,6 +586,20 @@ class ManagedTeamIRCTests(ManagedStartupTests):
         denied, = [item["output"] for item in provider.requests[1]["body"]["input"] if
                    item.get("type") == "function_call_output" and item["call_id"] == "off-scope"]
         self.assertIn("whole original operator request", denied)
+        for cycle, call in ((2, "competing-create"), (3, "crossed")):
+            denied, = [item["output"] for item in provider.requests[cycle]["body"]["input"]
+                       if item.get("type") == "function_call_output" and item["call_id"] == call]
+            self.assertIn("whole original operator request", denied)
+        self.assertEqual(view.goal_page(view.goal_scope(settled))["goals"], [])
+
+        question = view.direct_request("What is the current build configuration?",
+                                       {key: settled[key] for key in ("seq", "end", "sha256")})
+        view.send(**question)
+        answered = view.result(question["id"])
+        self.assertEqual(answered["status"], "committed")
+        settled = view.until("state", lambda message: not message["state"]["active"] and
+            message["state"].get("last_completed_response", {}).get("seq", 0) > answered["seq"]
+        )["state"]
         self.assertEqual(view.goal_page(view.goal_scope(settled))["goals"], [])
 
         later = view.direct_request(later_prompt,
@@ -550,7 +614,7 @@ class ManagedTeamIRCTests(ManagedStartupTests):
         settled = view.until("state", lambda message: not message["state"]["active"] and
             message["state"].get("last_completed_response", {}).get("seq", 0) > outcome["seq"]
         )["state"]
-        mixed = provider.requests[3:]
+        mixed = provider.requests[6:]
         self.assertTrue(any(peer_text in json.dumps(row["body"]["input"]) for row in mixed))
         denied, = [item["output"] for row in mixed for item in row["body"]["input"] if
                    item.get("type") == "function_call_output" and item["call_id"] == "mixed"]
@@ -580,16 +644,16 @@ class ManagedTeamIRCTests(ManagedStartupTests):
                 if not release.wait(5):
                     return
                 reply = provider.response_body(sequence, "first turn done")
-            elif sequence in (3, 5, 7, 9):
-                if sequence == 7:
+            elif sequence in (3, 5, 7, 9, 11):
+                if sequence == 9:
                     deciding.set()
                     if not changed.wait(5):
                         return
-                requested = ("Skip the build scripts." if sequence == 3 else
-                             f"Also check {provider.credential}." if sequence == 5 else amendment)
+                wording = ({"text": "Skip the build scripts."} if sequence == 3 else
+                           {"source": "current_request"})
                 reply = provider.function_body(sequence, f"rewrite-{sequence}", "update_goal", {
-                    "action": "rewrite", "id": goal_id, "text": requested})
-            elif sequence == 11:
+                    "action": "rewrite", "id": goal_id, **wording})
+            elif sequence == 13:
                 reply = provider.function_body(sequence, "block", "update_goal", {
                     "action": "block", "text": "wait for operator", "wait_for": "operator"})
             else:
@@ -625,7 +689,8 @@ class ManagedTeamIRCTests(ManagedStartupTests):
         with closing(View(journal.parent)) as observer:
             current = observer.until("state")["state"]
             for attempt, call_id in ((amendment, "rewrite-3"),
-                                     (f"Also check {provider.credential}.", "rewrite-5")):
+                                     (f"Also check {provider.credential}.", "rewrite-5"),
+                                     ("Also review " + "x" * 3988, "rewrite-7")):
                 previous = current["last_completed_response"]["seq"]
                 os.write(terminal.master, (attempt + "\r").encode())
                 current = observer.until("state", lambda envelope: not envelope["state"]["active"]
@@ -649,11 +714,11 @@ class ManagedTeamIRCTests(ManagedStartupTests):
             current = observer.until("state", lambda envelope: not envelope["state"]["active"] and
                 envelope["state"]["last_completed_response"]["seq"] > previous_response)["state"]
             rejected, = [item["output"] for item in provider.requests[-1]["body"]["input"] if
-                         item.get("type") == "function_call_output" and item["call_id"] == "rewrite-7"]
+                         item.get("type") == "function_call_output" and item["call_id"] == "rewrite-9"]
             self.assertIn("whole original operator amendment", rejected)
 
             os.write(terminal.master, (amendment + "\r").encode())
-            self.assert_role_context(provider, "lead", 12)
+            self.assert_role_context(provider, "lead", 14)
             final = observer.until("state", lambda envelope: not envelope["state"]["active"] and
                                    not envelope["state"]["active_goal_count"] and
                                    envelope["state"]["goal_set_revision"] >

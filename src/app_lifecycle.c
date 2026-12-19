@@ -653,17 +653,21 @@ snag_app_goal_tool(struct app_state *app, const struct snag_response_item *call,
         if (snag_goal_scope_active(&app->session))
             return tool_result(false, "Continue the assigned goal only in this turn.", result);
         const char *objective;
-        if (!snag_json_arg_keys(call->arguments, "objective", "", error, error_size) ||
+        if (app->managed_config_sha256) {
+            objective = snag_app_managed_goal_request(app, call, NULL);
+            if (!snag_app_managed_goal_intent(app, call, NULL, objective)) {
+                return tool_result(false, "Use source=current_request for the whole original "
+                    "operator request. Submit one goal call in an eligible response.", result);
+            }
+        } else if (!snag_json_arg_keys(call->arguments, "objective", "", error, error_size) ||
             !snag_json_arg_text(call->arguments, "objective", 1u, limit, false, &objective,
-                error, error_size) || !goal_text_valid(objective, limit) ||
-            (app->managed_config_sha256 && !snag_app_goal_wording_valid(app, objective)))
+                error, error_size) || !goal_text_valid(objective, limit)) {
             return tool_result(false, error[0] ? error : "invalid goal objective", result);
-        if (app->managed_config_sha256 &&
-            !snag_app_managed_goal_intent(app, NULL, objective)) {
-            return tool_result(false, "Use the whole original operator request on the first "
-                "response, without steering or other tools.", result);
         }
-        if (start_goal(app, objective, error, error_size) < 0) return -1;
+        app->managed_goal_call = call;
+        int rc = start_goal(app, objective, error, error_size);
+        app->managed_goal_call = NULL;
+        if (rc < 0) return -1;
         char message[128];
         (void)snprintf(message, sizeof(message),
             "goal %s started; automatic continuation is active",
@@ -671,9 +675,13 @@ snag_app_goal_tool(struct app_state *app, const struct snag_response_item *call,
         return tool_result(true, message, result);
     }
     const char *action;
-    if (!snag_json_arg_keys(call->arguments, "action", "id text wait_for", error, error_size) ||
+    const char *optional =
+        app->managed_config_sha256 ? "id text wait_for source" : "id text wait_for";
+    if (!snag_json_arg_keys(call->arguments, "action", optional, error, error_size) ||
         !snag_json_arg_text(call->arguments, "action", 1u, 8u, false, &action, error, error_size))
         return tool_result(false, error, result);
+    if (strcmp(action, "rewrite") && json_object_get(call->arguments, "source"))
+        return tool_result(false, "source is only valid for action=rewrite", result);
     if (app->managed_config_sha256 && (!strcmp(action, "resume") ||
             (!strcmp(action, "rewrite") && !snag_app_managed_model_goal(app)))) {
         return tool_result(false, maintenance_enabled ?
@@ -712,27 +720,30 @@ snag_app_goal_tool(struct app_state *app, const struct snag_response_item *call,
         if (snag_goal_scope_active(&app->session))
             return tool_result(false, "Keep the assigned goal's original scope.", result);
         const char *text = json_string_value(text_value);
-        if (!goal_text_valid(text, limit))
-            return tool_result(false, "new goal wording exceeds the configured limit or is invalid",
-                result);
         const char *prior = snag_json_string(goal, "prompt");
         struct snag_buf combined = {.max = limit + 1u};
         if (app->managed_config_sha256) {
-            if (!json_is_string(id_value) || !prior ||
+            text = snag_app_managed_goal_request(app, call, id);
+            if (!text || !prior ||
                 snag_buf_printf(&combined, "%s\n\n%s", prior, text) < 0 ||
                 snag_buf_terminate(&combined) < 0 ||
-                !snag_app_managed_goal_intent(app, id, (const char *)combined.data)) {
+                !snag_app_managed_goal_intent(app, call, id, (const char *)combined.data)) {
                 snag_buf_free(&combined);
-                return tool_result(false, "Use an exact active goal and the whole original "
-                    "operator amendment.", result);
+                return tool_result(false, "Use an exact active goal and source=current_request "
+                    "for the whole original operator amendment.", result);
             }
             text = (const char *)combined.data;
+        } else if (!goal_text_valid(text, limit)) {
+            return tool_result(false, "new goal wording exceeds the configured limit or is invalid",
+                result);
         } else if (!strcmp(text, prior)) {
             return tool_result(true, "goal wording is unchanged", result);
         }
         char old_id[33];
         memcpy(old_id, id, sizeof(old_id));
+        app->managed_goal_call = call;
         int rc = replace_goal(app, old_id, "model", text, error, error_size);
+        app->managed_goal_call = NULL;
         snag_buf_free(&combined);
         if (rc < 0) return -1;
         char message[160];
