@@ -3206,6 +3206,8 @@ the completed reply.
 After a failed turn closes, an idle owner can accept a new
 .B submit_direct
 at its current watermark. Use a fresh request ID.
+An idle owner can also accept Direct while a timer is scheduled for later.
+The timer keeps its deadline. A timer that is already due takes precedence.
 .PP
 Protected History may omit some tool markers from a long turn to keep your
 messages and the assistant’s replies.

@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Accept Direct on an idle owner while scheduled work is still in the future.
+
 - Let an opted-in managed lead create or amend a goal from the exact
   direct request, including in a later response or alongside other tools.
   Automatic creation skips wording that exactly matches an unfinished goal.

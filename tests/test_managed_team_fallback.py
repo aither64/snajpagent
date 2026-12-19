@@ -462,6 +462,92 @@ operator_nick = operator_{name}
                 size = int.from_bytes(batch[first:first + 8], "little")
                 yield json.loads(batch[first + 32:first + size])
 
+    def test_fresh_direct_preserves_future_timer_and_blocked_goal(self):
+        self.assert_direct_preserves_future_timer(recurring=False)
+
+    def test_fresh_direct_preserves_recurring_timer_and_blocked_goal(self):
+        self.assert_direct_preserves_future_timer(recurring=True)
+
+    def assert_direct_preserves_future_timer(self, *, recurring):
+        wait_event = ProtectedHistoryTests.wait_event
+        wake_text = "Resume the scheduled fixture work"
+
+        def respond(sequence):
+            if sequence == 2:
+                return tool_response(sequence, name="create_goal",
+                                     arguments={"source": "current_request"})
+            if sequence == 3:
+                return tool_response(sequence, name="update_goal", arguments={
+                    "action": "block", "text": "wait for fixture operator", "wait_for": "operator"})
+            if sequence == 4:
+                return tool_response(sequence, name="timer",
+                                     arguments={"delay_ms": 60000, "text": "superseded wake"})
+            if sequence == 5:
+                original = wait_event(self, journal, "timer_scheduled")
+                return tool_response(sequence, name="timer", arguments={
+                    "id": original["data"]["timer_id"], "delay_ms": 3000, "text": wake_text,
+                    "recurring": recurring})
+            return response(text=f"Timer fixture answer {sequence}")
+
+        self.server.runtime_response = respond
+        self.server.fixed_primary = True
+        lead = self.owner("lead", goal_policy=True, fixed_primary=True)
+        peer = self.owner("peer", peer=True)
+        view, journal, _, _, _, request, prompt, _ = lead
+        self.enable_goal_policy(view)
+        initial = view.result(view.submit(prompt, request=request))
+        self.assertEqual((initial["status"], initial["event"]), ("committed", "input_received"))
+        self.attach(lead, peer, 1, 1)
+        self.joined_room(lead)
+        command(self, peer, RUN, CLIENT, 0, RUNNING)
+        command(self, lead, RUN, HOST, 0, RUNNING)
+
+        def direct(text, state):
+            packet = view.direct_request(text, self.watermark(state))
+            view.send(**packet)
+            receipt = view.result(packet["id"])
+            self.assertEqual((receipt["status"], receipt["event"], receipt["seq"]),
+                             ("committed", "input_received", state["seq"] + 1), receipt)
+            return packet, receipt
+
+        original = self.idle_after_terminal(view, journal, initial)
+        _, schedule = direct("Track the fixture, block the goal, and set a timer", original)
+        settled = self.idle_after_terminal(view, journal, schedule)
+        scope = view.goal_scope(settled)
+        goal, = view.goal_page(scope)["goals"]
+        self.assertEqual(goal["status"], "blocked")
+        scheduled = [row for row in read_events(journal) if row["type"] == "timer_scheduled"]
+        self.assertEqual(len(scheduled), 2)
+        self.assertEqual(scheduled[0]["data"]["timer_id"], scheduled[1]["data"]["timer_id"])
+
+        stale = view.direct_request("An older cut must still be refused", self.watermark(original))
+        view.send(**stale)
+        refusal = view.result(stale["id"])
+        self.assertEqual((refusal["status"], refusal["event"], refusal["seq"]),
+                         ("rejected", "stale direct input frontier", 0))
+        packet, fresh = direct("One plain message before the timer", settled)
+        self.assertEqual(view.receipt(packet["id"]), fresh)
+        view.send(**packet)
+        self.assertEqual(view.result(packet["id"]), fresh)
+        first = wait_event(self, journal, "turn_completed", fresh["seq"])
+        wake = wait_event(self, journal, "input_received", first["seq"])
+        timer = scheduled[1]["data"]
+        self.assertEqual((wake["data"]["origin"], wake["data"]["timer_id"], wake["data"]["text"]),
+                         ("timer", timer["timer_id"], wake_text))
+        received = wake["data"]["received_at_ms"]
+        interval = timer.get("interval_ms", 0)
+        self.assertEqual(bool(interval), recurring)
+        self.assertGreaterEqual(received, timer["due_ms"])
+        next_due = received + interval - (received - timer["due_ms"]) % interval if interval else 0
+        self.assertEqual(wake["data"]["next_due_ms"], next_due)
+        self.idle_after_terminal(view, journal, wake)
+        events = read_events(journal)
+        self.assertEqual([row["seq"] for row in events if row["type"] == "input_received"
+                          and row["data"].get("origin") == "timer"], [wake["seq"]])
+        self.assertEqual([row["seq"] for row in events if row["type"] == "input_received"
+                          and row["data"]["text"] == packet["text"]], [fresh["seq"]])
+        self.assertFalse(any(row["type"] in ("timer_cancelled", "goal_resumed") for row in events))
+
     def test_fresh_direct_goal_after_settled_provider_failure(self):
         failed_prompt = "Check the first fixture configuration."
         goal_prompt = "Verify the next fixture configuration."
@@ -1852,6 +1938,8 @@ if __name__ == "__main__":
              ) if direct else (
         "test_exact_fallback_then_gateway_and_covered_peer_cut",
         "test_fresh_direct_goal_after_settled_provider_failure",
+        "test_fresh_direct_preserves_future_timer_and_blocked_goal",
+        "test_fresh_direct_preserves_recurring_timer_and_blocked_goal",
         "test_gateway_solo_v1_fresh_direct_after_settled_provider_failure",
         "test_long_tool_turn_keeps_history_fallback_and_resume",
         "test_substantive_rows_keep_the_projection_limit",
