@@ -8,6 +8,9 @@
   refreshing the `lmstudio` model catalog. Budget against the loaded instance
   by default, even when the model advertises a larger maximum.
 
+- Resume at home if a temporary project disappeared while the session was idle,
+  even when the previous task had a skill loaded.
+
 - Keep read-only mode and pinned guidance on one-shot `/retry` after a failed
   query. Escaped `//retry` starts a new request with literal text.
 

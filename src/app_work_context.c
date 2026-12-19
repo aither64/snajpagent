@@ -18,7 +18,8 @@ visit_bindings(const struct snag_session *session, bool leaving)
         json_t *entry = json_array_get(session->active_skills, i);
         if (snag_json_string(entry, "visit_id") || !snag_skill_binding_active(session, entry))
             continue;
-        bool returning = leaving && snag_skill_turn_binding(entry);
+        /* Startup recovery can end a visit before there is a new turn. */
+        bool returning = leaving && session->active_turn && snag_skill_turn_binding(entry);
         json_t *pin = returning ? json_copy(entry) : json_incref(entry);
         if (!pin || (returning && json_object_set_new(pin, "turn_id",
                 json_string(session->active_turn_id)) < 0) ||
