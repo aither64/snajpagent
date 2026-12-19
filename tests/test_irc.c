@@ -2429,22 +2429,23 @@ client_channel_state(struct snag_irc *client, struct capture *capture, snag_sock
         (const unsigned char *)capture->last_notice.text, strlen(capture->last_notice.text), true));
     snag_buf_free(&long_wire);
 
+    /* Observe each CASEMAPPING only after the agent link processed it. */
     send_text(agent_fd, ":fake 005 final CASEMAPPING=ascii :supported\r\n"
                         ":final!u@fake NICK :Attention[\r\n");
-    tick(client, 10u);
+    drain_ready(client, agent_fd, wire, sizeof(wire));
     assert(snag_irc_mentions_agent(client, "local", "@attention[ hello"));
     assert(!snag_irc_mentions_agent(client, "local", "@attention{ hello"));
     send_text(agent_fd, ":fake 005 Attention[ CASEMAPPING=rfc1459-strict :supported\r\n"
                         ":Attention[!u@fake NICK :Attention^\r\n");
-    tick(client, 10u);
+    drain_ready(client, agent_fd, wire, sizeof(wire));
     assert(snag_irc_mentions_agent(client, "local", "attention^: hello"));
     assert(!snag_irc_mentions_agent(client, "local", "attention~: hello"));
     send_text(agent_fd, ":fake 005 Attention^ CASEMAPPING=unrecognized :supported\r\n");
-    tick(client, 10u);
+    drain_ready(client, agent_fd, wire, sizeof(wire));
     assert(snag_irc_mentions_agent(client, "local", "Attention^: hello"));
     assert(!snag_irc_mentions_agent(client, "local", "attention^: hello"));
     send_text(agent_fd, ":fake 005 Attention^ -CASEMAPPING :supported\r\n");
-    tick(client, 10u);
+    drain_ready(client, agent_fd, wire, sizeof(wire));
     assert(snag_irc_mentions_agent(client, "local", "attention~: hello"));
     assert(!snag_irc_mentions_agent(client, "local", "attention^2: hello"));
     assert(!snag_irc_mentions_agent(client, "local", "éAttention^: hello"));
