@@ -513,6 +513,24 @@ turn leaves previously verified rows and their final selection available.
 Diagnostic text, correction instructions and incomplete terminal payloads
 stay inside the reader.
 
+#### Retained lead provider failure proof
+
+The fixed-gateway lead display helper accepts a private Newest proof
+request with `failed_direct:{seq,predecessor:{seq,end,sha256},wire_sha256}`.
+Set `through` to the current watermark's sequence and `before` to zero,
+with the complete input issuance digest. The supervisor supplies the
+prior accepted plain Direct and independently verifies its original owner
+and receipt. Earlier verified file annotations remain part of the digest.
+
+The reader matches the plain input, its predecessor and its admitted
+turn to a native provider failure. Independent read-only recovery
+checks the same physical EOF for settled work and pending checkpoint
+upkeep. The `protected_failed_direct` response contains the native
+`session`, exact `request` echo and `page_watermark`, plus `turn_id` and
+`failed_seq`. The latter refers to the failure itself and may precede a
+checkpoint receipt. This path supplies no conversation rows or failure
+diagnostic. Admission remains a separate supervisor operation.
+
 #### Retained public Team room
 
 The private display setup can bind a `room` with exactly `instance` and
