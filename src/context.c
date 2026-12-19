@@ -1853,14 +1853,19 @@ done:
 static int
 append_response_items(struct context_builder *builder, const json_t *items, const json_t *data)
 {
+    /* A completion with no public items is not a continuation boundary.
+     * Replaying its private reasoning makes failed retries grow without progress. */
+    size_t count = json_array_size(items);
+    if (!count) return 0;
+
     const char *scope = snag_json_string(data, "continuation_scope");
     bool scoped = builder->continuation_scope && scope &&
                   strcmp(builder->continuation_scope, scope) == 0 &&
                   json_array_size(json_object_get(data, "continuation")) != 0u;
     const json_t *continuation = scoped ? json_object_get(data, "continuation") : NULL;
     size_t cursor = 0u;
-    struct snag_response_graph graph = {.items = (json_t *)items,
-        .count = json_array_size(items)}; /* Borrowed validated journal items. */
+    /* Borrowed validated journal items. */
+    struct snag_response_graph graph = {.items = (json_t *)items, .count = count};
     int rc = -1;
 
     for (size_t i = 0; i <= graph.count; ++i) {
@@ -2632,7 +2637,8 @@ context_event(void *opaque, const struct snag_session *state, uint64_t seq, cons
                 usage.reasoning_known)) {
             uint64_t input = usage.input_known ? usage.input_tokens
                                                : builder->display_start.input_tokens;
-            uint64_t output = snag_response_usage_output_floor(&usage);
+            size_t end = json_array_size(builder->request_input);
+            uint64_t output = end != input_count ? snag_response_usage_output_floor(&usage) : 0u;
             builder->display_anchor = builder->display_start;
             builder->display_anchor.request_input_count = input_count;
             builder->display_input_measured = usage.input_known || builder->display_start_exact;
@@ -2641,9 +2647,7 @@ context_event(void *opaque, const struct snag_session *state, uint64_t seq, cons
                                           ? UINT64_MAX
                                           : input + output;
             /* Known output covers its items; missing input remains a byte estimate. */
-            builder->display_count = usage.output_known
-                                         ? json_array_size(builder->request_input)
-                                         : input_count;
+            builder->display_count = usage.output_known ? end : input_count;
         } else builder->display_anchor.valid = false;
         return rc;
     }

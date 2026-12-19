@@ -363,6 +363,8 @@ settings, and works after session resume. Starting another turn clears retry
 eligibility; active turns cannot be retried. Failures hint `/retry` in both
 views. Queued turns and paused goals stay paused. This uses ordinary durable
 turn events; retry eligibility is derived while replaying the session.
+Responses with no public items keep their original journal and usage records,
+but their provider-private continuation is excluded from reconstructed input.
 
 Refusal names are explicit: `cyber_policy`, `content_filter`,
 `content_policy_violation`, `misalignment_policy_violation`, `policy_violation`,

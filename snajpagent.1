@@ -4332,9 +4332,10 @@ share one line per status; terminal failures retain their error diagnostic.
 Provider errors and retry diagnostics stay in the operator rollout and session
 journal. Model requests, compaction and the model's history tool omit them.
 Your input, completed work and any model text received before the failure stay
-available. A provider account usage or spend limit ends automatic retries
-for ordinary turns. With automatic retry enabled, active goals wait and
-retry at a slower pace.
+available. A response containing only provider-private reasoning does not add
+that reasoning to subsequent requests. A provider account usage or spend limit
+ends automatic retries for ordinary turns. With automatic retry enabled,
+active goals wait and retry at a slower pace.
 Automatic retry counts and their original limit survive restart.  A successful
 actionable response or manual retry after terminal failure starts a fresh budget.
 Invalid local model/context settings wait for correction in interactive mode;

@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Keep retries from growing with provider-private reasoning from responses that
+  produced no user-visible output or tool call. This also applies after resume.
+
 - Discover loaded context windows, model maxima and reasoning options when
   refreshing the `lmstudio` model catalog. Budget against the loaded instance
   by default, even when the model advertises a larger maximum.
