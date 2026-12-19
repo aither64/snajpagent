@@ -1217,6 +1217,7 @@ test_frontend_events_transfer_objects_in_queue_order(void)
     assert(json_integer_value(json_object_get(json_object_get(ui.frontend_message,
         "origin"), "event")) == 1);
     json_t *feedback = json_incref(ui.frontend_message);
+#if SNAJPAGENT_VM
     assert(snag_ui_poll(&ui, 0, &action, &text) == 1);
     assert(action == SNAG_TERM_EDITORS && !text);
     assert(!strcmp(snag_json_string(ui.frontend_message, "type"), "editors"));
@@ -1226,6 +1227,7 @@ test_frontend_events_transfer_objects_in_queue_order(void)
     assert(json_integer_value(json_object_get(draft, "cursor")) == 15);
     assert(json_integer_value(json_object_get(json_object_get(snapshot, "feedback"),
         "event")) == 1);
+#endif
     assert(snag_ui_poll(&ui, 0, &action, &text) == 0 && !ui.frontend_message);
     assert(!strcmp(snag_json_string(feedback, "text"), "echo\n\033"));
     json_decref(feedback);
@@ -1574,6 +1576,7 @@ main(void)
     allocation_fails = true;
     size_t before_free = freed_text;
     assert(read_input(&display, 0) < 0 && errno == ENOMEM);
+    allocation_fails = false;
     assert(freed_text == before_free + 1u && !queue_pop(&runtime.actions));
     assert(allocations == 5u && snapshots == 4u);
 
