@@ -246,16 +246,25 @@ class Provider(BaseHTTPRequestHandler):
             return
         count = self.record(packet)
         if self.server.timer_text and self.path == GATEWAY_PATH and self.credential(False):
-            if count == 1:
+            stage = count
+            if self.server.timer_goal:
+                if count == 1:
+                    return self.reply(tool_response(count, name="create_goal",
+                        arguments={"objective": self.server.timer_goal}))
+                if count == 2:
+                    return self.reply(tool_response(count, name="update_goal", arguments={
+                        "action": "block", "text": "wait for fixture operator", "wait_for": "operator"}))
+                stage -= 2
+            if stage == 1:
                 return self.reply(tool_response(count, name="timer",
                     arguments={"delay_ms": 60000, "text": "superseded fixture timer"}))
-            if count == 2:
+            if stage == 2:
                 match = re.search(r"timer ([0-9a-f]{32}) scheduled", json.dumps(packet))
                 if match is None:
                     return self.send_error(500)
                 return self.reply(tool_response(count, name="timer",
                     arguments={"id": match[1], "delay_ms": 3000, "text": self.server.timer_text}))
-            return self.reply(response(text="Visible fixture reply" if count != 4 else
+            return self.reply(response(text="Visible fixture reply" if stage != 4 else
                 f"Timer reply echoes {self.server.timer_text}"))
         if self.server.display_compaction and self.credential(subscription=False):
             if self.path == GATEWAY_PATH + "/compact":
@@ -406,6 +415,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.held_prefix_items = 1
         self.server.direct_tool = "irc_state"
         self.server.timer_text = None
+        self.server.timer_goal = None
         self.server.direct_goal_objective = None
         self.server.direct_partial = False
         self.server.withdraw_after_tool = False
@@ -2274,6 +2284,76 @@ operator_nick = operator_{name}
         self.assertEqual([row["id"] for row in page["rows"] if row["role"] == "user"],
                          [f"event/{initial}/input_received", f"event/{sent['seq']}/input_received"])
 
+    def test_public_display_reads_blocked_goal_after_native_timer_wake(self):
+        self.assert_objective_after_timer(masked=False)
+
+    def test_public_display_holds_goal_matching_a_private_timer_prompt(self):
+        self.assert_objective_after_timer(masked=True)
+
+    def assert_objective_after_timer(self, *, masked):
+        wait_event = ProtectedHistoryTests.wait_event
+        goal_text = "Keep the synthetic goal while scheduled work runs"
+        timer_text = goal_text if masked else "Private timer objective fixture"
+        self.server.timer_goal = goal_text
+        self.server.timer_text = timer_text
+        lead = self.owner("lead", goal_policy=True, prompt=goal_text)
+        peer = self.owner("peer", peer=True)
+        view, journal, *_ = lead
+        self.enable_goal_policy(view)
+        initial = view.result(view.submit(lead[6], request=lead[5]))
+        self.assertEqual((initial["status"], initial["event"]), ("committed", "input_received"))
+        self.attach(lead, peer, 1, 1)
+        self.joined_room(lead)
+        command(self, peer, RUN, CLIENT, 0, RUNNING)
+        command(self, lead, RUN, HOST, 0, RUNNING)
+        setup = self.public_display_setup(journal, initial["seq"])
+        inputs = [f"{initial['seq']}:{digest(lead[6])}\n"]
+
+        first = wait_event(self, journal, "turn_completed", initial["seq"])
+        wake = wait_event(self, journal, "input_received", first["seq"])
+        self.assertEqual((wake["data"]["origin"], wake["data"]["next_due_ms"]), ("timer", 0))
+        terminal = wait_event(self, journal, "turn_completed", wake["seq"])
+        state = view.until("state", lambda envelope:
+            not envelope["state"]["active"] and
+            envelope["state"]["seq"] >= terminal["seq"])["state"]
+        bound = self.watermark(state)
+        scope = view.goal_scope(state)
+        row, = view.goal_page(scope)["goals"]
+        self.assertEqual(row["status"], "blocked")
+        self.assertEqual(view.goal_field(scope, row["id"], "objective")["status"], "unavailable")
+
+        selected = {key: row.get(key) for key in ("id", "revision", "status", "parent", "replaced_by")}
+        selected["goal_set_revision"] = scope["goal_set_revision"]
+        withheld = self.public_display(journal, setup, inputs, bound, goal_objective=selected)
+        self.assertEqual(withheld["type"], "coverage_hold")
+        reply = self.public_display(journal, setup, inputs, bound, goal_objective=selected,
+                                    timer_wakes=True)
+        if masked:
+            self.assertEqual(reply["type"], "coverage_hold")
+            self.assertNotIn(timer_text, json.dumps(reply))
+            return
+        self.assertEqual(reply["type"], "protected_goal_objective")
+        self.assertEqual(set(reply), {"type", "session", "request", "page_watermark", "objective"})
+        self.assertEqual(reply["objective"], goal_text)
+        self.assertNotIn(timer_text, json.dumps(reply))
+        self.assertNotIn(wake["data"]["timer_id"], json.dumps(reply))
+        for bad in (dict(selected, revision=row["revision"] + 1),
+                    dict(selected, id="f" * 32)):
+            self.assertEqual(self.public_display(journal, setup, inputs, bound,
+                                                 goal_objective=bad, timer_wakes=True)["type"],
+                             "coverage_hold")
+        self.assertEqual(self.public_display(journal, setup, [], bound, goal_objective=selected,
+                                             timer_wakes=True)["type"], "coverage_hold")
+        # The next batch header carries the exact anchor at the committed wake,
+        # before the owner admits it as a turn.
+        wake_end, next_batch = next((start, batch) for start, _, batch in journal_frames(journal)
+                                   if int.from_bytes(batch[24:32], "little") == wake["seq"] + 1)
+        pending = {"seq": wake["seq"], "end": wake_end, "sha256": next_batch[40:72].hex()}
+        self.assertEqual(self.public_display(journal, setup, inputs, pending, goal_objective=selected,
+                                             timer_wakes=True)["type"], "coverage_hold")
+        self.assertEqual(self.public_display(journal, setup, inputs, bound, goal_objective=selected,
+                                             future_timer=True)["type"], "coverage_hold")
+
     def test_retained_provider_failure_proof_and_ordinary_submit(self):
         self.server.long_tools = True
         self.server.long_tool_count = 1
@@ -2522,11 +2602,11 @@ operator_nick = operator_{name}
                        input_sha256=hashlib.sha256("".join(inputs).encode()).hexdigest())
         if future_timer:
             request["future_timer"] = 1
-        elif failed_direct is not None:
+        if failed_direct is not None:
             request["failed_direct"] = failed_direct
         elif goal_objective is not None:
             request["goal_objective"] = goal_objective
-        elif not before and "room" not in setup:
+        elif not future_timer and not before and "room" not in setup:
             request["timing"] = 1
         if activity:
             request["activity"] = 1
@@ -3171,6 +3251,8 @@ if __name__ == "__main__":
         "test_public_display_checks_steering_after_a_compacted_turn",
         "test_public_display_reads_earlier_page_after_provider_failure",
         "test_public_display_retains_send_after_native_timer_wake",
+        "test_public_display_reads_blocked_goal_after_native_timer_wake",
+        "test_public_display_holds_goal_matching_a_private_timer_prompt",
         "test_public_display_reads_frozen_page_after_overflow_and_cancel",
         "test_shared_renewal_retains_masked_chat_and_cold_proofs",
         "test_denial_never_uses_subscription",
