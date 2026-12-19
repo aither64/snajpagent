@@ -940,6 +940,33 @@ workdir_valid(
 }
 
 int
+snag_tools_patch_counts(const char *patch, const char *workdir, struct snag_patch_counts *counts)
+{
+    char *normalized = NULL;
+    struct line_vec lines = {0};
+    struct patch_set set = {0};
+    char error[128];
+    int rc = normalize_patch_text(patch, strlen(patch), &normalized, error, sizeof(error));
+    if (!rc) rc = split_lines(normalized, strlen(normalized), &lines);
+    if (!rc) rc = parse_patch_lines(lines.v, lines.n, workdir, &set, error, sizeof(error));
+    if (!rc) {
+        struct snag_patch_counts result = {0};
+        for (size_t i = 0u; i < set.count; ++i) {
+            switch (set.ops[i].type) {
+            case OP_ADD: ++result.added; break;
+            case OP_UPDATE: ++result.updated; break;
+            case OP_DELETE: ++result.deleted; break;
+            }
+        }
+        *counts = result;
+    }
+    patch_set_free(&set);
+    free(lines.v);
+    free(normalized);
+    return rc;
+}
+
+int
 snag_tools_apply_patch(const struct snag_response_item *call, const char *session_cwd,
     json_t **result, char *error, size_t error_size)
 {

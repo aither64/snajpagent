@@ -6394,9 +6394,9 @@ snag_history_scan_records(struct snag_history_scan *scan, size_t budget,
     return scan->cursor.next_seq == cut.history.through.next_seq ? 0 : 1;
 }
 
-int
-snag_history_scan_record(struct snag_history_scan *scan, uint64_t sequence,
-    struct snag_buf *scratch, struct snag_binary_record *record,
+static int
+history_scan_batch(struct snag_history_scan *scan, uint64_t sequence, struct snag_buf *scratch,
+    struct snag_binary_index_entry *entry, struct snag_binary_batch *batch,
     struct snag_binary_anchor *before, struct snag_binary_anchor *after)
 {
     struct snag_session *view = scan->view;
@@ -6405,18 +6405,59 @@ snag_history_scan_record(struct snag_history_scan *scan, uint64_t sequence,
         return snag_errno(ECANCELED);
     unsigned char root[32];
     if (snag_binary_index_tree_root(&binary->tree, root) < 0) return -1;
-    struct snag_binary_index_entry entry;
     int rc = snag_binary_index_read_verified(scan->index_fd, &binary->identity,
-        binary->tree.count, root, sequence, &entry);
+        binary->tree.count, root, sequence, entry);
     if (rc) return rc < 0 ? -1 : snag_errno(ENOENT);
-    struct snag_binary_batch batch;
-    if (snag_binary_batch_at(view->log_fd, binary->boundary.end, entry.batch_offset,
-            entry.batch_digest, scratch, &batch, before, after) < 0 ||
+    if (snag_binary_batch_at(view->log_fd, binary->boundary.end, entry->batch_offset,
+            entry->batch_digest, scratch, batch, before, after) < 0 ||
         after->next_seq > binary->boundary.next_seq || after->turns > binary->boundary.turns ||
         ((after->end == binary->boundary.end || after->next_seq == binary->boundary.next_seq) &&
             !binary_anchor_equal(after, &binary->boundary)))
         return snag_errno(EBADMSG);
+    return 0;
+}
+
+int
+snag_history_scan_record(struct snag_history_scan *scan, uint64_t sequence,
+    struct snag_buf *scratch, struct snag_binary_record *record,
+    struct snag_binary_anchor *before, struct snag_binary_anchor *after)
+{
+    struct snag_binary_index_entry entry;
+    struct snag_binary_batch batch;
+    if (history_scan_batch(scan, sequence, scratch, &entry, &batch, before, after) < 0)
+        return -1;
     return snag_binary_index_resolve(&entry, before, after, batch.data, batch.size, record);
+}
+
+int
+snag_history_scan_range(struct snag_history_scan *scan, uint64_t first, uint64_t end,
+    size_t *budget, snag_history_record_fn visit, void *opaque)
+{
+    if (!first || first >= end || end > scan->cursor.next_seq || !*budget)
+        return snag_errno(EINVAL);
+    struct snag_buf scratch = {.max = SNAG_BINARY_BATCH_MAX};
+    struct snag_binary_anchor before, after;
+    struct snag_binary_index_entry entry;
+    struct snag_binary_batch batch;
+    struct snag_binary_record record;
+    struct native_history_cut cut = {.history.remaining = *budget,
+        .visit = visit, .opaque = opaque, .budget = *budget};
+    int rc = history_scan_batch(scan, first, &scratch, &entry, &batch, &before, &after);
+    if (!rc) {
+        rc = snag_binary_index_resolve(&entry, &before, &after, batch.data, batch.size, &record);
+    }
+    if (!rc) rc = snag_binary_cursor_capture(&before, &after, &batch, first, &cut.accepted);
+    snag_buf_free(&scratch);
+    if (!rc) rc = native_history_pin(scan->view, &cut.history);
+    if (!rc) {
+        struct snag_binary_cursor work = cut.accepted;
+        rc = snag_binary_checkpoint_query_cursor_read(cut.history.fd, cut.history.index_fd,
+            &cut.history.through, &cut.history.available, &cut.history.frontier, end, &work,
+            native_history_cut_visit, native_history_cut_cancelled, &cut);
+    }
+    *budget = cut.history.remaining;
+    if (native_history_done(&cut.history, rc) < 0) return -1;
+    return cut.accepted.next_seq == end ? 0 : snag_errno(E2BIG);
 }
 
 static int
