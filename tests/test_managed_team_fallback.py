@@ -24,6 +24,7 @@ import uuid
 
 from store_history import journal_frames, read_boundary, read_events
 from test_history_helper import ProtectedHistoryTests, event_timestamp
+from test_history_snapshot import digest, private_digest
 from test_managed_irc import RELEASE, RELEASED
 from test_managed_team_irc import CLIENT, HOST, RUN, RUNNING, ManagedTeamIRCTests, command
 from test_provider_https import event, response, tool_response
@@ -282,7 +283,8 @@ class Provider(BaseHTTPRequestHandler):
                 return self.reply(self.server.page_budget_body if count == 1 else response())
             if self.server.long_tools:
                 if count == self.server.long_tool_start:
-                    return self.reply(long_tool_response(tools=self.server.long_tool_count))
+                    return self.reply(long_tool_response(tools=self.server.long_tool_count,
+                                                         text=self.server.long_tool_text))
                 if self.server.long_action == "cancel":
                     return self.reply_held_prefix()
                 if self.server.long_action == "fail":
@@ -295,7 +297,7 @@ class Provider(BaseHTTPRequestHandler):
                 self.server.gateway_seen.set()
                 if not self.server.gateway_release.wait(8):
                     return self.send_error(500)
-                return self.reply(response(text=f"Public final {CODEX_KEY} then {GATEWAY_KEY}"))
+                return self.reply(response(text=self.server.gateway_final_text))
             if self.server.direct:
                 tools = [tool.get("name") for tool in packet.get("tools", [])]
                 if tools != ["irc_send"]:
@@ -361,6 +363,8 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.long_tools = False
         self.server.long_tool_start = 1
         self.server.long_tool_count = 50
+        self.server.long_tool_text = None
+        self.server.gateway_final_text = f"Public final {CODEX_KEY} then {GATEWAY_KEY}"
         self.server.hosted_search = False
         self.server.display_compaction = False
         self.server.compacting_goal = None
@@ -1738,6 +1742,13 @@ operator_nick = operator_{name}
         if retained:
             self.assertEqual(self.role_snapshot(lead, current, anchor, setup=setup,
                                                 inputs=inputs[:-1])["type"], "coverage_hold")
+            private = dict(visible_bytes=0, literals=["/fixture/private-file"])
+            private_inputs = [dict(seq=accepted["seq"], private_input=private)]
+            file_line = f"file:{inputs[1].rstrip()}:{private_digest(private)}\n"
+            attached = self.role_snapshot(lead, current, anchor,
+                                          inputs=[inputs[0], file_line, inputs[2]],
+                                          setup=dict(setup, private_inputs=private_inputs))
+            self.assertEqual(attached, dict(type="coverage_hold", reason="contradiction", rows=[]))
         else:
             wrong = {"initial": dict(seq=initial, id=uuid.uuid4().hex)}
             self.assertEqual(self.role_snapshot(lead, current, wrong)["type"], "coverage_hold")
@@ -1915,6 +1926,12 @@ operator_nick = operator_{name}
                 dict(role="assistant", text="Peer fixture final.")]
         self.assertEqual(original["rows"], rows)
 
+        attached = dict(setup, private_inputs=[
+            dict(seq=bound["seq"], private_input=dict(visible_bytes=0,
+                                                     literals=["/fixture/private-file"])),
+        ])
+        self.assertEqual(transfer(bound, source=attached),
+                         {"type": "error", "code": "unavailable"})
         crossed = dict(startup=dict(startup, context_sha256="f" * 64))
         bad_witness = dict(setup, witness=dict(setup["witness"], sha256="0" * 64))
         for denied in (transfer(bound, origin=crossed), transfer(bound, source=bad_witness),
@@ -1958,6 +1975,129 @@ operator_nick = operator_{name}
 
     def test_public_display_reads_earlier_page_after_provider_failure(self):
         self.assert_public_display_retains_history(failed=True)
+
+    def test_public_display_keeps_verified_file_captions_and_masks(self):
+        self.server.long_tools = True
+        self.server.long_tool_count = 1
+        lead, _, initial, _ = self.start_team()
+        view, journal, *_ = lead
+        setup = self.public_display_setup(journal, initial)
+        inputs = [f"{initial}:{digest(lead[6])}\n"]
+        private_inputs = []
+        self.addCleanup(self.server.gateway_release.set)
+
+        def idle_after(seq):
+            return self.watermark(view.until("state", lambda envelope:
+                not envelope["state"]["active"] and
+                envelope["state"].get("last_completed_response", {}).get("seq", 0) > seq
+            )["state"])
+
+        def page(bound, **kwargs):
+            return self.public_display(journal, dict(setup, private_inputs=private_inputs),
+                                       inputs, bound, **kwargs)
+
+        def send(bound, text, annotation=None):
+            fields = {"private_input": annotation} if annotation else {}
+            request = view.direct_request(text, bound, **fields)
+            view.send(**request)
+            receipt = view.result(request["id"])
+            self.assertEqual((receipt["status"], receipt["event"]), ("committed", "input_received"))
+            seq = receipt["seq"]
+            self.assertEqual(seq, bound["seq"] + 1)
+            suffix = f"{seq}:{bound['end']}:{bound['sha256']}:{digest(text)}"
+            if annotation:
+                self.assertEqual(receipt["expected"]["private_input_sha256"],
+                                 private_digest(annotation))
+                private_inputs.append(dict(seq=seq, private_input=annotation))
+                inputs.append(f"file:{suffix}:{private_digest(annotation)}\n")
+            else:
+                inputs.append(suffix + "\n")
+            return seq
+
+        first = idle_after(initial)
+        earlier = self.public_display(journal, setup, inputs, first)
+        self.assertEqual(earlier["type"], "protected_public_page")
+        path, second, later = "/fixture/file-1", "/fixture/file-2", "/fixture/file-3"
+        caption = f"Read café {path}"
+        annotation = dict(visible_bytes=len(caption.encode()), literals=[path, second])
+        self.server.gateway_seen.clear()
+        self.server.gateway_release.clear()
+        with self.server.lock:
+            self.server.long_tool_start = 1 + sum(path == GATEWAY_PATH
+                                                   for path, _ in self.server.calls)
+            self.server.long_tool_text = f"Read {second} using {CODEX_KEY}"
+        self.server.gateway_final_text = f"Echo {path} and {second} and {GATEWAY_KEY}"
+        seq = send(first, f"{caption}\n[private fixture]\n{path}\n{second}", annotation)
+        self.assertTrue(self.server.gateway_seen.wait(7))
+
+        active = read_boundary(journal)
+        in_flight = page(active)
+        self.assertEqual(in_flight["type"], "protected_public_page", in_flight)
+        rows = self.display_messages(in_flight)
+        self.assertEqual(rows[:-2], self.display_messages(earlier))
+        attached = rows[-2]
+        self.assertEqual((attached["id"], attached["text"]),
+                         (f"event/{seq}/input_received", "Read café <redacted:secret>"))
+        self.assertEqual(rows[-1]["text"], "Read <redacted:secret> using <redacted:secret>")
+        self.assertTrue(any(row["text"] == "Tool finished" for row in in_flight["rows"]))
+        for bad in (None, [dict(seq=seq + 1, private_input=annotation)],
+                    [dict(seq=seq, private_input=dict(annotation, literals=[path]))]):
+            wrong = dict(setup, private_inputs=bad) if bad else setup
+            denied = self.public_display(journal, wrong, inputs, active)
+            self.assertEqual(denied, dict(type="coverage_hold", reason="unsupported", rows=[]))
+        crossed = dict(annotation, visible_bytes=len("Read café /".encode()))
+        crossed_setup = dict(setup, private_inputs=[dict(seq=seq, private_input=crossed)])
+        crossed_inputs = [inputs[0], inputs[-1].replace(private_digest(annotation),
+                                                        private_digest(crossed))]
+        self.assertEqual(self.public_display(journal, crossed_setup, crossed_inputs, active),
+                         dict(type="coverage_hold", reason="unsupported", rows=[]))
+        stale = [inputs[0], inputs[-1].replace(first["sha256"], "0" * 64)]
+        self.assertEqual(self.public_display(journal, dict(setup, private_inputs=private_inputs),
+                                             stale, active),
+                         dict(type="coverage_hold", reason="unsupported", rows=[]))
+
+        self.server.gateway_release.set()
+        closed = idle_after(seq)
+        reloaded = page(closed)
+        closed_rows = self.display_messages(reloaded)
+        self.assertEqual(closed_rows[:-1], rows)
+        self.assertEqual(closed_rows[-1]["text"],
+                         "Echo <redacted:secret> and <redacted:secret> and <redacted:secret>")
+        self.assertEqual(page(closed), reloaded)
+
+        self.server.gateway_final_text = f"Echo {later} and {path}"
+        file_only = send(closed, "[private fixture]\n" + later,
+                         dict(visible_bytes=0, literals=[later]))
+        second_cut = idle_after(file_only)
+        self.server.gateway_final_text = f"Keep masking {later} and {second}"
+        plain = send(second_cut, f"Plain follow-up quoting {later}")
+        latest = idle_after(plain)
+        newest = page(latest)
+        rows = self.display_messages(newest)
+        self.assertEqual(rows[:-4], closed_rows)
+        self.assertEqual([(row["role"], row["text"]) for row in rows[-4:]], [
+            ("user", ""),
+            ("assistant", "Echo <redacted:secret> and <redacted:secret>"),
+            ("user", "Plain follow-up quoting <redacted:secret>"),
+            ("assistant", "Keep masking <redacted:secret> and <redacted:secret>"),
+        ])
+        self.assertEqual(rows[-4]["id"], f"event/{file_only}/input_received")
+        older = page(latest, frozen=closed, before=closed["seq"])
+        self.assertEqual(self.display_messages(older), closed_rows)
+        for checked in (in_flight, reloaded, newest, older):
+            wire = json.dumps(checked)
+            for literal in (path, second, later, "[private fixture]", "private_inputs"):
+                self.assertNotIn(literal, wire)
+
+        extra = dict(seq=latest["seq"] + 1, private_input=annotation)
+        unconsumed = self.public_display(journal,
+            dict(setup, private_inputs=[*private_inputs, extra]), inputs, latest)
+        self.assertEqual(unconsumed, dict(type="coverage_hold", reason="unsupported", rows=[]))
+        invalid_setup = {"type": "error", "code": "unavailable"}
+        for invalid in ([private_inputs[0], private_inputs[0]], private_inputs[::-1],
+                        [dict(seq=initial, private_input=annotation)]):
+            self.assertEqual(self.public_display(journal, dict(setup, private_inputs=invalid),
+                                                 inputs, latest), invalid_setup)
 
     def test_public_display_reads_frozen_page_after_overflow_and_cancel(self):
         self.assert_public_display_retains_history(failed=False, preview_items=101)
@@ -2624,6 +2764,7 @@ if __name__ == "__main__":
         "test_history_activity_counts_actual_tools_at_the_verified_cut",
         "test_strict_history_keeps_hosted_search_out_of_the_projection",
         "test_public_display_reads_active_and_closed_long_turn",
+        "test_public_display_keeps_verified_file_captions_and_masks",
         "test_public_display_reads_first_turn_during_compaction_with_team_steering",
         "test_compacted_public_display_reads_only_the_selected_goal_objective",
         "test_compacted_room_reads_the_same_public_stream_at_the_active_cut",
