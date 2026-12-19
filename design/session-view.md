@@ -509,10 +509,15 @@ the wording of an exact active unlocked goal in a protected direct Submit
 or terminal turn. Creation uses the whole original operator request as written.
 An amendment appends the whole new request after a blank line, preserving the
 previous wording. The full wording must pass the owner's protection unchanged.
-The change must come
-from the only tool in the first response, before any steering or other
-tool work. The owner checks the original input, policy, custody and any
-existing goal at commit. Only the operator can resume a paused goal.
+The advertised create and rewrite forms use `source: "current_request"`.
+The owner resolves the selector from its protected input and also accepts
+the earlier literal form when it exactly matches that input. A completed
+response may contain other tools alongside one goal call. Later response
+cycles remain eligible until the first successful creation or amendment.
+At commit the owner checks the current input and response, policy, custody,
+and any existing goal revision. Steering and newer model-visible IRC
+input revoke eligibility. Resumption of a paused or blocked goal requires
+an explicit operator action.
 
 An opted-in `goal_read` with `accounting: true` adds `token_budget`,
 `tokens_used` and `active_ms` for goals with managed accounting. Unavailable

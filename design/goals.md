@@ -103,6 +103,16 @@ prose never substitutes for a successful lifecycle call. A final response with
 live commands parks an interactive turn while input and output collection stay
 available; it does not complete the goal or discard handles.
 
+With active automatic-goal consent and current RUN on a fixed managed IRC v2
+lead, a protected direct request may authorize creation or an explicit scope
+amendment. `create_goal` takes `{"source":"current_request"}`.
+`update_goal` takes the same selector with `action: "rewrite"` and the exact
+active unlocked goal ID. Native code uses the original direct input as the
+objective or appends it to the saved wording after a blank line. The objective
+must meet the existing wording limits and masking checks. One successful
+creation or amendment is allowed per input. The goal call may accompany other
+tools in a completed response, including in a later cycle of that input.
+
 ## Continuation and recovery
 
 Every request projects all goals and states, including after compaction, minimal

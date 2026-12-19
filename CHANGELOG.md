@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Let an opted-in managed Full lead create or amend a goal from the exact
+  direct request, including in a later response or alongside other tools.
+
 - Accept a new Direct message after a failed turn closes on the idle owner.
 
 - Let a supervisor start a managed Fork with ordered, independent inherited

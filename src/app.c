@@ -820,6 +820,7 @@ snag_app_managed_model_goal(const struct app_state *app)
     const struct snag_protected_turn *turn = &app->protected_turn.turn;
     const json_t *input = app->protected_turn.input;
     const struct snag_session *session = &app->session;
+    uint64_t input_seq;
     return app->managed_irc_v2 && app->ui.goal_policy.phase == SNAG_GOAL_POLICY_ACTIVE &&
         app->ui.goal_policy.enabled && snag_app_managed_goal_room_ready(app) &&
         session->active_turn && !session->active_read_only && !session->active_queued &&
@@ -828,7 +829,8 @@ snag_app_managed_model_goal(const struct app_state *app)
         !app->shutdown_prepared && !snag_ui_interrupt_pending(&app->ui) &&
         !atomic_load(&pending_shutdown_signal) && app->protected_turn.enabled &&
         snag_string_in(turn->kind, "direct") && !strcmp(turn->turn, session->active_turn_id) &&
-        turn->cycle <= 1u && turn->input_seq &&
+        turn->input_seq && !turn->input_irc && !turn->cancelled &&
+        snag_json_integer_u64(input, "seq", &input_seq) == 0 && input_seq == turn->input_seq &&
         app->managed_goal_intent_used != turn->input_seq &&
         !session->pending_steering_count && !json_object_size(turn->steers) &&
         turn->last_irc_input < turn->input_seq && !app->irc_urgent.len &&
@@ -840,34 +842,87 @@ snag_app_managed_model_goal(const struct app_state *app)
 #endif
 }
 
+const char *
+snag_app_managed_goal_request(const struct app_state *app, const struct snag_response_item *call,
+    const char *goal_id)
+{
+#if defined(__linux__) && SNAJPAGENT_VM
+    const json_t *original = json_object_get(app->protected_turn.turn.input, "text");
+    const char *operator_text = json_string_value(original);
+    if (!call || !operator_text || strlen(operator_text) != json_string_length(original) ||
+        !snag_app_goal_wording_valid(app, operator_text))
+        return NULL;
+    const json_t *args = call->arguments;
+    if (goal_id) {
+        const char *id, *action;
+        if (strcmp(call->name, "update_goal") ||
+            !snag_json_arg_text(args, "id", SNAG_ID_HEX_LEN, SNAG_ID_HEX_LEN, false,
+                &id, NULL, 0u) ||
+            strcmp(id, goal_id) ||
+            !snag_json_arg_text(args, "action", 7u, 7u, false, &action, NULL, 0u) ||
+            strcmp(action, "rewrite"))
+            return NULL;
+    } else if (strcmp(call->name, "create_goal")) {
+        return NULL;
+    }
+
+    if (json_object_get(args, "source")) {
+        const char *source;
+        return snag_json_exact_keys(args, goal_id ? "action id source" : "source") &&
+            snag_json_arg_text(args, "source", 15u, 15u, false, &source, NULL, 0u) &&
+            !strcmp(source, "current_request") ? operator_text : NULL;
+    }
+    const char *keys = goal_id ? "action id text" : "objective";
+    const json_t *wait = json_object_get(args, "wait_for");
+    return snag_json_arg_keys(args, keys, goal_id ? "wait_for" : "", NULL, 0u) &&
+        (!wait || json_is_null(wait)) &&
+        json_equal(json_object_get(args, goal_id ? "text" : "objective"), original) ?
+        operator_text : NULL;
+#else
+    (void)app;
+    (void)call;
+    (void)goal_id;
+    return NULL;
+#endif
+}
+
 bool
-snag_app_managed_goal_intent(const struct app_state *app, const char *goal_id, const char *text)
+snag_app_managed_goal_intent(const struct app_state *app, const struct snag_response_item *call,
+    const char *goal_id, const char *text)
 {
 #if defined(__linux__) && SNAJPAGENT_VM
     const struct snag_protected_turn *turn = &app->protected_turn.turn;
     const struct snag_session *session = &app->session;
-    const json_t *original = json_object_get(turn->input, "text");
-    const char *operator_text = json_string_value(original);
-    uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
-    if (!snag_app_managed_model_goal(app) || turn->cycle != 1u || turn->response_open ||
-        session->pending_call_count != 1u || !session->pending_calls[0].started ||
-        session->pending_calls[0].finished || !text || !operator_text ||
-        strlen(operator_text) != json_string_length(original) ||
-        !snag_app_goal_wording_valid(app, text) ||
-        !protected_literal_unchanged(&app->protected_turn.secrets, text, deadline)) {
+    if (!snag_app_managed_model_goal(app) || !call || !turn->cycle || turn->response_open ||
+        turn->cycle != session->active_cycle ||
+        app->protected_turn.checked_dispatches != turn->cycle ||
+        !session->response_complete || session->response_outcome != SNAG_GRAPH_CALLS ||
+        strcmp(turn->response, session->active_response_id) ||
+        !json_is_true(json_object_get(turn->calls, call->call_id)))
         return false;
+
+    const struct snag_pending_call *goal_call = NULL;
+    for (size_t i = 0u; i < session->pending_call_count; ++i) {
+        const struct snag_pending_call *pending = &session->pending_calls[i];
+        if (!snag_string_in(pending->tool_name, "create_goal update_goal")) continue;
+        if (goal_call || strcmp(pending->call_id, call->call_id) ||
+            strcmp(pending->tool_name, call->name) || !pending->started || pending->finished)
+            return false;
+        goal_call = pending;
     }
-    if (!goal_id) {
-        return !strcmp(session->pending_calls[0].tool_name, "create_goal") &&
-            !strcmp(text, operator_text);
-    }
+
+    const char *operator_text = snag_app_managed_goal_request(app, call, goal_id);
+    uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
+    if (!goal_call || !operator_text || !snag_app_goal_wording_valid(app, text) ||
+        !protected_literal_unchanged(&app->protected_turn.secrets, text, deadline))
+        return false;
+    if (!goal_id) return !strcmp(text, operator_text);
     const json_t *goal = snag_goal_find(session, goal_id);
     const char *prior_text = snag_json_string(goal, "prompt");
     if (!prior_text) return false;
     size_t prior_length = strlen(prior_text);
     uint64_t prompt_seq;
-    return !strcmp(session->pending_calls[0].tool_name, "update_goal") &&
-        app->ui.goal_set_revision < turn->input_seq &&
+    return app->ui.goal_set_revision < turn->input_seq &&
         snag_json_integer_u64(goal, "prompt_seq", &prompt_seq) == 0 &&
         prompt_seq && prompt_seq < turn->input_seq &&
         json_integer_value(json_object_get(goal, "status")) == SNAG_GOAL_ACTIVE &&
@@ -876,6 +931,7 @@ snag_app_managed_goal_intent(const struct app_state *app, const char *goal_id, c
         !strcmp(text + prior_length + 2u, operator_text);
 #else
     (void)app;
+    (void)call;
     (void)goal_id;
     (void)text;
     return false;
@@ -1157,7 +1213,8 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     const char *rewrite_id = model_rewrite ? snag_json_string(data, "goal_id") : NULL;
     bool model_goal = app->managed_config_sha256 && !app->managed_goal_command &&
         (!strcmp(type, "goal_started") || rewrite_id) &&
-        snag_app_managed_goal_intent(app, rewrite_id, snag_json_string(data, "prompt"));
+        snag_app_managed_goal_intent(app, app->managed_goal_call, rewrite_id,
+            snag_json_string(data, "prompt"));
     bool starts_managed_goal = app->managed_config_sha256 && !strcmp(type, "turn_started") &&
         snag_string_in(snag_json_string(data, "input_kind"), "goal");
     if (app->managed_initial_sha256 && !snag_string_in(type, "session_named session_options") &&
