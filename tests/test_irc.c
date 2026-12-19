@@ -233,11 +233,10 @@ drain(snag_socket fd, char *out, size_t size)
 }
 
 static void
-wait_wire(
-    struct snag_irc *server, snag_socket fd, char *wire, size_t wire_size, const char *expected)
+wait_wire_until(struct snag_irc *server, snag_socket fd, char *wire, size_t wire_size,
+    const char *expected, uint64_t deadline)
 {
     size_t used = 0;
-    uint64_t deadline = snag_monotonic_ms() + 1000u;
     for (;;) {
         tick(server, 1u);
         used += drain(fd, wire + used, wire_size - used);
@@ -249,6 +248,13 @@ wait_wire(
         snag_socket_event ready = {fd, SNAG_NET_READ, 0};
         assert(snag_socket_poll(&ready, 1u, 20) >= 0);
     }
+}
+
+static void
+wait_wire(
+    struct snag_irc *server, snag_socket fd, char *wire, size_t wire_size, const char *expected)
+{
+    wait_wire_until(server, fd, wire, wire_size, expected, snag_monotonic_ms() + 1000u);
 }
 
 static void
@@ -270,7 +276,9 @@ register_peer(struct snag_irc *server, snag_socket fd, const char *nick, bool ag
         agent ? SNAJPAGENT_NAME " agent" : "human");
     assert(n > 0 && (size_t)n < sizeof(input));
     send_text(fd, input);
-    wait_wire(server, fd, wire, wire_size, " BATCH -");
+    /* Registration must broadcast the join and mode and send every name
+     * before ending the history batch, even in a full room. */
+    wait_wire_until(server, fd, wire, wire_size, " BATCH -", snag_monotonic_ms() + 10000u);
 }
 
 static void
