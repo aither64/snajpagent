@@ -4821,7 +4821,6 @@ display_reply(struct display_page *page, const char *id, const json_t *request)
 static json_t *
 display_objective_reply(const struct display_page *page, const char *id, const json_t *request)
 {
-    if (!page->summary[0]) return NULL;
     const json_t *selection = json_object_get(request, "goal_objective");
     const char *selected_id = protected_id(selection, "id");
     const json_t *goal = snag_goal_find(page->goals, selected_id);

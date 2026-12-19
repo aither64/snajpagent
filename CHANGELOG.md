@@ -70,6 +70,9 @@
   backoff when automatic retry is enabled. Switching to fallback leaves the
   turn retry budget intact across restart.
 
+- Show the selected objective in protected managed gateway goal details
+  before the first compaction.
+
 - Keep masked public History readable after a model-facing response correction.
 
 - Show tool starts, finishes and per-turn counts in paired managed History.
