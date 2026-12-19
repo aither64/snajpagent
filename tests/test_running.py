@@ -173,20 +173,32 @@ class RunningCommands(unittest.TestCase):
                 {"action": "show", "id": f"finite-{index}"},
             ])
         calls.extend([{"action": "show", "id": "finite-0"}, {"action": "list"}])
-        # Give the owner time to observe the preceding child's natural exit.
-        requests = self.plan(provider, calls,
-            lambda index: time.sleep(.03) if index % 2 else None)
+        # A show can race natural exit. Repeat the observation, never the start.
+        def observe(index):
+            if not index or calls[index - 1]["action"] != "show":
+                return
+            shown = json.loads(self.outputs(requests[-1])[-1])
+            if shown["state"] == "running":
+                calls.insert(index, calls[index - 1])
+
+        requests = self.plan(provider, calls, observe)
         arguments = [BINARY, "--dotdir", str(self.dotdir), "--no-listen", "--no-client",
                      "-e", "--", "Retain completed jobs without keeping output writers open."]
-        # Allow debug-build headroom for 75 requests and durable journal checkpoints.
+        # Bound all observations, including debug builds with durable checkpoints.
         result = subprocess.run([sys.executable, "-c",
             "import os,resource,sys; resource.setrlimit(resource.RLIMIT_NOFILE,(64,64)); "
             "os.execv(sys.argv[1],sys.argv[1:])", *arguments], cwd=self.workspace,
             env=self.environment, input="", capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(requests), len(calls) + 1)
-        for index in range(36):
-            shown = json.loads(self.outputs(requests[2 * index + 2])[-1])
+        completed = []
+        for call, request in zip(calls[:-2], requests[1:]):
+            if call["action"] == "show":
+                shown = json.loads(self.outputs(request)[-1])
+                if shown["state"] != "running":
+                    completed.append(shown)
+        self.assertEqual(len(completed), 36)
+        for index, shown in enumerate(completed):
             self.assertEqual(shown["state"], "failed" if index % 2 else "exited")
             self.assertEqual(shown["exit_code"], index % 2 * 7)
             self.assertEqual(base64.b64decode(shown["output_base64"]),
