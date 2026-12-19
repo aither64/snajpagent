@@ -6,9 +6,6 @@
 #include "mcp.h"
 #include "sse.h"
 
-#define SNAG_MCP_CURRENT "2026-07-28"
-#define SNAG_MCP_LEGACY "2025-11-25"
-
 struct snag_mcp_server {
     char *name;
     json_t *config;

@@ -304,6 +304,9 @@ pricing. `/status` explains accounting; `?%` means usage is unknown.
 
 Configure Streamable HTTP tools with `[mcp NAME]`, an endpoint and registered OAuth
 client. Run `snajpagent mcp login NAME` and open the consent URL.
+For a registered public PKCE client, set `public_client = true` before login.
+If the server requires initialization but gives no version hint, set
+`protocol_version` to a supported 2025 revision, such as `2025-06-18`.
 `/configure` adopts the login in an existing session; `/mcp tools NAME` shows
 exact declarations and `/mcp status NAME` shows identity, scopes and diagnostics.
 Enabled servers expose supported tools for direct execution. Use `deny_tools`

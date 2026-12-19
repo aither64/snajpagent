@@ -13,6 +13,11 @@ normal input/cancellation path. URL validation requires HTTPS outside loopback;
 redirects never forward tokens or silently change the configured resource.
 Local stdio servers are outside this HTTP client design.
 
+By default discovery tries the stateless protocol first. A configured 2025
+`protocol_version` starts with `initialize` instead. The negotiated version
+applies after the handshake. A successful `notifications/initialized` completes
+that handshake even if the server does not issue a session ID.
+
 Catalogs are immutable during a turn. Discovery refreshes between turns, on expiry
 or after a list-change notification; explicit reload stages a replacement. Exact
 input schemas become function parameters. Full server declarations, including
@@ -41,6 +46,11 @@ Runtime tokens join the ordinary tool/provider redaction set, including older
 admitted values across explicit config reload. Credentials remain in memory and
 private OAuth storage; the frozen catalog and native journal contain no tokens.
 OAuth codes and tokens never enter a session command, prompt or event journal.
+
+`public_client = true` selects a registered public client even when shared issuer
+metadata lists only confidential clients. The token exchange uses no client
+secret. A public registration has a separate credential binding. Changing the
+initial transport revision does not change that binding.
 
 Qualification uses isolated HTTP/OAuth/SSE fixtures through the production CLI and
 model dispatch. The production matrix remains the portability contract. Live

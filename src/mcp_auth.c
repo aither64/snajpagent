@@ -273,6 +273,7 @@ discover(struct snag_mcp_server *server, snag_mcp_pump_fn pump, void *opaque,
     if (!snag_mcp_url_valid(issuer) || !*snag_mcp_string(server->config, "client_id"))
         return snag_errorf(server->error, sizeof(server->error),
             "configure client_id and its registered issuer before MCP login");
+    bool public_client = json_is_true(json_object_get(server->config, "public_client"));
     struct snag_mcp_http challenge = {0};
     json_t *protected = NULL;
     *metadata = NULL;
@@ -317,7 +318,7 @@ discover(struct snag_mcp_server *server, snag_mcp_pump_fn pump, void *opaque,
     }
     const json_t *methods = json_object_get(*metadata, "token_endpoint_auth_methods_supported");
     bool confidential = server->secret && *server->secret;
-    if (methods && ((!confidential && !array_has(methods, "none")) ||
+    if (methods && ((!confidential && !public_client && !array_has(methods, "none")) ||
         (confidential && !array_has(methods, "client_secret_basic") &&
             !array_has(methods, "client_secret_post")))) {
         rc = snag_errorf(server->error, sizeof(server->error),

@@ -457,7 +457,7 @@ snag_mcp_rpc(struct snag_mcp_server *server, const char *method, json_t *params,
         const json_t *supported = json_object_get(json_object_get(rpc_error, "data"), "supported");
         for (size_t i = 0u; i < json_array_size(supported); ++i) {
             const char *version = json_string_value(json_array_get(supported, i));
-            if (version && snag_string_in(version, "2025-03-26 2025-06-18 2025-11-25")) {
+            if (version && snag_string_in(version, SNAG_MCP_INITIALIZED)) {
                 (void)snag_strcpy(server->version, sizeof(server->version), version);
                 rc = 1;
                 goto done;

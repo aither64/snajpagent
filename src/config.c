@@ -801,14 +801,17 @@ parse_mcp(struct parse_state *state, const char *key, const char *value)
 {
     json_t *parsed = NULL;
     if (claim_key(state, key) < 0) return -1;
-    if (!strcmp(key, "enabled")) {
-        bool enabled;
-        if (parse_bool(value, &enabled) < 0) return -1;
-        parsed = json_boolean(enabled);
+    if (snag_string_in(key, "enabled public_client")) {
+        bool flag;
+        if (parse_bool(value, &flag) < 0) return -1;
+        parsed = json_boolean(flag);
     } else if (!strcmp(key, "timeout_ms")) {
         uint32_t timeout;
         if (parse_u32(value, 1u, INT_MAX, &timeout) < 0) return -1;
         parsed = json_integer(timeout);
+    } else if (!strcmp(key, "protocol_version")) {
+        if (!snag_string_in(value, SNAG_MCP_VERSIONS)) return snag_errno(EINVAL);
+        parsed = json_string(value);
     } else if (snag_string_in(key, "allow_tools deny_tools read_only_tools")) {
         parsed = snag_json_load_strict((const unsigned char *)value, strlen(value),
             SNAG_CONFIG_FILE_MAX, NULL, 0u);
@@ -830,7 +833,10 @@ parse_mcp(struct parse_state *state, const char *key, const char *value)
     } else {
         return snag_errno(EINVAL);
     }
-    return parsed ? json_object_set_new(state->mcp_server, key, parsed) : -1;
+    if (!parsed || json_object_set_new(state->mcp_server, key, parsed) < 0) return -1;
+    if (json_is_true(json_object_get(state->mcp_server, "public_client")) &&
+        json_object_get(state->mcp_server, "client_secret")) return snag_errno(EINVAL);
+    return 0;
 invalid:
     json_decref(parsed);
     return snag_errno(EINVAL);

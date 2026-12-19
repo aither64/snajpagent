@@ -183,7 +183,7 @@ int
 snag_mcp_initialize(struct snag_mcp_server *server, snag_mcp_pump_fn pump, void *opaque)
 {
     server->legacy = true;
-    if (!snag_string_in(server->version, "2025-03-26 2025-06-18 2025-11-25"))
+    if (!snag_string_in(server->version, SNAG_MCP_INITIALIZED))
         (void)snag_strcpy(server->version, sizeof(server->version), SNAG_MCP_LEGACY);
     free(server->session);
     server->session = NULL;
@@ -195,19 +195,21 @@ snag_mcp_initialize(struct snag_mcp_server *server, snag_mcp_pump_fn pump, void 
     json_decref(params);
     if (rc < 0) goto done;
     const char *version = snag_mcp_string(result, "protocolVersion");
-    if (!snag_string_in(version, "2025-03-26 2025-06-18 2025-11-25")) {
+    if (!snag_string_in(version, SNAG_MCP_INITIALIZED)) {
         rc = snag_errorf(server->error, sizeof(server->error), "unsupported MCP protocol version");
         goto done;
     }
     (void)snag_strcpy(server->version, sizeof(server->version), version);
-    json_decref(server->metadata);
-    server->metadata = json_incref(result);
-    json_decref(result);
-    result = NULL;
+    json_t *reply = NULL;
     params = json_object();
     rc = params ? snag_mcp_rpc(server, "notifications/initialized", params, NULL,
-        pump, opaque, &result, NULL) : -1;
+        pump, opaque, &reply, NULL) : -1;
     json_decref(params);
+    json_decref(reply);
+    if (!rc) {
+        json_decref(server->metadata);
+        server->metadata = json_incref(result);
+    }
 done:
     json_decref(result);
     return rc;
@@ -227,6 +229,9 @@ snag_mcp_catalog(struct snag_mcp_server *server, snag_mcp_pump_fn pump, void *op
     uint64_t timeout = (uint64_t)json_integer_value(json_object_get(server->config, "timeout_ms"));
     server->operation_deadline_ms = snag_monotonic_ms() + (timeout ? timeout : 60000u);
     if (!catalog || !filtered || !names || !cursors || !params) goto done;
+    if (server->legacy && !server->metadata && snag_mcp_initialize(server, pump, opaque) < 0) {
+        goto done;
+    }
     for (;;) {
         json_t *result = NULL;
         int called = snag_mcp_rpc(server, "tools/list", params, NULL, pump, opaque, &result, NULL);

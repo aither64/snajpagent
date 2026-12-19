@@ -53,6 +53,9 @@ class MCPServer:
         self.tokens = []
         self.tools = [TOOL]
         self.legacy = False
+        self.issue_session = True
+        self.legacy_error = None
+        self.initialize_version = '2025-06-18'
         self.sse = False
         self.disconnect = False
         self.duplicate = False
@@ -207,13 +210,15 @@ class MCPServer:
                     self.reply(401, {})
                     return
                 if owner.legacy and not self.headers.get('Mcp-Session-Id') and method != 'initialize':
-                    self.reply(400, b'')
+                    self.reply(400, {'jsonrpc': '2.0', 'id': request['id'],
+                                    'error': owner.legacy_error} if owner.legacy_error else b'')
                     return
                 if method == 'initialize':
                     self.reply(200, {'jsonrpc': '2.0', 'id': request['id'], 'result': {
-                        'protocolVersion': '2025-06-18', 'capabilities': {'tools': {'listChanged': True}},
+                        'protocolVersion': owner.initialize_version,
+                        'capabilities': {'tools': {'listChanged': True}},
                         'serverInfo': {'name': 'fixture', 'version': '1'}}},
-                        {'Mcp-Session-Id': 'fixture-session'})
+                        {'Mcp-Session-Id': 'fixture-session'} if owner.issue_session else {})
                     return
                 if method.startswith('notifications/'):
                     self.reply(202, b'')
@@ -355,6 +360,48 @@ class MCPTests(unittest.TestCase):
         self.assertEqual(self.server.requests[-2][1]['Mcp-Session-Id'], 'fixture-session')
         self.assertEqual(self.server.requests[-2][1]['MCP-Protocol-Version'], '2025-06-18')
 
+    def test_configured_legacy_protocol_initializes_before_discovery(self):
+        self.server.legacy = True
+        self.server.legacy_error = {'code': -32022, 'message': 'Unsupported protocol version',
+                                    'data': {'supported': [], 'requested': '2026-07-28'}}
+        self.policy = 'protocol_version = 2025-06-18\n'
+        self.write_config()
+        result = self.run_cli('tools', 'fixture')
+        self.assertIn(b'send.message', result.stdout)
+        posts = [(r[0], r[1]) for r in self.server.requests if isinstance(r[0], dict)]
+        self.assertEqual([r['method'] for r, _ in posts],
+                         ['initialize', 'notifications/initialized', 'tools/list'])
+        self.assertEqual(posts[0][0]['params']['protocolVersion'], '2025-06-18')
+        self.assertNotIn('_meta', posts[0][0]['params'])
+        self.assertNotIn('Mcp-Method', posts[0][1])
+        self.assertEqual(posts[-1][1]['MCP-Protocol-Version'], '2025-06-18')
+        self.assertEqual(posts[-1][1]['Mcp-Session-Id'], 'fixture-session')
+
+    def test_configured_modern_protocol_preserves_stateless_discovery(self):
+        self.policy = 'protocol_version = 2026-07-28\n'
+        self.write_config()
+        self.run_cli('tools', 'fixture')
+        self.assertEqual([r['method'] for r, _ in self.server.requests], ['tools/list'])
+        self.assertEqual(self.server.requests[0][1]['Mcp-Method'], 'tools/list')
+
+    def test_unknown_configured_protocol_refused_before_network(self):
+        self.policy = 'protocol_version = 2099-01-01\n'
+        self.write_config()
+        result = self.run_cli('tools', 'fixture', ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.server.requests, [])
+
+    def test_configured_legacy_rejects_unknown_negotiated_protocol(self):
+        self.server.legacy = True
+        self.server.initialize_version = '2099-01-01'
+        self.policy = 'protocol_version = 2025-06-18\n'
+        self.write_config()
+        result = self.run_cli('tools', 'fixture', ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'unsupported MCP protocol version', result.stderr)
+        posts = [r[0] for r in self.server.requests if isinstance(r[0], dict)]
+        self.assertEqual([r['method'] for r in posts], ['initialize'])
+
     def test_duplicate_catalog_refused(self):
         self.server.duplicate = True
         result = self.run_cli('tools', 'fixture', ok=False)
@@ -370,8 +417,11 @@ class MCPTests(unittest.TestCase):
         self.assertIn(b'send.message', result.stdout)
 
     def model_call(self, permitted=True, disconnect=False, sse=False, read_only=False,
-                   arguments=None, expected_schema=SCHEMA):
-        self.policy = ('read_only_tools' if read_only else 'allow_tools') + ' = ["send.message"]\n' if permitted else ''
+                   arguments=None, expected_schema=SCHEMA, policy=''):
+        self.policy = policy
+        if permitted:
+            key = 'read_only_tools' if read_only else 'allow_tools'
+            self.policy += key + ' = ["send.message"]\n'
         self.write_config()
         self.server.disconnect = disconnect
         self.server.sse = sse
@@ -426,6 +476,24 @@ class MCPTests(unittest.TestCase):
         result, _ = self.model_call(disconnect=True)
         self.assertEqual(result['status'], 'outcome_unknown', (result, self.server.calls))
         self.assertEqual(len(self.server.calls), 1)
+
+    def test_public_client_negotiates_once_without_session_id(self):
+        self.server.auth_methods = ['client_secret_post']
+        self.server.issue_session = False
+        self.policy = 'public_client = true\nprotocol_version = 2025-11-25\n'
+        self.write_config()
+        self.login()
+        self.server.oauth = True
+        result, _ = self.model_call(disconnect=True, policy=self.policy)
+        self.assertEqual(result['status'], 'outcome_unknown')
+        self.assertEqual(len(self.server.calls), 1)
+        posts = [r for r in self.server.requests if isinstance(r[0], dict)]
+        self.assertEqual([r['method'] for r, _ in posts],
+                         ['initialize', 'notifications/initialized', 'tools/list', 'tools/call'])
+        self.assertEqual(posts[0][0]['params']['protocolVersion'], '2025-11-25')
+        self.assertEqual(posts[-1][1]['MCP-Protocol-Version'], '2025-06-18')
+        self.assertNotIn('Mcp-Method', posts[-1][1])
+        self.assertNotIn('_meta', posts[-1][0]['params'])
 
     def test_sse_tool_result(self):
         result, _ = self.model_call(sse=True)
@@ -519,6 +587,74 @@ class MCPTests(unittest.TestCase):
     def test_oauth_login_accepts_fragmented_authorization_url(self):
         self.assertEqual(self.login(read_size=1), 0)
 
+    def test_public_pkce_client_with_confidential_only_server_metadata(self):
+        self.server.auth_methods = ['client_secret_post']
+        self.server.expires = 1
+        self.policy = 'public_client = true\n'
+        self.write_config()
+        self.login()
+        self.server.oauth = True
+        self.run_cli('tools', 'fixture')
+        requests = [fields for path, fields in self.server.tokens if path == '/token']
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0]['grant_type'], ['authorization_code'])
+        self.assertEqual(requests[1]['grant_type'], ['refresh_token'])
+        for fields, headers in zip(requests, self.server.token_headers):
+            self.assertEqual(fields['client_id'], ['fixture-client'])
+            self.assertEqual(fields['resource'], [self.server.url + '/mcp'])
+            self.assertNotIn('client_secret', fields)
+            self.assertNotIn('Authorization', headers)
+
+    def test_public_client_refuses_configured_secret_before_consent(self):
+        self.policy = 'client_secret = "fixture-client-secret"\npublic_client = true\n'
+        self.write_config()
+        result = self.run_cli('login', 'fixture', ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'invalid configuration', result.stderr)
+        self.assertNotIn(b'/authorize?', result.stderr)
+        self.assertEqual(self.server.tokens, [])
+
+    def test_public_client_retains_issuer_resource_and_pkce_validation(self):
+        self.policy = 'public_client = true\n'
+        self.write_config()
+        for field, value in [('issuer_override', 'https://evil.test'),
+                             ('resource_override', 'https://evil.test'), ('pkce', [])]:
+            with self.subTest(field=field):
+                before = getattr(self.server, field)
+                setattr(self.server, field, value)
+                result = self.run_cli('login', 'fixture', ok=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn(b'/authorize?', result.stderr)
+                self.assertEqual(self.server.tokens, [])
+                setattr(self.server, field, before)
+
+    def test_public_client_cached_grant_refuses_added_secret(self):
+        self.policy = 'public_client = true\n'
+        self.write_config()
+        self.login()
+        self.server.oauth = True
+        before = len(self.server.requests)
+        self.policy += 'client_secret = "fixture-client-secret"\n'
+        self.write_config()
+        result = self.run_cli('tools', 'fixture', ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'invalid configuration', result.stderr)
+        self.assertEqual(len(self.server.requests), before)
+        self.assertEqual(len(self.server.tokens), 1)
+
+    def test_public_client_grant_binding_is_separate_from_automatic_client(self):
+        self.policy = 'public_client = true\n'
+        self.write_config()
+        self.login()
+        self.server.oauth = True
+        self.run_cli('tools', 'fixture')
+        self.policy = ''
+        self.write_config()
+        result = self.run_cli('tools', 'fixture', ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'401', result.stderr)
+        self.assertEqual(len(self.server.tokens), 1)
+
     def test_oauth_pkce_refresh_and_logout(self):
         self.server.expires = 1
         self.login()
@@ -530,6 +666,14 @@ class MCPTests(unittest.TestCase):
         self.run_cli('logout', 'fixture')
         self.assertFalse(files[0].exists())
         self.assertEqual(self.server.tokens[-1][0], '/revoke')
+
+    def test_public_client_false_preserves_automatic_grant_binding(self):
+        self.login()
+        self.server.oauth = True
+        self.policy = 'public_client = false\n'
+        self.write_config()
+        self.run_cli('tools', 'fixture')
+        self.assertEqual(len(self.server.tokens), 1)
 
     def test_oauth_saved_grant_handles_clock_discontinuity(self):
         self.login()

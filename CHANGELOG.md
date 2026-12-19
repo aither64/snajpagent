@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- Set `protocol_version` to start MCP discovery with an initialization
+  handshake on servers that require it. Set `public_client = true` for a
+  registered public PKCE client when the issuer lists only confidential clients.
+
 - Show the requested tier and the provider's reported tier in `/status` and
   flag a mismatch without treating the reported label as proof of routing.
 

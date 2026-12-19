@@ -4980,6 +4980,12 @@ The CLI tools/status/reload commands perform bounded live discovery. CLI reload
 reports the catalog it loaded; /mcp reload controls a running session. A missing
 optional server withholds its tools and exposes a diagnostic through /mcp status.
 The provider and unrelated servers remain usable.
+.PP
+Discovery starts with the stateless protocol by default and initializes when the
+server advertises a supported initialized revision or requests initialization.
+For a server that requires initialization but supplies no usable version hint,
+set protocol_version = 2025-06-18 in that server's section. This starts the
+initialization handshake before discovery and uses the server's negotiated revision.
 .SS OAuth
 Login prints an authorization URL without opening a browser. Open the URL,
 check the displayed resource and scopes, and complete consent. The client accepts
@@ -4992,12 +4998,17 @@ Discovery checks protected-resource and authorization-server metadata, the exact
 issuer and resource, PKCE S256, random state, callback address and issuer response.
 HTTPS is required outside localhost/127.0.0.1/::1. Redirects are refused.
 A confidential client uses client_secret from the existing secret-source syntax.
+For a registered public PKCE client, set public_client = true. This selects
+unauthenticated token exchange even when shared issuer metadata lists only
+confidential-client methods; the registered client must support that exchange.
+Public clients reject client_secret. Issuer, resource and PKCE checks remain required.
 No client registration or credential import from other applications is performed.
 .PP
 Credentials live in the private mcp-auth directory under the application directory.
 Each binding includes the configured server name, endpoint, resource, issuer and
 client ID. Files require effective-user ownership and private access (0600 on
-POSIX; the equivalent private ACL on Windows). Refreshes are serialized across
+POSIX; the equivalent private ACL on Windows). Explicit public-client bindings
+are separate from automatic/confidential-client bindings. Refreshes are serialized across
 owners sharing a credential. A changed login requires /configure; a refresh keeps
 its original grant. Status distinguishes missing login, rejected grant, denied
 scope and transport/server failure. Logout removes local credentials and reports
@@ -5219,6 +5230,11 @@ Boolean; default true. False omits this server.
 .B url
 Required MCP Streamable HTTP endpoint; HTTPS or exact loopback HTTP.
 .TP
+.B protocol_version
+Initial protocol revision: 2026-07-28 (default), 2025-03-26, 2025-06-18 or
+2025-11-25. Selecting a 2025 revision initializes before discovery; the server may
+negotiate another supported 2025 revision. Changing this setting preserves the OAuth binding.
+.TP
 .B resource
 OAuth resource identifier. Default: url. Use the exact value advertised in
 protected-resource metadata, including its path and trailing slash.
@@ -5232,6 +5248,11 @@ Pre-registered OAuth client ID. Required for OAuth login.
 .B client_secret
 Optional confidential-client secret source: ${ENV}, quoted literal or file path,
 as with provider api_key. Private file paths keep secrets out of configuration.
+.TP
+.B public_client
+Boolean; default false. True explicitly selects a registered public PKCE client
+with unauthenticated token exchange and rejects client_secret. False retains
+automatic client-authentication selection from issuer metadata and configured secret.
 .TP
 .B scope
 Space-separated requested OAuth scopes. If absent, use the initial challenge's
