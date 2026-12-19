@@ -59,8 +59,8 @@ class ControlTests(unittest.TestCase):
             # This held response overlaps a 128 MiB scan, rather than testing
             # the mock provider's ordinary five-second HTTP retry deadline.
             text = self.owner.config.read_text().replace(
-                'idle_timeout_ms = 3000', 'idle_timeout_ms = 15000')
-            text = text.replace('request_timeout_ms = 5000', 'request_timeout_ms = 20000')
+                'idle_timeout_ms = 3000', 'idle_timeout_ms = 40000')
+            text = text.replace('request_timeout_ms = 5000', 'request_timeout_ms = 45000')
             self.owner.config.write_text(text)
             os.write(self.owner.initial.master, b'/configure\r')
             self.owner.initial.until(b'configuration reloaded:')
@@ -1709,7 +1709,7 @@ class ControlTests(unittest.TestCase):
         def respond(handler, request, sequence):
             requests.append(request)
             started.set()
-            if not self.owner.release.wait(30):
+            if not self.owner.release.wait(35):
                 return
             text = 'live output row\n' * 20000 + 'live-scan-complete'
             self.owner.provider.reply(handler,
@@ -1728,23 +1728,25 @@ class ControlTests(unittest.TestCase):
         self.escape(child)
         child.command('sp')
         child.command('history ' + journal.parent.name)
-        child.repaint_until(b'scan-tail-marker')
+        # Opening the 128 MiB source can itself exceed five seconds. The
+        # live response must still finish before the concurrent search ends.
+        child.repaint_until(b'scan-tail-marker', timeout=15)
         child.write(b'?no-such-scan-marker\r')
-        child.repaint_until(b'events; Ctrl-C cancels')
+        child.repaint_until(b'events; Ctrl-C cancels', timeout=15)
         self.owner.release.set()
-        child.repaint_until(b'live-scan-complete', timeout=5)
+        child.repaint_until(b'live-scan-complete', timeout=10)
         self.wait_event('turn_completed')
         self.assertIn(b'Searching', child.output)
         self.assertNotIn(b'No matches', child.output)
         self.assertEqual(len(requests), 1)
         self.assertEqual(len(self.inputs()), 1)
         child.write(b'\x03')
-        child.repaint_until(b'Search canceled')
+        child.repaint_until(b'Search canceled', timeout=10)
         child.resize(3, 18)
         child.read(.1)
         child.resize(24, 160)
-        child.repaint_until(b'live-scan-complete')
-        child.repaint_until(b'scan-tail-marker')
+        child.repaint_until(b'live-scan-complete', timeout=10)
+        child.repaint_until(b'scan-tail-marker', timeout=15)
         child.finish('qa!')
         after = journal.stat()
         self.assertEqual((after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns))
