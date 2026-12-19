@@ -405,8 +405,6 @@ class Child:
                 signal.pidfd_send_signal(self.owner_fd, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            os.close(self.owner_fd)
-            self.owner_fd = None
         if self.owner_identity is not None:
             pid = int(self.owner_identity.split()[0])
             if self.mac_owner_identity(pid) == self.owner_identity:
@@ -420,6 +418,15 @@ class Child:
             os.waitpid(self.pid, 0)
             self.pid = None
             os.close(self.fd)
+        if self.owner_fd is not None:
+            # Reaping the frontend does not release the owner's session lock.
+            # Wait for the pinned owner before the next --resume can attach.
+            try:
+                exited, _, _ = select.select([self.owner_fd], [], [], MIN_WAIT_S)
+                assert exited, "fixture owner did not exit after SIGKILL"
+            finally:
+                os.close(self.owner_fd)
+                self.owner_fd = None
 
 
 def test_native_attachment():
@@ -2733,7 +2740,11 @@ def test_input_survives_preparation_failure():
             assert accepted[0]["data"]["text"] == "ping"
             assert accepted[0]["data"]["read_only"] is True
             assert not any(e["type"] == "turn_started" for e in log)
+            pinned = child.owner_fd is not None
             child.kill()
+            if pinned:
+                with open(STATE_ROOT / session_id / "lock", "r+b") as lock:
+                    fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     finally:
         agents.rmdir()
     with Child(["--resume", session_id], ready=None) as resumed:
