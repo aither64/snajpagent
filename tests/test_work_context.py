@@ -140,6 +140,29 @@ class WorkContext(skills.SkillsCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("Working-directory recovery (", self.guidance(requests[0]))
 
+    def test_disappeared_visit_after_idle_resume(self):
+        provider = self.configured_provider()
+        role = self.project("architect")
+        self.skill(self.dotdir / "skills", "parent", body="PARENT-GUIDANCE")
+        requests = self.plan(provider, [
+            ("skills", {"action": "activate", "id": "parent"}),
+            ("work_context", {"action": "enter", "path": str(role), "task": "Design"}),
+            ("skills", {"action": "activate", "id": "architect"}),
+        ])
+        first = self.execute("Start the visit")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("PARENT-GUIDANCE", self.guidance(requests[-1]))
+        self.assertIn("ARCHITECT-GUIDANCE", self.guidance(requests[-1]))
+        role.rename(self.root / "moved")
+        requests = self.plan(provider, [])
+        result = self.execute("Start a fresh task", session=self.saved_session())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Changed to home:", result.stderr)
+        recovered = self.guidance(requests[0])
+        self.assertIn(f"cwd={self.home};", recovered)
+        self.assertNotIn("ARCHITECT-GUIDANCE", recovered)
+        self.assertNotIn("PARENT-GUIDANCE", recovered)
+
     def test_direct_switch_retires_role_skills_and_keeps_parent_return(self):
         provider = self.configured_provider()
         first, second = self.project("engineer"), self.project("debugger")
