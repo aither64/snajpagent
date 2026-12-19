@@ -875,7 +875,21 @@ snag_app_managed_goal_intent(const struct app_state *app, const struct snag_resp
     if (!goal_call || !operator_text || !snag_app_goal_wording_valid(app, text) ||
         !protected_literal_unchanged(&app->protected_turn.secrets, text, deadline))
         return false;
-    if (!goal_id) return !strcmp(text, operator_text);
+    if (!goal_id) {
+        if (strcmp(text, operator_text)) return false;
+        const json_t *objective = json_object_get(turn->input, "text");
+        const char *id;
+        const json_t *existing;
+        json_object_foreach(session->goals, id, existing) {
+            enum snag_goal_status status = (enum snag_goal_status)json_integer_value(
+                json_object_get(existing, "status"));
+            if (snag_goal_unfinished(status) &&
+                json_equal(json_object_get(existing, "prompt"), objective)) {
+                return false;
+            }
+        }
+        return true;
+    }
     const json_t *goal = snag_goal_find(session, goal_id);
     const char *prior_text = snag_json_string(goal, "prompt");
     if (!prior_text) return false;
