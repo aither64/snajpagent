@@ -103,6 +103,7 @@ struct provider_ctx {
     bool multipart;
     bool compact;
     bool compact_timed_out;
+    bool retry_exhausted;
     struct snag_buf *audio_output;
     char *location;
     size_t location_size;
@@ -777,6 +778,7 @@ perform_with_retry(
     CURLcode code = CURLE_OK;
     unsigned int retries = 0u;
 
+    ctx->retry_exhausted = false;
     if (retry_count) *retry_count = 0u;
     for (;;) {
         long request_size = 0;
@@ -818,9 +820,11 @@ perform_with_retry(
             ctx->compact_timed_out = true;
             break;
         }
-        if (!retry_allowed(ctx) || !retryable_attempt(ctx, code) ||
-            retries >= SNAG_PROVIDER_MAX_RETRIES)
+        if (!retry_allowed(ctx) || !retryable_attempt(ctx, code)) break;
+        if (retries >= SNAG_PROVIDER_MAX_RETRIES) {
+            ctx->retry_exhausted = true;
             break;
+        }
         {
             char reason[96];
             int wait_rc;
@@ -2124,6 +2128,7 @@ out:
                     ? ctx.stream.clarification_skipped : "terminal_policy");
         }
         failure->new_input = ctx.new_input;
+        failure->retryable = ctx.retry_exhausted;
         failure->retry_after_ms = ctx.retry_after_present ? ctx.retry_after_ms : 0u;
         redact_diagnostic(&ctx.secrets, failure->message, sizeof(failure->message));
     }

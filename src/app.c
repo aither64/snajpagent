@@ -5296,10 +5296,12 @@ interrupt_turn(struct app_state *app, const char *turn_id, const char *cause, bo
         error_size);
 }
 
+/* Only a failed turn attempt charges the durable recovery budget. Switching
+ * to fallback or backing off within that call leaves the current count intact. */
 static int
-record_response_failure(struct app_state *app, struct turn_retry *retry, const char *turn_id,
-    const char *response_id, unsigned int cycle, const char *class_name, const char *message,
-    json_t *partial, unsigned int retry_count,
+record_response_failure(struct app_state *app, uint64_t attempts, bool new_input,
+    const char *turn_id, const char *response_id, unsigned int cycle, const char *class_name,
+    const char *message, json_t *partial, unsigned int retry_count,
     const struct snag_provider_failure *provider_failure, char *error, size_t error_size)
 {
     if (!partial) partial = json_array();
@@ -5310,8 +5312,8 @@ record_response_failure(struct app_state *app, struct turn_retry *retry, const c
     if (data &&
         (snag_json_set_new(data, "policy_stopped", json_boolean(app->turn_policy_stopped)) < 0 ||
             snag_json_set_new(data, "turn_retry_attempts",
-                json_integer((json_int_t)(retry->attempts + 1u))) < 0 ||
-            snag_json_set_new(data, "new_input", json_boolean(retry->new_input)) < 0)) {
+                json_integer((json_int_t)attempts)) < 0 ||
+            snag_json_set_new(data, "new_input", json_boolean(new_input)) < 0)) {
         json_decref(data);
         data = NULL;
     }
@@ -5334,8 +5336,9 @@ fail_response(struct app_state *app, struct turn_retry *retry, const char *turn_
     json_t *partial, unsigned int retry_count, const char *cause,
     const struct snag_provider_failure *provider_failure, char *error, size_t error_size)
 {
-    return record_response_failure(app, retry, turn_id, response_id, cycle, class_name, message,
-               partial, retry_count, provider_failure, error, error_size) < 0 ||
+    return record_response_failure(app, retry->attempts + 1u, retry->new_input, turn_id,
+               response_id, cycle, class_name, message, partial, retry_count, provider_failure,
+               error, error_size) < 0 ||
             fail_turn(app, retry, turn_id, cause, class_name, message, error, error_size) < 0
         ? -1 : 0;
 }
@@ -5362,8 +5365,8 @@ start_turn_fallback(struct app_state *app, struct turn_retry *retry, const char 
     if (!partial) return -1;
     char message[256];
     (void)snag_strcpy(message, sizeof(message), error[0] ? error : "provider response failed");
-    if (record_response_failure(app, retry, turn_id, response_id, cycle, "provider", message,
-            partial, retry_count, failure, error, error_size) < 0 ||
+    if (record_response_failure(app, retry->attempts, false, turn_id, response_id, cycle,
+            "provider", message, partial, retry_count, failure, error, error_size) < 0 ||
         commit_event(app, "turn_fallback_started",
             json_pack("{s:s,s:s,s:s,s:s,s:s,s:I}", "turn_id", turn_id,
                 "provider", selected.provider->name, "model", selected.model, "effort",
@@ -6088,7 +6091,6 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
     bool continuing = app->session.active_turn;
     enum { FALLBACK_NONE, FALLBACK_PREPARE, FALLBACK_READY } fallback = FALLBACK_NONE;
     bool fallback_history_only = false;
-    bool fallback_from_overload = false;
     unsigned int next_cycle = continuing ? app->session.active_cycle + 1u : 1u;
     struct snag_credential credential;
     struct snag_response_graph graph;
@@ -6631,7 +6633,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             report_message = error[0] ? error : "response setup could not be persisted";
             goto fail;
         }
-        /* A completed fallback is a one-call override. A confirmed overload
+        /* A completed fallback is a one-call override. A temporary failure
          * can leave this same call pending without reopening the primary. */
         bool sent_with_fallback_history_only = fallback_history_only;
         fallback = FALLBACK_NONE;
@@ -6759,11 +6761,6 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 provider_retry_count, &provider_failure, error, sizeof(error));
             if (fallback_rc < 0) goto fail;
             if (fallback_rc > 0) {
-                fallback_from_overload =
-                    (!strcmp(provider_failure.code, "server_is_overloaded") ||
-                        !strcmp(provider_failure.type, "server_is_overloaded")) &&
-                    snag_provider_failure_retryable(provider_failure.http_status,
-                        provider_failure.code, provider_failure.type);
                 fallback = FALLBACK_PREPARE;
                 continue;
             }
@@ -6846,29 +6843,23 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             if (!app->stream_failed && provider_failure.new_input &&
                 snag_goals_status(&app->session) != SNAG_GOAL_ACTIVE)
                 retry->limit = retry->attempts;
-            /* An explicit, empty overload on the fallback means this call did
-             * not complete. Unlike an identical terminal rejection, repeating
-             * it later is useful; no accepted output or calls are replayed. */
-            if (fallback_call && fallback_from_overload && !classification.policy &&
-                !retry->new_input &&
-                !app->stream_failed && !app->stream_item_seen && !app->partial_count &&
-                !graph.count && snag_app_retry_allowed(app) &&
-                (!strcmp(provider_failure.code, "server_is_overloaded") ||
-                    !strcmp(provider_failure.type, "server_is_overloaded")) &&
-                snag_provider_failure_retryable(provider_failure.http_status,
-                    provider_failure.code, provider_failure.type)) {
-                if (record_response_failure(app, retry, turn_id, response_id, cycle,
-                        "provider", failure, partial, provider_retry_count, &provider_failure,
-                        error, sizeof(error)) < 0)
+            /* Keep the same call pending only when the last transport attempt
+             * was safe to retry. The primary may have failed differently. */
+            if (fallback_call && classification.fallback && provider_failure.retryable &&
+                !retry->new_input && !app->stream_failed && !app->stream_item_seen &&
+                !app->partial_count && !graph.count && snag_app_retry_allowed(app)) {
+                if (record_response_failure(app, retry->attempts, false, turn_id, response_id,
+                        cycle, "provider", failure, partial, provider_retry_count,
+                        &provider_failure, error, sizeof(error)) < 0)
                     goto fail;
-                (void)failure_notice(app, "Fallback overloaded; retrying the pending call", true);
+                (void)failure_notice(app, "Fallback unavailable; retrying the pending call", true);
                 int wait_rc = turn_recovery_wait(app, retry);
                 if (wait_rc < 0) goto fail;
                 if (wait_rc == 2) goto user_interrupted;
                 if (wait_rc == 0) {
                     if (commit_event(app, "turn_recovery",
                             snag_app_turn_failed_data(turn_id, "provider",
-                                "Retrying the overloaded fallback call."),
+                                "Retrying the pending fallback call."),
                             error, sizeof(error)) < 0)
                         goto fail;
                     fallback = FALLBACK_READY;

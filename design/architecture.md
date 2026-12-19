@@ -385,11 +385,13 @@ fallback-start event commits, the loop retains that selection through preparatio
 and consumes the override at `response_started`. Before the next call,
 `turn_model_changed` restores primary preferences, including when model identities
 match but context windows differ. Resume also restores primary before sending.
-With automatic retry enabled, if both the primary and fallback explicitly
-report `server_is_overloaded`, the fallback call stays pending if it produced
-no output or tool activity.
-The process retries the same fallback with cancellable backoff. Policy stops
-and other failures keep their existing behavior. Each separate primary call
+The transport reports whether its last attempt exhausted retries on a
+retryable failure. With automatic retry enabled and no output or activity,
+that signal keeps the same fallback pending with cancellable backoff and
+no attempt limit. The primary error need not match. Switching routes and
+retrying the pending call journal the existing turn retry count. Only a
+failed turn attempt consumes that budget. Policy stops remain terminal.
+Each separate primary call
 can select fallback again. The shared prompt refreshes at the same
 request boundary as credentials, capacity and provider selection. No alternate
 transport or credential path exists.

@@ -20,6 +20,7 @@ struct snag_provider_failure {
     enum snag_output_correction output_correction;
     char clarification_skipped[128];
     bool new_input;
+    bool retryable; /* Last transport attempt exhausted retries without unsafe activity. */
     uint32_t retry_after_ms;
 };
 

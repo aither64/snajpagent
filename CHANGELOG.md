@@ -55,8 +55,9 @@
   Policy refusals also close ordinary turns, including turns with active commands.
   Steering and retry cannot reopen a refused turn.
 
-- Retry a confirmed overload on the pending fallback route with cancellable
-  backoff when automatic retry is enabled.
+- Keep retrying a temporary fallback failure before output with cancellable
+  backoff when automatic retry is enabled. Switching to fallback leaves the
+  turn retry budget intact across restart.
 
 - Request the Ultrafast service tier with `/fast ultra` without changing the model
   or reasoning effort. `/fast on` selects regular Fast.

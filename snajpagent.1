@@ -3458,13 +3458,14 @@ default when the suffix is omitted. The primary context choice is preserved.
 The rollout and session journal retain the primary failure reason. If a response
 body is malformed, the diagnostic describes the failure without printing raw
 provider text. Automatic fallback operates independently of /retry auto.
-If both the primary and fallback report
-.B server_is_overloaded
-before any response output or tool activity on the fallback, the pending
-fallback call retries on the same route with increasing delays while automatic
-retry is enabled. Ctrl-C or
+With automatic retry enabled, a temporary fallback failure before output or
+other activity keeps the same call pending. Network interruptions, rate limits
+and temporary server failures can qualify even if the primary failed differently.
+Snajpagent retries the fallback with increasing delays and no attempt limit.
+Ctrl-C or
 .B /retry auto off
-stops the retry. This backoff is local to the running process.
+stops the retry. Switching to fallback and waiting for it leave the ordinary
+turn retry budget intact. Resume starts on the primary with that budget.
 Other fallback errors follow normal recovery or policy-stop handling. A separate
 primary API call can fall back again in the same turn. Each selected provider uses its
 configured credentials and access rules. Sessions using this feature require
@@ -4323,7 +4324,7 @@ For an unfinished active turn, request continuation at the next safe boundary.
 Pending input that failed preparation can also be retried.  Explicitly cancelled
 turns stay cancelled; retained completed or uncertain tool calls are never
 blindly executed again.  Paused queues and goals remain paused.
-With automatic retry enabled, ordinary turns retry failures up to
+With automatic retry enabled, ordinary turns retry failed attempts up to
 .B max_turn_retries
 additional times (default five), then display the manual retry hint. A repeated identical definitive provider rejection fails at once instead of replaying.
 Recovery progress appears as compact yellow status lines. Consecutive retries
@@ -4331,8 +4332,9 @@ share one line per status; terminal failures retain their error diagnostic.
 Provider errors and retry diagnostics stay in the operator rollout and session
 journal. Model requests, compaction and the model's history tool omit them.
 Your input, completed work and any model text received before the failure stay
-available. A provider account usage or spend limit stops automatic retries and
-pauses active goals. Resume the goal after provider access is restored.
+available. A provider account usage or spend limit ends automatic retries
+for ordinary turns. With automatic retry enabled, active goals wait and
+retry at a slower pace.
 Automatic retry counts and their original limit survive restart.  A successful
 actionable response or manual retry after terminal failure starts a fresh budget.
 Invalid local model/context settings wait for correction in interactive mode;
@@ -5350,8 +5352,9 @@ Additional automatic retries per consecutive failure sequence, 0 through
 ordinary automatic retries. A successful actionable response resets the count.
 The configured limit is captured at turn start, including an explicit
 .BR /retry .
-With automatic retry enabled, active goals ignore this limit and retain unlimited recovery. Paused and blocked
-goals keep their state while ordinary prompts retry.
+With automatic retry enabled, active goals recover without an attempt limit.
+Temporary failures of a pending fallback call also retry without this limit;
+see /fallback. Paused and blocked goals keep their state while ordinary prompts retry.
 .TP
 .B allow_model_change
 Permit the model to use the
