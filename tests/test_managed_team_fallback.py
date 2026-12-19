@@ -46,7 +46,8 @@ WATERMARK = ("seq", "end", "sha256")
 HOSTED_SEARCH_DETAIL = "private hosted search fixture detail"
 
 
-def long_tool_response(hosted_search=False, *, input_tokens=None, tools=50, text=None):
+def long_tool_response(hosted_search=False, *, input_tokens=None, tools=50, text=None,
+                       detail_tools=None):
     if input_tokens is None:
         input_tokens = 20000 if hosted_search else 1
     identifier = "fixture-many-tools"
@@ -65,8 +66,9 @@ def long_tool_response(hosted_search=False, *, input_tokens=None, tools=50, text
     body += event("response.output_item.done", output_index=0, item=message)
     items = [message]
     for ordinal in range(1, tools + 1):
+        name, arguments = detail_tools[ordinal - 1] if detail_tools else ("irc_state", {})
         item = {"id": f"tool-{ordinal}", "type": "function_call", "status": "completed",
-                "call_id": f"call-{ordinal}", "name": "irc_state", "arguments": "{}"}
+                "call_id": f"call-{ordinal}", "name": name, "arguments": json.dumps(arguments)}
         items.append(item)
         body += event("response.output_item.added", output_index=ordinal,
                       item=dict(item, status="in_progress", arguments=""))
@@ -284,7 +286,8 @@ class Provider(BaseHTTPRequestHandler):
             if self.server.long_tools:
                 if count == self.server.long_tool_start:
                     return self.reply(long_tool_response(tools=self.server.long_tool_count,
-                                                         text=self.server.long_tool_text))
+                                                         text=self.server.long_tool_text,
+                                                         detail_tools=self.server.detail_tools))
                 if self.server.long_action == "cancel":
                     return self.reply_held_prefix()
                 if self.server.long_action == "fail":
@@ -365,6 +368,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.long_tool_count = 50
         self.server.long_tool_text = None
         self.server.gateway_final_text = f"Public final {CODEX_KEY} then {GATEWAY_KEY}"
+        self.server.detail_tools = None
         self.server.hosted_search = False
         self.server.display_compaction = False
         self.server.compacting_goal = None
@@ -1069,7 +1073,15 @@ operator_nick = operator_{name}
 
     def test_history_activity_counts_actual_tools_at_the_verified_cut(self):
         self.server.long_tools = True
-        self.server.long_tool_count = 2
+        self.server.long_tool_count = 5
+        self.server.detail_tools = [
+            ("exec_command", {"command": "sed -n p /dev/null; printf tool-output-private; exit 7"}),
+            ("exec_command", {"command": "sed -n p /dev/null"}),
+            ("exec_command", {"command": "printf private-success-output"}),
+            ("read_file", {"path": f"{GATEWAY_KEY}.txt", "start_line": 2, "end_line": 4}),
+            ("apply_patch", {"patch": "*** Begin Patch\n*** Add File: private-patch-name.txt\n"
+                                     "+private-patch-body\n*** End Patch\n"}),
+        ]
         self.server.gateway_release.clear()
         lead, peer, initial, route = self.start_team()
         view, journal, *_ = lead
@@ -1088,14 +1100,55 @@ operator_nick = operator_{name}
         self.assertEqual((strict["rows"], strict["proofs"]), ([], []))
         working = strict["activity"]
         self.assertEqual(working["turn_id"], strict["timing"]["turn_id"])
-        self.assertEqual((working["assistant_messages"], working["tool_calls"]), (1, 2))
+        self.assertEqual((working["assistant_messages"], working["tool_calls"]), (1, 5))
         markers = working["tool_rows"]
-        self.assertEqual([row["text"] for row in markers], ["Tool started", "Tool finished"] * 2)
-        self.assert_row_timestamps(read_events(journal), dict(strict, rows=markers))
+        self.assertEqual([row["text"] for row in markers].count("Tool started"), 5)
+        self.assertEqual([row["text"] for row in markers].count("Tool finished"), 5)
+        events = {row["seq"]: row for row in read_events(journal)}
+        proposals = {item["call_id"]: item for event in events.values()
+                     if event["type"] == "response_completed" for item in event["data"]["items"]
+                     if item["kind"] == "tool_call"}
+        starts = {}
+        outcomes = set()
+        public_markers = []
+        for row in markers:
+            seq = int(row["id"].split("/")[1])
+            event = events[seq]
+            call = event["data"]["call_id"]
+            proposal = proposals[call]
+            name = proposal["name"]
+            if event["type"] == "tool_started":
+                starts[call] = seq
+            detail = {"name": name, "start_seq": starts[call]}
+            if name == "read_file":
+                detail["operation"] = {"start_line": 2, "end_line": 4}
+            if event["type"] == "tool_finished":
+                result = event["data"]["result"]
+                detail.update(status=result["status"], duration_ms=result["duration_ms"])
+                if result["status"] in ("succeeded", "failed"):
+                    detail["exit_code"] = result["exit_code"]
+                if name == "exec_command":
+                    outcomes.add((detail["status"], detail["exit_code"]))
+            self.assertEqual(row["tool"], detail)
+            shown = dict(detail)
+            if name == "exec_command" and proposal["arguments"]["command"] == "sed -n p /dev/null":
+                shown["operation"] = {"command_prefix": "sed"}
+            if name == "apply_patch":
+                shown["operation"] = {"added_files": 1, "updated_files": 0, "deleted_files": 0}
+            public_markers.append(dict(row, tool=shown))
+        self.assertTrue({("succeeded", 0), ("failed", 7)} <= outcomes)
+        self.assertNotIn("tool-output-private", json.dumps(strict))
+        self.assertNotIn("private-patch-name", json.dumps(strict))
+        self.assertNotIn("private-patch-body", json.dumps(strict))
+        self.assert_row_timestamps(list(events.values()), dict(strict, rows=markers))
         display = self.public_display(journal, setup, inputs, bound, activity=True)
         self.assertEqual(display["type"], "protected_public_page", display)
         self.assertEqual(display["activity"], dict(working, tool_rows=[]))
-        self.assertEqual([row for row in display["rows"] if row["role"] == "tool"], markers)
+        self.assertEqual([row for row in display["rows"] if row["role"] == "tool"], public_markers)
+        self.assertNotIn("tool-output-private", json.dumps(display))
+        self.assertNotIn("private-success-output", json.dumps(display))
+        self.assertNotIn("private-patch-name", json.dumps(display))
+        self.assertNotIn("private-patch-body", json.dumps(display))
         self.assertNotIn("activity", self.protected(lead, bound, anchor, live=True))
 
         self.server.gateway_release.set()
@@ -1109,7 +1162,7 @@ operator_nick = operator_{name}
         self.assertEqual([row for row in closed["rows"] if row["role"] == "tool"], markers)
         public = self.public_display(journal, setup, inputs, newest, activity=True)
         self.assertEqual(public["activity"], closed["activity"])
-        self.assertEqual([row for row in public["rows"] if row["role"] == "tool"], markers)
+        self.assertEqual([row for row in public["rows"] if row["role"] == "tool"], public_markers)
         self.assertEqual(self.protected(lead, newest, anchor, before=bound["seq"], activity=True),
                          {"type": "error", "code": "invalid"})
 
@@ -1119,6 +1172,9 @@ operator_nick = operator_{name}
         self.assertIsNone(empty["activity"])
         self.assertEqual(empty["rows"], [])
 
+        # The role's existing IRC operations remain marker-only.
+        self.server.detail_tools = None
+        self.server.long_tool_count = 2
         self.server.long_tool_start = 3
         self.server.gateway_seen.clear()
         self.server.gateway_release.clear()
@@ -1143,6 +1199,51 @@ operator_nick = operator_{name}
         peer_closed = self.protected(peer, self.watermark(peer_idle), startup, activity=True)
         self.assertEqual(peer_closed["activity"], dict(sample, assistant_messages=2, tool_rows=[]))
         self.assertTrue(all(row["role"] != "user" for row in peer_closed["rows"]))
+        self.assertTrue(all("tool" not in marker for marker in sample["tool_rows"]))
+
+        # A later turn moves the newest cut past the first group. Its cursor
+        # can still read the older action from the original durable events.
+        now = read_boundary(journal)
+        follow = view.direct_request("Next synthetic tool display page", now)
+        view.send(**follow)
+        committed = view.result(follow["id"])
+        self.assertEqual(committed["status"], "committed")
+        seq = committed["seq"]
+        digest = hashlib.sha256(follow["text"].encode()).hexdigest()
+        inputs.append(f"{seq}:{now['end']}:{now['sha256']}:{digest}\n")
+        later = view.until("state", lambda row: not row["state"]["active"] and
+                           row["state"]["seq"] > seq)["state"]
+        latest = self.watermark(later)
+        older = self.protected(lead, latest, anchor, before=seq)
+        self.assertEqual(older["type"], "protected_turns_page")
+        self.assertEqual([row for row in older["rows"] if row["role"] == "tool"], markers)
+        public_older = self.public_display(journal, setup, inputs, latest, before=seq)
+        self.assertEqual(public_older["type"], "protected_public_page")
+        self.assertEqual([row for row in public_older["rows"] if row["role"] == "tool"], public_markers)
+
+    def test_history_activity_keeps_yielded_command_running(self):
+        self.server.long_tools = True
+        self.server.long_tool_count = 1
+        self.server.detail_tools = [
+            ("exec_command", {"command": "sleep 1", "yield_ms": 0}),
+        ]
+        self.server.gateway_release.clear()
+        lead, _, initial, _ = self.start_team()
+        view, journal, *_ = lead
+        anchor = {"initial": {"seq": initial, "id": lead[5]}}
+        self.assertTrue(self.server.gateway_seen.wait(7))
+        finish = next(row for row in read_events(journal) if row["type"] == "tool_finished")
+        active = view.until("state", lambda row: row["state"]["active"] and
+                            row["state"]["seq"] >= finish["seq"])["state"]
+        page = self.protected(lead, self.watermark(active), anchor, live=True, activity=True)
+        self.assertEqual(page["type"], "protected_turns_page")
+        start, end = page["activity"]["tool_rows"]
+        self.assertEqual(start["tool"]["operation"], {"yield_ms": 0})
+        self.assertEqual(end["tool"], {"name": "exec_command", "start_seq": start["tool"]["start_seq"],
+                                       "status": "running", "duration_ms": finish["data"]["result"]["duration_ms"],
+                                       "operation": {"yield_ms": 0}})
+        self.assertNotIn(finish["data"]["result"]["handle"], json.dumps(page))
+        self.server.gateway_release.set()
 
     def test_strict_history_keeps_hosted_search_out_of_the_projection(self):
         self.server.hosted_search = True
@@ -2872,7 +2973,8 @@ if __name__ == "__main__":
         "test_malformed_daybreak_advertisement_cannot_prove_withdrawal",
     )
     if activity:
-        cases = ("test_history_activity_counts_actual_tools_at_the_verified_cut",)
+        cases = ("test_history_activity_counts_actual_tools_at_the_verified_cut",
+                 "test_history_activity_keeps_yielded_command_running")
     if snapshot:
         cases = ("test_role_snapshot_retained_compact_and_received_steer",
                  "test_role_snapshot_retained_compact_startup_peer",
