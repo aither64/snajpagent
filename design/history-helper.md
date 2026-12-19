@@ -567,6 +567,13 @@ identifies an included masked row whose response and item match the latest
 proved turn close at the frozen cut. This display selection supplies no
 turn receipt, shutdown coverage or mutation grant.
 
+An optional tool operation carries the recorded command or ordered literal
+paths. A patch contributes only targets accepted by the patch parser. The
+reader matches the recorded proposal to the start's action digest and working
+directory, then checks each literal against the complete display masks. The
+operation's encoded size is bounded before it joins the existing optional
+tool budget. Strict pages without display masks carry tool metadata only.
+
 The fixed gateway display accepts admitted, typed public channel input
 as context. A response carrying an IRC frontier must name an admitted
 source event. The display includes masked public items from completed

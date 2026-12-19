@@ -38,6 +38,7 @@
 #define SNAG_HISTORY_ACTIVITY_ROW_BYTES 256u
 /* Includes the mapped summary, status and JSON details with escaping. */
 #define SNAG_HISTORY_TOOL_DISPLAY_BYTES 512u
+#define SNAG_HISTORY_TOOL_OPERATION_BYTES 256u
 #define SNAG_HISTORY_SAFE_INTEGER UINT64_C(9007199254740991)
 #define SNAG_HISTORY_ACTIVITY_ITEMS 16384u
 #define SNAG_HISTORY_SEALED_REQUEST_BYTES 640u
@@ -1675,11 +1676,26 @@ history_tool_number(json_t *operation, const json_t *args, const char *key,
         (void)json_object_set_new(operation, key, json_integer((json_int_t)value));
 }
 
+static bool
+history_tool_literal(const json_t *field, const struct snag_wire_secrets *masks,
+    uint64_t deadline, bool path)
+{
+    if (json_string_length(field) > SNAG_HISTORY_TOOL_OPERATION_BYTES) return false;
+    const char *text = history_tool_public_text(field, masks, deadline);
+    return text && !strpbrk(text, path ? "\r\n\t" : "\r");
+}
+
 static void
 history_tool_file(json_t *operation, const json_t *args, const struct snag_wire_secrets *masks,
     uint64_t deadline)
 {
-    const char *path = history_tool_public_text(json_object_get(args, "path"), masks, deadline);
+    const json_t *field = json_object_get(args, "path");
+    const char *path = history_tool_public_text(field, masks, deadline);
+    if (path && json_string_length(field) <= SNAG_HISTORY_TOOL_OPERATION_BYTES &&
+        !strpbrk(path, "\r\n\t")) {
+        json_t *paths = json_pack("[O]", field);
+        if (paths) (void)json_object_set_new(operation, "paths", paths);
+    }
     if (!path || path[0] == '.' || strspn(path,
             "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._-") != strlen(path))
         return;
@@ -1705,6 +1721,34 @@ history_tool_file(json_t *operation, const json_t *args, const struct snag_wire_
             return;
         }
     }
+}
+
+static void
+history_tool_patch(json_t *operation, const json_t *args, const char *cwd,
+    const struct snag_wire_secrets *masks, uint64_t deadline)
+{
+    const json_t *field = json_object_get(args, "patch");
+    const char *patch = json_string_value(field);
+    const json_t *workdir = json_object_get(args, "workdir");
+    if (!masks || !patch || json_string_length(field) > SNAG_VM_PREVIEW_BYTES ||
+        strlen(patch) != json_string_length(field) || (workdir && !json_is_null(workdir)))
+        return;
+
+    struct snag_patch_counts counts;
+    json_t *paths = json_array();
+    if (paths && snag_tools_patch_targets(patch, cwd, &counts, paths) == 0) {
+        (void)json_object_set_new(operation, "added_files", json_integer(counts.added));
+        (void)json_object_set_new(operation, "updated_files", json_integer(counts.updated));
+        (void)json_object_set_new(operation, "deleted_files", json_integer(counts.deleted));
+        /* Only the literal headers are candidates for presentation. */
+        size_t i;
+        json_t *path;
+        json_array_foreach(paths, i, path) {
+            if (!history_tool_literal(path, masks, deadline, true)) break;
+        }
+        if (i == json_array_size(paths)) (void)json_object_set(operation, "paths", paths);
+    }
+    json_decref(paths);
 }
 
 static const char *
@@ -1737,26 +1781,21 @@ history_tool_operation(const struct snag_response_item *call, const char *cwd,
         const json_t *command = json_object_get(args, "command");
         const json_t *legacy = json_object_get(args, "cmd");
         const json_t *field = command ? command : legacy;
-        const char *prefix = masks && !(command && legacy) &&
-            json_string_length(field) <= SNAG_VM_PREVIEW_BYTES ?
-            history_tool_command_prefix(json_string_value(field)) : NULL;
-        if (prefix && history_tool_public_text(field, masks, deadline))
-            (void)json_object_set_new(operation, "command_prefix", json_string(prefix));
+        const char *text = command && legacy ? NULL
+            : history_tool_public_text(field, masks, deadline);
+        if (text) {
+            const char *prefix = history_tool_command_prefix(text);
+            if (prefix) (void)json_object_set_new(operation, "command_prefix", json_string(prefix));
+            if (json_string_length(field) <= SNAG_HISTORY_TOOL_OPERATION_BYTES &&
+                !strchr(text, '\r'))
+                (void)json_object_set(operation, "command", (json_t *)field);
+        }
         history_tool_number(operation, args, "timeout_ms", 1u, UINT32_MAX);
     } else if (!strcmp(name, "write_stdin")) {
         const char *action = history_tool_stdin_action(args);
         if (action) (void)json_object_set_new(operation, "stdin_action", json_string(action));
     } else if (!strcmp(name, "apply_patch")) {
-        const char *patch = history_tool_public_text(
-            json_object_get(args, "patch"), masks, deadline);
-        const json_t *workdir = json_object_get(args, "workdir");
-        struct snag_patch_counts counts;
-        if (patch && (!workdir || json_is_null(workdir)) &&
-            snag_tools_patch_counts(patch, cwd, &counts) == 0) {
-            json_decref(operation);
-            return json_pack("{s:i,s:i,s:i}", "added_files", (int)counts.added,
-                "updated_files", (int)counts.updated, "deleted_files", (int)counts.deleted);
-        }
+        history_tool_patch(operation, args, cwd, masks, deadline);
     } else {
         history_tool_file(operation, args, masks, deadline);
         if (!strcmp(name, "read_file")) {
@@ -1784,6 +1823,14 @@ history_tool_operation(const struct snag_response_item *call, const char *cwd,
             if (snag_json_integer_u64(args, "yield_time_ms", &yield) == 0 && yield <= UINT32_MAX)
                 (void)json_object_set_new(operation, "yield_ms", json_integer((json_int_t)yield));
         }
+    }
+    if (json_object_get(operation, "command") || json_object_get(operation, "paths")) {
+        struct snag_buf encoded = {.max = SNAG_HISTORY_TOOL_OPERATION_BYTES};
+        if (json_dump_callback(operation, append_json, &encoded, JSON_COMPACT) < 0) {
+            (void)json_object_del(operation, "command");
+            (void)json_object_del(operation, "paths");
+        }
+        snag_buf_free(&encoded);
     }
     if (json_object_size(operation)) return operation;
     json_decref(operation);
