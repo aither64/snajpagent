@@ -465,6 +465,40 @@ class RuntimeSkills(SkillsCase):
                     self.assertNotIn('"generations_retained":', screen)
         self.assertEqual(provider.requests, [])
 
+    def test_reactivate_after_goal_creation_survives_resume(self):
+        provider = self.configured_provider()
+        self.skill(self.dotdir / "skills", body="BOUND-TO-THE-GOAL")
+        activate = ("skills", {"action": "activate", "id": "sample"})
+        steps = [activate, ("create_goal", {"objective": "Check the fixture"}),
+            activate, activate, ("update_goal", {"action": "block", "text": "Waiting for data",
+                "wait_for": "operator"}), None, ("update_goal", {"action": "resume"}),
+            ("update_goal", {"action": "complete"}), None]
+        requests = []
+
+        def respond(handler, request, sequence):
+            index = len(requests)
+            requests.append(request)
+            step = steps[index] if index < len(steps) else None
+            if step:
+                body = provider.function_body(sequence, f"step-{index}", *step)
+            else:
+                body = provider.response_body(sequence, "checkpoint")
+            provider.reply(handler, body.encode(), close_header=True)
+
+        provider.runtime_handler = respond
+        first = self.execute("Start a persistent goal and wait for fixture data.")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(len(requests), 6, first.stderr)
+        session, = (self.dotdir / "sessions").iterdir()
+        result = self.execute("Resume the goal with the supplied data.", session.name)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(requests), 9, result.stderr)
+        for index, count in [(6, 1), (7, 1), (8, 0)]:
+            guidance = [m for m in requests[index]["input"]
+                if m.get("role") in ("system", "developer")]
+            self.assertEqual(json.dumps(guidance).count("BOUND-TO-THE-GOAL"), count, index)
+        self.assertEqual(first.stderr.count("• Skill loaded: sample"), 2)
+
     def test_model_can_load_unload_and_reload_skill_guidance(self):
         provider = self.configured_provider()
         self.skill(self.dotdir / "skills", body="LIFECYCLE-GUIDANCE")
@@ -760,6 +794,107 @@ class RuntimeSkills(SkillsCase):
             [{"destination": "channel-42", "message": "enabled dependency call"}])
         self.assertEqual(locked.calls, [])
         self.assertEqual(locked.tokens, [])
+
+    def fail_skill_task(self, prompt):
+        provider = self.configured_provider()
+        self.skill(self.dotdir / "skills", body="FAILED-TASK-SKILL")
+        requests = []
+
+        def fail(handler, request, sequence):
+            provider.reply(handler, b'{"error":{"message":"fixture stopped"}}',
+                status=503, close_header=True)
+
+        def respond(handler, request, sequence):
+            requests.append(request)
+            provider.reply(handler, provider.response_body(sequence, "finished").encode(),
+                close_header=True)
+
+        provider.runtime_handler = fail
+        first = self.execute(prompt)
+        self.assertNotEqual(first.returncode, 0)
+        session, = (self.dotdir / "sessions").iterdir()
+        provider.runtime_handler = respond
+        return session.name, requests
+
+    def test_one_shot_retry_keeps_readonly_query_and_its_skill(self):
+        session, requests = self.fail_skill_task("/ro inspect $sample")
+        retried = self.execute("/retry", session)
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertEqual(len(requests), 1)
+        instructions = json.dumps([m for m in requests[0]["input"] if m.get("role") == "system"])
+        self.assertIn("This turn is a read-only query.", instructions)
+        self.assertEqual(instructions.count("FAILED-TASK-SKILL"), 1)
+        again = self.execute("/retry", session)
+        self.assertNotEqual(again.returncode, 0)
+        self.assertIn("no failed turn to retry", again.stderr)
+        self.assertEqual(len(requests), 1)
+
+    def test_literal_retry_does_not_inherit_the_failed_task(self):
+        session, requests = self.fail_skill_task("Use $sample")
+        result = self.execute("//retry", session)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(requests), 1)
+        self.assertIn("/retry", json.dumps(requests[0]["input"]))
+        self.assertNotIn("FAILED-TASK-SKILL", json.dumps(requests[0]["input"]))
+
+    def test_readonly_skill_selection_stays_with_its_query(self):
+        provider = self.configured_provider()
+        package = self.skill(self.dotdir / "skills", body="ORIGINAL-INSTRUCTIONS")
+        requests = []
+
+        def respond(handler, request, sequence):
+            requests.append(request)
+            if len(requests) == 2:
+                body = provider.function_body(sequence, "remove", "skills",
+                    {"action": "deactivate", "id": "sample"})
+            else:
+                body = provider.response_body(sequence, "finished")
+            provider.reply(handler, body.encode(), close_header=True)
+
+        provider.runtime_handler = respond
+        first = self.execute("Use $sample for this task")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        session, = (self.dotdir / "sessions").iterdir()
+        source = package / "SKILL.md"
+        source.write_text(source.read_text().replace("ORIGINAL-INSTRUCTIONS", "QUERY-ONLY"))
+        for prompt in ("/ro inspect $sample", "/ro check the earlier task", "new work"):
+            result = self.execute(prompt, session=session.name)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(requests), 5)
+        for index, request in enumerate(requests):
+            guidance = json.dumps([m for m in request["input"]
+                if m.get("role") in ("system", "developer")])
+            self.assertEqual(guidance.count("QUERY-ONLY"), int(index in (1, 2)), index)
+            self.assertEqual(guidance.count("ORIGINAL-INSTRUCTIONS"), int(index in (0, 3)), index)
+        self.assertIn("cannot unload skills in a read-only turn", json.dumps(requests[2]["input"]))
+
+    def test_completed_goal_retires_loaded_skill(self):
+        from tmux_terminal import TmuxTerminal
+        provider = self.configured_provider()
+        self.skill(self.dotdir / "skills", body="GOAL-ONLY")
+        steps = [("create_goal", {"objective": "Check the fixture"}),
+            ("skills", {"action": "activate", "id": "sample"}),
+            ("update_goal", {"action": "complete"})]
+
+        def respond(handler, request, sequence):
+            if steps:
+                body = provider.function_body(sequence, f"step-{len(steps)}", *steps.pop(0))
+            else:
+                body = provider.response_body(sequence, "GOAL_FINISHED")
+            provider.reply(handler, body.encode(), close_header=True)
+
+        provider.runtime_handler = respond
+        with TmuxTerminal(self.root / "completed", BINARY, self.workspace, self.dotdir,
+                self.dotdir / "config.ini", 140, 42, args=("--no-listen", "--no-client"),
+                environment=self.environment) as terminal:
+            terminal.wait("host-model")
+            screen = terminal.submit_wait("Create and finish a goal.", "GOAL_FINISHED")
+            self.assertIn("Skill loaded: sample", screen)
+            terminal.submit("/skills")
+            screen = terminal.wait_until(lambda s: "No skills loaded." in s or
+                "Loaded skills (" in s, "loaded skill summary")
+            self.assertIn("No skills loaded.", screen)
+            terminal.submit_wait("/skills clear sample", "No skills unloaded.")
 
     def test_read_only_turn_preserves_existing_bindings(self):
         from tmux_terminal import TmuxTerminal, event_list

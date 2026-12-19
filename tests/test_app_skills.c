@@ -90,12 +90,19 @@ test_legacy_bindings(void)
     assert(!snag_session_commit(&app.session, "goal_started",
         json_pack("{s:s,s:s}", "goal_id", goal_a, "prompt", "first goal"), NULL,
         error, sizeof(error)));
+    json_t *single = activate(&app, "sample", "multiple", true, error, sizeof(error));
+    assert(single && !strcmp(snag_json_string(single, "goal_id"), goal_a));
+    json_decref(single);
     assert(!snag_session_commit(&app.session, "goal_started",
         json_pack("{s:s,s:s}", "goal_id", goal_b, "prompt", "second goal"), NULL,
         error, sizeof(error)));
     json_t *scoped = activate(&app, "sample", "multiple", true, error, sizeof(error));
     assert(scoped && json_array_size(json_object_get(scoped, "goal_ids")) == 2u);
     assert(snag_skill_binding_active(&app.session, scoped));
+    assert(json_array_size(app.session.active_skills) == 1u);
+    json_t *same = activate(&app, "sample", "multiple", true, error, sizeof(error));
+    assert(same && same == json_array_get(app.session.active_skills, 0));
+    json_decref(same);
     char original_id[sizeof(app.session.id)];
     memcpy(original_id, app.session.id, sizeof(original_id));
     /* A new session owner identity must not change a goal-ID scope. */
@@ -105,6 +112,10 @@ test_legacy_bindings(void)
     assert(!snag_session_commit(&app.session, "goal_completed",
         json_pack("{s:s,s:s}", "goal_id", goal_b, "actor", "user"), NULL, error, sizeof(error)));
     assert(snag_skill_binding_active(&app.session, scoped));
+    single = activate(&app, "sample", "multiple", true, error, sizeof(error));
+    assert(single && !json_object_get(single, "goal_ids"));
+    assert(!strcmp(snag_json_string(single, "goal_id"), goal_a));
+    json_decref(single);
     assert(!snag_session_commit(&app.session, "goal_completed",
         json_pack("{s:s,s:s}", "goal_id", goal_a, "actor", "user"), NULL, error, sizeof(error)));
     assert(!snag_skill_binding_active(&app.session, scoped));

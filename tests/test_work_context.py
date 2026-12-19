@@ -233,6 +233,63 @@ class WorkContext(skills.SkillsCase):
         self.assertIn("Design a small fix", self.guidance(requests[0]))
         self.assertNotIn("ARCHITECT-GUIDANCE", self.guidance(requests[1]))
 
+    def test_retry_inside_visit_preserves_parent_on_the_following_turn(self):
+        provider = self.configured_provider()
+        role = self.project("engineer")
+        self.skill(self.dotdir / "skills", "parent", body="PARENT-INSTRUCTIONS")
+        requests = self.plan(provider, [
+            ("skills", {"action": "activate", "id": "parent"}),
+            ("work_context", {"action": "enter", "path": str(role), "task": "Implement"}),
+            ("skills", {"action": "activate", "id": "engineer"})])
+        handler = provider.runtime_handler
+
+        def interrupt(connection, request, sequence):
+            if len(requests) == 3:
+                provider.reply(connection, b'{"error":{"message":"fixture stopped"}}',
+                    status=503, close_header=True)
+            else:
+                handler(connection, request, sequence)
+
+        provider.runtime_handler = interrupt
+        self.assertNotEqual(self.execute("Start temporary work").returncode, 0)
+        session = self.saved_session()
+        retried = self.plan(provider, [])
+        result = self.execute("/retry", session=session)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        resumed = self.plan(provider, [("work_context", {"action": "leave"})])
+        result = self.execute("Return to the parent", session=session)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for request in [retried[0], resumed[0], resumed[1]]:
+            self.assertIn("PARENT-INSTRUCTIONS", self.guidance(request))
+        self.assertIn("ENGINEER-GUIDANCE", self.guidance(resumed[0]))
+        self.assertNotIn("ENGINEER-GUIDANCE", self.guidance(resumed[1]))
+
+    def test_visit_update_does_not_replace_parent_binding(self):
+        provider = self.configured_provider()
+        role = self.project("engineer")
+        package = self.skill(self.dotdir / "skills", "sample", body="BEFORE-VISIT")
+        actions = [("skills", {"action": "activate", "id": "sample"}),
+            ("work_context", {"action": "enter", "path": str(role), "task": "Implement"}),
+            ("skills", {"action": "activate", "id": "sample"}),
+            ("work_context", {"action": "leave"})]
+        requests = self.plan(provider, actions)
+        handler = provider.runtime_handler
+
+        def refresh_body(connection, request, sequence):
+            if len(requests) == 1:
+                source = package / "SKILL.md"
+                source.write_text(source.read_text().replace("BEFORE-VISIT", "WITHIN-VISIT"))
+            handler(connection, request, sequence)
+
+        provider.runtime_handler = refresh_body
+        result = self.execute("Use sample before and during the visit")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(requests), 5)
+        self.assertIn("BEFORE-VISIT", self.guidance(requests[4]))
+        self.assertNotIn("WITHIN-VISIT", self.guidance(requests[4]))
+        self.assertIn("WITHIN-VISIT", self.guidance(requests[3]))
+        self.assertNotIn("BEFORE-VISIT", self.guidance(requests[3]))
+
     def test_native_goal_and_parent_goal_guidance_survive_visit(self):
         provider = self.configured_provider()
         role = self.project("engineer")
