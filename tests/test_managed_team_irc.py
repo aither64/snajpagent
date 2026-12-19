@@ -531,6 +531,74 @@ class ManagedTeamIRCTests(ManagedStartupTests):
                             "source=current_request" in item.get("content", "")
                             for item in body["input"] if item.get("role") == "developer"))
 
+    def test_solo_v1_goals_from_direct_requests(self):
+        solo = self.launch("solo", goal_policy=True, irc_v2=False,
+                           prompt="Check the build output.")
+        view, journal, _, _, _, request, prompt, provider = solo
+        marker = "managed_goal_policy_v1"
+        self.assertEqual(view.states[-1][marker], dict(
+            selectable=False, policy_generation=0, enabled=False, phase="active"))
+        self.enable_goal_policy(view)
+        question = "What did the build report?"
+        followup = "Check the test output."
+
+        def respond(handler, body, sequence):
+            if sequence in (1, 6):
+                reply = provider.function_body(sequence, f"create-{sequence}", "create_goal", {
+                    "source": "current_request"})
+            elif sequence in (3, 8):
+                reply = provider.function_body(sequence, f"complete-{sequence}", "update_goal", {
+                    "action": "complete"})
+            else:
+                reply = provider.response_body(sequence, "Fixture response")
+            reply = reply.replace('"input_tokens":1,',
+                                  '"input_tokens":1,"input_tokens_details":{"cached_tokens":0},')
+            provider.reply(handler, reply.encode(), close_header=True)
+
+        def idle_after(receipt):
+            return view.until("state", lambda envelope:
+                not envelope["state"]["active"] and not envelope["state"]["active_goal_count"] and
+                envelope["state"].get("last_completed_response", {}).get("seq", 0) > receipt
+            )["state"]
+
+        def submit_direct(text, state):
+            direct = view.direct_request(text, {key: state[key] for key in ("seq", "end", "sha256")})
+            view.send(**direct)
+            receipt = view.result(direct["id"])
+            self.assertEqual((receipt["status"], receipt["event"]), ("committed", "input_received"))
+            return idle_after(receipt["seq"])
+
+        provider.runtime_handler = respond
+        receipt = view.result(view.submit(prompt, request=request))
+        self.assertEqual((receipt["status"], receipt["event"]), ("committed", "input_received"))
+        deadline = time.monotonic() + 8
+        while not provider.requests and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertTrue(provider.requests)
+        self.assert_managed_goal_schema(provider.requests[0]["body"])
+        idle = idle_after(receipt["seq"])
+        self.assertEqual(len(provider.requests), 4)
+        after_question = submit_direct(question, idle)
+        self.assertEqual(after_question["goal_set_revision"], idle["goal_set_revision"])
+        self.assertEqual(len(provider.requests), 5)
+        final = submit_direct(followup, after_question)
+        self.assertEqual(len(provider.requests), 9)
+        self.assert_managed_goal_schema(provider.requests[5]["body"])
+
+        scope = view.goal_scope(final)
+        view.send(type="goal_read", after=None, accounting=True, **scope)
+        goals = view.until("goal_page")["goals"]
+        self.assertEqual(len(goals), 2)
+        self.assertEqual({entry["status"] for entry in goals}, {"completed"})
+        self.assertEqual([entry["turns"] for entry in goals], [1, 1])
+        self.assertEqual([entry["tokens_used"] for entry in goals], [4, 4])
+        self.assertEqual({view.goal_field(scope, entry["id"], "objective")["value"]
+                          for entry in goals}, {prompt, followup})
+        events = read_events(journal)
+        self.assertEqual([event["data"]["input_kind"] for event in events
+                          if event["type"] == "turn_started"],
+                         ["direct", "goal", "direct", "direct", "goal"])
+
     def test_managed_goal_requires_original_unsteered_request(self):
         lead = self.launch("lead", goal_policy=True, prompt="Inspect the build configuration.")
         peer = self.launch("peer", peer=True)
@@ -738,7 +806,7 @@ if __name__ == "__main__":
     goals = sys.argv[1:] == ["goals"]
     cases = [ManagedTeamIRCTests(name) for name in (
         "test_managed_lead_goal_policy", "test_managed_goal_requires_original_unsteered_request",
-        "test_managed_goal_amendment_keeps_original_wording"
+        "test_managed_goal_amendment_keeps_original_wording", "test_solo_v1_goals_from_direct_requests",
     )] if goals else [
         ManagedStartupTests("test_idle_peer_history_and_resume"),
         ManagedStartupTests("test_context_on_compaction_retry"),
