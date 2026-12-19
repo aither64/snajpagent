@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Keep managed gateway lead History readable after verified scheduled work
+  while keeping timer prompts private.
+
 - Show the selected objective in protected managed gateway goal details
   before the first compaction.
 

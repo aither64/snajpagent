@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shlex
 import shutil
@@ -244,6 +245,18 @@ class Provider(BaseHTTPRequestHandler):
             self.reply({"access_token": RENEWED_KEY, "expires_in": 3600})
             return
         count = self.record(packet)
+        if self.server.timer_text and self.path == GATEWAY_PATH and self.credential(False):
+            if count == 1:
+                return self.reply(tool_response(count, name="timer",
+                    arguments={"delay_ms": 60000, "text": "superseded fixture timer"}))
+            if count == 2:
+                match = re.search(r"timer ([0-9a-f]{32}) scheduled", json.dumps(packet))
+                if match is None:
+                    return self.send_error(500)
+                return self.reply(tool_response(count, name="timer",
+                    arguments={"id": match[1], "delay_ms": 3000, "text": self.server.timer_text}))
+            return self.reply(response(text="Visible fixture reply" if count != 4 else
+                f"Timer reply echoes {self.server.timer_text}"))
         if self.server.display_compaction and self.credential(subscription=False):
             if self.path == GATEWAY_PATH + "/compact":
                 self.server.compaction_seen.set()
@@ -392,6 +405,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.long_action = None
         self.server.held_prefix_items = 1
         self.server.direct_tool = "irc_state"
+        self.server.timer_text = None
         self.server.direct_goal_objective = None
         self.server.direct_partial = False
         self.server.withdraw_after_tool = False
@@ -416,6 +430,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.auth = self.root / "auth"
         self.auth.mkdir(mode=0o700)
         self.write_credential(3600)
+        self.display_reader = BINARY
 
     def write_credential(self, expires_seconds, *, access=CODEX_KEY, revision=REVISION,
                          account=ACCOUNT):
@@ -2199,6 +2214,66 @@ operator_nick = operator_{name}
     def test_public_display_reads_earlier_page_after_provider_failure(self):
         self.assert_public_display_retains_history(failed=True)
 
+    def test_public_display_retains_send_after_native_timer_wake(self):
+        wait_event = ProtectedHistoryTests.wait_event
+        self.server.timer_text = "private timer prompt fixture"
+        lead, _, initial, _ = self.start_team()
+        view, journal, *_ = lead
+        setup = self.public_display_setup(journal, initial)
+        inputs = [f"{initial}:{digest(lead[6])}\n"]
+
+        def idle_after(seq):
+            view.until("state", lambda envelope:
+                not envelope["state"]["active"] and envelope["state"]["seq"] >= seq)
+            return read_boundary(journal)
+
+        first = wait_event(self, journal, "turn_completed")
+        before = idle_after(first["seq"])
+        scheduled = [row["data"] for row in read_events(journal)
+                     if row["type"] == "timer_scheduled"]
+        self.assertEqual(len(scheduled), 2)
+        self.assertEqual(scheduled[0]["timer_id"], scheduled[1]["timer_id"])
+        proof = self.public_display(journal, setup, inputs, before, future_timer=True)
+        self.assertEqual(set(proof), {"type", "session", "request", "page_watermark", "due_ms"})
+        self.assertEqual((proof["type"], proof["due_ms"]),
+                         ("protected_future_timer", scheduled[1]["due_ms"]))
+        self.assertEqual(self.public_display(journal, setup, [], before,
+                                             future_timer=True)["type"], "coverage_hold")
+
+        fired = wait_event(self, journal, "input_received", first["seq"])
+        self.assertEqual((fired["data"]["origin"], fired["data"]["timer_id"],
+                          fired["data"]["next_due_ms"]), ("timer", scheduled[1]["timer_id"], 0))
+        terminal = wait_event(self, journal, "turn_completed", fired["seq"])
+        after = idle_after(terminal["seq"])
+        self.assertEqual(self.public_display(journal, setup, inputs, after,
+                                             future_timer=True)["due_ms"], 0)
+        newest = self.public_display(journal, setup, inputs, after, timer_wakes=True)
+        older = self.public_display(journal, setup, inputs, after, timer_wakes=True,
+                                    before=fired["seq"])
+        for page in (newest, older):
+            self.assertEqual(page["type"], "protected_public_page")
+            self.assertEqual([row["id"] for row in page["rows"] if row["role"] == "user"],
+                             [f"event/{initial}/input_received"])
+            self.assertNotIn(self.server.timer_text, json.dumps(page))
+            self.assertNotIn(scheduled[1]["timer_id"], json.dumps(page))
+        self.assertTrue(any(row["text"] == "Timer reply echoes <redacted:secret>"
+                            for row in newest["rows"]))
+        self.assertEqual(self.public_display(journal, setup, inputs, after)["type"],
+                         "coverage_hold")
+
+        text = "One fresh message after the timer"
+        direct = view.direct_request(text, after)
+        view.send(**direct)
+        sent = view.result(direct["id"])
+        self.assertEqual((sent["status"], sent["event"], sent["seq"]),
+                         ("committed", "input_received", after["seq"] + 1))
+        inputs.append(f"{sent['seq']}:{after['end']}:{after['sha256']}:{digest(text)}\n")
+        final = wait_event(self, journal, "turn_completed", sent["seq"])
+        page = self.public_display(journal, setup, inputs, idle_after(final["seq"]),
+                                   timer_wakes=True)
+        self.assertEqual([row["id"] for row in page["rows"] if row["role"] == "user"],
+                         [f"event/{initial}/input_received", f"event/{sent['seq']}/input_received"])
+
     def test_retained_provider_failure_proof_and_ordinary_submit(self):
         self.server.long_tools = True
         self.server.long_tool_count = 1
@@ -2437,14 +2512,17 @@ operator_nick = operator_{name}
                     auth_revision_sha256=login_witness, **anchor)
 
     def public_display(self, journal, setup, inputs, bound, *, frozen=None, before=0, activity=False,
-                       goal_objective=None, failed_direct=None):
+                       goal_objective=None, failed_direct=None, timer_wakes=False,
+                       future_timer=False):
         identify = ProtectedHistoryTests.file_identity
         root = journal.parents[3]
         frozen = frozen or bound
         request = dict(watermark=bound, directory=identify(journal.parent),
                        journal=identify(journal), through=frozen["seq"], before=before,
                        input_sha256=hashlib.sha256("".join(inputs).encode()).hexdigest())
-        if failed_direct is not None:
+        if future_timer:
+            request["future_timer"] = 1
+        elif failed_direct is not None:
             request["failed_direct"] = failed_direct
         elif goal_objective is not None:
             request["goal_objective"] = goal_objective
@@ -2452,8 +2530,10 @@ operator_nick = operator_{name}
             request["timing"] = 1
         if activity:
             request["activity"] = 1
+        if timer_wakes:
+            request["timer_wakes"] = 1
         helper = subprocess.run(
-            [str(BINARY), "--internal-history-v1", str(root / "state"), journal.parent.name,
+            [str(self.display_reader), "--internal-history-v1", str(root / "state"), journal.parent.name,
              "display"], input=(json.dumps(setup) + "\n" + json.dumps(request) + "\n").encode(),
             capture_output=True, timeout=10, cwd=root, env={"HOME": str(root)})
         self.assertEqual(helper.returncode, 0)
@@ -2462,9 +2542,12 @@ operator_nick = operator_{name}
         if reply == [{"type": "error", "code": "unavailable"}]:
             return reply[0]
         ready, page = reply
-        self.assertEqual(ready, {"type": "display_ready", "session": journal.parent.name})
+        expected = {"type": "display_ready", "session": journal.parent.name}
+        if "room" not in setup and "startup" not in setup:
+            expected["timer_wakes"] = 1
+        self.assertEqual(ready, expected)
         if page["type"] in ("protected_public_page", "protected_goal_objective",
-                            "protected_failed_direct"):
+                            "protected_failed_direct", "protected_future_timer"):
             self.assertEqual((page["request"], page["page_watermark"]), (request, frozen))
         return page
 
@@ -3087,6 +3170,7 @@ if __name__ == "__main__":
         "test_compacted_room_reads_the_same_public_stream_at_the_active_cut",
         "test_public_display_checks_steering_after_a_compacted_turn",
         "test_public_display_reads_earlier_page_after_provider_failure",
+        "test_public_display_retains_send_after_native_timer_wake",
         "test_public_display_reads_frozen_page_after_overflow_and_cancel",
         "test_shared_renewal_retains_masked_chat_and_cold_proofs",
         "test_denial_never_uses_subscription",
