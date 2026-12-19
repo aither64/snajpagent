@@ -570,12 +570,22 @@ turn receipt, shutdown coverage or mutation grant.
 The fixed gateway display accepts admitted, typed public channel input
 as context. A response carrying an IRC frontier must name an admitted
 source event. The display includes masked public items from completed
-responses and omits channel inputs, reminders and IRC-bearing partial
-previews. Goal-origin and channel-origin turns add no operator input row.
+responses. Goal-origin and channel-origin turns add no operator input row.
+Reminders and IRC-bearing partial previews remain internal.
 In-turn compaction keeps the same turn identity and adds no display rows.
 Its model, gateway scope, source, predecessor and completion must match
 the recorded compaction. Display pages can remain available while the
 original writer lacks adjacent protected turn receipts.
+
+For a selected Startup peer, the same page can include masked `team` rows
+from verified incoming channel admissions and original local channel
+echoes. An admission supplies `event/<admission>/irc_admitted/<source>`;
+an authored echo supplies `event/<source>/irc_authored`. Each row includes
+the channel endpoint, stream, sequence and masked nick. The caller verifies
+the endpoint against the selected team and uses stream and sequence to
+identify the same event in the shared channel history. An Older boundary
+applies to the admission or authored event. Shared chatter and private
+queries remain outside this projection.
 
 A matching response interruption, failure, capacity rejection or output
 correction discards that attempt's provisional text. A later unsuccessful
