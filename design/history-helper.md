@@ -594,6 +594,26 @@ The adapter also accepts pages from an older reader that omits the field.
 Requests, proofs, the journal format, and the ordinary and legacy page
 shapes remain as defined above.
 
+### Protected tool display
+
+A matched private History reader may attach a closed `tool` object to a
+proved local marker. The start contains `name` and `start_seq`. A matched
+finish adds `status`, `duration_ms`, and the applicable `exit_code` or
+`signal`. The built-in name, original sequence and status come from the
+exact admitted proposal, start and result. A running result records the
+call's disposition while the process continues. Commands, arguments and
+outputs stay private. Optional `operation` fields hold requested numeric
+limits, approved operation enums and declared patch counts. Command prefixes
+and conventional file names or types require an exact native mask check in
+the private display path. Strict pages without that mask setup keep only
+typed facts that do not depend on free-form arguments.
+
+Open strict and public display derive the optional fields during their
+existing event scan. Sealed and Older pages can reread their selected
+proved groups within a bounded indexed traversal. Page packing uses the
+original rows and proof. Optional metadata fits within the remaining page
+budget and does not participate in transfer, authority or receipt proof.
+
 ### Latest turn timing
 
 The matched live reader and adapter can request integer `timing: 1` on

@@ -610,6 +610,9 @@ typedef int (*snag_history_record_fn)(void *, const struct snag_binary_record *,
     const struct snag_binary_cursor *, const struct snag_binary_cursor *, const char *, json_t *);
 int snag_history_scan_records(
     struct snag_history_scan *, size_t budget, snag_history_record_fn, void *, uint64_t *checked);
+/* Read an already checked range without moving the incremental scan cursor. */
+int snag_history_scan_range(struct snag_history_scan *, uint64_t first, uint64_t end,
+    size_t *budget, snag_history_record_fn, void *);
 /* Load only the named record and its real batch bounds via the installed root. */
 int snag_history_scan_record(struct snag_history_scan *, uint64_t sequence, struct snag_buf *,
     struct snag_binary_record *, struct snag_binary_anchor *, struct snag_binary_anchor *);
