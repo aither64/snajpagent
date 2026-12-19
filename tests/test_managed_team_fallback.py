@@ -261,6 +261,9 @@ class Provider(BaseHTTPRequestHandler):
                     return self.reply(long_tool_response(hosted_search=True,
                         text=self.server.snapshot_commentary))
                 if self.server.compacting_goal is not None and count == 2:
+                    self.server.before_goal_compaction.set()
+                    if not self.server.goal_compaction_input_release.wait(10):
+                        return self.send_error(500)
                     return self.reply(long_tool_response(hosted_search=True))
                 if self.server.room_release is not None:
                     self.server.room_response_seen.set()
@@ -372,6 +375,9 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.hosted_search = False
         self.server.display_compaction = False
         self.server.compacting_goal = None
+        self.server.before_goal_compaction = threading.Event()
+        self.server.goal_compaction_input_release = threading.Event()
+        self.server.goal_compaction_input_release.set()
         self.server.compacted_goal_work = threading.Event()
         self.server.compacted_goal_release = threading.Event()
         self.addCleanup(self.server.compacted_goal_release.set)
@@ -1352,6 +1358,8 @@ operator_nick = operator_{name}
         objective = "fixture-build-objective"
         self.server.display_compaction = True
         self.server.compacting_goal = objective
+        self.server.goal_compaction_input_release.clear()
+        self.addCleanup(self.server.goal_compaction_input_release.set)
         self.server.room_release = threading.Event()
         self.addCleanup(self.server.room_release.set)
         lead = self.owner("lead", goal_policy=True, prompt=objective)
@@ -1365,10 +1373,47 @@ operator_nick = operator_{name}
         command(self, peer, RUN, CLIENT, 0, RUNNING)
         command(self, lead, RUN, HOST, 0, RUNNING)
 
+        setup = self.public_display_setup(journal, receipt["seq"])
+        inputs = [f"{receipt['seq']}:{hashlib.sha256(objective.encode()).hexdigest()}\n"]
+
+        def selected(goal, scope):
+            return {key: goal[key] for key in ("id", "status", "revision", "parent", "replaced_by")} | {
+                "goal_set_revision": scope["goal_set_revision"]}
+
+        self.assertTrue(self.server.before_goal_compaction.wait(7))
+        events = read_events(journal)
+        created, = (row for row in events if row["type"] == "goal_started")
+        following, = (row for row in events if row["type"] == "response_started" and
+                      row["seq"] > created["seq"])
+        self.assertFalse(any(row["type"] == "compaction_started" for row in events))
+        early = view.until("state", lambda envelope: envelope["state"]["active"] and
+                           envelope["state"]["seq"] >= following["seq"])["state"]
+        early_cut = self.watermark(early)
+        scope = view.goal_scope(early)
+        goal, = view.goal_page(scope)["goals"]
+        self.assertEqual(scope["goal_set_revision"], created["seq"])
+        self.assertEqual(view.goal_field(scope, goal["id"], "objective")["status"], "unavailable")
+        selection = selected(goal, scope)
+        early_reply = self.public_display(journal, setup, inputs, early_cut, goal_objective=selection)
+        self.assertEqual(early_reply["type"], "protected_goal_objective", early_reply)
+        self.assertEqual(early_reply["objective"], objective)
+        stale = dict(selection, goal_set_revision=created["seq"] - 1)
+        self.assertEqual(self.public_display(journal, setup, inputs, early_cut,
+                                             goal_objective=stale)["type"], "coverage_hold")
+
+        self.server.goal_compaction_input_release.set()
         self.assertTrue(self.server.compaction_seen.wait(7))
-        created = ProtectedHistoryTests.wait_event(self, journal, "goal_started")
         first_compact = ProtectedHistoryTests.wait_event(self, journal, "compaction_started")
         self.assertLess(created["seq"], first_compact["seq"])
+        compacting = view.until("state", lambda row: row["state"]["active"] and
+                                 row["state"]["seq"] >= first_compact["seq"])["state"]
+        compacting_scope = view.goal_scope(compacting)
+        compacting_goal, = view.goal_page(compacting_scope)["goals"]
+        compacting_reply = self.public_display(journal, setup, inputs, self.watermark(compacting),
+                                              goal_objective=selected(compacting_goal, compacting_scope))
+        self.assertEqual(compacting_reply["type"], "protected_goal_objective", compacting_reply)
+        self.assertEqual(compacting_reply["objective"], objective)
+
         self.server.compaction_release.set()
         self.assertTrue(self.server.room_response_seen.wait(7))
         compact = ProtectedHistoryTests.wait_event(self, journal, "compaction_completed")
@@ -1378,13 +1423,6 @@ operator_nick = operator_{name}
         scope = view.goal_scope(active)
         goal, = view.goal_page(scope)["goals"]
         self.assertEqual(scope["goal_set_revision"], created["seq"])
-        self.assertEqual(view.goal_field(scope, goal["id"], "objective")["status"], "unavailable")
-        setup = self.public_display_setup(journal, receipt["seq"])
-        inputs = [f"{receipt['seq']}:{hashlib.sha256(objective.encode()).hexdigest()}\n"]
-
-        def selected(goal, scope):
-            return {key: goal[key] for key in ("id", "status", "revision", "parent", "replaced_by")} | {
-                "goal_set_revision": scope["goal_set_revision"]}
 
         def read(selection, bound=cut, setup=setup):
             return self.public_display(journal, setup, inputs, bound, goal_objective=selection)
