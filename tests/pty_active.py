@@ -3407,13 +3407,19 @@ def test_goal_user_terminal_commands_and_unlock():
 
 
 def test_goal_refusal_failure_block_and_restart_state():
-    child = Child([], PROMPT.rstrip())
-    child.send_wait(b"/goal refusing goal\r", b"I cannot continue this goal.")
-    paused = child.wait(b"Goal paused after model refusal")
-    child.exit_cleanly(paused)
-    log = events(child.session_id())
-    assert one(log, "goal_paused")["data"]["reason"] == "refusal"
-    assert not [item for item in log if item["type"] == "turn_recovery"]
+    with Child([], PROMPT.rstrip()) as child:
+        child.send_wait(b"/goal refusing goal\r", b"I cannot continue this goal.")
+        held = child.wait(b"Goal held after a provider policy stop")
+        child.exit_cleanly(held)
+        session_id = child.session_id()
+    with Child(["--resume", session_id]) as resumed:
+        held = resumed.wait(b"external: provider policy stop")
+        resumed.exit_cleanly(held)
+    log = events(session_id)
+    blocked = one(log, "goal_blocked")["data"]
+    assert blocked["goal_id"] == one(log, "turn_started")["data"]["goal_id"]
+    assert blocked["actor"] == "host" and blocked["wait_for"] == "external: provider policy stop"
+    assert not [item for item in log if item["type"] in ("goal_paused", "goal_resumed", "turn_recovery")]
 
     child = Child([], PROMPT.rstrip())
     child.send_wait(b"/goal failing goal\r", GOAL_SET)
