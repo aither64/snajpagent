@@ -1644,7 +1644,7 @@ append_skills(struct context_builder *builder)
             snag_json_string(session->cwd_recovery, "recovery_reason"), session->cwd);
         if (rc < 0) return rc;
     }
-    if (session->work_context) {
+    if (session->work_context && !snag_goal_scope_active(session)) {
         if (json_is_null(session->work_context)) {
             rc = append_message(builder, "system", "No temporary work_context is active. "
                 "Earlier visits in history are historical; continue the broader session work.");
@@ -3116,7 +3116,7 @@ tool_schemas(bool networked,
                     "limit", "type", "integer", "null", "minimum", 1, "description",
                     "Maximum list entries; omitted/null means 30."))) < 0 ||
         json_array_append_new(tools, snag_context_read_tool_schema("get_cwd")) < 0 ||
-        json_array_append_new(tools,
+        (!snag_goal_scope_active(session) && json_array_append_new(tools,
             tool_schema("work_context", "action",
                 "Take on a temporary project-developer or harness role beneath the session's "
                 "broader work. No native goal is required: documents, notes and memory retain "
@@ -3133,11 +3133,11 @@ tool_schemas(bool networked,
                     "null", "description", "Temporary role and concrete task to take on, "
                     "beneath the session's broader work. Required for enter.", "summary", "type",
                     "string", "null", "description",
-                    "Optional result to record when leaving."))) < 0 ||
+                    "Optional result to record when leaving."))) < 0) ||
         json_array_append_new(tools,
             tool_schema("cd", "path",
-                "Navigate and refresh project entrypoints/skills, retaining any work_context "
-                "role. Use work_context enter/leave to switch roles. Saves cwd for resume; "
+                "Navigate and refresh project entrypoints/skills. Navigation preserves "
+                "any temporary role. Saves cwd for resume; "
                 "running commands keep their spawn directory.",
                 json_pack("{s:{s:s,s:s}}", "path", "type", "string", "description",
                     "Existing directory, absolute or relative to current cwd."))) < 0 ||

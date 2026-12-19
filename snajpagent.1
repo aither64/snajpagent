@@ -4392,6 +4392,10 @@ model refusal stays held across restart. Use
 .B /goal
 to see its blocker. Independent active goals can continue with ordinary
 workspace permissions and without receiving the stopped task as context.
+These independent automatic turns omit shared project visits and the
+.B work_context
+tool. Each goal can select its own skills after the stop. A new policy stop
+expires those selections.
 Older or unassigned turns retain the session-wide stop. Session resume preserves
 saved stops and wording even if the configured wording limit is lower.
 Clearing a draft leaves active goals running; Ctrl-C on an empty composer
@@ -5158,7 +5162,7 @@ Interactive skill commands display readable summaries. Show displays the selecte
 source; management commands report the completed action and package path.
 The model skills tool supports list, show, activate, deactivate and refresh.
 Activate loads guidance; deactivate requires an ID or unambiguous name and retires
-all bindings of that skill from subsequent model requests, with a green unload confirmation.
+all bindings of that skill in the current scope, with a green unload confirmation.
 Deactivating an inactive selection reports zero removals. List exposes
 concise metadata; show loads instructions and resource locations. Activation pins
 attributed instructions with literal arguments. Changed instructions since discovery
@@ -5171,7 +5175,8 @@ The current-state prompt carries expanded instructions once; activation receipts
 retain metadata without repeating the instruction body.
 Scripts run only through ordinary declared tools with their normal lifecycle.
 .PP
-When a persistent goal is active, activation binds guidance to all unfinished goals.
+When a persistent goal is active, activation normally binds guidance to all unfinished goals.
+In independent automatic turns after a policy stop, only the assigned goal receives it.
 It lasts until the last of those goals ends. To include a new or replacement goal,
 activate the skill again with the same arguments. Otherwise, guidance belongs to
 the current task.

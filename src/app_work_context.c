@@ -125,6 +125,11 @@ snag_app_work_context_tool(struct app_state *app, const struct snag_response_ite
     bool navigating = !strcmp(call->name, "cd");
     int rc = -1;
     *result = NULL;
+    if (!navigating && snag_goal_scope_active(&app->session)) {
+        (void)snag_errorf(error, size,
+            "Shared project visits are unavailable in this independent goal turn.");
+        goto refused;
+    }
     if (navigating) {
         if (!snag_json_arg_keys(call->arguments, "path", "", error, size) ||
             !snag_json_arg_text(call->arguments, "path", 1u, SNAG_PATH_MAX_BYTES, false,

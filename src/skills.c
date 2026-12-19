@@ -65,6 +65,8 @@ snag_skill_bindings_valid(const json_t *active)
         const char *turn = snag_json_string(entry, "turn_id");
         const char *goal = snag_json_string(entry, "goal_id");
         const json_t *ids = json_object_get(entry, "goal_ids");
+        const json_t *fence = json_object_get(entry, "goal_fence");
+        if (fence && (json_integer_value(fence) <= 0 || !*goal || visit || ids)) return false;
         if (ids) {
             if (!json_is_array(ids) || !json_array_size(ids) || !goal || *goal) return false;
             for (size_t j = 0u; j < json_array_size(ids); ++j) {

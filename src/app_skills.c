@@ -50,9 +50,10 @@ snag_app_skills_refresh(struct app_state *app, char *error, size_t size)
 }
 
 static bool
-same_slot(const json_t *entry, const json_t *replacement)
+same_slot(const struct snag_session *session, const json_t *entry, const json_t *replacement)
 {
-    return json_is_true(json_object_get(entry, "query_only")) ==
+    return snag_skill_in_scope(session, entry) &&
+        json_is_true(json_object_get(entry, "query_only")) ==
             json_is_true(json_object_get(replacement, "query_only")) &&
         !!json_object_get(entry, "visit_id") == !!json_object_get(replacement, "visit_id") &&
         snag_skill_same_invocation(entry, replacement);
@@ -65,7 +66,7 @@ active_bindings(const struct snag_session *session, const json_t *replacement)
     if (!active) return NULL;
     for (size_t i = 0; i < json_array_size(session->active_skills); ++i) {
         json_t *entry = json_array_get(session->active_skills, i);
-        if (replacement && same_slot(entry, replacement)) continue;
+        if (replacement && same_slot(session, entry, replacement)) continue;
         if (snag_skill_binding_active(session, entry) && json_array_append(active, entry) < 0) {
             json_decref(active);
             return NULL;
@@ -136,6 +137,11 @@ fail:
 static int
 bind_goals(const struct snag_session *session, json_t *skill)
 {
+    if (snag_goal_scope_active(session)) {
+        if (json_object_set_new(skill, "goal_fence",
+                json_integer((json_int_t)session->goal_policy_fence_seq)) < 0) return -1;
+        return json_object_set_new(skill, "goal_id", json_string(session->active_goal_id));
+    }
     const json_t *single = snag_goal_select(session, NULL);
     if (single) return json_object_set(skill, "goal_id", json_object_get(single, "id"));
     json_t *ids = json_array();
@@ -170,9 +176,11 @@ activate(struct app_state *app, const char *id, const char *arguments, bool expl
         explicit_selection, error, size);
     if (!skill) return NULL;
     bool query = app->session.active_read_only;
-    const char *visit = query ? NULL : snag_json_string(app->session.work_context, "id");
-    bool goal_scope = !visit && !query &&
-        snag_goals_status(&app->session) == SNAG_GOAL_ACTIVE;
+    bool independent = snag_goal_scope_active(&app->session);
+    const char *visit = query || independent ? NULL :
+        snag_json_string(app->session.work_context, "id");
+    bool goal_scope = independent || (!visit && !query &&
+        snag_goals_status(&app->session) == SNAG_GOAL_ACTIVE);
     if (json_object_set_new(skill, "goal_id", json_string("")) < 0 ||
         (query && json_object_set_new(skill, "query_only", json_true()) < 0) ||
         (visit && json_object_set_new(skill, "visit_id", json_string(visit)) < 0) ||
@@ -186,7 +194,8 @@ activate(struct app_state *app, const char *id, const char *arguments, bool expl
     size_t matches = 0;
     for (size_t i = 0; i < json_array_size(app->session.active_skills); ++i) {
         json_t *previous = json_array_get(app->session.active_skills, i);
-        if (same_slot(previous, skill) && snag_skill_binding_active(&app->session, previous)) {
+        if (same_slot(&app->session, previous, skill) &&
+            snag_skill_binding_active(&app->session, previous)) {
             if (++matches > 1u) break;
             if ((!goal_scope || same_goals(previous, skill)) &&
                 !strcmp(snag_json_string(previous, "digest"), snag_json_string(skill, "digest"))) {
@@ -350,8 +359,9 @@ unload(struct app_state *app, const char *id, size_t *removed, char *error, size
             !snag_skill_binding_visible(&app->session, entry)) {
             continue;
         }
-        if (id && strcmp(id, snag_json_string(entry, "id")) &&
-            strcmp(id, snag_json_string(entry, "name"))) {
+        if (!snag_skill_in_scope(&app->session, entry) ||
+            (id && strcmp(id, snag_json_string(entry, "id")) &&
+                strcmp(id, snag_json_string(entry, "name")))) {
             if (json_array_append(active, entry) < 0) {
                 json_decref(active);
                 return -1;

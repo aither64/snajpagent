@@ -31,6 +31,7 @@ json_t *snag_skill_resources(const char *root, size_t budget, char *, size_t);
 bool snag_skill_same_invocation(const json_t *a, const json_t *b);
 bool snag_skill_bindings_valid(const json_t *active);
 struct snag_session;
+bool snag_skill_in_scope(const struct snag_session *, const json_t *entry);
 bool snag_skill_binding_active(const struct snag_session *, const json_t *entry);
 bool snag_skill_binding_visible(const struct snag_session *, const json_t *entry);
 bool snag_skill_turn_binding(const json_t *entry);

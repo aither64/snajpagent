@@ -88,9 +88,14 @@ selection. Retry keeps its snapshot; returning restores the outer selection.
 Query selections carry `query_only` and expire with the query. The model cannot
 deactivate skills during a read-only query.
 
+After a policy stop, an independent automatic turn sees and changes only
+bindings for its assigned goal and the current `goal_fence` sequence. A new
+stop expires these selections. Shared task and visit bindings remain separate.
+See [Independent goal turns](goals.md).
+
 The native `skills` tool provides list, show, activate, deactivate and refresh.
 Activate loads a binding; deactivate requires an ID or unambiguous name and removes
-all bindings of that identity from subsequent request guidance. Multiple snapshots
+all bindings of that identity in the current scope. Multiple snapshots
 of one ID remain unambiguous, including snapshots retained by older clients.
 A name matching different IDs requires a qualified ID. Both actions emit lifecycle
 bullets after saving the binding state. A missing active selection returns zero

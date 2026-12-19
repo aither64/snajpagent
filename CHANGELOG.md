@@ -8,6 +8,9 @@
   refreshing the `lmstudio` model catalog. Budget against the loaded instance
   by default, even when the model advertises a larger maximum.
 
+- Keep shared project visits and skill arguments out of independent goal turns
+  after a policy stop. Each continuing goal can select its own skills.
+
 - Resume at home if a temporary project disappeared while the session was idle,
   even when the previous task had a skill loaded.
 

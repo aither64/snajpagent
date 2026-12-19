@@ -118,7 +118,9 @@ pause behavior. A final refusal in an assigned automatic turn holds just that
 turn's goal. Recovery does not reopen it or repeat an uncertain tool call.
 Independent ready goals can proceed with their existing workspace permissions.
 They receive only their own goal and attributed conversation after the policy
-boundary, not the refused request, shared transcript or shared summaries. Older
+boundary. Shared project visits and skill selections can carry task text, so
+these turns omit the visit, the `work_context` tool and shared selections.
+The model can select skills for its assigned goal within that boundary. Older
 work stays in the archive and can continue through the goal's existing workspace
 artifacts. This is a request-context boundary, not a filesystem sandbox.
 Ordinary errors retain the existing retry path. No per-goal turn or step budget

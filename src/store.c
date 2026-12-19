@@ -1018,9 +1018,23 @@ load_goal(struct snag_session *s, const json_t *goal)
     return 0;
 }
 
+/* Shared snapshots can contain task text in both arguments and instructions.
+ * Isolated goal turns use only their own selections since the last stop. */
+bool
+snag_skill_in_scope(const struct snag_session *session, const json_t *entry)
+{
+    const json_t *fence = json_object_get(entry, "goal_fence");
+    if (!snag_goal_scope_active(session)) return !fence;
+    return fence && !strcmp(snag_json_string(entry, "goal_id"), session->active_goal_id);
+}
+
 bool
 snag_skill_binding_active(const struct snag_session *session, const json_t *entry)
 {
+    const json_t *fence = json_object_get(entry, "goal_fence");
+    if (fence && (uint64_t)json_integer_value(fence) != session->goal_policy_fence_seq) {
+        return false;
+    }
     const char *visit = snag_json_string(entry, "visit_id");
     const char *current = snag_json_string(session->work_context, "id");
     if (visit && *visit) return current && !strcmp(visit, current);
@@ -1055,12 +1069,13 @@ snag_skill_binding_active(const struct snag_session *session, const json_t *entr
 bool
 snag_skill_binding_visible(const struct snag_session *session, const json_t *entry)
 {
+    if (!snag_skill_in_scope(session, entry)) return false;
     bool query = json_object_get(entry, "query_only");
     if (!snag_skill_binding_active(session, entry)) {
         return !session->active_turn && snag_skill_turn_binding(entry) && !query &&
             !snag_json_string(session->work_context, "id");
     }
-    if (query) return true;
+    if (query || snag_goal_scope_active(session)) return true;
     bool parent = snag_json_string(session->work_context, "id") &&
         !json_object_get(entry, "visit_id");
     if (!parent && !session->active_read_only) return true;
