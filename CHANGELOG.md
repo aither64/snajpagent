@@ -74,6 +74,9 @@
 - Show verified Team instructions and authored channel messages in a
   selected managed peer's masked public History.
 
+- Include verified commands and file paths in paired managed History tool
+  details when they pass display masking and fit the page budget.
+
 - Keep masked public History readable after a model-facing response correction.
 
 - Show tool starts, finishes and per-turn counts in paired managed History.

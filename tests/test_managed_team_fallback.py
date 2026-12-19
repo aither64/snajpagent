@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import select
 import shlex
+import shutil
 import ssl
 import subprocess
 import sys
@@ -22,7 +23,7 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-from store_history import journal_frames, read_boundary, read_events
+from store_history import READER, journal_frames, read_boundary, read_events
 from test_history_helper import ProtectedHistoryTests, event_timestamp
 from test_history_snapshot import digest, private_digest
 from test_managed_irc import RELEASE, RELEASED
@@ -1079,17 +1080,36 @@ operator_nick = operator_{name}
 
     def test_history_activity_counts_actual_tools_at_the_verified_cut(self):
         self.server.long_tools = True
-        self.server.long_tool_count = 5
+        compound = "sed -n p /dev/null && printf '%s' '<fixture>'; exit 7"
+        oversized = "printf '%s' '" + '"' * 180 + "'"
+        nested = "./fixture-dir/file name.txt"
+        patch_target = "fixture-dir/patch target.txt"
+        masked_command = f"printf '%s' '{GATEWAY_KEY}'"
         self.server.detail_tools = [
-            ("exec_command", {"command": "sed -n p /dev/null; printf tool-output-private; exit 7"}),
+            ("exec_command", {"command": compound}),
             ("exec_command", {"command": "sed -n p /dev/null"}),
-            ("exec_command", {"command": "printf private-success-output"}),
+            ("exec_command", {"command": oversized, "timeout_ms": 1500}),
+            ("exec_command", {"command": masked_command}),
             ("read_file", {"path": f"{GATEWAY_KEY}.txt", "start_line": 2, "end_line": 4}),
-            ("apply_patch", {"patch": "*** Begin Patch\n*** Add File: private-patch-name.txt\n"
+            ("read_file", {"path": nested, "start_line": 2, "end_line": 4}),
+            ("apply_patch", {"patch": f"*** Begin Patch\n*** Add File: {patch_target}\n"
                                      "+private-patch-body\n*** End Patch\n"}),
         ]
+        tool_count = len(self.server.detail_tools)
+        self.server.long_tool_count = tool_count
         self.server.gateway_release.clear()
-        lead, peer, initial, route = self.start_team()
+        lead = self.owner("lead")
+        peer = self.owner("peer", peer=True)
+        files = self.root / "lead" / "fixture-dir"
+        files.mkdir()
+        (files / "file name.txt").write_text("private-file-body\n" * 4)
+        receipt = lead[0].result(lead[0].submit(lead[6], request=lead[5]))
+        self.assertEqual((receipt["status"], receipt["event"]), ("committed", "input_received"))
+        initial = receipt["seq"]
+        self.attach(lead, peer, 1, 1)
+        route = self.joined_room(lead)
+        command(self, peer, RUN, CLIENT, 0, RUNNING)
+        command(self, lead, RUN, HOST, 0, RUNNING)
         view, journal, *_ = lead
         anchor = {"initial": {"seq": initial, "id": lead[5]}}
         setup = self.public_display_setup(journal, initial)
@@ -1106,10 +1126,10 @@ operator_nick = operator_{name}
         self.assertEqual((strict["rows"], strict["proofs"]), ([], []))
         working = strict["activity"]
         self.assertEqual(working["turn_id"], strict["timing"]["turn_id"])
-        self.assertEqual((working["assistant_messages"], working["tool_calls"]), (1, 5))
+        self.assertEqual((working["assistant_messages"], working["tool_calls"]), (1, tool_count))
         markers = working["tool_rows"]
-        self.assertEqual([row["text"] for row in markers].count("Tool started"), 5)
-        self.assertEqual([row["text"] for row in markers].count("Tool finished"), 5)
+        self.assertEqual([row["text"] for row in markers].count("Tool started"), tool_count)
+        self.assertEqual([row["text"] for row in markers].count("Tool finished"), tool_count)
         events = {row["seq"]: row for row in read_events(journal)}
         proposals = {item["call_id"]: item for event in events.values()
                      if event["type"] == "response_completed" for item in event["data"]["items"]
@@ -1128,6 +1148,8 @@ operator_nick = operator_{name}
             detail = {"name": name, "start_seq": starts[call]}
             if name == "read_file":
                 detail["operation"] = {"start_line": 2, "end_line": 4}
+            if proposal["arguments"].get("command") == oversized:
+                detail["operation"] = {"timeout_ms": 1500}
             if event["type"] == "tool_finished":
                 result = event["data"]["result"]
                 detail.update(status=result["status"], duration_ms=result["duration_ms"])
@@ -1137,23 +1159,28 @@ operator_nick = operator_{name}
                     outcomes.add((detail["status"], detail["exit_code"]))
             self.assertEqual(row["tool"], detail)
             shown = dict(detail)
-            if name == "exec_command" and proposal["arguments"]["command"] == "sed -n p /dev/null":
-                shown["operation"] = {"command_prefix": "sed"}
+            called = proposal["arguments"].get("command")
+            if called == "sed -n p /dev/null":
+                shown["operation"] = {"command_prefix": "sed", "command": called}
+            elif called == compound:
+                shown["operation"] = {"command": called}
+            if proposal["arguments"].get("path") == nested:
+                shown["operation"] = dict(detail["operation"], paths=[nested])
             if name == "apply_patch":
-                shown["operation"] = {"added_files": 1, "updated_files": 0, "deleted_files": 0}
+                shown["operation"] = {"added_files": 1, "updated_files": 0, "deleted_files": 0,
+                                      "paths": [patch_target]}
             public_markers.append(dict(row, tool=shown))
         self.assertTrue({("succeeded", 0), ("failed", 7)} <= outcomes)
-        self.assertNotIn("tool-output-private", json.dumps(strict))
-        self.assertNotIn("private-patch-name", json.dumps(strict))
+        self.assertNotIn(compound, json.dumps(strict))
+        self.assertNotIn(nested, json.dumps(strict))
+        self.assertNotIn(patch_target, json.dumps(strict))
         self.assertNotIn("private-patch-body", json.dumps(strict))
         self.assert_row_timestamps(list(events.values()), dict(strict, rows=markers))
         display = self.public_display(journal, setup, inputs, bound, activity=True)
         self.assertEqual(display["type"], "protected_public_page", display)
         self.assertEqual(display["activity"], dict(working, tool_rows=[]))
         self.assertEqual([row for row in display["rows"] if row["role"] == "tool"], public_markers)
-        self.assertNotIn("tool-output-private", json.dumps(display))
-        self.assertNotIn("private-success-output", json.dumps(display))
-        self.assertNotIn("private-patch-name", json.dumps(display))
+        self.assertNotIn("private-file-body", json.dumps(display))
         self.assertNotIn("private-patch-body", json.dumps(display))
         self.assertNotIn("activity", self.protected(lead, bound, anchor, live=True))
 
@@ -1226,6 +1253,46 @@ operator_nick = operator_{name}
         public_older = self.public_display(journal, setup, inputs, latest, before=seq)
         self.assertEqual(public_older["type"], "protected_public_page")
         self.assertEqual([row for row in public_older["rows"] if row["role"] == "tool"], public_markers)
+
+        # Replay the next synthetic turn on a separate indexed fixture with
+        # one mismatched start digest. The optional detail must disappear.
+        mismatched_path = "mismatched-read.txt"
+        copy = self.root / "mismatch" / "state" / "sessions" / journal.parent.name
+        copy.mkdir(mode=0o700, parents=True)
+        for directory in (copy.parent, copy.parent.parent):
+            directory.chmod(0o700)
+        copied_journal = copy / journal.name
+        copied_index = copy / "history.idx"
+        shutil.copy2(journal, copied_journal)
+        shutil.copy2(journal.with_name("history.idx"), copied_index)
+        self.assertEqual(read_boundary(copied_journal), latest)
+        self.server.detail_tools = [("read_file", {"path": mismatched_path})]
+        self.server.long_tool_start = 1 + sum(path == GATEWAY_PATH for path, _ in self.server.calls)
+        self.server.long_tool_count = len(self.server.detail_tools)
+        follow = view.direct_request("Next synthetic tool proof", latest)
+        view.send(**follow)
+        committed = view.result(follow["id"])
+        self.assertEqual(committed["status"], "committed")
+        seq = committed["seq"]
+        digest = hashlib.sha256(follow["text"].encode()).hexdigest()
+        inputs.append(f"{seq}:{latest['end']}:{latest['sha256']}:{digest}\n")
+        view.until("state", lambda row: not row["state"]["active"] and row["state"]["seq"] > seq)
+        changed = [record for record in read_events(journal) if record["seq"] >= seq]
+        start, = (record["data"] for record in changed if record["type"] == "tool_started")
+        self.assertNotEqual(start["action_sha256"], "f" * 64)
+        start["action_sha256"] = "f" * 64
+        batches = "".join(json.dumps([{"type": record["type"], "data": record["data"]}]) + "\n"
+                          for record in changed)
+        appended = subprocess.run([str(READER), "--append-pager-fixture", str(copied_journal),
+                                   str(copied_index)], input=batches, text=True, capture_output=True,
+                                  check=True, timeout=5)
+        cut = json.loads(appended.stdout.splitlines()[-1])
+        projected = self.public_display(copied_journal, setup, inputs, cut)
+        self.assertEqual(projected["type"], "protected_public_page")
+        mismatched = [row for row in projected["rows"]
+                      if row["role"] == "tool" and int(row["id"].split("/")[1]) > seq]
+        self.assertEqual([row["text"] for row in mismatched], ["Tool started", "Tool finished"])
+        self.assertTrue(all("tool" not in row for row in mismatched))
 
     def test_history_activity_keeps_yielded_command_running(self):
         self.server.long_tools = True

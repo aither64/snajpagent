@@ -11,7 +11,8 @@ struct snag_patch_counts {
     unsigned int added, updated, deleted;
 };
 
-int snag_tools_patch_counts(const char *patch, const char *workdir, struct snag_patch_counts *);
+int snag_tools_patch_targets(const char *patch, const char *workdir,
+    struct snag_patch_counts *, json_t *paths);
 int snag_tools_apply_patch(const struct snag_response_item *call, const char *session_cwd,
                           json_t **result, char *error, size_t error_size);
 
