@@ -520,7 +520,7 @@ establish that witness. The reader also verifies the gateway value against
 every checked gateway completion scope, including at least one completion.
 It rechecks the named sources and journal before returning rows. Secrets
 stay inside the reader. The response is `display_ready` with the native
-`session`.
+`session`. Lead display also advertises `timer_wakes: 1` when supported.
 
 Request `watermark`, `directory`, `journal`, `through`, `before` and
 `input_sha256`. The last field hashes the ordered issuance lines through
@@ -635,6 +635,26 @@ upkeep. The `protected_failed_direct` response contains the native
 `failed_seq`. The latter refers to the failure itself and may precede a
 checkpoint receipt. This path supplies no conversation rows or failure
 diagnostic. Admission remains a separate supervisor operation.
+
+#### Retained lead scheduled work
+
+For a qualified original managed gateway lead, the supervisor may request
+`timer_wakes: 1` on Newest or Older. The reader matches a native timer wake
+to the earliest armed schedule, verifies its consumption or rearm, and
+matches the corresponding timer turn. It omits the wake from both the
+operator input digest and the conversation rows. Timer identities and
+prompts remain masked in the visible response. Format, ownership and
+the other display checks still apply.
+
+The private Newest proof instead uses `future_timer: 1` without timing,
+Activity or another proof selection. The reader verifies the complete
+input inventory and settled state at the physical journal EOF, including
+checkpoint headroom. It returns `protected_future_timer` with `session`,
+the exact `request`, `page_watermark` and `due_ms`. A positive value is
+the earliest verified future deadline in Unix milliseconds. Zero proves
+settled absence of any armed timer. A due timer, unsettled work, or an
+unproved cut holds the proof. The deadline stays private and the caller
+rechecks the current scoped owner before acting.
 
 #### Retained public Team room
 
