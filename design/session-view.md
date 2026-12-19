@@ -522,8 +522,11 @@ previous wording. The full wording must pass the owner's protection unchanged.
 The advertised create and rewrite forms use `source: "current_request"`.
 The owner resolves the selector from its protected input and also accepts
 the earlier literal form when it exactly matches that input. A completed
-response may contain other tools alongside one goal call. Later response
-cycles remain eligible until the first successful creation or amendment.
+response may contain other tools alongside one goal call. Before automatic
+creation the owner checks the current goal directory for exact matches to
+unfinished wording.
+Later response cycles remain eligible until the first successful creation or
+amendment.
 At commit the owner checks the current input and response, policy, custody,
 and any existing goal revision. Steering and newer model-visible IRC
 input revoke eligibility. Resumption of a paused or blocked goal requires
