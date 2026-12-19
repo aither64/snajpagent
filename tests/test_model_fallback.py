@@ -217,6 +217,42 @@ class ModelFallbackTests(unittest.TestCase):
             time.sleep(.02)
         self.fail(('missing completion', self.owner.events()[-5:], self.models()))
 
+    def test_reasoning_only_retries_do_not_replay_discarded_output(self):
+        self.command('/retry auto on', 'Automatic retry: ON')
+
+        def respond(handler, request, sequence):
+            if sequence <= 2:
+                item = {'type': 'reasoning', 'id': f'rs_empty_{sequence}', 'summary': [],
+                        'content': [{'type': 'reasoning_text', 'text': 'Discarded draft.'}]}
+                done = self.provider.event('response.output_item.done', {
+                    'output_index': 0, 'item': item})
+                body = self.provider.response_envelope(sequence, [done])
+            else:
+                body = self.provider.response_body(sequence, 'retry finished')
+            self.provider.reply(handler, body.encode(), close_header=True)
+
+        self.provider.runtime_handler = respond
+        os.write(self.owner.initial.master, b'Finish the inventory worksheet.\r')
+        self.completed()
+        self.owner.finish(self.owner.initial, b'/exit')
+        resumed = self.owner.start(['--resume', self.owner.sid])
+        self.addCleanup(lambda: self.owner.finish(resumed, b'/exit')
+                        if resumed.process.poll() is None else None)
+        resumed.until('›'.encode(), 15)
+        os.write(resumed.master, b'Review the worksheet again.\r')
+        self.completed(2)
+
+        self.assertEqual(len(self.provider.requests), 4)
+        for request in self.provider.requests[1:]:
+            self.assertFalse(any(item.get('id', '').startswith('rs_empty_')
+                                 for item in request['body']['input']))
+        events = self.owner.events()
+        completions = [e['data'] for e in events if e['type'] == 'response_completed']
+        self.assertEqual([len(e['items']) for e in completions[:2]], [0, 0])
+        self.assertTrue(all(e['continuation'] for e in completions[:2]))
+        self.assertEqual(len([e for e in events if e['type'] == 'turn_recovery']), 2)
+        self.owner.finish(resumed, b'/exit')
+
     def test_switch_preserves_tools_updates_prompt_and_returns_to_primary(self):
         self.command('/fallback fake/two-model/high:100000')
         self.assertEqual(self.provider.requests, [])
