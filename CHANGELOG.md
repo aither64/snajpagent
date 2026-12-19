@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Recover managed Team Room history after a verified compaction of earlier turns.
+
 - Show the selected protected objective after verified scheduled work.
 
 - Keep managed gateway lead History readable after verified scheduled work
