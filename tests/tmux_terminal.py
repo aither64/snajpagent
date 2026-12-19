@@ -2576,6 +2576,23 @@ def run_persistent_model_recovery_case(binary, root):
     print("persistent model HTTP recovery/queue/resume PASS", flush=True)
 
 
+def assert_rejected_summary_recovery(events, expected_compactions):
+    # Each forced rejection gets a summary. If the rebuilt request still
+    # overflows, the same turn must switch to history exactly once.
+    rejected = event_list(events, "response_capacity_rejected")
+    assert len(rejected) == expected_compactions + 1
+    rebase, = event_list(events, "context_rebased")
+    turn = rejected[-1]["data"]["turn_id"]
+    assert rebase["data"]["turn_id"] == turn and rebase["data"]["reason"] == "turn_recovery"
+    assert all(r["data"]["turn_id"] == turn for r in rejected)
+    completed = event_list(events, "compaction_completed")
+    for first, second in zip(rejected, rejected[1:]):
+        assert any(first["seq"] < e["seq"] < second["seq"] for e in completed)
+    assert rejected[-1]["seq"] < rebase["seq"]
+    assert any(e["data"]["turn_id"] == turn and e["seq"] > rebase["seq"]
+               for e in event_list(events, "turn_completed"))
+
+
 def run_long_model_resume_recovery_case(binary, root):
     """Long tool history survives model changes, failures, exits and compaction."""
     binary = os.path.abspath(binary)
@@ -2768,9 +2785,8 @@ def run_long_model_resume_recovery_case(binary, root):
         assert summaries and all(model == "small-c" for model, _ in summaries), [m for m, _ in summaries]
         assert all(e["data"].get("compaction_model") == "small-c" for e in started)
         assert {e["data"]["reason"] for e in started} <= {"hard_budget", "provider_rejection"}
-        assert len(event_list(log, "response_capacity_rejected")) == sum(
-            e["data"]["reason"] == "provider_rejection" for e in started)
-        assert not event_list(log, "context_rebased")
+        assert sum(e["data"]["reason"] == "provider_rejection" for e in started) == 1
+        assert_rejected_summary_recovery(log, 1)
         boundaries = [e["data"]["source_seq"] for e in started]
         assert boundaries == sorted(boundaries) and len(set(boundaries)) == len(boundaries), boundaries
 
@@ -6805,10 +6821,11 @@ def run_goal_recovery_cases(binary, root, provider, environment):
             if mode == "steer":
                 terminal.submit("fresh recovery steer")
             if mode == "cancel":
-                screen = terminal.capture()
-                # A prior response already offered steering; automatic recovery
-                # retains that composer even before the next response.created.
-                assert "»" in screen, "recovery dropped the offered steer composer"
+                # The recovery event can precede the terminal repaint. Check
+                # the live composer below the failure, not a stale prompt in
+                # scrollback. This provider never sends another response.created.
+                terminal.wait_until(lambda s: "capacity unavailable" in s and s.rstrip().endswith("»"),
+                                    "steer composer during goal recovery")
                 terminal.send_key("C-c")
                 terminal.wait("Goal paused at the current turn boundary")
                 before = len(requests)
@@ -8786,13 +8803,11 @@ def run_token_accounting_cases(binary, root, modes=("exact", "count-overflow", "
                     assert (case / "effects").read_text() == "x" * 12
                     assert len(event_list(events, "tool_finished")) == 12
                     expected = 2 if mode == "rebase-growth" else 1
-                    assert len(event_list(events, "response_capacity_rejected")) >= expected
-                    assert event_list(events, "compaction_completed")
+                    assert_rejected_summary_recovery(events, expected)
                     done = {e["data"]["compact_id"] for e in event_list(events, "compaction_completed")}
                     cuts = [e["data"]["source_seq"] for e in event_list(events, "compaction_started")
                             if e["data"]["compact_id"] in done]
                     assert all(a < b for a, b in zip(cuts, cuts[1:])), cuts
-                    assert not event_list(events, "context_rebased")
                     assert all(item.get("call_id") != "mega-1" for item in creates[-1]["input"])
                     requests = [json.dumps(r, sort_keys=True) for r in creates
                                 if provider.latest_user(r) == "recover"]
