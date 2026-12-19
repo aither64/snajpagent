@@ -115,6 +115,9 @@
 
 - Accept a new Direct message after a failed turn closes on the idle owner.
 
+- Keep automatic goal maintenance available for a fresh Direct on managed Solo
+  and fixed gateway Full owners after a provider failure with intact live proof.
+
 - Let a supervisor start a managed Fork with ordered, independent inherited
   conversations for the lead and each peer. Solo Direct keeps its existing
   IRC control when starting from inherited history.
