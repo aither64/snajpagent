@@ -1042,9 +1042,38 @@ snag_skill_binding_active(const struct snag_session *session, const json_t *entr
             !strcmp(goal, session->goal_id);
     }
     const char *turn = snag_json_string(entry, "turn_id");
+    if (json_object_get(entry, "query_only")) {
+        return session->active_read_only && !strcmp(turn, session->active_turn_id);
+    }
     const char *back = snag_json_string(session->work_context, "return_turn_id");
     return turn && (!strcmp(turn, session->active_turn_id) || session->active_read_only ||
         (back && !strcmp(turn, back)));
+}
+
+/* An idle task remains available for inspection or retry. A visit can
+ * temporarily replace its guidance, and a query can shadow either one. */
+bool
+snag_skill_binding_visible(const struct snag_session *session, const json_t *entry)
+{
+    bool query = json_object_get(entry, "query_only");
+    if (!snag_skill_binding_active(session, entry)) {
+        return !session->active_turn && snag_skill_turn_binding(entry) && !query &&
+            !snag_json_string(session->work_context, "id");
+    }
+    if (query) return true;
+    bool parent = snag_json_string(session->work_context, "id") &&
+        !json_object_get(entry, "visit_id");
+    if (!parent && !session->active_read_only) return true;
+    for (size_t i = 0; i < json_array_size(session->active_skills); ++i) {
+        const json_t *other = json_array_get(session->active_skills, i);
+        bool nearer = json_object_get(other, "query_only") ||
+            (parent && json_object_get(other, "visit_id"));
+        if (nearer &&
+            snag_skill_binding_active(session, other) && snag_skill_same_invocation(entry, other)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool

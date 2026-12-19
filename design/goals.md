@@ -132,11 +132,11 @@ Legacy unassigned turns retain their original counting semantics. Native checkpo
 and its literal origins. Old single-goal records restore as a one-entry directory;
 saved wording is never checked against a later lower configured limit.
 
-A skill activated with one unfinished goal binds to that ID. With several goals,
-it retains the IDs unfinished at activation and stays active while any of those
-IDs is unfinished. This lifetime survives restart and fork and cannot attach to
-an unrelated goal created later. Existing visit and read-only lifetimes still
-apply.
+When a goal is active, a skill activated outside a visit or read-only query
+binds to all unfinished goal IDs. It stays active while any of those IDs is
+unfinished, including across restart and fork. Creating or replacing a goal
+leaves existing bindings alone. Activate the skill again with the same arguments
+to include the new ID. See [Skill lifetimes](skills.md#skill-lifetimes).
 
 ## Independent model timers
 

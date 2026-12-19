@@ -28,9 +28,12 @@ json_t *snag_skills_manage(const char *dotdir, const char *action, const char *t
     const char *git, const char *ref, const char *subdir, char *error, size_t size);
 json_t *snag_skill_arguments(const char *, char *, size_t);
 json_t *snag_skill_resources(const char *root, size_t budget, char *, size_t);
+bool snag_skill_same_invocation(const json_t *a, const json_t *b);
 bool snag_skill_bindings_valid(const json_t *active);
 struct snag_session;
 bool snag_skill_binding_active(const struct snag_session *, const json_t *entry);
+bool snag_skill_binding_visible(const struct snag_session *, const json_t *entry);
+bool snag_skill_turn_binding(const json_t *entry);
 struct snag_buf;
 int snag_skills_report(struct snag_buf *, const char *action, const json_t *result);
 int snag_skills_main(int argc, char **argv);

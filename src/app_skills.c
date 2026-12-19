@@ -49,6 +49,15 @@ snag_app_skills_refresh(struct app_state *app, char *error, size_t size)
     return snag_ui_view_state(&app->ui, &app->session);
 }
 
+static bool
+same_slot(const json_t *entry, const json_t *replacement)
+{
+    return json_is_true(json_object_get(entry, "query_only")) ==
+            json_is_true(json_object_get(replacement, "query_only")) &&
+        !!json_object_get(entry, "visit_id") == !!json_object_get(replacement, "visit_id") &&
+        snag_skill_same_invocation(entry, replacement);
+}
+
 static json_t *
 active_bindings(const struct snag_session *session, const json_t *replacement)
 {
@@ -56,10 +65,7 @@ active_bindings(const struct snag_session *session, const json_t *replacement)
     if (!active) return NULL;
     for (size_t i = 0; i < json_array_size(session->active_skills); ++i) {
         json_t *entry = json_array_get(session->active_skills, i);
-        if (replacement &&
-            !strcmp(snag_json_string(entry, "id"), snag_json_string(replacement, "id")) &&
-            !strcmp(snag_json_string(entry, "arguments"),
-                snag_json_string(replacement, "arguments"))) continue;
+        if (replacement && same_slot(entry, replacement)) continue;
         if (snag_skill_binding_active(session, entry) && json_array_append(active, entry) < 0) {
             json_decref(active);
             return NULL;
@@ -127,6 +133,35 @@ fail:
     return NULL;
 }
 
+static int
+bind_goals(const struct snag_session *session, json_t *skill)
+{
+    const json_t *single = snag_goal_select(session, NULL);
+    if (single) return json_object_set(skill, "goal_id", json_object_get(single, "id"));
+    json_t *ids = json_array();
+    const char *key;
+    const json_t *entry;
+    if (!ids) return -1;
+    json_object_foreach(session->goals, key, entry) {
+        if (snag_goal_unfinished((enum snag_goal_status)json_integer_value(
+                json_object_get(entry, "status"))) &&
+            json_array_append_new(ids, json_string(key)) < 0) {
+            json_decref(ids);
+            return -1;
+        }
+    }
+    return json_object_set_new(skill, "goal_ids", ids);
+}
+
+static bool
+same_goals(const json_t *a, const json_t *b)
+{
+    const json_t *left = json_object_get(a, "goal_ids");
+    const json_t *right = json_object_get(b, "goal_ids");
+    if (left || right) return left && right && json_equal(left, right);
+    return !strcmp(snag_json_string(a, "goal_id"), snag_json_string(b, "goal_id"));
+}
+
 static json_t *
 activate(struct app_state *app, const char *id, const char *arguments, bool explicit_selection,
     char *error, size_t size)
@@ -134,19 +169,29 @@ activate(struct app_state *app, const char *id, const char *arguments, bool expl
     json_t *skill = snag_skills_activate(app->session.skills_catalog, id, arguments,
         explicit_selection, error, size);
     if (!skill) return NULL;
+    bool query = app->session.active_read_only;
+    const char *visit = query ? NULL : snag_json_string(app->session.work_context, "id");
+    bool goal_scope = !visit && !query &&
+        snag_goals_status(&app->session) == SNAG_GOAL_ACTIVE;
+    if (json_object_set_new(skill, "goal_id", json_string("")) < 0 ||
+        (query && json_object_set_new(skill, "query_only", json_true()) < 0) ||
+        (visit && json_object_set_new(skill, "visit_id", json_string(visit)) < 0) ||
+        (goal_scope && bind_goals(&app->session, skill) < 0)) {
+        json_decref(skill);
+        return NULL;
+    }
     /* Revalidate instructions, then reuse the binding before collecting resources
      * or capability diagnostics that are already part of its pinned snapshot. */
     json_t *reusable = NULL;
     size_t matches = 0;
     for (size_t i = 0; i < json_array_size(app->session.active_skills); ++i) {
         json_t *previous = json_array_get(app->session.active_skills, i);
-        if (snag_skill_binding_active(&app->session, previous) &&
-            !strcmp(snag_json_string(previous, "id"), snag_json_string(skill, "id")) &&
-            !strcmp(snag_json_string(previous, "arguments"),
-                snag_json_string(skill, "arguments"))) {
+        if (same_slot(previous, skill) && snag_skill_binding_active(&app->session, previous)) {
             if (++matches > 1u) break;
-            if (!strcmp(snag_json_string(previous, "digest"), snag_json_string(skill, "digest")))
+            if ((!goal_scope || same_goals(previous, skill)) &&
+                !strcmp(snag_json_string(previous, "digest"), snag_json_string(skill, "digest"))) {
                 reusable = previous;
+            }
         }
     }
     if (matches == 1u && reusable) {
@@ -154,35 +199,12 @@ activate(struct app_state *app, const char *id, const char *arguments, bool expl
         return json_incref(reusable);
     }
     json_t *active = active_bindings(&app->session, skill);
-    const char *visit = snag_json_string(app->session.work_context, "id");
-    const json_t *single_goal = snag_goal_select(&app->session, NULL);
-    bool goal_scope = !visit && snag_goals_status(&app->session) == SNAG_GOAL_ACTIVE &&
-        !app->session.active_read_only;
-    const char *goal = goal_scope && single_goal ? snag_json_string(single_goal, "id") : "";
-    if (goal_scope && !single_goal) {
-        json_t *ids = json_array();
-        const char *key;
-        const json_t *entry;
-        if (!ids) { json_decref(skill); json_decref(active); return NULL; }
-        json_object_foreach(app->session.goals, key, entry) {
-            if (snag_goal_unfinished((enum snag_goal_status)json_integer_value(
-                    json_object_get(entry, "status"))) &&
-                json_array_append_new(ids, json_string(key)) < 0) {
-                json_decref(ids); json_decref(skill); json_decref(active); return NULL;
-            }
-        }
-        if (json_object_set_new(skill, "goal_ids", ids) < 0) {
-            json_decref(skill); json_decref(active); return NULL;
-        }
-    }
     json_t *dependencies = dependency_state(app, skill);
     json_t *allowed = allowed_tools(app, skill);
     json_t *resources = snag_skill_resources(snag_json_string(skill, "root"),
         app->config->tool_output_bytes, error, size);
     if (!active || !dependencies || !allowed || !resources ||
         json_object_set_new(skill, "turn_id", json_string(app->session.active_turn_id)) < 0 ||
-        json_object_set_new(skill, "goal_id", json_string(goal)) < 0 ||
-        (visit && json_object_set_new(skill, "visit_id", json_string(visit)) < 0) ||
         json_object_set(skill, "dependencies", dependencies) < 0 ||
         json_object_set(skill, "allowed_tools", allowed) < 0 ||
         json_object_set(skill, "resources", resources) < 0) {
@@ -231,27 +253,35 @@ snag_app_skills_begin(struct app_state *app, const char *prompt, bool continuing
     if (continuing) return app->session.skills_catalog ? 0 :
         snag_app_skills_refresh(app, error, size);
     if (retry_binding && app->session.active_skills) {
+        /* A visit keeps the original return turn across retries. Only pins
+         * belonging to the failed task or query move to the retry turn. */
+        bool query = app->session.active_read_only;
+        if (!query && snag_json_string(app->session.work_context, "id")) return 0;
         json_t *active = json_deep_copy(app->session.active_skills);
         if (!active) return -1;
         int rc = 0;
         for (size_t i = 0; i < json_array_size(active); ++i) {
             json_t *skill = json_array_get(active, i);
-            const char *goal = snag_json_string(skill, "goal_id");
-            if ((!goal || !*goal) && json_object_set_new(skill, "turn_id",
-                json_string(app->session.active_turn_id)) < 0) { rc = -1; break; }
+            if (!snag_skill_turn_binding(skill) ||
+                query != json_is_true(json_object_get(skill, "query_only"))) {
+                continue;
+            }
+            if (json_object_set_new(skill, "turn_id",
+                    json_string(app->session.active_turn_id)) < 0) {
+                rc = -1;
+                break;
+            }
         }
         if (rc == 0) rc = save_bindings(app, active, error, size);
         json_decref(active);
         return rc;
     }
     if (snag_app_skills_refresh(app, error, size) < 0) return -1;
-    if (!app->session.active_read_only) {
-        json_t *active = active_bindings(&app->session, NULL);
-        if (!active) return -1;
-        int rc = save_bindings(app, active, error, size);
-        json_decref(active);
-        if (rc < 0) return rc;
-    }
+    json_t *active = active_bindings(&app->session, NULL);
+    if (!active) return -1;
+    int rc = save_bindings(app, active, error, size);
+    json_decref(active);
+    if (rc < 0) return rc;
     if (!prompt) return 0;
     if (!strncmp(prompt, "/skills use ", 12u)) {
         const char *start = prompt + 12u;
@@ -313,15 +343,23 @@ unload(struct app_state *app, const char *id, size_t *removed, char *error, size
     json_t *active = json_array();
     const char *matched_id = NULL;
     if (!active) return -1;
+    *removed = 0;
     for (size_t i = 0; i < json_array_size(app->session.active_skills); ++i) {
         json_t *entry = json_array_get(app->session.active_skills, i);
+        if (!snag_skill_binding_active(&app->session, entry) &&
+            !snag_skill_binding_visible(&app->session, entry)) {
+            continue;
+        }
         if (id && strcmp(id, snag_json_string(entry, "id")) &&
             strcmp(id, snag_json_string(entry, "name"))) {
             if (json_array_append(active, entry) < 0) {
                 json_decref(active);
                 return -1;
             }
-        } else if (id) {
+            continue;
+        }
+        ++*removed;
+        if (id) {
             const char *entry_id = snag_json_string(entry, "id");
             if (matched_id && strcmp(matched_id, entry_id)) {
                 json_decref(active);
@@ -330,7 +368,6 @@ unload(struct app_state *app, const char *id, size_t *removed, char *error, size
             matched_id = entry_id;
         }
     }
-    *removed = json_array_size(app->session.active_skills) - json_array_size(active);
     int rc = save_bindings(app, active, error, size);
     json_decref(active);
     if (rc < 0) return rc;
@@ -377,6 +414,10 @@ snag_app_skills_tool(struct app_state *app, const struct snag_response_item *cal
             json_object_del(*result, "instructions");
         }
     } else if (!strcmp(action, "deactivate") && id && *id) {
+        if (app->session.active_read_only) {
+            (void)snag_errorf(error, size, "cannot unload skills in a read-only turn");
+            goto refused;
+        }
         size_t removed;
         if (unload(app, id, &removed, error, size) == 0) {
             *result = json_pack("{s:s,s:s,s:I}", "action", "deactivate", "id", id,
@@ -469,15 +510,20 @@ done:
 static int
 report_loaded_skills(struct app_state *app)
 {
-    size_t count = json_array_size(app->session.active_skills);
+    const json_t *active = app->session.active_skills;
+    size_t count = 0;
+    for (size_t i = 0; i < json_array_size(active); ++i) {
+        if (snag_skill_binding_visible(&app->session, json_array_get(active, i))) ++count;
+    }
     if (!count) {
         return snag_app_report(app, SNAG_UI_HOST,
             "No skills loaded. Use /skills list to browse available skills.");
     }
     struct snag_buf text = {.max = SIZE_MAX};
     int rc = snag_buf_printf(&text, "Loaded skills (%zu):", count);
-    for (size_t i = 0; rc == 0 && i < count; ++i) {
-        const json_t *skill = json_array_get(app->session.active_skills, i);
+    for (size_t i = 0; rc == 0 && i < json_array_size(active); ++i) {
+        const json_t *skill = json_array_get(active, i);
+        if (!snag_skill_binding_visible(&app->session, skill)) continue;
         rc = snag_buf_printf(&text, "\n  %s (%s)",
             snag_json_string(skill, "name"), snag_json_string(skill, "id"));
     }

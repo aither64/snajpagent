@@ -4311,7 +4311,9 @@ is literal text.  One-shot argument and stdin prompts also support this prefix.
 .B /retry
 After a turn fails, continue it from retained conversation and tool results.
 The original prompt is not duplicated and completed tools are not replayed.
-Read-only mode is preserved. Continuation retains the unfinished turn and
+Read-only mode is preserved, including when you pass /retry as the one-shot
+prompt after resuming a session. Use //retry for literal text.
+Continuation retains the unfinished turn and
 applies explicit model/context changes before the next request. A new retry
 turn uses current next-turn settings.
 Available in both views and after session resume, until another turn starts.
@@ -5160,7 +5162,7 @@ all bindings of that skill from subsequent model requests, with a green unload c
 Deactivating an inactive selection reports zero removals. List exposes
 concise metadata; show loads instructions and resource locations. Activation pins
 attributed instructions with literal arguments. Changed instructions since discovery
-require refresh. Repeating an identical active selection reuses its binding.
+require refresh. Repeating an identical selection in the same scope reuses its binding.
 After refresh, explicitly activating updated instructions replaces the snapshot
 for the same skill and arguments. Bindings with different arguments remain separate.
 Refresh alone preserves loaded snapshots. A name shared by different skill IDs
@@ -5169,8 +5171,15 @@ The current-state prompt carries expanded instructions once; activation receipts
 retain metadata without repeating the instruction body.
 Scripts run only through ordinary declared tools with their normal lifecycle.
 .PP
-Guidance activated during a visit belongs to that visit. Outside a visit it belongs
-to the current task or active persistent goal. Snapshots survive retry and resume;
+When a persistent goal is active, activation binds guidance to all unfinished goals.
+It lasts until the last of those goals ends. To include a new or replacement goal,
+activate the skill again with the same arguments. Otherwise, guidance belongs to
+the current task.
+.PP
+During a project visit or read-only query, activation applies only to that visit
+or query. Selecting the same skill and arguments temporarily overrides the outer
+selection. The model cannot unload skills in a read-only query.
+Snapshots survive retry and resume;
 changes to helper resources do not revoke pinned instructions. /skills clear [ID]
 retires bindings and displays a green unload confirmation bullet. A clear that
 retires no bindings displays "No skills unloaded."

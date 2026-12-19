@@ -27,11 +27,8 @@ adopts immutable snapshots together. Running commands retain their own cwd.
 The native journal, checkpoint payload source and cwd text index retain the same
 state for tail replay and indexed resume; there is no second context registry.
 
-Task and goal skill bindings survive a visit. With one unfinished goal, an
-activation binds to its ID. With several, it records their unfinished IDs in
-`goal_ids` and remains active while any of those IDs is unfinished. Restart and
-fork preserve this scope; later unrelated goals cannot revive it. Skills activated within a visit
-carry its ID and survive subsequent turns until leave or replacement. Leave
+Task and goal skill bindings survive a visit. Skills activated within a visit
+carry its ID and survive subsequent turns and retries until leave or replacement. Leave
 retires those visit bindings, restores task guidance and the saved cwd, and can
 record a supplied summary without a separate model request. If the return directory
 has disappeared, leave accepts an explicit replacement path. Neither entering nor
@@ -75,6 +72,21 @@ pinned instruction snapshot. Retry and resume retain that exact snapshot even if
 its source is removed. Refresh keeps loaded snapshots pinned. Explicit activation
 of updated instructions replaces the same skill ID and arguments; different
 arguments retain separate bindings.
+
+### Skill lifetimes
+
+When at least one goal is active, activation outside a visit or read-only query
+records the sole unfinished `goal_id` or all unfinished `goal_ids`. A binding
+survives restart and fork while any recorded ID is unfinished. Creating or
+replacing a goal does not extend an existing binding. Explicit reactivation
+with the same arguments updates its scope, even for an unchanged digest.
+Repeated activation in the same scope reuses the saved snapshot.
+
+A visit can temporarily override the same skill and arguments. Read-only
+queries can do the same to a visit or task. The prompt shows only the innermost
+selection. Retry keeps its snapshot; returning restores the outer selection.
+Query selections carry `query_only` and expire with the query. The model cannot
+deactivate skills during a read-only query.
 
 The native `skills` tool provides list, show, activate, deactivate and refresh.
 Activate loads a binding; deactivate requires an ID or unambiguous name and removes

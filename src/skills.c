@@ -24,6 +24,20 @@ struct yaml_data {
 };
 
 bool
+snag_skill_same_invocation(const json_t *a, const json_t *b)
+{
+    return !strcmp(snag_json_string(a, "id"), snag_json_string(b, "id")) &&
+        !strcmp(snag_json_string(a, "arguments"), snag_json_string(b, "arguments"));
+}
+
+bool
+snag_skill_turn_binding(const json_t *entry)
+{
+    return !*snag_json_string(entry, "goal_id") && !json_object_get(entry, "goal_ids") &&
+        !json_object_get(entry, "visit_id");
+}
+
+bool
 snag_skill_bindings_valid(const json_t *active)
 {
     if (!json_is_array(active)) return false;
@@ -33,6 +47,11 @@ snag_skill_bindings_valid(const json_t *active)
             "instructions", "root", "digest", "turn_id", "goal_id"};
         for (size_t j = 0; j < sizeof(fields) / sizeof(fields[0]); ++j) {
             if (!snag_json_string(entry, fields[j])) return false;
+        }
+        if (json_object_get(entry, "query_only") &&
+            (!json_is_true(json_object_get(entry, "query_only")) ||
+                !snag_skill_turn_binding(entry))) {
+            return false;
         }
         const char *visit = snag_json_string(entry, "visit_id");
         if (json_object_get(entry, "visit_id") && (!visit ||

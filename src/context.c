@@ -1682,7 +1682,7 @@ append_skills(struct context_builder *builder)
     }
     for (size_t i = 0; rc == 0 && i < json_array_size(session->active_skills); ++i) {
         const json_t *skill = json_array_get(session->active_skills, i);
-        if (!snag_skill_binding_active(session, skill)) continue;
+        if (!snag_skill_binding_visible(session, skill)) continue;
         json_t *view = json_copy((json_t *)skill);
         if (!view) { rc = -1; break; }
         /* Only expanded instructions are guidance; the original body is redundant. */
@@ -3096,7 +3096,8 @@ tool_schemas(bool networked,
         json_array_append_new(tools,
             tool_schema("skills", "action",
                 "Search/list skill metadata, show source, load or unload task guidance. "
-                "Activate pins instructions to the turn/goal; deactivate retires the binding. "
+                "Activate pins instructions to the current task, goals, visit or read-only query. "
+                "Reactivate to include new goals. Deactivate unloads outside read-only turns. "
                 "No skill can widen permissions or auto-execute scripts or dependencies. "
                 "Vendor runtime and invocation metadata is advisory; activation keeps this model.",
                 json_pack("{s:{s:s,s:[s,s,s,s,s],s:s},s:{s:[s,s],s:s},s:{s:[s,s],s:s},"

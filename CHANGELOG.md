@@ -8,6 +8,13 @@
   refreshing the `lmstudio` model catalog. Budget against the loaded instance
   by default, even when the model advertises a larger maximum.
 
+- Keep read-only mode and pinned guidance on one-shot `/retry` after a failed
+  query. Escaped `//retry` starts a new request with literal text.
+
+- Bind a reactivated skill to the current unfinished goals. Restore the original
+  guidance after project visits and read-only queries, including after a retry.
+  Omit expired goal bindings from `/skills` and unload counts.
+
 - Set `protocol_version` to start MCP discovery with an initialization
   handshake on servers that require it. Set `public_client = true` for a
   registered public PKCE client when the issuer lists only confidential clients.

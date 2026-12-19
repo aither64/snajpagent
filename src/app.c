@@ -6086,8 +6086,6 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
     bool compacted_before_response = false;
     bool skip_proactive_compaction = false;
     bool continuing = app->session.active_turn;
-    bool retry_skills = app->retry_skill_binding ||
-        (!continuing && app->session.last_turn_failed && !strcmp(prompt, "/retry"));
     enum { FALLBACK_NONE, FALLBACK_PREPARE, FALLBACK_READY } fallback = FALLBACK_NONE;
     bool fallback_history_only = false;
     bool fallback_from_overload = false;
@@ -6232,7 +6230,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             goto fail;
     }
     int skills_rc = snag_app_skills_begin(app, (goal_turn || timer_turn) ? NULL : prompt,
-        continuing, retry_skills, error, sizeof(error));
+        continuing, app->retry_skill_binding, error, sizeof(error));
     if (skills_rc < 0) goto fail;
     if (skills_rc > 0) {
         if (commit_event(app, "turn_failed",
@@ -7920,6 +7918,51 @@ command_starts_ready_chain(const char *line)
     return true;
 }
 
+static const char *
+retry_error(const struct snag_session *session)
+{
+    if (session->goal_policy_handoff)
+        return "The policy-stopped turn cannot be retried; see /goal for status.";
+    if (session->policy_stopped) return "The policy-stopped turn cannot be retried.";
+    if (!session->last_turn_failed && !session->active_turn && !session->pending_input)
+        return "no failed turn to retry";
+    return NULL;
+}
+
+static int
+run_submission(struct app_state *app, const char *query, bool read_only, bool retry,
+    const json_t *content)
+{
+    if (retry) {
+        const struct snag_session *s = &app->session;
+        const char *error = retry_error(s);
+        if (error) {
+            (void)app_error(app, error);
+            return 2;
+        }
+        if (s->active_turn) {
+            query = s->active_prompt;
+            read_only = s->active_read_only;
+        } else if (s->pending_input) {
+            query = snag_json_string(s->pending_input, "text");
+            read_only = json_is_true(json_object_get(s->pending_input, "read_only"));
+        } else {
+            query = "Retry the last failed turn. Continue from the retained "
+                "conversation and tool results; do not repeat completed actions.";
+            read_only = s->retry_read_only;
+        }
+    }
+    if (read_only && !*query) {
+        (void)app_error(app, "usage: /ro QUERY (query must not be empty)");
+        return 2;
+    }
+    if (!app->execute && snag_app_queue_arm(app, false) < 0) return 3;
+    app->retry_skill_binding = retry && !app->session.pending_input;
+    int rc = run_tracked_turn(app, query, NULL, false, read_only, content, false);
+    app->retry_skill_binding = false;
+    return rc;
+}
+
 static int
 submit_idle(
     struct app_state *app, const char *prompt, enum snag_render_view input_view, bool *prompt_ready)
@@ -7969,36 +8012,14 @@ submit_idle(
             if (snag_app_queue_arm(app, true) < 0) return 3;
             rc = run_ready_chains(app);
         }
-    } else if (retry && (app->session.policy_stopped || app->session.goal_policy_handoff)) {
-        (void)app_error(app, app->session.goal_policy_handoff
-            ? "The policy-stopped turn cannot be retried; see /goal for status."
-            : "The policy-stopped turn cannot be retried.");
-    } else if (retry && !app->session.last_turn_failed && !app->session.active_turn &&
-               !app->session.pending_input) {
-        (void)app_error(app, "no failed turn to retry");
     } else if (!retry && !read_only && single_line && prompt[0] == '/' && prompt[1] != '/' &&
                strncmp(prompt, "/skills use ", 12u)) {
         (void)app_error(app, "unknown slash command");
     } else if (!retry && !read_only && input_view == SNAG_RENDER_CHAT) {
         if (send_operator_routed(app, prompt, query, SNAG_IRC_MESSAGE) < 0) return 3;
     } else {
-        if (retry) {
-            query = app->session.active_turn ? app->session.active_prompt
-                    : app->session.pending_input
-                        ? snag_json_string(app->session.pending_input, "text")
-                        : "Retry the last failed turn. Continue from the retained "
-                          "conversation and tool results; do not repeat completed actions.";
-            read_only = app->session.active_turn ? app->session.active_read_only
-                                                 : app->session.retry_read_only;
-        }
-        if (read_only && !*query) {
-            (void)app_error(app, "usage: /ro QUERY (query must not be empty)");
-            return 0;
-        }
-        if (snag_app_queue_arm(app, false) < 0) return 3;
-        app->retry_skill_binding = retry;
-        rc = run_tracked_turn(app, query, NULL, false, read_only, app->draft_content, false);
-        app->retry_skill_binding = false;
+        rc = run_submission(app, query, read_only, retry, app->draft_content);
+        if (rc == 2) return 0;
         if (rc == 3 || rc == 6) return rc;
         if ((rc == 0 || rc == SNAG_APP_INPUT_READY) &&
             (app->session.queue_armed || app->goal_armed || app->session.pending_controls))
@@ -8624,7 +8645,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         if (cli->prompt) {
             bool read_only;
             const char *query = snag_prompt_parse(cli->prompt, &read_only);
-            rc = run_tracked_turn(&app, query, NULL, false, read_only, NULL, false);
+            rc = run_submission(&app, query, read_only, !strcmp(cli->prompt, "/retry"), NULL);
         }
         if ((rc == 0 || rc == SNAG_APP_INPUT_READY) &&
             (!cli->prompt || app.session.queue_armed || app.goal_armed || timer_due(&app)))
