@@ -268,12 +268,16 @@ class Provider(BaseHTTPRequestHandler):
                 f"Timer reply echoes {self.server.timer_text}"))
         if self.server.display_compaction and self.credential(subscription=False):
             if self.path == GATEWAY_PATH + "/compact":
+                if self.server.room_prior_compaction and count > 1:
+                    return self.send_error(404)
                 self.server.compaction_seen.set()
                 if not self.server.compaction_release.wait(10):
                     return self.send_error(500)
                 return self.reply({"object": "response.compaction", "output": [
                     {"type": "compaction", "encrypted_content": "fixture-opaque-summary"}]})
             if self.path == GATEWAY_PATH:
+                if self.server.room_prior_compaction and count == 2:
+                    return self.reply(long_tool_response(tools=1, input_tokens=20000))
                 if count == 1 and not self.server.extra_compact_responses:
                     self.server.gateway_seen.set()
                     if not self.server.gateway_release.wait(10):
@@ -407,6 +411,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.steered_followup = False
         self.server.extra_compact_responses = ()
         self.server.room_release = None
+        self.server.room_prior_compaction = False
         self.server.room_response_seen = threading.Event()
         self.server.compaction_seen = threading.Event()
         self.server.compaction_release = threading.Event()
@@ -1716,6 +1721,107 @@ operator_nick = operator_{name}
                          [first, second, late])
         self.assertNotIn("Public final", json.dumps(closed))
 
+    def test_room_reads_after_compaction_of_prior_history(self):
+        wait_event = ProtectedHistoryTests.wait_event
+        self.server.display_compaction = True
+        self.server.room_prior_compaction = True
+        self.server.extra_compact_responses = (2,)
+        self.server.compaction_release.set()
+        endpoint = b"team/0123456789abcdef0123456789abcdef".ljust(256, b"\0")
+        with patch("test_managed_team_irc.ENDPOINT", endpoint):
+            lead, peer, initial, route = self.start_team()
+        view, journal, *_ = lead
+        peer_view = peer[0]
+        peer_route = self.joined_room(peer)
+        setup = dict(self.public_display_setup(journal, initial),
+                     room=dict(instance=view.capabilities["instance"], route=route))
+        inputs = [f"{initial}:{digest(lead[6])}\n"]
+
+        def state_at(seq, active):
+            return view.until("state", lambda row: row["state"]["seq"] >= seq and
+                              row["state"]["active"] == active)["state"]
+
+        def chat(marker, *, kind="channel"):
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                for row in read_events(journal):
+                    data = row["data"]
+                    routing = data.get("routing", {})
+                    if (row["type"] == "irc_event_v2" and routing.get("direction") == "incoming" and
+                            routing.get("conversation_kind") == kind and marker in data.get("text", "")):
+                        return row["seq"]
+                time.sleep(.02)
+            self.fail(f"missing synthetic Room {kind} event")
+
+        first_turn = wait_event(self, journal, "turn_completed", initial)
+        self.send_room(peer, f"earlier room marker {CODEX_KEY}", peer_route)
+        earlier = chat("earlier room marker")
+        no_summary = self.watermark(state_at(max(first_turn["seq"], earlier), False))
+        self.assertEqual(self.public_display(journal, setup, inputs, no_summary)["type"],
+                         "coverage_hold")
+        compact_request = view.command("/compact")
+        completion = wait_event(self, journal, "compaction_completed", no_summary["seq"])
+        self.assertEqual(view.result(compact_request)["status"], "completed")
+        transfer = self.role_snapshot(lead, read_boundary(journal),
+                                      {"initial": {"seq": initial, "id": lead[5]}},
+                                      setup=self.public_display_setup(journal, initial),
+                                      inputs=inputs)
+        self.assertEqual(transfer["type"], "coverage_hold")
+        self.send_room(peer, f"later room marker {GATEWAY_KEY}", peer_route)
+        later = chat("later room marker")
+        opened = peer_view.result(peer_view.command("/query operator_lead"))
+        private = peer_view.result(peer_view.submit("sender-private query marker",
+                                                   route=opened["selection"]))
+        self.assertEqual(private["status"], "committed")
+        private_seq = chat("sender-private query marker", kind="query")
+        state_at(max(later, private_seq), False)
+        bound = read_boundary(journal)
+
+        self.server.room_release = threading.Event()
+        self.addCleanup(self.server.room_release.set)
+        request = view.direct_request("Second synthetic Room turn", bound)
+        view.send(**request)
+        direct = view.result(request["id"])
+        self.assertEqual((direct["status"], direct["event"]), ("committed", "input_received"))
+        inputs.append(f"{direct['seq']}:{bound['end']}:{bound['sha256']}:{digest(request['text'])}\n")
+        turn = wait_event(self, journal, "turn_started", direct["seq"])
+        interrupted = wait_event(self, journal, "compaction_interrupted", turn["seq"])
+        self.assertTrue(self.server.room_response_seen.wait(7))
+        events = read_events(journal)
+        starts = {row["data"]["compact_id"]: row for row in events
+                  if row["type"] == "compaction_started"}
+        self.assertLess(starts[completion["data"]["compact_id"]]["data"]["source_seq"], turn["seq"])
+        self.assertGreaterEqual(
+            starts[interrupted["data"]["compact_id"]]["data"]["source_seq"], turn["seq"])
+        self.assertEqual([row["seq"] for row in events if row["type"] == "compaction_completed"],
+                         [completion["seq"]])
+
+        self.send_room(peer, "unpublished room marker", peer_route)
+        late = chat("unpublished room marker")
+        active = self.watermark(state_at(late, True))
+        newest = self.public_display(journal, setup, inputs, active)
+        self.assertEqual(newest["type"], "irc_read")
+        rows = [row for row in newest["rows"] if row["kind"] == "message"]
+        self.assertEqual([row["seq"] for row in rows], [earlier, later])
+        self.assertEqual([row["text"] for row in rows], [
+            "earlier room marker <redacted:secret>", "later room marker <redacted:secret>"])
+        self.assertNotIn("sender-private query marker", json.dumps(newest))
+        self.assertNotIn("Public commentary", json.dumps(newest))
+        older = self.public_display(journal, setup, inputs, active, before=later)
+        self.assertEqual([row for row in older["rows"] if row["kind"] == "message"], rows[:1])
+        self.assertEqual(self.public_display(journal, setup, inputs[:-1], active)["type"],
+                         "coverage_hold")
+        crossed = dict(setup, room=dict(setup["room"], route=dict(route, endpoint="team/" + "f" * 32)))
+        self.assertEqual(self.public_display(journal, crossed, inputs, active)["type"],
+                         "coverage_hold")
+
+        self.server.room_release.set()
+        terminal = wait_event(self, journal, "turn_completed", turn["seq"])
+        closed = self.public_display(journal, setup, inputs,
+                                     self.watermark(state_at(terminal["seq"], False)))
+        self.assertEqual([row["seq"] for row in closed["rows"] if row["kind"] == "message"],
+                         [earlier, later, late])
+
     def test_public_display_checks_steering_after_a_compacted_turn(self):
         self.server.display_compaction = True
         self.server.steered_followup = True
@@ -1845,8 +1951,9 @@ operator_nick = operator_{name}
             request["input_sha256"] = hashlib.sha256("".join(inputs).encode()).hexdigest()
         frames.append(request)
         root = journal.parents[3]
+        reader = self.display_reader if setup else BINARY
         helper = subprocess.run(
-            [str(BINARY), "--internal-history-v1", str(root / "state"), journal.parent.name, mode],
+            [str(reader), "--internal-history-v1", str(root / "state"), journal.parent.name, mode],
             input="".join(json.dumps(frame) + "\n" for frame in frames).encode(),
             capture_output=True, timeout=10, cwd=root, env={"HOME": str(root)})
         self.assertEqual(helper.returncode, 0)
@@ -1856,7 +1963,10 @@ operator_nick = operator_{name}
         if setup and frames == [unavailable]:
             return unavailable
         ready, snapshot = frames
-        self.assertEqual(ready, {"type": f"{mode}_ready", "session": journal.parent.name})
+        expected = {"type": f"{mode}_ready", "session": journal.parent.name}
+        if setup and "startup" not in setup:
+            expected["timer_wakes"] = 1
+        self.assertEqual(ready, expected)
         if snapshot["type"] == "protected_role_snapshot":
             self.assertEqual(set(snapshot), {"type", "session", "request", "rows"})
             self.assertEqual((snapshot["session"], snapshot["request"]),
@@ -3248,6 +3358,7 @@ if __name__ == "__main__":
         "test_public_display_reads_first_turn_during_compaction_with_team_steering",
         "test_compacted_public_display_reads_only_the_selected_goal_objective",
         "test_compacted_room_reads_the_same_public_stream_at_the_active_cut",
+        "test_room_reads_after_compaction_of_prior_history",
         "test_public_display_checks_steering_after_a_compacted_turn",
         "test_public_display_reads_earlier_page_after_provider_failure",
         "test_public_display_retains_send_after_native_timer_wake",
