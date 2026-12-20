@@ -1202,6 +1202,69 @@ test_native_history_observe(struct snag_store *store, const char *cwd)
     snag_session_close(&source);
 }
 
+struct scan_record_count {
+    uint64_t next;
+    bool cancel;
+};
+
+static int
+count_scan_record(void *opaque, const struct snag_binary_record *record, uint64_t seq,
+    const struct snag_binary_cursor *before, const struct snag_binary_cursor *after,
+    const char *type, json_t *data)
+{
+    struct scan_record_count *count = opaque;
+    (void)type;
+    (void)data;
+    assert(record && seq == count->next && before->next_seq == seq &&
+        after->next_seq == seq + 1u);
+    if (count->cancel) return snag_errno(ECANCELED);
+    ++count->next;
+    return 0;
+}
+
+static void
+test_sequential_history_scan(struct snag_store *store, const char *cwd)
+{
+    struct snag_session writer;
+    struct snag_session view;
+    char error[256];
+    snag_session_init(&writer);
+    snag_session_init(&view);
+    assert(!snag_session_create(store, &writer, cwd, "default", "history", "high",
+        error, sizeof(error)));
+    for (unsigned int i = 0u; i < 240u; ++i) {
+        commit_event(&writer, "retry_auto_changed", json_pack("{s:s}", "value", "on"));
+    }
+
+    struct snag_journal_cursor bound = {.offset = writer.log_end, .next_seq = writer.next_seq};
+    memcpy(bound.prev_sha256, writer.prev_sha256, sizeof(bound.prev_sha256));
+    struct snag_binary_identity identity;
+    struct snag_history_scan *scan = snag_history_scan_open(store, &view, writer.id, &identity);
+    assert(scan);
+    snag_history_scan_compare_index(scan);
+    uint64_t staged;
+    int rc = snag_history_scan_stage(scan, &bound, 4096u, &staged);
+    assert(rc == 1 && staged < bound.next_seq - 1u);
+    while (rc > 0) rc = snag_history_scan_stage(scan, &bound, 4096u, &staged);
+    assert(!rc && staged == bound.next_seq - 1u);
+
+    struct scan_record_count count = {.next = 1u, .cancel = true};
+    uint64_t checked = 0u;
+    assert(snag_history_scan_records(scan, 4096u, count_scan_record, &count, &checked) < 0);
+    assert(errno == ECANCELED && checked == 0u && count.next == 1u);
+    count.cancel = false;
+    rc = snag_history_scan_records(scan, 4096u, count_scan_record, &count, &checked);
+    assert(rc == 1 && checked > 0u && checked < staged);
+    while (rc > 0) {
+        rc = snag_history_scan_records(scan, 4096u, count_scan_record, &count, &checked);
+    }
+    assert(!rc && checked == staged && count.next == bound.next_seq);
+    assert(!snag_history_scan_check(scan, bound.offset));
+    snag_history_scan_close(scan);
+    snag_session_close(&view);
+    snag_session_close(&writer);
+}
+
 static void
 test_stale_native_history_index(struct snag_store *store, const char *cwd)
 {
@@ -3781,6 +3844,15 @@ main(int argc, char **argv)
 #endif
     if (argc == 2 && !strcmp(argv[1], "--fork-goal-checkpoint"))
         return test_fork_goal_checkpoint();
+    if (argc == 3 && !strcmp(argv[1], "--sequential-history-scan")) {
+        struct snag_store store;
+        char error[256];
+        snag_store_init(&store);
+        assert(!snag_store_open(&store, argv[2], error, sizeof(error)));
+        test_sequential_history_scan(&store, argv[2]);
+        snag_store_close(&store);
+        return 0;
+    }
     if (argc == 4 && !strcmp(argv[1], "--append-pager-fixture"))
         return fixture_pager_append(argv[2], argv[3]);
     if (argc == 3 && (!strcmp(argv[1], "--storage-records") ||
@@ -3860,6 +3932,7 @@ main(int argc, char **argv)
     test_history_prefix(&store, cwd);
     test_history_snapshot_refresh(&store, cwd);
     test_native_history_observe(&store, cwd);
+    test_sequential_history_scan(&store, cwd);
     test_stale_native_history_index(&store, cwd);
     test_upload_staging_lifecycle(&store, cwd);
     test_retry_and_service_tier(&store, cwd);

@@ -629,8 +629,12 @@ Present values must fit the preview bound unchanged under the masks.
 Older readers continue to accept the original objective request.
 
 These requests check response and input continuity without constructing
-chat rows. The caller retains the field permission and final access and
-selection checks for the exact cut.
+chat rows. The reader can walk that full journal cut sequentially once
+staging has matched the canonical index bytes through the cut on the
+same private index descriptor. It keeps the verified index lookups for
+referenced records. An incomplete index comparison uses the ordinary
+verified cursor. The caller retains the field permission and final access
+and selection checks for the exact cut.
 
 #### Retained lead provider failure proof
 
