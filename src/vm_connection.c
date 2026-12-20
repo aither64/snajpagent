@@ -268,7 +268,6 @@ snag_vm_connection_close(struct snag_vm_connection *connection)
     connection->reports_supported = connection->reports_subscribed = false;
     connection->drafts = connection->detaching = connection->detach_sent = false;
     connection->terminal_drafts = connection->terminal_unrouted = false;
-    connection->terminal_checkpoints = false;
     connection->cancel_pending = connection->quit_pending = false;
     connection->feedback_supported = connection->feedback_origin_supported = false;
     connection->command_verbosity = connection->input_echo = connection->input_local = false;
@@ -1024,8 +1023,6 @@ receive(struct snag_vm_connection *connection, const json_t *value)
             const char *feature = json_string_value(json_array_get(features, j));
             if (feature && !strcmp(feature, "drafts")) connection->drafts = true;
             if (feature && !strcmp(feature, "terminal_drafts")) connection->terminal_drafts = true;
-            if (feature && !strcmp(feature, "terminal_checkpoints"))
-                connection->terminal_checkpoints = true;
             if (feature && !strcmp(feature, "irc_queries")) connection->irc_queries = true;
             if (feature && !strcmp(feature, "irc_channels")) connection->irc_channels = true;
             if (feature && !strcmp(feature, "irc_connections")) connection->irc_connections = true;

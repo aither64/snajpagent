@@ -46,8 +46,6 @@ int snag_download_send(int tty, int file_fd, const char *name, const char *expec
 struct snag_child;
 struct snag_client_result {
     char path[SNAG_PATH_MAX_BYTES + 1u];
-    bool landed;
-    uint64_t bytes;
     unsigned char tail[4096];
     size_t tail_len;
 };

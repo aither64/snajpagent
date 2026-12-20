@@ -179,7 +179,6 @@ struct app_state {
     bool recovery_wait;
     bool automatic_work_held;
     bool provider_active;
-    bool provider_request_ready;
     bool turn_prompt_seen; /* This turn has displayed an active composer. */
     enum snag_policy_stop turn_policy_stopped;
     uint64_t input_received_ms;
@@ -293,7 +292,6 @@ int snag_app_voice_fixture_frames(struct app_state *, struct snag_voice_socket *
     snag_provider_pump_fn, void *);
 #endif
 bool snag_app_shutdown(struct app_state *);
-int snag_app_request_ready(void *opaque);
 int snag_app_queue_arm(struct app_state *, bool);
 
 int snag_app_media_command(struct app_state *app, const char *line, bool *handled);

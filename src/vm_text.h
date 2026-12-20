@@ -27,7 +27,6 @@ size_t snag_vm_text_at_column(const char *, size_t length, size_t line_start,
 
 struct snag_vm_text_row {
     size_t begin, end, line, logical_column, columns;
-    bool clipped;
 };
 
 /* Whole source units wrap together. A unit wider than a tiny viewport is

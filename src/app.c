@@ -1167,16 +1167,6 @@ snag_app_provider_activity(struct app_state *app, bool active)
     return rc;
 }
 
-int
-snag_app_request_ready(void *opaque)
-{
-    struct app_state *app = opaque;
-
-    if (!app->session.active_turn || !app->session.response_open) return 0;
-    app->provider_request_ready = true;
-    return 0;
-}
-
 static int
 tick_irc(struct app_state *app, char *error, size_t error_size)
 {
@@ -5077,11 +5067,7 @@ again:;
                      * Explicitly deferred steers likewise wait for turn end. */
                     if (!app->session.steering_deferred && !app->session.active_compact_id[0])
                         app->steering_requested = true;
-                    if (app->steering_requested) {
-                        app->provider_request_ready = false;
-                        rc = set_input_prompt(app, true);
-                    } else
-                        rc = set_input_prompt(app, true);
+                    rc = set_input_prompt(app, true);
                 }
             }
             if (!app->steering_requested && !app->model_switch_requested && rc >= 0 &&
@@ -6070,7 +6056,6 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             goto out;
         }
         if (app->interrupt_requested) goto user_interrupted;
-        app->provider_request_ready = false;
         bool selected_new_model =
             app->session.active_turn &&
             (!app->session.turn_fallback_active || app->model_switch_requested ||
@@ -6399,7 +6384,6 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         provider_rc = snag_app_provider_run(app, prompt, steering, cycle,
             projection.create_request.value, &credential, &graph, &provider_failure, error,
             sizeof(error), &provider_retry_count);
-        app->provider_request_ready = false;
         if (snag_app_provider_activity(app, false) < 0) goto fail;
         if (provider_rc == 0) {
             int control_rc = snag_app_active_input_pump(app, 0u);

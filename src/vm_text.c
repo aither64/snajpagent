@@ -143,7 +143,6 @@ snag_vm_text_wrap(const char *text, size_t length, size_t columns, bool ambiguou
         } else {
             if (column > SIZE_MAX - glyph.columns) return snag_errno(EOVERFLOW);
             column += glyph.columns;
-            row.clipped = glyph.columns > columns;
             row.columns += glyph.columns > columns ? columns : glyph.columns;
         }
         at += glyph.bytes;

@@ -109,10 +109,6 @@ static inline int json_object_set(json_t *object, const char *key, json_t *value
 {
     return json_object_set_new(object, key, json_incref(value));
 }
-static inline int json_object_setn(json_t *object, const char *key, size_t key_len, json_t *value)
-{
-    return json_object_setn_new(object, key, key_len, json_incref(value));
-}
 
 size_t json_array_size(const json_t *array);
 json_t *json_array_get(const json_t *array, size_t index);
@@ -135,9 +131,7 @@ int json_equal(const json_t *value1, const json_t *value2);
 json_t *json_deep_copy(const json_t *value);
 
 #define JSON_REJECT_DUPLICATES  0x1
-#define JSON_DISABLE_EOF_CHECK  0x2
 #define JSON_DECODE_ANY         0x4
-#define JSON_DECODE_INT_AS_REAL 0x8
 #define JSON_ALLOW_NUL          0x10
 
 json_t *json_loadb(const char *buffer, size_t buflen, size_t flags, json_error_t *error);

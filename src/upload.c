@@ -979,7 +979,6 @@ client_publish(int dir, struct snag_upload_file *file, const char *path,
         if (length < 0 || (size_t)length >= sizeof(result->path))
             return snag_errno(ENAMETOOLONG);
         if (snag_link_at(dir, file->leaf, dir, saved) == 0) {
-            result->landed = true;
             if (snag_unlink_at(dir, file->leaf, false) < 0) return -1;
             file->leaf[0] = '\0';
             return snag_fsync(dir);
@@ -1067,7 +1066,6 @@ snag_client_download(struct snag_child *child, int directory, const char *path,
     file.fd = -1;
     if (closed < 0) goto done;
     if (client_publish(directory, &file, path, result) < 0) goto done;
-    result->bytes = size;
     json_t *receipt = json_pack("{s:b,s:s}", "native", 1, "path", result->path);
     char *text = receipt ? json_dumps(receipt, JSON_COMPACT | JSON_ENSURE_ASCII) : NULL;
     json_decref(receipt);
@@ -1158,7 +1156,6 @@ snag_client_upload(struct snag_child *child, int fd, const char *name,
         goto done;
     }
     if (send_encoded(&io, "EXIT", "Sent", 4u) < 0) goto done;
-    result->bytes = sent;
     rc = 0;
 done:
     {

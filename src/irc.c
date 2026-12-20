@@ -14,7 +14,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#define IRC_DEFAULT_ENDPOINT "localhost:6667"
 #define IRC_DEFAULT_PORT "6667"
 #define IRC_SERVER_PEERS 1024u
 #define IRC_MEMBERS_MAX (IRC_SERVER_PEERS + 2u)
