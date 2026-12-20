@@ -3652,7 +3652,7 @@ main(int argc, char **argv)
             "nick", "message", "notice", "topic", "mode", "history_ready"};
         for (size_t i = 0u; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
             assert(snag_json_set_new(event, "kind", json_string(kinds[i])) == 0);
-            assert(snag_irc_event_read(event, &decoded) == 0);
+            assert(snag_irc_event_record_read("irc_event", event, &decoded) == 0);
             assert(decoded.kind == (enum snag_irc_event_kind)i);
             assert(decoded.timestamp_ms == 1000u && decoded.local && !decoded.op &&
                    !decoded.historical);
@@ -3673,7 +3673,7 @@ main(int argc, char **argv)
             void *field = json_object_iter(change);
             assert(json_object_set(
                        bad, json_object_iter_key(field), json_object_iter_value(field)) == 0);
-            assert(snag_irc_event_read(bad, &decoded) < 0);
+            assert(snag_irc_event_record_read("irc_event", bad, &decoded) < 0);
             json_decref(change);
             json_decref(bad);
         }

@@ -3674,7 +3674,7 @@ irc_event_variants(void)
                             json_boolean((classified - 1u) & 2u)));
                     }
                     struct snag_irc_event source;
-                    assert(!snag_irc_event_read(data, &source));
+                    assert(!snag_irc_event_record_read("irc_event", data, &source));
                     roundtrip_checked("irc_event", data, 208u, false);
                     json_decref(data);
                 }

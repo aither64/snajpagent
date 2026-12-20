@@ -3886,7 +3886,7 @@ assert_irc_legacy(const struct snag_binary_irc_event *value)
         assert(!json_object_del(data, "input"));
     }
     struct snag_irc_event parsed;
-    assert(!snag_irc_event_read(data, &parsed));
+    assert(!snag_irc_event_record_read("irc_event", data, &parsed));
     assert(parsed.kind == old.kind && parsed.timestamp_ms == old.timestamp_ms &&
         parsed.sequence == old.sequence && !strcmp(parsed.stream, old.stream));
     assert(parsed.historical == old.historical && parsed.local == old.local && parsed.op == old.op);

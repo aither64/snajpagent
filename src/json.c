@@ -436,12 +436,6 @@ snag_json_load_canonical_bounded(
     return value;
 }
 
-json_t *
-snag_json_load_canonical(const unsigned char *data, size_t len, char *error, size_t error_size)
-{
-    return snag_json_load_canonical_bounded(data, len, SNAG_MAX_EVENT_LINE, error, error_size);
-}
-
 int
 snag_json_digest_bounded(
     const json_t *value, size_t max, char out[SNAG_SHA256_HEX_LEN + 1u], size_t *bytes)

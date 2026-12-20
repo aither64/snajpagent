@@ -45,7 +45,7 @@ find_converter(const char *name)
 
 static int
 convert_run(const char *const *argv, const char *workdir, struct snag_buf *output,
-    struct snag_buf *trace, bool internal, int (*pump)(void *, unsigned int), void *opaque,
+    bool internal, int (*pump)(void *, unsigned int), void *opaque,
     snag_wake_fd wake, char *error, size_t error_size)
 {
     char *executable = NULL, *environment[10] = {0};
@@ -57,7 +57,7 @@ convert_run(const char *const *argv, const char *workdir, struct snag_buf *outpu
     int rc = -1;
     uint64_t deadline = snag_monotonic_ms() + 60000u;
     snag_child_init(&child);
-    snag_buf_init(&diagnostic, trace ? 64u * 1024u : 4096u);
+    snag_buf_init(&diagnostic, 4096u);
     if (error_size) error[0] = '\0';
     while (argv && argv[argc] && argc < 63u) {
         args[argc] = argv[argc];
@@ -161,7 +161,6 @@ convert_run(const char *const *argv, const char *workdir, struct snag_buf *outpu
             diagnostic.data ? (char *)diagnostic.data : "");
         goto out;
     }
-    if (trace && snag_buf_append(trace, diagnostic.data, diagnostic.len) < 0) goto out;
     rc = 0;
     goto out;
 interrupted:
@@ -178,17 +177,10 @@ out:
 }
 
 int
-snag_convert_capture(const char *const *argv, const char *dir, struct snag_buf *out,
-    struct snag_buf *trace, int (*pump)(void *, unsigned int), void *opaque, snag_wake_fd wake,
-    char *error, size_t size)
-{
-    return convert_run(argv, dir, out, trace, false, pump, opaque, wake, error, size);
-}
-int
 snag_convert_internal(const char *const *argv, const char *dir, struct snag_buf *out,
     int (*pump)(void *, unsigned int), void *opaque, snag_wake_fd wake, char *error, size_t size)
 {
-    return convert_run(argv, dir, out, NULL, true, pump, opaque, wake, error, size);
+    return convert_run(argv, dir, out, true, pump, opaque, wake, error, size);
 }
 
 int
@@ -196,5 +188,5 @@ snag_convert(const char *const *argv, const char *workdir, struct snag_buf *outp
     int (*pump)(void *, unsigned int), void *opaque, snag_wake_fd wake, char *error,
     size_t error_size)
 {
-    return snag_convert_capture(argv, workdir, output, NULL, pump, opaque, wake, error, error_size);
+    return convert_run(argv, workdir, output, false, pump, opaque, wake, error, error_size);
 }

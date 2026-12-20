@@ -31,8 +31,6 @@ json_t *snag_json_load_strict(
     const unsigned char *data, size_t len, size_t max_len, char *error, size_t error_size);
 json_t *snag_json_load_arguments(
     const unsigned char *data, size_t len, size_t max_len, char *error, size_t error_size);
-json_t *snag_json_load_canonical(
-    const unsigned char *data, size_t len, char *error, size_t error_size);
 json_t *snag_json_load_canonical_bounded(
     const unsigned char *data, size_t len, size_t max_len, char *error, size_t error_size);
 /* Sorted wire JSON permits finite reals; native host canonical values do not. */

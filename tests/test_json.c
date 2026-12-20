@@ -346,13 +346,16 @@ test_canonical_remains_durable_only(void)
     char error[192] = {0};
     json_t *value;
 
-    value = snag_json_load_canonical(canonical, sizeof(canonical) - 1u, error, sizeof(error));
+    value = snag_json_load_canonical_bounded(
+        canonical, sizeof(canonical) - 1u, SNAG_MAX_EVENT_LINE, error, sizeof(error));
     assert(value);
     json_decref(value);
 
-    value = snag_json_load_canonical(whitespace, sizeof(whitespace) - 1u, error, sizeof(error));
+    value = snag_json_load_canonical_bounded(
+        whitespace, sizeof(whitespace) - 1u, SNAG_MAX_EVENT_LINE, error, sizeof(error));
     assert(!value);
-    value = snag_json_load_canonical(real, sizeof(real) - 1u, error, sizeof(error));
+    value = snag_json_load_canonical_bounded(
+        real, sizeof(real) - 1u, SNAG_MAX_EVENT_LINE, error, sizeof(error));
     assert(!value);
 }
 

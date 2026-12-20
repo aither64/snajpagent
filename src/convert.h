@@ -10,11 +10,6 @@ int snag_convert(const char *const *argv, const char *workdir,
                  struct snag_buf *output,
                  int (*pump)(void *, unsigned int), void *opaque, snag_wake_fd wake,
                  char *error, size_t error_size);
-/* Bounded converter diagnostics for decoded timestamp provenance. */
-int snag_convert_capture(const char *const *argv, const char *workdir,
-                         struct snag_buf *output, struct snag_buf *trace,
-                         int (*pump)(void *, unsigned int), void *opaque, snag_wake_fd wake,
-                         char *error, size_t error_size);
 /* Fixed caller-owned absolute executable (internal linked Office worker). */
 int snag_convert_internal(const char *const *, const char *, struct snag_buf *,
                           int (*)(void *, unsigned int), void *, snag_wake_fd, char *, size_t);

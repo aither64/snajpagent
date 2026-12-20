@@ -503,18 +503,6 @@ invalid:
 }
 
 int
-snag_irc_event_read(const json_t *data, struct snag_irc_event *event)
-{
-    return event_read(data, event, false);
-}
-
-const char *
-snag_irc_event_record_type(const struct snag_irc_event *event)
-{
-    return event->routed ? "irc_event_v2" : "irc_event";
-}
-
-int
 snag_irc_event_record_read(const char *type, const json_t *data, struct snag_irc_event *event)
 {
     if (!type) return snag_errno(EINVAL);

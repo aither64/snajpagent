@@ -73,13 +73,12 @@ roundtrip(const struct snag_irc_event *event)
 {
     json_t *data = snag_irc_event_data(event);
     struct snag_irc_event decoded;
-    const char *type = snag_irc_event_record_type(event);
+    const char *type = event->routed ? "irc_event_v2" : "irc_event";
     assert(data && snag_irc_event_record_read(type, data, &decoded) == 0);
     json_t *again = snag_irc_event_data(&decoded);
     assert(again && json_equal(data, again));
     assert(decoded.routed == event->routed && !strcmp(decoded.text, event->text));
     if (event->routed) {
-        assert(snag_irc_event_read(data, &decoded) < 0);
         assert(snag_irc_event_record_read("irc_event", data, &decoded) < 0);
     } else assert(snag_irc_event_record_read("irc_event_v2", data, &decoded) < 0);
     json_decref(again);
@@ -124,7 +123,8 @@ privacy_and_provenance(void)
     assert(legacy && json_object_del(legacy, "stream") == 0 &&
         json_object_del(legacy, "sequence") == 0 && json_object_del(legacy, "input") == 0);
     struct snag_irc_event decoded;
-    assert(snag_irc_event_read(legacy, &decoded) == 0 && !decoded.input && !decoded.routed);
+    assert(snag_irc_event_record_read("irc_event", legacy, &decoded) == 0 &&
+        !decoded.input && !decoded.routed);
     json_decref(legacy);
 }
 
@@ -372,7 +372,7 @@ invalid_fields(void)
     data = snag_irc_event_data(&event);
     const char kind[] = "message\0other";
     assert(data && json_object_set_new(data, "kind", json_stringn(kind, sizeof(kind) - 1u)) == 0);
-    assert(snag_irc_event_read(data, &decoded) < 0);
+    assert(snag_irc_event_record_read("irc_event", data, &decoded) < 0);
     json_decref(data);
     json_decref(original);
 }

@@ -203,11 +203,8 @@ json_t *snag_irc_event_data(const struct snag_irc_event *event);
 /* Durable field validation only; live/replay membership rules remain separate. */
 int snag_irc_event_projection(struct snag_buf *out, const struct snag_irc_event *event);
 int snag_irc_event_reference(struct snag_buf *, const struct snag_irc_event *);
-int snag_irc_event_read(const json_t *data, struct snag_irc_event *event);
-/* Record type and payload revision must agree. The legacy decoder above stays
- * strict so new routing fields cannot be hidden inside an old event type. */
+/* Record type and payload revision must agree; legacy records reject routing fields. */
 int snag_irc_event_record_read(const char *, const json_t *, struct snag_irc_event *);
-const char *snag_irc_event_record_type(const struct snag_irc_event *);
 bool snag_irc_event_model_visible(const struct snag_irc_event *);
 int snag_irc_event_capture_reply(
     struct snag_irc_event *, const json_t *, enum snag_irc_casemapping);
