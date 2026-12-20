@@ -161,10 +161,10 @@ close_fd_slot(int *fd)
 }
 
 static int
-unlink_expected_file(int dir_fd, const char *name, bool optional, char *error, size_t error_size)
+unlink_optional_file(int dir_fd, const char *name, char *error, size_t error_size)
 {
     if (snag_unlink_at(dir_fd, name, false) == 0) return 0;
-    if (optional && errno == ENOENT) return 0;
+    if (errno == ENOENT) return 0;
     return snag_errorf(
         error, error_size, "cannot remove deleted-session %s: %s", name, strerror(errno));
 }
@@ -239,16 +239,16 @@ remove_deleted_session(
     if (remove_view_reports(session->dir_fd, error, error_size) < 0) return -1;
     /* Keep the durable delete intent until other content is gone. The private
      * trash name remains the deletion marker after the final log unlink. */
-    if (unlink_expected_file(session->dir_fd, "prompt_history", true, error, error_size) < 0 ||
-        unlink_expected_file(session->dir_fd, "meta.json", true, error, error_size) < 0 ||
-        unlink_expected_file(session->dir_fd, "catalog.json", true, error, error_size) < 0 ||
-        unlink_expected_file(session->dir_fd, "events.jsonl", true, error, error_size) < 0 ||
-        unlink_expected_file(session->dir_fd, "journal.bin", true, error, error_size) < 0 ||
-        unlink_expected_file(session->dir_fd, "checkpoint.0", true, error, error_size) < 0 ||
-        unlink_expected_file(session->dir_fd, "checkpoint.1", true, error, error_size) < 0 ||
-        unlink_expected_file(session->dir_fd, "history.idx", true, error, error_size) < 0 ||
+    if (unlink_optional_file(session->dir_fd, "prompt_history", error, error_size) < 0 ||
+        unlink_optional_file(session->dir_fd, "meta.json", error, error_size) < 0 ||
+        unlink_optional_file(session->dir_fd, "catalog.json", error, error_size) < 0 ||
+        unlink_optional_file(session->dir_fd, "events.jsonl", error, error_size) < 0 ||
+        unlink_optional_file(session->dir_fd, "journal.bin", error, error_size) < 0 ||
+        unlink_optional_file(session->dir_fd, "checkpoint.0", error, error_size) < 0 ||
+        unlink_optional_file(session->dir_fd, "checkpoint.1", error, error_size) < 0 ||
+        unlink_optional_file(session->dir_fd, "history.idx", error, error_size) < 0 ||
         snag_sync_dir(session->dir_fd) < 0 || close_fd_slot(&session->lock_fd) < 0 ||
-        unlink_expected_file(session->dir_fd, "lock", true, error, error_size) < 0)
+        unlink_optional_file(session->dir_fd, "lock", error, error_size) < 0)
         return -1;
     if (close_fd_slot(&session->dir_fd) < 0)
         return snag_errorf(

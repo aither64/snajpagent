@@ -3284,8 +3284,7 @@ working_observation(const char *type)
 }
 
 static bool
-history_observation(const struct app_voice *v, uint64_t seq, const char *type, const json_t *data,
-    bool text_interface)
+history_observation(const struct app_voice *v, uint64_t seq, const char *type, const json_t *data)
 {
     if (!strcmp(type, "voice_transfer_adopted")) return true;
     if (working_observation(type)) return true;
@@ -3307,9 +3306,9 @@ history_observation(const struct app_voice *v, uint64_t seq, const char *type, c
     if (operation && !strncmp(operation, "native_compact", 14u)) return false;
     uint64_t boundary = v->native_restore_before;
     const char *origin = snag_json_string(data, "connection_id");
-    bool previous = !text_interface && origin && strcmp(origin, v->connection);
+    bool previous = origin && strcmp(origin, v->connection);
     if (snag_string_in(record_type, "voice_transcript voice_result")) {
-        return text_interface || seq < boundary || previous;
+        return seq < boundary || previous;
     }
     return (seq < boundary || previous) && !strcmp(record_type, "voice_response");
 }
@@ -3521,7 +3520,7 @@ observation_event(void *opaque, const struct snag_session *state, uint64_t seq, 
     uint64_t origin_seq = seq;
     int selected = history_origin(&v->history_root, seq, &type, &data, &origin, &origin_seq);
     if (selected <= 0) return selected;
-    if (!history_observation(v, seq, type, data, false)) return 0;
+    if (!history_observation(v, seq, type, data)) return 0;
     /* Working-model output keeps the voice conversation informed. Individual
      * tool and process lifecycle receipts remain available through that model. */
     if (seq >= v->native_restore_before &&

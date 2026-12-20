@@ -543,8 +543,8 @@ queue_record(
 }
 
 static struct render_room_queue *
-room_queue(struct snag_render *render, const char *endpoint, const char *room,
-    const char *conversation, bool create)
+room_queue(
+    struct snag_render *render, const char *endpoint, const char *room, const char *conversation)
 {
     struct render_room_queue *queue = render->chat_rooms;
 
@@ -555,7 +555,6 @@ room_queue(struct snag_render *render, const char *endpoint, const char *room,
         if (!strcmp(queue->endpoint, endpoint) && !strcmp(queue->room, room) &&
             !strcmp(queue->conversation, conversation))
             return queue;
-    if (!create) return NULL;
     queue = calloc(1u, sizeof(*queue));
     if (!queue || !snag_strcpy(queue->endpoint, sizeof(queue->endpoint), endpoint) ||
         !snag_strcpy(queue->room, sizeof(queue->room), room) ||
@@ -583,7 +582,7 @@ select_room_queue(
     struct snag_render *render, const char *endpoint, const char *room, const char *conversation)
 {
     struct render_room_queue *previous = room_queue(
-        render, render->chat_endpoint, render->chat_room, render->chat_conversation, true);
+        render, render->chat_endpoint, render->chat_room, render->chat_conversation);
     struct render_room_queue *next;
 
     if (!previous) return -1;
@@ -594,7 +593,7 @@ select_room_queue(
     if (render->view_tail[SNAG_RENDER_CHAT]) previous->tail = render->view_tail[SNAG_RENDER_CHAT];
     render->view_head[SNAG_RENDER_CHAT] = render->view_tail[SNAG_RENDER_CHAT] = NULL;
 
-    next = room_queue(render, endpoint, room, conversation, true);
+    next = room_queue(render, endpoint, room, conversation);
     if (!next) return -1;
     render->view_head[SNAG_RENDER_CHAT] = next->head;
     render->view_tail[SNAG_RENDER_CHAT] = next->tail;
@@ -619,7 +618,7 @@ queue_chat_record(struct snag_render *render, struct snag_render_record *record,
         queue_record(render, SNAG_RENDER_CHAT, record);
         return 0;
     }
-    struct render_room_queue *queue = room_queue(render, endpoint, room, conversation, true);
+    struct render_room_queue *queue = room_queue(render, endpoint, room, conversation);
     if (!queue) return -1;
     append_room_record(queue, record);
     return 0;
@@ -694,11 +693,10 @@ first_line_len(const char *text, size_t len)
 }
 
 static int
-write_block(struct snag_render *render, int fd, const char *text, size_t len, bool terminal_safe,
-    bool persistent)
+write_block(struct snag_render *render, int fd, const char *text, size_t len, bool terminal_safe)
 {
     return write_role_block(
-        render, BOUNDARY_CONTENT, fd, "", text, len, 0u, terminal_safe, persistent);
+        render, BOUNDARY_CONTENT, fd, "", text, len, 0u, terminal_safe, true);
 }
 
 static json_t *
@@ -1080,7 +1078,7 @@ render_history_turn(struct snag_render *render, const struct snag_history_turn *
         rc = -1;
     else if (line.len)
         rc = write_block(
-            render, STDERR_FILENO, (char *)line.data, line.len, render->stderr_terminal, true);
+            render, STDERR_FILENO, (char *)line.data, line.len, render->stderr_terminal);
     if (rc == 0 && assistant) {
         if (snag_render_public_begin(render, STDERR_FILENO, "assistant: ") < 0) {
             rc = -1;
@@ -1183,7 +1181,7 @@ snag_render_before_prompt(struct snag_render *render)
         return 0;
     }
     count = render->trailing_newlines < 2u ? 2u - render->trailing_newlines : 0u;
-    if (count && write_block(render, STDERR_FILENO, newlines, count, false, true) < 0) return -1;
+    if (count && write_block(render, STDERR_FILENO, newlines, count, false) < 0) return -1;
     render->previous_public_item = false;
     return 0;
 }
@@ -1274,7 +1272,7 @@ snag_render_public_begin(struct snag_render *render, int fd, const char *label)
         static const char newlines[] = "\n\n";
         size_t count = 2u - render->trailing_newlines;
 
-        if (write_block(render, fd, newlines, count, false, true) < 0) return -1;
+        if (write_block(render, fd, newlines, count, false) < 0) return -1;
     }
     render->previous_public_item = false;
     if (fd == STDOUT_FILENO && render->stdout_item_seen && !render->stdout_item_ended_lf &&
@@ -2797,12 +2795,12 @@ cite_rewrite(const char *block, size_t len, struct snag_buf *out)
 }
 
 static int
-cite_append(struct snag_buf *out, struct snag_buf *map, const void *text, size_t len,
-    uint64_t source, bool literal)
+cite_append(
+    struct snag_buf *out, struct snag_buf *map, const void *text, size_t len, uint64_t source)
 {
     if (snag_buf_append(out, text, len) < 0) return -1;
     for (size_t i = 0u; map && i < len; ++i) {
-        uint64_t byte = source == UINT64_MAX || !literal ? source : source + i;
+        uint64_t byte = source == UINT64_MAX ? source : source + i;
         if (snag_buf_append(map, &byte, sizeof(byte)) < 0) return -1;
     }
     return 0;
@@ -2823,12 +2821,12 @@ cite_feed(struct snag_cite_state *state, const char *text, size_t len, struct sn
             while (scan + 3u <= len && memcmp(text + scan, SNAG_CITE_OPEN, 3u)) ++scan;
             if (scan + 3u > len) {
                 if (cite_append(out, map, text + pos, len - pos,
-                        source == UINT64_MAX ? source : source + pos, true) < 0)
+                        source == UINT64_MAX ? source : source + pos) < 0)
                     return -1;
                 return 0;
             }
             if (scan > pos && cite_append(out, map, text + pos, scan - pos,
-                                  source == UINT64_MAX ? source : source + pos, true) < 0)
+                                  source == UINT64_MAX ? source : source + pos) < 0)
                 return -1;
             snag_buf_reset(&state->pending);
             state->source = source == UINT64_MAX ? source : source + scan;
@@ -2841,10 +2839,10 @@ cite_feed(struct snag_cite_state *state, const char *text, size_t len, struct sn
             if (state->pending.len + (len - pos) <= SNAG_CITE_BLOCK_MAX) {
                 if (snag_buf_append(&state->pending, text + pos, len - pos) < 0) return -1;
             } else {
-                if (cite_append(out, map, state->pending.data, state->pending.len, state->source,
-                        true) < 0 ||
+                if (cite_append(
+                        out, map, state->pending.data, state->pending.len, state->source) < 0 ||
                     cite_append(out, map, text + pos, len - pos,
-                        source == UINT64_MAX ? source : source + pos, true) < 0)
+                        source == UINT64_MAX ? source : source + pos) < 0)
                     return -1;
                 snag_buf_reset(&state->pending);
                 state->active = false;
@@ -2854,9 +2852,9 @@ cite_feed(struct snag_cite_state *state, const char *text, size_t len, struct sn
         block_len = scan + 3u - pos;
         if (state->pending.len + block_len > SNAG_CITE_BLOCK_MAX) {
             if (cite_append(
-                    out, map, state->pending.data, state->pending.len, state->source, true) < 0 ||
+                    out, map, state->pending.data, state->pending.len, state->source) < 0 ||
                 cite_append(out, map, text + pos, block_len,
-                    source == UINT64_MAX ? source : source + pos, true) < 0)
+                    source == UINT64_MAX ? source : source + pos) < 0)
                 return -1;
             snag_buf_reset(&state->pending);
             state->active = false;
@@ -2870,7 +2868,7 @@ cite_feed(struct snag_cite_state *state, const char *text, size_t len, struct sn
             block_size = state->pending.len;
             size_t begin = out->len;
             rc = cite_rewrite((const char *)block, block_size, out);
-            if (rc == 0 && cite_append(out, map, block, block_size, state->source, true) < 0)
+            if (rc == 0 && cite_append(out, map, block, block_size, state->source) < 0)
                 rc = -1;
             else if (rc > 0 && map) {
                 for (size_t i = begin; i < out->len; ++i)
@@ -3075,7 +3073,7 @@ close_public_item(struct snag_render *render, bool discard_incomplete)
         render->stdout_item_ended_lf = ended_lf;
     }
     if (had_bytes && !ended_lf && (fd == STDERR_FILENO || render->stderr_terminal) &&
-        write_block(render, STDERR_FILENO, "\n", 1u, false, true) < 0)
+        write_block(render, STDERR_FILENO, "\n", 1u, false) < 0)
         rc = -1;
     if (had_bytes && terminal) {
         render->previous_public_item = true;
@@ -3976,7 +3974,7 @@ tool_body(struct snag_render *render, const struct snag_render_block *block)
     if (!block->body.len || !snag_render_enabled(render, block->body_kind)) return 0;
     char header[32];
     (void)snprintf(header, sizeof(header), "  %s:\n", label);
-    if (write_block(render, STDERR_FILENO, header, strlen(header), true, true) < 0) return -1;
+    if (write_block(render, STDERR_FILENO, header, strlen(header), true) < 0) return -1;
     while (offset < block->body.len) {
         size_t limit = snag_render_enabled(render, block->body_kind)
                            ? snag_presentation_limit(block->body_kind, render->verbosity)
@@ -3993,14 +3991,14 @@ tool_body(struct snag_render *render, const struct snag_render_block *block)
             break;
         }
         if (write_block(render, STDERR_FILENO, (const char *)block->body.data + offset,
-                end - offset, true, true) < 0)
+                end - offset, true) < 0)
             return -1;
         offset = end;
         count += characters;
         if (render_checkpoint(render) < 0) return -1;
     }
     if (offset && block->body.data[offset - 1u] != '\n' &&
-        write_block(render, STDERR_FILENO, "\n", 1u, true, true) < 0)
+        write_block(render, STDERR_FILENO, "\n", 1u, true) < 0)
         return -1;
     return truncated ? write_omitted(render) : 0;
 }
