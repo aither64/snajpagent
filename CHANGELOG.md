@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Show masked plain messages entered through Attach on a qualified managed
+  lead after a verified timer schedule.
+
 - Keep protected Team Room history readable after verified scheduled work
   while keeping timer prompts private.
 
