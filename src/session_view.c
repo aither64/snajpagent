@@ -886,7 +886,7 @@ refuse_request(struct view_peer *peer, const json_t *message, const char *error)
     const char *id = snag_json_string(message, "id");
     if (type && snag_string_in(type, "submit command queue send steer cancel_turn "
             "pause_active_goals select_primary submit_direct goal_replace prepare_shutdown "
-            "queue_mutate") &&
+            "queue_mutate release_update") &&
         request_id(id))
         return reply(peer, json_pack("{s:s,s:s,s:s}", "type", "error", "id", id, "message", error));
     uint64_t edit;
@@ -1269,15 +1269,18 @@ admit_scoped_action(struct snag_view_server *server, struct view_peer *peer,
     bool shutdown = action == SNAG_TERM_PREPARE_SHUTDOWN;
     bool policy = action == SNAG_TERM_GOAL_POLICY || action == SNAG_TERM_GOAL_MUTATE;
     bool queue = action == SNAG_TERM_QUEUE_MUTATE;
+    bool release = action == SNAG_TERM_RELEASE_UPDATE;
     if (!server->callbacks.turn_input || (direct && !direct_supported(server)) ||
         (goal && !server->goal_access) ||
         (policy && (!server->relay || !server->callbacks.goal_policy)) ||
         (queue && (!server->relay || !server->callbacks.queue_access)) ||
-        (shutdown && (!server->relay || !server->callbacks.prepare_shutdown))) {
+        (shutdown && (!server->relay || !server->callbacks.prepare_shutdown)) ||
+        (release && (!server->relay || !server->callbacks.update_resume))) {
         return refuse_request(peer, message, direct ? "direct submission unavailable" :
             pause ? "goal pause unavailable" : goal ? "goal replacement unavailable" : shutdown ?
             "shutdown preparation unavailable" : policy ? "managed goal control unavailable" :
-            queue ? "queue mutation unavailable" : "primary selection unavailable");
+            queue ? "queue mutation unavailable" : release ? "update release unavailable" :
+            "primary selection unavailable");
     }
     if (strcmp(snag_json_string(expected, "session"), server->session) ||
         strcmp(snag_json_string(expected, "instance"), server->instance)) {
@@ -1287,6 +1290,7 @@ admit_scoped_action(struct snag_view_server *server, struct view_peer *peer,
             "shutdown preparation targets another owner" :
             policy ? "managed goal control targets another owner" :
             queue ? "queue mutation targets another owner" :
+            release ? "update release targets another owner" :
             "primary selection targets another owner");
     }
     if (!peer->bound || generation != peer->generation)
@@ -1412,6 +1416,38 @@ prepare_shutdown(struct snag_view_server *server, struct view_peer *peer, const 
     if (!expected) return -1;
     int rc = admit_scoped_action(
         server, peer, message, generation, expected, SNAG_TERM_PREPARE_SHUTDOWN);
+    json_decref(expected);
+    return rc;
+}
+
+static int
+release_update(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
+{
+    const char *id = snag_json_bounded_string(json_object_get(message, "id"), SNAG_ID_HEX_LEN);
+    const char *session = snag_json_bounded_string(
+        json_object_get(message, "session"), SNAG_ID_HEX_LEN);
+    const char *instance = snag_json_bounded_string(
+        json_object_get(message, "instance"), SNAG_ID_HEX_LEN);
+    const char *operation = snag_json_bounded_string(
+        json_object_get(message, "operation_id"), SNAG_ID_HEX_LEN);
+    const json_t *cut = json_object_get(message, "cut");
+    const char *hash = snag_json_bounded_string(
+        json_object_get(cut, "sha256"), SNAG_SHA256_HEX_LEN);
+    uint64_t generation, seq, end;
+    if (!request_id(id) || !request_id(session) || !request_id(instance) ||
+        !request_id(operation) ||
+        snag_json_integer_u64(message, "generation", &generation) < 0 || !generation ||
+        !snag_json_exact_keys(cut, "seq end sha256") ||
+        snag_json_integer_u64(cut, "seq", &seq) < 0 || !seq ||
+        snag_json_integer_u64(cut, "end", &end) < 0 || !end ||
+        !hash || strlen(hash) != SNAG_SHA256_HEX_LEN ||
+        !snag_hex_is_lower(hash, SNAG_SHA256_HEX_LEN))
+        return refuse_request(peer, message, "invalid update release");
+    json_t *expected = json_pack("{s:s,s:s,s:s,s:O}", "session", session,
+        "instance", instance, "operation_id", operation, "cut", cut);
+    if (!expected) return -1;
+    int rc = admit_scoped_action(
+        server, peer, message, generation, expected, SNAG_TERM_RELEASE_UPDATE);
     json_decref(expected);
     return rc;
 }
@@ -1854,6 +1890,7 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         !strcmp(type, "goal_policy") ?
             "type generation id session instance goal_set_revision policy_generation "
             "action enabled" :
+        !strcmp(type, "release_update") ? "type generation id session instance operation_id cut" :
         !strcmp(type, "prepare_shutdown") ?
             "type generation id session instance watermark" :
         (!strcmp(type, "dictate_done") || !strcmp(type, "dictate_cancel")) ?
@@ -1981,6 +2018,11 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             json_decref(capabilities);
             return -1;
         }
+        if (server->relay && server->callbacks.update_resume &&
+            json_array_append_new(features, json_string("update_resume_v1")) < 0) {
+            json_decref(capabilities);
+            return -1;
+        }
         if (server->relay && server->callbacks.queue_access &&
             (json_array_append_new(features, json_string("queue_read")) < 0 ||
                 json_array_append_new(features, json_string("queue_mutate")) < 0)) {
@@ -2029,6 +2071,7 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
     if (!strcmp(type, "goal_policy")) return goal_policy(server, peer, message);
     if (!strcmp(type, "goal_mutate")) return goal_mutate(server, peer, message);
     if (!strcmp(type, "prepare_shutdown")) return prepare_shutdown(server, peer, message);
+    if (!strcmp(type, "release_update")) return release_update(server, peer, message);
     if (!strcmp(type, "submit_direct")) return submit_direct(server, peer, message);
     if (!strcmp(type, "send")) return submit(server, peer, message);
     if (!strcmp(type, "reserve")) {

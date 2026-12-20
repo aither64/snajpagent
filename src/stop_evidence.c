@@ -492,7 +492,7 @@ settled_state(const struct snag_session *session)
 
 static const char *
 settled_eof(const char *dotdir, const char *id, const json_t *request, struct stop_scan *scan,
-    json_t **reply)
+    bool update, json_t **reply)
 {
     static const char *const names[] = {"directory", "lock", "journal"};
     struct file_identity files[3];
@@ -544,7 +544,7 @@ settled_eof(const char *dotdir, const char *id, const json_t *request, struct st
         strcmp(session.id, id) || session.log_end != stamps[2].st_size ||
         session.next_seq < 2u || session.next_seq - 1u > INT64_MAX ||
         !startup_reaches_eof(&session, &startup, scan)) goto done;
-    if (!settled_state(&session)) {
+    if (!(update ? snag_session_update_cut_eligible(&session) : settled_state(&session))) {
         failure = "unsupported";
         goto done;
     }
@@ -557,7 +557,7 @@ settled_eof(const char *dotdir, const char *id, const json_t *request, struct st
         !named_stamp(session.dir_fd, witness_name, &witness_stamp)) goto done;
 
     *reply = json_pack("{s:s,s:s,s:s,s:O,s:O,s:O,s:{s:I,s:I,s:s}}",
-        "type", "settled_eof", "session_id", id, "instance_id", instance,
+        "type", update ? "update_eof" : "settled_eof", "session_id", id, "instance_id", instance,
         "directory", json_object_get(request, "directory"),
         "lock", json_object_get(request, "lock"), "journal", json_object_get(request, "journal"),
         "through", "seq", (json_int_t)(session.next_seq - 1u),
@@ -585,8 +585,9 @@ snag_stop_evidence_main(int argc, char **argv)
         value = read_request(&scan, &failure);
         const char *operation = snag_json_bounded_string(
             json_object_get(value, "operation"), sizeof("settled_eof") - 1u);
-        if (operation && !strcmp(operation, "settled_eof")) {
-            failure = settled_eof(argv[0], argv[1], value, &scan, &reply);
+        if (snag_string_in(operation, "settled_eof update_eof")) {
+            failure = settled_eof(
+                argv[0], argv[1], value, &scan, !strcmp(operation, "update_eof"), &reply);
         } else {
             struct stop_request request = {0};
             if (value) failure = parse_request(value, &request);

@@ -38,7 +38,8 @@ class ManagedStartupTests(unittest.TestCase):
 
     def launch(self, name, *, peer=False, root=None, resume=None, context=None, refused=False,
                provider_options="", prompt="actual fixture user task", environment=None,
-               auth_dir=None, goal_policy=False, irc_v2=True, fixed_primary=False, fork=None):
+               auth_dir=None, goal_policy=False, irc_v2=True, fixed_primary=False, fork=None,
+               update_operation=None):
         provider = None
         if root is None:
             temporary = tempfile.TemporaryDirectory(prefix="sjstartup-")
@@ -75,6 +76,8 @@ operator_nick = operator_{name}
         if resume:
             session = ["--resume", resume[0]]
             startup = ["--resume-cut", resume[1]]
+            if update_operation is not None:
+                startup.extend(("--update-resume", update_operation))
         elif fork:
             data = json.dumps(fork, separators=(",", ":")).encode()
             seed_fd = os.memfd_create("managed-role-seed", os.MFD_ALLOW_SEALING)
@@ -186,7 +189,7 @@ operator_nick = operator_{name}
                                          sealed=watermark)["type"], "protected_turns_page")
         self.assertFalse(provider.requests)
 
-    def resume_peer(self, name, peer, watermark, *, check_mismatch=False):
+    def resume_peer(self, name, peer, watermark, *, check_mismatch=False, update_operation=None):
         view, journal, _, _, _, _, _, provider = peer
         startup = view.states[-1]["startup"]
         prepared = self.prepare_resume(view, journal, watermark)
@@ -205,8 +208,85 @@ operator_nick = operator_{name}
         if check_mismatch:
             changed = b'{"v":1,"type":"host_context","instructions":"different"}'
             self.launch(name, root=root, resume=resume, context=changed, refused=True)
-        restored = self.launch(name, root=root, resume=resume)
+        restored = self.launch(name, root=root, resume=resume, update_operation=update_operation)
         return (*restored[:-1], provider)
+
+    def test_update_peer_remains_held_through_room_run(self):
+        self.check_update_peer(extra_bytes=False)
+
+    def test_update_peer_rejects_unverified_membership_suffix(self):
+        self.check_update_peer(extra_bytes=True)
+
+    def test_update_peer_refuses_chat_before_release(self):
+        self.check_update_peer(chat=True)
+
+    def check_update_peer(self, extra_bytes=False, chat=False):
+        import test_managed_team_irc as team
+
+        peer = self.launch("member", peer=True)
+        journal = peer[1]
+        cut = {key: peer[0].states[-1][key] for key in ("seq", "end", "sha256")}
+        original = journal.read_bytes()
+        operation = uuid.uuid4().hex
+        restored = self.resume_peer("member", peer, cut, update_operation=operation)
+        view, _, _, _, _, _, _, provider = restored
+        expected = {"session": journal.parent.name, "instance": view.capabilities["instance"],
+                    "operation_id": operation, "cut": cut}
+        held = {"operation_id": operation, "cut": cut, "status": "held"}
+
+        def release(request_id):
+            view.send(type="release_update", id=request_id, generation=view.generation, **expected)
+            return view.result(request_id)
+
+        self.assertEqual(view.states[-1]["update_resume_v1"], held)
+        self.assertEqual(journal.read_bytes(), original)
+        self.assertEqual(release(uuid.uuid4().hex)["status"], "rejected")
+
+        lead = self.launch("lead")
+        receipt = lead[0].result(lead[0].submit(lead[6], request=lead[5]))
+        self.assertEqual(receipt["event"], "input_received")
+        agent, operator = self.pair(), self.pair()
+        for owner, side, streams in ((lead, team.HOST, (agent[0], operator[0])),
+                                     (restored, team.CLIENT, (agent[1], operator[1]))):
+            team.offer_pair(self, owner, side, 1, streams)
+            team.command(self, owner, irc.ACTIVATE, side, 1, irc.ACTIVATED)
+        lead_route = team.ManagedTeamIRCTests.joined_room(self, lead)
+        team.ManagedTeamIRCTests.joined_room(self, restored)
+        joining = {**held, "status": "joining"}
+        state = view.until("state", lambda message:
+            message["state"].get("update_resume_v1") == joining)["state"]
+        self.assertGreater(state["seq"], cut["seq"])
+        self.assertTrue(journal.read_bytes().startswith(original))
+        self.assertEqual(release(uuid.uuid4().hex)["status"], "rejected")
+        team.command(self, restored, team.RUN, team.CLIENT, 0, team.RUNNING)
+
+        self.assertEqual(view.result(view.submit("unadmitted peer input"))["status"], "rejected")
+        self.assertEqual(view.states[-1]["update_resume_v1"], joining)
+        self.assertEqual(provider.requests, [])
+        if chat:
+            team.command(self, lead, team.RUN, team.HOST, 0, team.RUNNING)
+            lead[0].until("state", lambda message: not message["state"]["active"] and
+                message["state"].get("last_completed_response", {}).get("seq", 0) > receipt["seq"])
+            team.ManagedTeamIRCTests.send_room(self, lead, "fixture nonmembership traffic",
+                                               lead_route)
+            self.assertEqual(restored[2].recv(1), b"")
+            self.assertNotIn(b"fixture nonmembership traffic", journal.read_bytes())
+            self.assertEqual(release(operation)["status"], "rejected")
+            self.assertEqual(provider.requests, [])
+            return
+        if extra_bytes:
+            joined = journal.read_bytes()
+            with journal.open("ab") as tail:
+                tail.write(b"fixture-unverified-tail")
+            self.assertEqual(release(operation)["status"], "rejected")
+            self.assertEqual(view.states[-1]["update_resume_v1"], joining)
+            self.assertEqual(journal.read_bytes(), joined + b"fixture-unverified-tail")
+            self.assertEqual(provider.requests, [])
+            return
+        self.assertEqual(release(operation)["status"], "committed")
+        view.until("state", lambda message:
+            message["state"].get("update_resume_v1") == {**held, "status": "released"})
+        self.assertEqual(provider.requests, [])
 
     def test_lead_commits_initial_input_while_dispatch_is_held(self):
         view, _, control, _, ids, request, prompt, provider = self.launch("lead")

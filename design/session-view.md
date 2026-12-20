@@ -730,6 +730,39 @@ echoes the sealed request and returns the checked producer in each proof,
 including on indexed rereads. Requests without `sealed` retain their original
 single-instance behavior.
 
+### Held Update resume
+
+A qualified Linux managed successor takes `--update-resume OP` immediately
+after `--resume-cut CUT`. OP is a 32-character lowercase hexadecimal operation
+identity. The private stop helper's `update_eof` operation uses the same witness,
+file identities, lock, startup chain, and exact physical EOF checks as
+`settled_eof`. It also permits a decoded disarmed plain future Queue. Protected
+restore must independently prove completed receipts, saved masks, and each
+retained entry's creation, latest text revision, and position. Open turns,
+active goals, timers, and armed nonempty queues are ineligible.
+
+Only an Update successor advertises `update_resume_v1`. Its state contains
+`update_resume_v1` with `operation_id`, the original `cut` with `seq`, `end`,
+and `sha256`. Initial `held` means the journal remains at the original cut.
+The owner serves passive reads and inert goal-policy installation. It refuses
+work and keeps the existing Queue disarmed.
+
+After supervised Full Room attachment, the owner can advance to `joining`
+as it commits verified membership on the exact live Room connection and
+generation. The original cut still identifies the stopped predecessor.
+The owner checks the committed suffix before acknowledging membership and
+retains the work hold through Room RUN. Release rechecks the protected prefix,
+membership suffix, and current Room custody. Solo keeps the original EOF until
+release.
+
+A bound controller sends `release_update` with `id`, `generation`, `session`,
+`instance`, `operation_id`, and `cut`. After checking the matched owner and
+cut, the owner consumes the latch once. The existing scoped result echoes
+`session`, `instance`, `operation_id`, and `cut` in `expected`. A committed
+result has `seq: 0`, an empty `event`, and `draft_cleared: 0`. Reconciliation
+uses state from the same issued instance even after subsequent journal growth.
+The latch belongs to that instance and does not create a durable extra receipt.
+
 ### Managed fork snapshot
 
 A fresh managed owner with a supervised initial input advertises the optional

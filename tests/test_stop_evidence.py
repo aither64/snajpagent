@@ -300,6 +300,22 @@ class StopEvidenceTests(unittest.TestCase):
         source.path.chmod(0o600)
         self.reply(source, request, error="custody")
 
+    def test_update_eof_requires_exact_stopped_witness(self):
+        source = self.journal(True)
+        request, _, _ = self.cold_request(source, TURN)
+        request["operation"] = "update_eof"
+        self.reply(source, request, error="unsupported")
+        source.append(("turn_cancel_requested", {"turn_id": TURN}), ending("turn_interrupted"))
+        expected = {key: value for key, value in request.items() if key != "operation"}
+        expected.update(type="update_eof", session_id=source.session, through=source.bound)
+        self.reply(source, request, expected=expected)
+        self.reply(source, dict(request, instance_id=OTHER), error="custody")
+        self.reply(source, request, error="custody", lock=fcntl.LOCK_EX)
+        self.reply(source, dict(request, cut=source.bound), error="unsupported")
+        with source.path.open("ab") as journal:
+            journal.write(b"uncommitted-tail")
+        self.reply(source, request, error="invalid_chain")
+
     def test_exact_terminal_kinds_and_later_turn(self):
         for native in (False, True):
             for kind, origin, reason in [
