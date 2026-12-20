@@ -4,11 +4,9 @@
 #include "fs.h"
 
 #include <errno.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <limits.h>
 #ifndef _WIN32
 #include <unistd.h>
 #endif
@@ -374,23 +372,4 @@ out:
     if (rc < 0 && error_size && !error[0])
         (void)snag_errorf(error, error_size, "cannot read metrics file: %s", strerror(errno));
     return rc;
-}
-
-int
-snag_metrics_kill(const struct snag_metrics_view *view, char *error, size_t error_size)
-{
-#ifdef _WIN32
-    (void)view;
-    return snag_fail(error, error_size, ENOTSUP,
-            "killing sessions from top is unavailable on Windows");
-#else
-    if (!view || !view->valid || !view->process_pid)
-        return snag_fail(error, error_size, ESRCH, "session has no live owner process");
-    if (view->process_pid > (uint64_t)INT_MAX)
-        return snag_fail(error, error_size, EINVAL, "session owner process id is invalid");
-    if (kill((pid_t)view->process_pid, SIGTERM) < 0)
-        return snag_errorf(error, error_size,
-            "cannot terminate session owner: %s", strerror(errno));
-    return 0;
-#endif
 }

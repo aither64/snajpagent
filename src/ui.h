@@ -171,7 +171,6 @@ bool snag_ui_leaving(const struct snag_ui *ui);
 /* May be called by the workspace while it retains the UI's lifetime. */
 void snag_ui_request_exit(struct snag_ui *);
 bool snag_ui_interrupt_pending(const struct snag_ui *ui);
-bool snag_ui_yield_pending(const struct snag_ui *ui);
 int snag_ui_insert_draft(struct snag_ui *, const char *);
 int snag_ui_audio(struct snag_ui *, const char *, bool);
 /* Acknowledged live-capture label, with normal keyboard submission enabled. */

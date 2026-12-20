@@ -4231,12 +4231,6 @@ snag_ui_interrupt_pending(const struct snag_ui *ui)
     return pending && (pending == ui->turn_generation || pending == UINT64_MAX);
 }
 
-bool
-snag_ui_yield_pending(const struct snag_ui *ui)
-{
-    return ui && ui->runtime && atomic_load(&ui->runtime->yield_requested);
-}
-
 int
 snag_ui_poll(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, char **text)
 {

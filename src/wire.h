@@ -9,7 +9,6 @@
 
 #define SNAG_WIRE_BODY_MAX (2u * 1024u * 1024u)
 #define SNAG_WIRE_HEADER_MAX (16u * 1024u)
-#define SNAG_WIRE_URL_MAX (16u * 1024u)
 #define SNAG_WIRE_SECRET_MAX 16384u
 
 struct snag_wire_secrets {

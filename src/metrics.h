@@ -8,8 +8,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SNAG_METRICS_REFRESH_SECONDS SNAG_CONFIG_METRICS_REFRESH_SECONDS
-
 struct snag_metrics_sample {
     const struct snag_session *session;
     const struct snag_usage_totals *program_usage;
@@ -59,6 +57,5 @@ int snag_metrics_write(int root_fd, const struct snag_metrics_sample *, char *, 
 int snag_metrics_read(int root_fd, const char *session_id, struct snag_metrics_view *,
     char *, size_t);
 uint64_t snag_metrics_usage_total(const struct snag_usage_totals *);
-int snag_metrics_kill(const struct snag_metrics_view *, char *, size_t);
 
 #endif

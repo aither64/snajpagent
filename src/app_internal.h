@@ -339,9 +339,6 @@ enum {
 
 void snag_app_hold_work(struct app_state *);
 int snag_app_input_command(struct app_state *, const char *, bool, bool *, bool *);
-/* Fresh local consent for a rule-requested action. 0 confirmed, 1 not
- * confirmed (or not presentable), -1 on error. */
-int snag_app_consent(struct app_state *app, const char *reason, char *error, size_t error_size);
 int snag_app_sync_destinations(struct app_state *app);
 int snag_app_running_command(struct app_state *, const char *, bool *);
 int snag_app_running_snapshot(struct app_state *);
