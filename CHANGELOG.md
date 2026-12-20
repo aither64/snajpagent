@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Keep protected Team Room history readable after verified scheduled work
+  while keeping timer prompts private.
+
 - Recover managed Team Room history after a verified compaction of earlier turns.
 
 - Show the selected protected objective after verified scheduled work.

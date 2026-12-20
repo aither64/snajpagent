@@ -520,7 +520,8 @@ establish that witness. The reader also verifies the gateway value against
 every checked gateway completion scope, including at least one completion.
 It rechecks the named sources and journal before returning rows. Secrets
 stay inside the reader. The response is `display_ready` with the native
-`session`. Lead display also advertises `timer_wakes: 1` when supported.
+`session`. Lead display, including Room, also advertises `timer_wakes: 1`
+when supported.
 
 Request `watermark`, `directory`, `journal`, `through`, `before` and
 `input_sha256`. The last field hashes the ordered issuance lines through
@@ -672,14 +673,21 @@ requests use the same source stamps and input issuance digest, with
 `through` at the request watermark sequence and `before` zero or an
 exclusive lead journal sequence. Omit timing.
 
+On a qualified retained lead, the caller may request `timer_wakes: 1`
+after the Room setup advertises that capability. The reader verifies
+scheduled work with the same typed reduction as lead Messages. The
+reply remains `irc_read` and contains only public channel rows.
+
 The authenticated prefix must show the selected channel and a verified
 compaction completion. Its source may precede the current turn. An
 interrupted compaction supplies no completion proof. During work the
 page shows public stream echoes preceding the last verified gateway
 completion.
 After a turn closes, the same source proof also covers later public rows.
-The reader remasks nick and body, carries native stream and gap evidence
-and omits queries and outgoing local receipts. Its ordinary `irc_read`
+The reader remasks nick and body against the entire verified cut when
+timer coverage is requested, including literals scheduled after a row
+was collected. It carries native stream and gap evidence and omits
+queries and outgoing local receipts. Its ordinary `irc_read`
 reply echoes the exact request watermark even when working rows stop
 earlier. Rows remain ordered by journal sequence with exclusive Older
 cursors. Display supplies read access only.
