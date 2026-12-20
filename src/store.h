@@ -403,6 +403,9 @@ int snag_session_open(struct snag_store *store, struct snag_session *session, co
     char *error, size_t error_size);
 int snag_session_open_managed_resume(struct snag_store *, struct snag_session *, const char *,
     const struct snag_managed_resume_cut *, char *, size_t);
+/* Decoded state only. The caller still owns custody, physical EOF and the
+ * protected source and receipt checks for its operation. */
+bool snag_session_update_cut_eligible(const struct snag_session *);
 int snag_session_open_last(
     struct snag_store *store, struct snag_session *session, char *error, size_t error_size);
 int snag_store_find_last(

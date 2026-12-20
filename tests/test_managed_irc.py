@@ -22,7 +22,7 @@ from pathlib import Path
 
 from store_history import read_boundary, read_events
 import test_history_helper as history
-from test_session_view import BINARY, View, exact
+from test_session_view import BINARY, RemoteProcess, View, exact
 from tmux_terminal import FakeResponses
 
 
@@ -946,6 +946,177 @@ exact_token_count = false
             "--resume", journal.parent.name, "--config-sha256", sha256(config.read_text()),
             "--resume-cut", cut,
         ]
+
+    def test_update_resume_holds_until_exact_release(self):
+        view, journal, _, _, _, request, prompt, _, _ = self.launch("update")
+        receipt = view.result(view.submit(prompt, request=request))
+        self.assertEqual(receipt["status"], "committed")
+        self.completed(view, receipt["seq"])
+
+        def queue_page(owner):
+            owner.send(type="queue_read", after=0, session=journal.parent.name,
+                       instance=owner.capabilities["instance"])
+            page = owner.until("queue_page")
+            self.assertEqual(page["status"], "ok", page)
+            return page
+
+        def enqueue(text):
+            queued = uuid.uuid4().hex
+            view.send(type="queue", generation=view.generation, id=queued, route="rollout",
+                      text=text)
+            self.assertEqual(view.result(queued)["event"], "future_turn_queued")
+
+        enqueue("first parked queue row")
+        enqueue("removed parked queue row")
+        queued = queue_page(view)
+        self.assertFalse(queued["armed"])
+        self.assertEqual(len(queued["entries"]), 2)
+        for action, row in zip(("edit", "withdraw"), queued["entries"]):
+            fields = {key: row[key] for key in ("queue_id", "queue_seq", "text_seq")}
+            if action == "edit":
+                fields["text"] = "edited parked queue row"
+            change = uuid.uuid4().hex
+            view.send(type="queue_mutate", action=action, id=change, generation=view.generation,
+                      session=journal.parent.name, instance=view.capabilities["instance"], **fields)
+            self.assertEqual(view.result(change)["status"], "committed")
+        parked = queue_page(view)
+        self.assertFalse(parked["armed"])
+        self.assertEqual(len(parked["entries"]), 1)
+        entry = parked["entries"][0]
+        self.assertTrue(entry["editable"])
+        self.assertEqual(entry["text"], "edited parked queue row")
+        self.assertGreater(entry["text_seq"], entry["queue_seq"])
+        cut, original = read_boundary(journal), journal.read_bytes()
+        self.assertEqual(parked["watermark"], cut)
+        self.assertEqual(self.prepare_resume(view, journal, cut)["status"], "rejected")
+        self.stop_managed(view)
+        self.assertTrue(select.select([view.fixture_pidfd], [], [], 5)[0])
+        self.assertEqual(journal.read_bytes(), original)
+        root = journal.parents[3]
+        config = root / "frozen.ini"
+        stats = [path.stat() for path in (journal.parent, journal.with_name("lock"), journal)]
+        instance = view.capabilities["instance"]
+        files = {name: {"device": stat.st_dev, "inode": stat.st_ino}
+                 for name, stat in zip(("directory", "lock", "journal"), stats)}
+        stop_command = [str(BINARY), "--internal-stop-evidence-v1", str(root / "state"),
+                        journal.parent.name]
+        discovery = dict(operation="update_eof", instance_id=instance, **files)
+        result = subprocess.run(stop_command, input=json.dumps(discovery).encode() + b"\n",
+                                capture_output=True, timeout=7)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(json.loads(result.stdout), dict(type="update_eof", instance_id=instance,
+            session_id=journal.parent.name, through=cut, **files))
+        discovery["operation"] = "settled_eof"
+        result = subprocess.run(stop_command, input=json.dumps(discovery).encode() + b"\n",
+                                capture_output=True, timeout=7)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(json.loads(result.stdout), {"type": "error", "code": "unsupported"})
+        self.assertEqual(journal.read_bytes(), original)
+        suffix = ":".join(str(value) for info in stats for value in (info.st_dev, info.st_ino))
+        suffix += f":{cut['seq']}:{cut['end']}:{cut['sha256']}:{receipt['seq']}:{request}"
+        args = ["--internal-managed-new-v1", "--dotdir", str(root / "state"),
+                "--config", str(config), "--auth-dir", str(root / "auth"), "--resume",
+                journal.parent.name, "--config-sha256", sha256(config.read_text()),
+                "--resume-cut", suffix]
+
+        operation = uuid.uuid4().hex
+        control, inherited = self.pair(socket.SOCK_SEQPACKET)
+        for endpoint in (control, inherited):
+            endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        layout = "import os,sys; os.dup2(4,5); os.close(4); os.execv(sys.argv[1],sys.argv[1:])"
+        sid, front, master = self.managed_new_frontend(journal.parents[3],
+            ["-c", layout, str(BINARY), *args, "--update-resume", operation, "--irc-control-v1"],
+            binary=sys.executable, auxiliary_fd=inherited.fileno())
+        inherited.close()
+        self.assertEqual(sid, journal.parent.name)
+        observer = self.managed_new_observer(journal.parent, front)
+        self.assertIn("update_resume_v1", observer.capabilities["features"])
+        held = {"operation_id": operation, "cut": cut, "status": "held"}
+        state = observer.until("state")["state"]
+        self.assertEqual(state["update_resume_v1"], held)
+        self.assertEqual({key: state[key] for key in cut}, cut)
+        self.wait_terminal(master.fileno(), b"READY>")
+        master.close()
+        front.wait(timeout=8)
+
+        owner = View(journal.parent)
+        self.addCleanup(owner.close)
+        owner.bind()
+        expected = {"session": sid, "instance": owner.capabilities["instance"],
+                    "operation_id": operation, "cut": cut}
+        self.assertNotEqual(view.capabilities["instance"], expected["instance"])
+        self.assertNotIn("update_resume_v1", view.capabilities["features"])
+        blocked = owner.direct_request("unadmitted held work", cut)
+        owner.send(**blocked)
+        self.assertEqual(owner.result(blocked["id"])["status"], "rejected")
+
+        def send_release(request_id, **changes):
+            owner.send(**(dict(type="release_update", id=request_id, generation=owner.generation,
+                               **expected) | changes))
+
+        for changes in ({"operation_id": uuid.uuid4().hex},
+                        {"cut": {**cut, "sha256": "0" * 64}}):
+            wrong = uuid.uuid4().hex
+            send_release(wrong, **changes)
+            self.assertEqual(owner.result(wrong)["status"], "rejected")
+            self.assertEqual(journal.read_bytes(), original)
+        self.assertEqual(len(view.fixture_provider.requests), 1)
+
+        owner.send(**(dict(type="release_update", id=operation, generation=owner.generation + 1,
+                           **expected)))
+        self.assertEqual(owner.until("error")["id"], operation)
+        self.assertEqual(journal.read_bytes(), original)
+        send_release(operation)
+        released = {**held, "status": "released"}
+        state = observer.until("state", lambda message:
+            message["state"].get("update_resume_v1") == released)["state"]
+        self.assertEqual({key: state[key] for key in cut}, cut)
+        accepted = dict(type="result", operation="release_update", expected=expected,
+                        id=operation, status="committed", seq=0, event="", draft_cleared=0)
+        owner.close()
+        owner = View(journal.parent)
+        self.addCleanup(owner.close)
+        owner.bind()
+        self.assertEqual(owner.receipt(operation), accepted)
+        send_release(operation)
+        self.assertEqual(owner.result(operation), accepted)
+        self.assertEqual(journal.read_bytes(), original)
+        self.assertEqual(len(view.fixture_provider.requests), 1)
+        self.assertEqual(queue_page(owner)["entries"], [entry])
+
+        # Release does not arm a parked queue. A fresh explicit /next consumes it once.
+        owner.send(type="detach", generation=owner.generation)
+        owner.until("detached")
+        terminal = RemoteProcess(root, [str(BINARY), "--dotdir", str(root / "state"),
+                                       "--resume", sid], wrapped=None)
+        self.addCleanup(terminal.close)
+        terminal.until(b"Attached session")
+        os.write(terminal.master, b"/next\r")
+        queued_turn = self.wait_event(journal, "turn_started", cut["seq"])
+        self.assertEqual(queued_turn["data"]["input_kind"], "queued")
+        self.assertEqual(queued_turn["data"]["text"], entry["text"])
+        self.completed(observer, queued_turn["seq"])
+        os.write(terminal.master, b"/s d\r")
+        terminal.wait(0)
+        owner = View(journal.parent)
+        self.addCleanup(owner.close)
+        owner.until("state")
+        owner.bind()
+        self.assertEqual(queue_page(owner)["entries"], [])
+        self.assertEqual(owner.states[-1]["update_resume_v1"], released)
+        projected = self.protected_turns(owner, journal, receipt["seq"], request, sealed=cut)
+        self.assertEqual(projected["type"], "protected_turns_page", projected)
+        self.assertEqual([row["text"] for row in projected["rows"]].count(entry["text"]), 1)
+        self.assertEqual(len(view.fixture_provider.requests), 2)
+
+        followup = owner.direct_request("explicit follow-up after release", read_boundary(journal))
+        owner.send(**followup)
+        result = owner.result(followup["id"])
+        self.assertEqual(result["status"], "committed", result)
+        self.completed(owner, result["seq"])
+        self.assertEqual(owner.states[-1]["update_resume_v1"], released)
+        self.assertEqual(len(view.fixture_provider.requests), 3)
+        self.stop_managed(owner)
 
     def test_selectable_lead_resumes_with_inert_irc_on_direct_proof(self):
         def respond(provider, wire, sequence):

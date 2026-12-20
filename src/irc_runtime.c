@@ -1294,6 +1294,18 @@ snag_irc_custody_live(const struct snag_irc_custody *custody, const struct snag_
 }
 
 bool
+snag_irc_custody_matches_room(const struct snag_irc_custody *custody, const struct snag_irc *irc,
+    const char *endpoint, const char *connection, uint64_t generation)
+{
+    if (!snag_irc_custody_attached(custody, irc) || !custody_v2(custody) ||
+        strcmp(endpoint, custody->last_offer.endpoint))
+        return false;
+    const struct irc_owner *owner = irc->owners[0];
+    return !owner->contact && !strcmp(endpoint, owner->endpoint) &&
+        !strcmp(connection, owner->view.connection) && generation == owner->view.generation;
+}
+
+bool
 snag_irc_custody_running(const struct snag_irc_custody *custody)
 {
     return custody && custody->running;

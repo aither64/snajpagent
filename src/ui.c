@@ -1750,7 +1750,7 @@ view_turn_input(void *opaque, enum snag_term_action action, uint64_t generation,
         action == SNAG_TERM_SUBMIT_DIRECT || action == SNAG_TERM_GOAL_REPLACE ||
         action == SNAG_TERM_PREPARE_SHUTDOWN || passive ||
         action == SNAG_TERM_GOAL_POLICY || action == SNAG_TERM_GOAL_MUTATE ||
-        action == SNAG_TERM_QUEUE_MUTATE)
+        action == SNAG_TERM_QUEUE_MUTATE || action == SNAG_TERM_RELEASE_UPDATE)
         item->frontend_message = json_incref((json_t *)request);
     item->received_ms = snag_time_ms();
     item->attachment = generation;
@@ -2089,7 +2089,7 @@ apply_session(struct snag_ui_display *display, const struct snag_ui_command *com
             view_input_control, view_presented, view_turn_input,
             command->data.listen.submit_direct, command->data.listen.prepare_shutdown,
             command->data.listen.snapshot_ready, command->data.listen.goal_policy,
-            command->data.listen.queue_access};
+            command->data.listen.queue_access, command->data.listen.update_resume};
         display->view =
             display->direct
                 ? snag_view_server_direct(display->direct_channel, session->id, callbacks)
@@ -3917,7 +3917,7 @@ snag_ui_session_listen(struct snag_ui *ui, const struct snag_session *session)
     int rc = snag_ui_send(ui, (struct snag_ui_command){.kind = SNAG_UI_SESSION_LISTEN,
         .data.listen = {session, ui->view_instance, ui->submit_direct, goal_directory,
             ui->goal_access, ui->direct_tail_access, prepare_shutdown, snapshot_ready, irc_read,
-            goal_policy, ui->queue_access, irc_contact}});
+            goal_policy, ui->queue_access, irc_contact, ui->update_resume.operation != NULL}});
     if (!rc) {
         ui->view_listening = SNAJPAGENT_VM && session != NULL;
         ui->view_goal_directory = ui->view_listening && goal_directory;
@@ -4116,7 +4116,14 @@ snag_ui_view_state_tail(struct snag_ui *ui, const struct snag_session *session,
         session->service_tier ? session->service_tier : "", "name",
         session->name ? session->name : "");
     bool qualified = ui->goal_policy.phase != SNAG_GOAL_POLICY_ABSENT;
-    if (!state || (qualified && snag_json_set_new(state, "managed_goal_policy_v1",
+    const struct snag_journal_cursor *cut = &ui->update_resume.cut;
+    if (!state || (ui->update_resume.operation && snag_json_set_new(state, "update_resume_v1",
+            json_pack("{s:s,s:{s:I,s:I,s:s},s:s}", "operation_id", ui->update_resume.operation,
+                "cut", "seq", (json_int_t)(cut->next_seq - 1u), "end", (json_int_t)cut->offset,
+                "sha256", cut->prev_sha256,
+                "status", ui->update_resume.released ? "released" :
+                    ui->update_resume.joining ? "joining" : "held")) < 0) ||
+        (qualified && snag_json_set_new(state, "managed_goal_policy_v1",
             snag_ui_goal_policy_state(&ui->goal_policy)) < 0) ||
         (!qualified && ui->managed_new_off &&
             json_object_set_new(state, "managed_new_off_v1", json_integer(1)) < 0) ||
@@ -4913,7 +4920,8 @@ poll_action(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, c
     bool idle_only = item->action == SNAG_TERM_SELECT_PRIMARY ||
         item->action == SNAG_TERM_SUBMIT_DIRECT || item->action == SNAG_TERM_GOAL_REPLACE ||
         item->action == SNAG_TERM_PREPARE_SHUTDOWN ||
-        item->action == SNAG_TERM_SNAPSHOT_READY || scoped_goal;
+        item->action == SNAG_TERM_SNAPSHOT_READY || item->action == SNAG_TERM_RELEASE_UPDATE ||
+        scoped_goal;
     if (idle_only && !owner_loop) {
         json_t *result = item->action == SNAG_TERM_SNAPSHOT_READY
             ? json_pack("{s:s,s:s}", "type", "snapshot_ready", "status", "busy") : NULL;
