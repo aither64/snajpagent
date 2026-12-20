@@ -601,6 +601,8 @@ struct snag_history_scan *snag_history_scan_open(
     struct snag_store *, struct snag_session *, const char *id, struct snag_binary_identity *);
 void snag_history_scan_close(struct snag_history_scan *);
 int snag_history_scan_check(struct snag_history_scan *, int64_t end);
+/* Opt in before staging. An incomplete index proof keeps the verified cursor. */
+void snag_history_scan_compare_index(struct snag_history_scan *);
 /* 0 installed, 1 made a whole-batch cut, -1 failed. Drop the scan on failure. */
 int snag_history_scan_stage(struct snag_history_scan *, const struct snag_journal_cursor *,
     size_t budget, uint64_t *staged);

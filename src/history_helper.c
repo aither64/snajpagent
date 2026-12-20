@@ -5409,6 +5409,7 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
         (transfer && (binary.required_read & SNAG_BINARY_FEATURE_FORK))) goto done;
     if (objective) {
         if (!(binary.required_read & SNAG_BINARY_FEATURE_GOAL_WORK)) goto done;
+        snag_history_scan_compare_index(scan);
         page->goals = malloc(sizeof(*page->goals));
         if (!page->goals) goto done;
         snag_session_init(page->goals);
