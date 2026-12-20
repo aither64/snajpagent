@@ -619,6 +619,19 @@ rechecks the selected goal and access through publication. This reply
 contains one authorized objective field and carries no conversation rows
 or paging cursor.
 
+A caller paired with a reader that supports selected goal fields can add
+`goal_field: "blocker"` or `goal_field: "wait_for"` to the same exact
+selection for a blocked goal. The reader verifies the goal's blocker
+source and returns `protected_goal_field` with `session`, the exact
+`request`, `page_watermark` and the selected `value`. A verified older
+blocker without waiting information returns `value: null` for `wait_for`.
+Present values must fit the preview bound unchanged under the masks.
+Older readers continue to accept the original objective request.
+
+These requests check response and input continuity without constructing
+chat rows. The caller retains the field permission and final access and
+selection checks for the exact cut.
+
 #### Retained lead provider failure proof
 
 The fixed-gateway lead display helper accepts a private Newest proof

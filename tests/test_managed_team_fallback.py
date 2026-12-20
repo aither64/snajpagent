@@ -257,7 +257,8 @@ class Provider(BaseHTTPRequestHandler):
                         arguments={"objective": self.server.timer_goal}))
                 if count == 2:
                     return self.reply(tool_response(count, name="update_goal", arguments={
-                        "action": "block", "text": "wait for fixture operator", "wait_for": "operator"}))
+                        "action": "block", "text": self.server.timer_goal_blocker,
+                        "wait_for": self.server.timer_goal_wait}))
                 stage -= 2
             if stage == 1:
                 return self.reply(tool_response(count, name="timer",
@@ -430,6 +431,8 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.timer_text = None
         self.server.timer_steps = []
         self.server.timer_goal = None
+        self.server.timer_goal_blocker = "wait for fixture operator"
+        self.server.timer_goal_wait = "operator"
         self.server.timer_start = 0
         self.server.after_timer_seen = threading.Event()
         self.server.after_timer_release = None
@@ -1533,8 +1536,9 @@ operator_nick = operator_{name}
         goal, = view.goal_page(scope)["goals"]
         self.assertEqual(scope["goal_set_revision"], created["seq"])
 
-        def read(selection, bound=cut, setup=setup):
-            return self.public_display(journal, setup, inputs, bound, goal_objective=selection)
+        def read(selection, bound=cut, setup=setup, field=None):
+            return self.public_display(journal, setup, inputs, bound, goal_objective=selection,
+                                       goal_field=field)
 
         selection = selected(goal, scope)
         ordinary = self.public_display(journal, setup, inputs, cut)
@@ -1544,6 +1548,7 @@ operator_nick = operator_{name}
         self.assertEqual(expected["objective"], objective)
         self.assertEqual(expected.keys(), {"type", "session", "request", "page_watermark", "objective"})
         self.assertEqual(expected["page_watermark"], cut)
+        self.assertEqual(read(selection, field="blocker")["type"], "coverage_hold")
         for key, changed in (("id", "f" * 32), ("status", "paused"), ("revision", goal["revision"] + 1),
                              ("goal_set_revision", created["seq"] - 1), ("parent", "e" * 32)):
             with self.subTest(field=key):
@@ -1573,6 +1578,79 @@ operator_nick = operator_{name}
 
         revised = "Review the fixture test scripts as well."
         scope = view.goal_scope(idle)
+        blocked_goal, = view.goal_page(scope)["goals"]
+        blocked_selection, blocked_cut = selected(blocked_goal, scope), self.watermark(idle)
+        for field in ("blocker", "wait_for"):
+            field_page = read(blocked_selection, blocked_cut, field=field)
+            self.assertEqual(field_page["type"], "protected_goal_field")
+            self.assertEqual(field_page["value"],
+                             blocked["data"]["reason" if field == "blocker" else field])
+            self.assertEqual(set(field_page),
+                             {"type", "session", "request", "page_watermark", "value"})
+            self.assertEqual(field_page["request"]["goal_field"], field)
+            self.assertEqual(field_page["page_watermark"], blocked_cut)
+        self.assertEqual(read(blocked_selection, blocked_cut, field="objective")["type"],
+                         "coverage_hold")
+        self.assertEqual(read(blocked_selection, blocked_cut, field=1)["type"], "coverage_hold")
+        self.assertEqual(read(dict(blocked_selection, revision=blocked_goal["revision"] + 1),
+                              blocked_cut, field="wait_for")["type"], "coverage_hold")
+        self.assertEqual(self.public_display(journal, setup, inputs, blocked_cut,
+                                             goal_field="blocker")["type"], "coverage_hold")
+
+        # Replay the verified prefix with the old typed blocker event, which
+        # had no wait_for field. The reader must prove and return explicit null.
+        old_blocker = {key: value for key, value in blocked["data"].items() if key != "wait_for"}
+        old_blocker["reason"] = "x" * (16 * 1024 + 1)
+        start = next(start for start, _, batch in journal_frames(journal)
+                     if int.from_bytes(batch[24:32], "little") == blocked["seq"])
+        copied = self.root / "legacy-goal" / "state" / "sessions" / journal.parent.name
+        copied.mkdir(mode=0o700, parents=True)
+        for parent in (copied.parent, copied.parent.parent):
+            parent.chmod(0o700)
+        legacy = copied / "journal.bin"
+        with journal.open("rb") as source:
+            legacy.write_bytes(source.read(start))
+        legacy.chmod(0o600)
+        index = copied / "history.idx"
+        index.touch(mode=0o600)
+        appended = subprocess.run(
+            [str(READER), "--append-pager-fixture", str(legacy), str(index)],
+            input=json.dumps([{"type": "goal_blocked", "data": old_blocker}]) + "\n",
+            text=True, capture_output=True, check=True, timeout=5)
+        legacy_cut = json.loads(appended.stdout)
+        legacy_selection = dict(blocked_selection, goal_set_revision=legacy_cut["seq"])
+        legacy_wait = self.public_display(legacy, setup, inputs, legacy_cut,
+            goal_objective=legacy_selection, goal_field="wait_for")
+        self.assertEqual(legacy_wait["type"], "protected_goal_field")
+        self.assertIsNone(legacy_wait["value"])
+        self.assertEqual(self.public_display(legacy, setup, inputs, legacy_cut,
+            goal_objective=legacy_selection, goal_field="blocker")["type"], "coverage_hold")
+
+        # Withdraw the sampled gateway credential after setup on the same
+        # child. A valid selected field still requires the final source check.
+        root = journal.parents[3]
+        gateway = root / "key"
+        with subprocess.Popen(
+            [str(self.display_reader), "--internal-history-v1", str(root / "state"),
+             journal.parent.name, "display"], cwd=root, env={"HOME": str(root)}, text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as helper:
+            try:
+                helper.stdin.write(json.dumps(setup) + "\n")
+                helper.stdin.flush()
+                self.assertTrue(select.select([helper.stdout], [], [], 5)[0])
+                self.assertEqual(json.loads(helper.stdout.readline())["type"], "display_ready")
+                gateway.write_text(RENEWED_KEY + "\n")
+                withdrawn, diagnostic = helper.communicate(
+                    json.dumps(field_page["request"]) + "\n", timeout=5)
+                self.assertEqual(helper.returncode, 0)
+                self.assertEqual(json.loads(withdrawn)["type"], "coverage_hold")
+                self.assert_masked(withdrawn + diagnostic)
+            finally:
+                if helper.poll() is None:
+                    helper.kill()
+                gateway.write_text(GATEWAY_KEY + "\n")
+
         op = uuid.uuid4().hex
         view.send(type="goal_mutate", action="edit", id=op, goal_id=goal["id"], objective=revised,
                   generation=view.generation, policy_generation=1, **scope)
@@ -1604,6 +1682,12 @@ operator_nick = operator_{name}
         self.assertEqual(read(selected(old, final_scope), self.watermark(final), setup)["objective"], revised)
         successor_selection, latest = selected(successor, final_scope), self.watermark(final)
         self.assertEqual(read(successor_selection, latest, setup)["objective"], replaced_text)
+        self.assertEqual(read(selected(old, final_scope), latest, setup, field="blocker")["type"],
+                         "coverage_hold")
+        # Replacement keeps the blocked status and its native waiting reason.
+        successor_wait = read(successor_selection, latest, setup, field="wait_for")
+        self.assertEqual(successor_wait["type"], "protected_goal_field")
+        self.assertEqual(successor_wait["value"], blocked["data"]["wait_for"])
 
         gateway = journal.parents[3] / "key"
         gateway.write_text(replaced_text + "\n")
@@ -2790,6 +2874,9 @@ operator_nick = operator_{name}
         timer_text = goal_text if masked else "Private timer objective fixture"
         self.server.timer_goal = goal_text
         self.server.timer_text = timer_text
+        if masked:
+            self.server.timer_goal_blocker = f"Masked blocker {GATEWAY_KEY}"
+            self.server.timer_goal_wait = f"external: {CODEX_KEY}"
         lead = self.owner("lead", goal_policy=True, prompt=goal_text)
         peer = self.owner("peer", peer=True)
         view, journal, *_ = lead
@@ -2822,6 +2909,16 @@ operator_nick = operator_{name}
         self.assertEqual(withheld["type"], "coverage_hold")
         reply = self.public_display(journal, setup, inputs, bound, goal_objective=selected,
                                     timer_wakes=True)
+        for field, value in (("blocker", self.server.timer_goal_blocker),
+                             ("wait_for", self.server.timer_goal_wait)):
+            field_reply = self.public_display(journal, setup, inputs, bound,
+                goal_objective=selected, goal_field=field, timer_wakes=True)
+            if masked:
+                self.assertEqual(field_reply["type"], "coverage_hold")
+                self.assertNotIn(value, json.dumps(field_reply))
+            else:
+                self.assertEqual(field_reply["type"], "protected_goal_field")
+                self.assertEqual(field_reply["value"], value)
         if masked:
             self.assertEqual(reply["type"], "coverage_hold")
             self.assertNotIn(timer_text, json.dumps(reply))
@@ -3087,7 +3184,7 @@ operator_nick = operator_{name}
 
     def public_display(self, journal, setup, inputs, bound, *, frozen=None, before=0, activity=False,
                        goal_objective=None, failed_direct=None, timer_wakes=False,
-                       future_timer=False):
+                       future_timer=False, goal_field=None):
         identify = ProtectedHistoryTests.file_identity
         root = journal.parents[3]
         frozen = frozen or bound
@@ -3102,6 +3199,8 @@ operator_nick = operator_{name}
             request["goal_objective"] = goal_objective
         elif not future_timer and not before and "room" not in setup:
             request["timing"] = 1
+        if goal_field is not None:
+            request["goal_field"] = goal_field
         if activity:
             request["activity"] = 1
         if timer_wakes:
@@ -3122,7 +3221,7 @@ operator_nick = operator_{name}
         if setup.get("timer_due") == 1:
             expected["timer_due"] = 1
         self.assertEqual(ready, expected)
-        if page["type"] in ("protected_public_page", "protected_goal_objective",
+        if page["type"] in ("protected_public_page", "protected_goal_objective", "protected_goal_field",
                             "protected_failed_direct", "protected_future_timer"):
             self.assertEqual((page["request"], page["page_watermark"]), (request, frozen))
         return page
