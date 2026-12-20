@@ -547,7 +547,7 @@ snag_app_irc_private_service(struct app_state *app, const struct snag_provider_c
         app->session.response_open || app->pager || app->input_closed || snag_ui_leaving(&app->ui))
         return;
     struct snag_buf *pending = &app->irc_private_pending;
-    if (!pending->len) return;
+    if (!pending->len || !snag_ui_update_admit(&app->ui)) return;
     const struct private_source *sources = (const struct private_source *)pending->data;
     size_t count = 1u;
     while (count < pending->len / sizeof(*sources) && count < PRIVATE_BATCH_MAX) {
@@ -562,6 +562,7 @@ snag_app_irc_private_service(struct app_state *app, const struct snag_provider_c
         ++count;
     }
     private_start(app, provider, sources, count);
+    snag_ui_update_admitted(&app->ui);
     size_t consumed = count * sizeof(*sources);
     pending->len -= consumed;
     memmove(pending->data, pending->data + consumed, pending->len);

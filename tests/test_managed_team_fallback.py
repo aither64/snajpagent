@@ -31,7 +31,7 @@ from test_history_snapshot import digest, private_digest
 from test_managed_irc import RELEASE, RELEASED
 from test_managed_team_irc import CLIENT, HOST, RUN, RUNNING, ManagedTeamIRCTests, command
 from test_provider_https import event, response, tool_response
-from test_session_view import BINARY, View
+from test_session_view import BINARY, View, connect, exact
 
 
 CODEX_BASE = "https://chatgpt.com/backend-api/codex"
@@ -1165,22 +1165,183 @@ operator_nick = operator_{name}
     def test_update_snapshot_ready_for_peers_and_resumed_owners(self):
         self.check_cold_owner_enrollment(update=True, snapshot=True)
 
-    def assert_snapshot_ready(self, owner, status="ok", **overrides):
+    def test_update_drain_keeps_room_and_finishes_admitted_turn(self):
+        lead, peer, _, _ = self.start_fixed_primary(None)
+        view, journal, *_ = peer
+        route = self.joined_room(lead)
+        operation = uuid.uuid4().hex
+        report, waiting = "Synthetic completed report", "@peer Answer after the drain abort"
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        provider_calls = sum(path == GATEWAY_PATH for path, _ in self.server.calls)
+
+        def finish(count):
+            step = count - provider_calls
+            if step == 1:
+                entered.set()
+                release.wait(8)
+                return tool_response(count, name="irc_send", arguments={"text": report})
+            return response(text="Synthetic finished turn")
+
+        self.server.runtime_response = finish
+        request = view.submit("Finish the admitted synthetic report")
+        committed = view.result(request)
+        self.assertEqual(committed["status"], "committed")
+        self.assertTrue(entered.wait(5))
+        with closing(View(journal.parent)) as competitor:
+            competitor.send(type="reserve")
+            competitor.until("error")
+        view.close()
+
+        with closing(View(journal.parent)) as drain:
+            self.assertIn("update_drain_v1", drain.capabilities["features"])
+            drain.reserve()
+            scope = dict(generation=drain.generation, operation_id=operation,
+                         session=drain.capabilities["session"],
+                         instance=drain.capabilities["instance"])
+            for wrong in (dict(scope, generation=drain.generation + 1),
+                          dict(scope, session=lead[0].capabilities["session"]),
+                          dict(scope, instance=uuid.uuid4().hex)):
+                drain.send(type="drain_update", **wrong)
+                drain.until("error")
+            drain.send(type="drain_update", **scope)
+            ack = dict(type="update_draining", **scope)
+            self.assertEqual(drain.until("update_draining"), ack)
+            with closing(connect(journal.parent, "terminal.sock")) as classic:
+                # SA/5 STATUS remains detached under an unbound reservation.
+                classic.sendall(b"SA\x05\x13\x00\x00\x00\x00")
+                self.assertEqual(exact(classic, 9), b"SA\x05\x13\x01\x00\x00\x00\x00")
+            drain.send(type="commit", generation=drain.generation)
+            drain.until("error")
+            drain.send(type="drain_update", **dict(scope, operation_id=uuid.uuid4().hex))
+            drain.until("error")
+            self.assert_snapshot_ready(peer, "busy")
+            with closing(View(journal.parent)) as observer:
+                observer.send(type="reserve")
+                observer.until("error")
+                observer.send(type="send", id=uuid.uuid4().hex, text="Refuse fresh input")
+                observer.until("error")
+                self.assertEqual(observer.receipt(request), committed)
+
+            release.set()
+            with closing(View(journal.parent)) as observer:
+                observer.until("state", lambda row: not row["state"]["active"] and
+                    row["state"].get("last_completed_response", {}).get("seq", 0) >
+                    committed["seq"])
+            self.room_message(lead, report)
+            self.assert_snapshot_ready(peer)
+            drain.send(type="drain_update", **scope)
+            self.assertEqual(drain.until("update_draining"), ack)
+            self.send_room(lead, waiting, route)
+            self.room_message(peer, waiting)
+            self.assert_snapshot_ready(peer, "busy")
+            self.assertFalse(select.select([drain.peer], [], [], .1)[0])
+            self.assertEqual(sum(path == GATEWAY_PATH for path, _ in self.server.calls),
+                             provider_calls + 2)
+
+        finished = ProtectedHistoryTests.wait_event(
+            self, journal, "turn_completed", after=committed["seq"])
+        later = ProtectedHistoryTests.wait_event(
+            self, journal, "turn_completed", after=finished["seq"])
+        events = [row for row in read_events(journal) if row["seq"] <= later["seq"]]
+        self.assertEqual(sum(row["type"] == "input_received" for row in events), 1)
+        self.assertEqual(sum(row["type"] == "irc_admitted" and bool(row["data"].get("input"))
+                             for row in events), 1)
+        results = [row for row in events if row["type"] == "tool_finished"]
+        self.assertEqual([row["data"]["result"]["status"] for row in results], ["succeeded"])
+        self.assertEqual(sum(path == GATEWAY_PATH for path, _ in self.server.calls),
+                         provider_calls + 3)
+
+        # A client can lose its acknowledgement. EOF must still release
+        # the matching reservation without touching newer control.
+        with closing(View(journal.parent)) as lost:
+            lost.until("state")
+            lost.reserve()
+            lost.send(type="drain_update", **dict(scope, generation=lost.generation))
+            self.assertTrue(select.select([lost.peer], [], [], 5)[0])
+        with closing(View(journal.parent)) as fresh:
+            fresh.reserve()
+            fresh.send(type="drain_update", **scope)
+            fresh.until("error")
+            fresh.send(type="commit", generation=fresh.generation)
+            fresh.until("bound")
+
+    def test_update_drain_abort_preserves_paused_goal_and_queue(self):
+        lead, _, _, _ = self.start_fixed_primary(None)
+        view, journal, *_ = lead
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def finish(_):
+            entered.set()
+            release.wait(8)
+            return response(text="Synthetic finished goal turn")
+
+        self.server.runtime_response = finish
+        state = view.states[-1]
+        create = uuid.uuid4().hex
+        view.send(type="goal_mutate", action="create", id=create, objective="Synthetic paused goal",
+                  generation=view.generation, policy_generation=0, **view.goal_scope(state))
+        self.assertEqual(view.result(create)["status"], "committed")
+        self.assertTrue(entered.wait(5))
+        try:
+            response_started = ProtectedHistoryTests.wait_event(
+                self, journal, "response_started", after=state["seq"])
+            state = view.until("state", lambda row: row["state"]["active"] and
+                               row["state"]["goal_set_revision"] ==
+                               response_started["seq"])["state"]
+            pause = uuid.uuid4().hex
+            view.send(type="pause_active_goals", id=pause, turn_id=state["active_turn_id"],
+                      generation=view.generation, **view.goal_scope(state))
+            paused = view.result(pause)
+            self.assertEqual(paused["status"], "committed", paused)
+        finally:
+            release.set()
+        state = view.until("state", lambda row: not row["state"]["active"] and
+                           row["state"]["seq"] >= paused["watermark"]["seq"])["state"]
+        goal, = view.goal_page(view.goal_scope(state))["goals"]
+        self.assertEqual(goal["status"], "paused")
+        queued = uuid.uuid4().hex
+        view.send(type="queue", generation=view.generation, id=queued, text="Keep this queued")
+        self.assertEqual(view.result(queued)["status"], "committed")
+        view.close()
+        before = journal.read_bytes()
+        calls = len(self.server.calls)
+        with closing(View(journal.parent)) as drain:
+            drain.reserve()
+            drain.send(type="drain_update", generation=drain.generation,
+                       session=drain.capabilities["session"], instance=drain.capabilities["instance"],
+                       operation_id=uuid.uuid4().hex)
+            drain.until("update_draining")
+            self.assert_snapshot_ready(lead, "busy", goal_set_revision=state["goal_set_revision"])
+        with closing(View(journal.parent)) as observer:
+            observer.reserve()
+            self.assertEqual(observer.goal_page(observer.goal_scope(state))["goals"], [goal])
+            self.assertEqual(journal.read_bytes(), before)
+            self.assertEqual(len(self.server.calls), calls)
+
+    def assert_snapshot_ready(self, owner, status="ok", *, joining=False, **overrides):
         _, journal, *_ = owner
+        bound = read_boundary(journal)
         before = journal.read_bytes()
         calls = len(self.server.calls)
         with closing(View(journal.parent)) as observer:
             self.assertIn("snapshot_ready", observer.capabilities["features"])
             scope = dict(session=observer.capabilities["session"],
                          instance=observer.capabilities["instance"],
-                         watermark=read_boundary(journal))
+                         watermark=bound)
             scope.update(overrides)
             observer.send(type="snapshot_ready", **scope)
             expected = dict(type="snapshot_ready", status=status)
             if status == "ok":
                 expected.update(scope)
             self.assertEqual(observer.until("snapshot_ready"), expected)
-        self.assertEqual(journal.read_bytes(), before)
+        if joining:
+            self.assertTrue(journal.read_bytes().startswith(before))
+            suffix = [item["type"] for item in read_events(journal) if item["seq"] > bound["seq"]]
+            self.assertLessEqual(set(suffix), {"irc_event_v2", "session_checkpoint"})
+        else:
+            self.assertEqual(journal.read_bytes(), before)
         self.assertEqual(len(self.server.calls), calls)
 
     def check_cold_owner_enrollment(self, update, snapshot=False):
@@ -1206,7 +1367,7 @@ operator_nick = operator_{name}
                 self.assert_snapshot_ready(second, "busy")
             self.attach(lead, second, 2, 1)
             if snapshot:
-                self.assert_snapshot_ready(second, "busy")
+                self.assert_snapshot_ready(second, "busy", joining=True)
             command(self, second, RUN, CLIENT, 0, RUNNING)
             peers["second"] = second
         owners = [lead, *peers.values()]
@@ -1389,7 +1550,7 @@ operator_nick = operator_{name}
                 row["route"]["identity"] == "operator" and
                 row["route"]["membership"] != old_route["membership"]
                 for row in message["state"]["channels"]))
-        self.assert_snapshot_ready(peer, "unavailable")
+        self.assert_snapshot_ready(peer, "unavailable", joining=True)
         command(self, peer, RUN, CLIENT, 0, RUNNING)
         self.assert_snapshot_ready(peer)
 
@@ -4912,6 +5073,8 @@ if __name__ == "__main__":
         "test_cold_owner_enrollment_survives_an_unprepared_stop",
         "test_update_owner_enrollment_and_room_stay_held_until_release",
         "test_update_snapshot_ready_for_peers_and_resumed_owners",
+        "test_update_drain_keeps_room_and_finishes_admitted_turn",
+        "test_update_drain_abort_preserves_paused_goal_and_queue",
         "test_gateway_only_cold_witness_has_no_enrollment",
     )
     if activity:

@@ -45,7 +45,7 @@ struct snag_ui {
     bool command_error, command_report_passthrough;
     bool view_listening, view_goal_directory, submit_direct, managed_new_off;
     bool managed_new_select, goal_access, direct_tail_access, snapshot_ready_access,
-        protected_direct, queue_access;
+        protected_direct, queue_access, update_drain_access;
     json_t *managed_peer_startup;
     /* Fixed for this managed owner; a zero inode leaves the evidence absent. */
     uint64_t managed_auth_dev, managed_auth_ino;
@@ -142,7 +142,7 @@ struct snag_ui_command {
             char *instance;
             bool submit_direct, goal_directory, goal_access, direct_tail_access,
                 prepare_shutdown, snapshot_ready, irc_read, goal_policy, queue_access, irc_contact,
-                update_resume;
+                update_resume, update_drain;
         } listen;
         struct { uint64_t serial; const json_t *result; } irc_read;
         struct {
@@ -219,6 +219,10 @@ int snag_ui_goal_pause_result(struct snag_ui *, const json_t *);
 void snag_ui_managed_initial_pending(struct snag_ui *, bool pending);
 int snag_ui_view_admission_acquire(struct snag_ui *, uint64_t generation);
 void snag_ui_view_admission_release(struct snag_ui *);
+bool snag_ui_update_draining(const struct snag_ui *);
+bool snag_ui_update_admit(struct snag_ui *);
+void snag_ui_update_admitted(struct snag_ui *);
+bool snag_ui_update_drain_released(struct snag_ui *);
 int snag_ui_fallback_daybreak(struct snag_ui *, const struct snag_session *,
     const char *turn, const char *response, const char *status, const char *program);
 int snag_ui_view_result(struct snag_ui *, const char *id, const char *status,
