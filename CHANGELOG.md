@@ -212,6 +212,10 @@
   boundary and resume it there without repeating the first prompt.
   Protected history remains available across successive managed restarts.
 
+- Supervisors can check the exact idle journal boundary of covered managed
+  Startup peers and resumed owners through SV/1. Full teams require current
+  Room RUN, and held Update owners refuse the readiness check.
+
 - Let supervisors seal and reopen a fixed-provider forked session even before
   its first local turn. Protected history retains the inherited exchange across
   restarts.
