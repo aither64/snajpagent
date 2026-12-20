@@ -4097,6 +4097,13 @@ limit_goal_members(struct snag_session *s, const json_t *accounts, json_t *membe
     return 0;
 }
 
+static bool
+goal_turn_participant(const struct snag_session *s, const char *id, const json_t *goal)
+{
+    return (!s->active_goal_id[0] || !strcmp(id, s->active_goal_id)) &&
+        json_integer_value(json_object_get(goal, "status")) == SNAG_GOAL_ACTIVE;
+}
+
 static int
 reduce_goal_work(struct snag_session *s, const char *type, const json_t *data,
     const uint64_t *active_ms)
@@ -4177,7 +4184,7 @@ reduce_goal_work(struct snag_session *s, const char *type, const json_t *data,
         const char *id;
         const json_t *row;
         json_object_foreach(s->goals, id, row) {
-            if (json_integer_value(json_object_get(row, "status")) == SNAG_GOAL_ACTIVE &&
+            if (goal_turn_participant(s, id, row) &&
                 json_object_set_new(members, id, json_true()) < 0) goto done;
         }
         if (!json_object_size(members)) goto done;
@@ -4230,9 +4237,7 @@ apply_timed_event(struct snag_session *s, const char *type, const json_t *data, 
             const char *id;
             const json_t *goal;
             json_object_foreach(s->goals, id, goal) {
-                if ((s->active_goal_id[0] && strcmp(id, s->active_goal_id)) ||
-                    json_integer_value(json_object_get(goal, "status")) != SNAG_GOAL_ACTIVE)
-                    continue;
+                if (!goal_turn_participant(s, id, goal)) continue;
                 json_t *updated = json_copy((json_t *)goal);
                 json_int_t turns = json_integer_value(json_object_get(goal, "turns"));
                 if (!updated || turns == INT64_MAX ||
@@ -7887,14 +7892,12 @@ report_turn_started(struct goal_work_replay *replay, const struct snag_session *
     const char *id;
     const json_t *goal;
     json_object_foreach(state->goals, id, goal) {
-        (void)id;
-        if (json_integer_value(json_object_get(goal, "status")) == SNAG_GOAL_ACTIVE) ++active;
+        if (goal_turn_participant(state, id, goal)) ++active;
     }
     for (size_t i = 0u; i < replay->result.goal_count; ++i) {
         struct snag_goal_work_row *row = &replay->result.goals[i];
         goal = snag_goal_find(state, row->latest_id);
-        row->work.open_turn = json_integer_value(json_object_get(goal, "status")) ==
-            SNAG_GOAL_ACTIVE;
+        row->work.open_turn = goal_turn_participant(state, row->latest_id, goal);
         if (row->work.open_turn) ++matched;
     }
     return active && active == matched ? 0 : snag_errno(ENOTSUP);
