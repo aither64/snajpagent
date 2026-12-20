@@ -3897,6 +3897,7 @@ struct display_source {
     struct snag_journal_cursor witness;
     struct snag_irc_conversation_target room_target;
     uint64_t initial;
+    bool timer_due;
 };
 
 static bool
@@ -4003,12 +4004,14 @@ display_source_open(struct display_source *source, const json_t *setup, const ch
     source->startup = json_object_get(setup, "startup");
     source->private_inputs = json_object_get(setup, "private_inputs");
     source->managed_plain = json_object_get(setup, "managed_plain");
+    source->timer_due = json_object_get(setup, "timer_due") != NULL;
     const char *fields = source->startup ?
         "config config_sha256 auth_dir auth_directory auth_revision_sha256 startup witness" :
         "config config_sha256 auth_dir auth_directory auth_revision_sha256 initial_seq";
     if (!snag_json_arg_keys(setup, fields,
-            source->startup ? "" : "room private_inputs managed_plain",
+            source->startup ? "timer_due" : "room private_inputs managed_plain timer_due",
             NULL, 0u) ||
+        (source->timer_due && (source->room || !number_is(setup, "timer_due", 1u))) ||
         (source->room && !display_room_setup(source)) ||
         (source->startup ?
             !read_watermark(json_object_get(setup, "witness"), &source->witness) ||
@@ -4104,6 +4107,7 @@ struct display_page {
     char candidate_final[SNAG_ID_HEX_LEN + 24u], final_id[SNAG_ID_HEX_LEN + 24u];
     char peer_endpoint[sizeof("team/") + SNAG_ID_HEX_LEN];
     bool gateway_proved, input_seen, witness_verified, cancelled, timed, sampled, timer_scheduled;
+    bool timer_due_valid;
 };
 
 static int
@@ -4859,9 +4863,20 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
     if (page->goals && display_goal_record(page, record, seq, type, data) < 0) return -1;
     bool timer_input = page->timers && record->kind == SNAG_BINARY_INPUT_TIMER_RECEIVED;
     if (page->timers && (timer_input ||
-            snag_string_in(type, "timer_scheduled timer_cancelled timer_fired")) &&
-        display_timer_event(page, record, seq, type, data) < 0)
-        return -1;
+            snag_string_in(type, "timer_scheduled timer_cancelled timer_fired"))) {
+        bool typed = timer_input || record->kind == SNAG_BINARY_TIMER_SCHEDULED ||
+            record->kind == SNAG_BINARY_TIMER_RECURRING ||
+            record->kind == SNAG_BINARY_TIMER_CANCELLED;
+        if (!typed) page->timer_due_valid = false;
+        if (page->source->startup) {
+            /* A member sample uses only schedules and cancellations. Its input gate is above. */
+            if (page->timer_due_valid &&
+                snag_store_reduce_event(page->timers, type, data, seq, NULL, 0u) < 0)
+                page->timer_due_valid = false;
+        } else if (display_timer_event(page, record, seq, type, data) < 0) {
+            return -1;
+        }
+    }
     const json_t *wake = page->timers ? page->timers->pending_input : NULL;
     if (wake && snag_string_in(type, "input_cancelled compaction_started"))
         return snag_errno(ENOTSUP);
@@ -5113,8 +5128,12 @@ display_reply(struct display_page *page, const char *id, const json_t *request)
         "type", "protected_public_page", "session", id, "request", request, "page_watermark",
         protection_bound(&page->boundary), "rows", rows, "next_before", next, "more", window->more,
         "final_id", final_id ? json_string(final_id) : json_null());
+    uint64_t due = page->timer_due_valid ? page->timers->timer_due_ms : 0u;
     if (result && ((page->timed && history_set_timing(result, &page->timing) < 0) ||
-                   (page->sampled && history_set_activity(result, &page->activity) < 0))) {
+                   (page->sampled && history_set_activity(result, &page->activity) < 0) ||
+                   (due > snag_time_ms() && due <= SNAG_HISTORY_SAFE_INTEGER &&
+                    json_object_set_new(result, "timer_due_ms",
+                        json_integer((json_int_t)due)) < 0))) {
         json_decref(result);
         return NULL;
     }
@@ -5322,14 +5341,15 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
                 SNAG_SHA256_HEX_LEN ||
             !snapshot_source_before(store, id, &identity, watermark.offset, &stamp)))))
         goto done;
-    if (timer_wakes || future_timer) {
+    page->timer_due_valid = source->timer_due && page->timed && (timer_wakes || source->startup);
+    if (timer_wakes || future_timer || page->timer_due_valid) {
         page->timers = malloc(sizeof(*page->timers));
         if (!page->timers) goto done;
         snag_session_init(page->timers);
         page->timers->strings = json_object();
         if (!page->timers->strings) goto done;
     }
-    if (source->private_inputs || page->timers) {
+    if (source->private_inputs || timer_wakes || future_timer) {
         if (snag_secret_set_limit(&page->masks, SNAG_WIRE_BODY_MAX) < 0 ||
             snag_secret_set_merge_until(&page->masks, &baseline, page->response.deadline,
                 NULL, 0u) < 0)
@@ -5454,7 +5474,8 @@ run_display(struct snag_store *store, const char *dotdir, const char *id)
     }
     const char *features = source.startup ? "" : ",\"timer_wakes\":1";
     int n = snprintf(line, sizeof(line),
-        "{\"type\":\"display_ready\",\"session\":\"%s\"%s}\n", id, features);
+        "{\"type\":\"display_ready\",\"session\":\"%s\"%s%s}\n", id, features,
+        source.timer_due ? ",\"timer_due\":1" : "");
     rc = n < 0 ? -1 : snag_write_full(STDOUT_FILENO, line, (size_t)n);
     while (!rc) {
         int framed = read_line(line, SNAG_HISTORY_FAILED_DIRECT_REQUEST_BYTES, &length);
