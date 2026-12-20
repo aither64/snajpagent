@@ -264,6 +264,10 @@ class Provider(BaseHTTPRequestHandler):
                     return self.send_error(500)
                 return self.reply(tool_response(count, name="timer",
                     arguments={"id": match[1], "delay_ms": 3000, "text": self.server.timer_text}))
+            if stage == 5 and self.server.after_timer_release is not None:
+                self.server.after_timer_seen.set()
+                if not self.server.after_timer_release.wait(10):
+                    return self.send_error(500)
             return self.reply(response(text="Visible fixture reply" if stage != 4 else
                 f"Timer reply echoes {self.server.timer_text}"))
         if self.server.display_compaction and self.credential(subscription=False):
@@ -422,6 +426,8 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.timer_text = None
         self.server.timer_goal = None
         self.server.timer_start = 0
+        self.server.after_timer_seen = threading.Event()
+        self.server.after_timer_release = None
         self.server.direct_goal_objective = None
         self.server.direct_partial = False
         self.server.withdraw_after_tool = False
@@ -2518,6 +2524,151 @@ operator_nick = operator_{name}
 
     def test_public_display_reads_blocked_goal_after_native_timer_wake(self):
         self.assert_objective_after_timer(masked=False)
+
+    def test_public_display_reads_native_plain_after_timer_wake(self):
+        wait_event = ProtectedHistoryTests.wait_event
+        objective = "Keep the synthetic goal while scheduled work runs"
+        timer_text = "private scheduled fixture canary"
+        self.server.timer_goal = objective
+        self.server.timer_text = timer_text
+        self.server.display_compaction = True
+        self.server.compaction_release.set()
+        self.server.after_timer_release = threading.Event()
+        self.addCleanup(self.server.after_timer_release.set)
+        endpoint = b"team/0123456789abcdef0123456789abcdef".ljust(256, b"\0")
+        lead = self.owner("lead", goal_policy=True, prompt=objective)
+        peer = self.owner("peer", peer=True)
+        view, journal, *_ = lead
+        self.enable_goal_policy(view)
+        receipt = view.result(view.submit(lead[6], request=lead[5]))
+        initial = receipt["seq"]
+        self.assertEqual((receipt["status"], receipt["event"]), ("committed", "input_received"))
+        with patch("test_managed_team_irc.ENDPOINT", endpoint):
+            self.attach(lead, peer, 1, 1)
+            route = self.joined_room(lead)
+            command(self, peer, RUN, CLIENT, 0, RUNNING)
+            command(self, lead, RUN, HOST, 0, RUNNING)
+        setup = self.public_display_setup(journal, initial)
+        inputs = [f"{initial}:{digest(lead[6])}\n"]
+        plain = dict(setup, managed_plain=[])
+
+        first = wait_event(self, journal, "turn_completed", initial)
+        marker = "Fixture public Room across Attach"
+        self.send_room(peer, marker, self.joined_room(peer))
+        wake = wait_event(self, journal, "input_received", first["seq"])
+        self.assertEqual((wake["data"]["origin"], wake["data"]["next_due_ms"]), ("timer", 0))
+        after_wake = wait_event(self, journal, "turn_completed", wake["seq"])
+        idle = view.until("state", lambda envelope:
+            not envelope["state"]["active"] and envelope["state"]["seq"] >= after_wake["seq"])["state"]
+        scope = view.goal_scope(idle)
+        goal, = view.goal_page(scope)["goals"]
+        self.assertEqual(goal["status"], "blocked")
+        before_attach = read_boundary(journal)
+        version = view.capabilities["instance"]
+        view.close()
+        terminal = ProtectedHistoryTests.managed_attach(self, journal.parents[3] / "frozen.ini",
+                                                        journal)
+        terminal.until("›".encode(), 8)
+        text = f"Continue with {timer_text}"
+        os.write(terminal.master, (text + "\r").encode())
+        self.assertTrue(self.server.after_timer_seen.wait(7))
+        submitted = wait_event(self, journal, "input_received", before_attach["seq"])
+        self.assertEqual(submitted["data"]["text"], text)
+        self.assertNotIn("origin", submitted["data"])
+        begun = wait_event(self, journal, "response_started", submitted["seq"])
+        terminal.close()
+        observer = View(journal.parent)
+        self.addCleanup(observer.close)
+        self.assertEqual(observer.capabilities["instance"], version)
+        active = observer.until("state", lambda envelope:
+            envelope["state"]["active"] and envelope["state"]["seq"] >= begun["seq"])["state"]
+        open_cut = self.watermark(active)
+
+        def verify_page(page, managed=()):
+            self.assertEqual(page["type"], "protected_public_page")
+            rows = [row for row in page["rows"] if row["role"] == "user"]
+            self.assertEqual([row["id"] for row in rows], [
+                f"event/{seq}/input_received" for seq in (initial, submitted["seq"], *managed)])
+            self.assertEqual([row.get("source") for row in rows],
+                             [None, "native_plain", *([None] * len(managed))])
+            self.assertEqual(rows[1]["text"], "Continue with <redacted:secret>")
+            self.assertNotIn(timer_text, json.dumps(page))
+            self.assertNotIn(wake["data"]["timer_id"], json.dumps(page))
+
+        try:
+            self.assertEqual(self.public_display(journal, setup, inputs, open_cut,
+                                                 timer_wakes=True)["type"], "coverage_hold")
+            verify_page(self.public_display(journal, plain, inputs, open_cut, timer_wakes=True))
+            self.assertEqual(self.public_display(journal, plain, inputs, open_cut,
+                                                 future_timer=True)["type"], "coverage_hold")
+        finally:
+            self.server.after_timer_release.set()
+        closed = wait_event(self, journal, "turn_completed", submitted["seq"])
+        state = observer.until("state", lambda envelope:
+            not envelope["state"]["active"] and envelope["state"]["seq"] >= closed["seq"])["state"]
+        bound = read_boundary(journal)
+        verify_page(self.public_display(journal, plain, inputs, bound, timer_wakes=True))
+        self.assertEqual(self.public_display(journal, plain, inputs, bound)["type"], "coverage_hold")
+        older = self.public_display(journal, plain, inputs, bound, before=submitted["seq"],
+                                    timer_wakes=True)
+        self.assertEqual(older["type"], "protected_public_page")
+        self.assertEqual([row["id"] for row in older["rows"] if row["role"] == "user"],
+                         [f"event/{initial}/input_received"])
+        self.assertEqual(self.public_display(journal, plain, inputs, bound,
+                                             future_timer=True)["due_ms"], 0)
+        selected = {key: goal.get(key) for key in ("id", "revision", "status", "parent", "replaced_by")}
+        selected["goal_set_revision"] = state["goal_set_revision"]
+        selected_page = self.public_display(journal, plain, inputs, bound, goal_objective=selected,
+                                            timer_wakes=True)
+        self.assertEqual(selected_page["type"], "protected_goal_objective")
+        self.assertEqual(selected_page["objective"], objective)
+
+        observer.bind()
+        compact = observer.result(observer.command("/compact"))
+        self.assertEqual(compact["status"], "completed")
+        summary = wait_event(self, journal, "compaction_completed", closed["seq"])
+        room = dict(plain, room=dict(instance=version, route=route))
+        bound = read_boundary(journal)
+        self.assertGreaterEqual(bound["seq"], summary["seq"])
+        page = self.public_display(journal, room, inputs, bound, timer_wakes=True)
+        self.assertEqual(page["type"], "irc_read")
+        self.assertIn(marker, [row["text"] for row in page["rows"]])
+        self.assertNotIn("native_plain", json.dumps(page))
+
+        caption = "Another fixture attachment"
+        literal = "/fixture/private-attachment"
+        annotation = dict(visible_bytes=len(caption), literals=[literal])
+        attached = observer.direct_request(f"{caption}\n{literal}", bound, private_input=annotation)
+        observer.send(**attached)
+        self.assertEqual(observer.result(attached["id"])["status"], "rejected")
+        self.assertEqual(read_boundary(journal), bound)
+
+        direct = observer.direct_request("One fresh managed message", bound)
+        observer.send(**direct)
+        managed = observer.result(direct["id"])
+        seq = managed["seq"]
+        self.assertEqual((managed["status"], managed["event"], seq),
+                         ("committed", "input_received", bound["seq"] + 1))
+        managed_inputs = inputs + [f"{seq}:{bound['end']}:{bound['sha256']}:{digest(direct['text'])}\n"]
+        final = wait_event(self, journal, "turn_completed", seq)
+        observer.until("state", lambda envelope:
+            not envelope["state"]["active"] and envelope["state"]["seq"] >= final["seq"])
+        tip = read_boundary(journal)
+        known = dict(plain, managed_plain=[seq])
+        verify_page(self.public_display(journal, known, managed_inputs, tip, timer_wakes=True),
+                    managed=[seq])
+        verify_page(self.public_display(journal, known, managed_inputs, tip, frozen=bound,
+                                        before=bound["seq"], timer_wakes=True))
+        self.assertEqual(self.public_display(journal, known, managed_inputs, tip,
+                                             future_timer=True)["due_ms"], 0)
+        for checked, lines in ((known, inputs), (plain, managed_inputs),
+                               (dict(plain, managed_plain=[seq + 1]), managed_inputs)):
+            self.assertEqual(self.public_display(journal, checked, lines, tip,
+                                                 timer_wakes=True)["type"], "coverage_hold")
+        for malformed in (None, {}, [seq, seq], [seq, submitted["seq"]], [initial], [str(seq)]):
+            bad = dict(plain, managed_plain=malformed)
+            self.assertEqual(self.public_display(journal, bad, managed_inputs, tip,
+                                                 timer_wakes=True)["type"], "error")
 
     def test_public_display_holds_goal_matching_a_private_timer_prompt(self):
         self.assert_objective_after_timer(masked=True)
