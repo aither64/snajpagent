@@ -124,13 +124,6 @@ bool snag_terminal_profile_ansi(const struct snag_terminal_profile *);
 int snag_editor_run(const char *path, bool *success, void (*service)(void *),
     int (*suspend)(void *), void *opaque, const struct snag_terminal_profile *profile);
 const char *snag_default_pager(void);
-/* Show text through an external pager command; *shown reports that it ran. */
-int snag_pager_show(const char *command, const char *text, size_t length, bool *shown,
-    void (*service)(void *), int (*suspend)(void *), void *opaque,
-    const struct snag_terminal_profile *profile);
-/* Pass an existing file to the same pager command without copying its contents. */
-int snag_pager_file(const char *command, const char *path, bool *shown, void (*service)(void *),
-    int (*suspend)(void *), void *opaque, const struct snag_terminal_profile *profile);
 /* An external pager owns the terminal while its caller continues normal work.
  * Poll returns 0 while running, 1 on exit, or -1 on failure. Close reaps the
  * child, restores terminal ownership and removes any private report file. */

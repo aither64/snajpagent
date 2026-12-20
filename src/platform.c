@@ -814,40 +814,6 @@ out:
     return job;
 }
 
-static int
-pager_wait(struct snag_pager *job, bool *shown, void (*service)(void *), int (*suspend)(void *),
-    void *opaque)
-{
-    *shown = false;
-    if (!job) return -1;
-    int rc;
-    while ((rc = snag_pager_poll(job, shown, suspend, opaque)) == 0) {
-        if (service) service(opaque);
-        (void)snag_sleep_ms(25u);
-    }
-    int failure = errno;
-    snag_pager_close(job);
-    errno = failure;
-    return rc < 0 ? -1 : 0;
-}
-
-int
-snag_pager_file(const char *command, const char *path, bool *shown, void (*service)(void *),
-    int (*suspend)(void *), void *opaque, const struct snag_terminal_profile *profile)
-{
-    return pager_wait(
-        snag_pager_start(command, path, NULL, 0u, profile), shown, service, suspend, opaque);
-}
-
-int
-snag_pager_show(const char *command, const char *text, size_t length, bool *shown,
-    void (*service)(void *), int (*suspend)(void *), void *opaque,
-    const struct snag_terminal_profile *profile)
-{
-    return pager_wait(
-        snag_pager_start(command, NULL, text, length, profile), shown, service, suspend, opaque);
-}
-
 struct nt_path {
     wchar_t *wide;
     UNICODE_STRING name;
@@ -2748,33 +2714,6 @@ out: {
     errno = failure;
     return job;
 }
-}
-
-int
-snag_pager_file(const char *command, const char *path, bool *shown, void (*service)(void *),
-    int (*suspend)(void *), void *opaque, const struct snag_terminal_profile *profile)
-{
-    *shown = false;
-    struct snag_pager *job = snag_pager_start(command, path, NULL, 0u, profile);
-    if (!job) return -1;
-    int rc = external_wait(job, shown, service, suspend, opaque), failure = errno;
-    snag_pager_close(job);
-    errno = failure;
-    return rc;
-}
-
-int
-snag_pager_show(const char *command, const char *text, size_t length, bool *shown,
-    void (*service)(void *), int (*suspend)(void *), void *opaque,
-    const struct snag_terminal_profile *profile)
-{
-    *shown = false;
-    struct snag_pager *job = snag_pager_start(command, NULL, text, length, profile);
-    if (!job) return -1;
-    int rc = external_wait(job, shown, service, suspend, opaque), failure = errno;
-    snag_pager_close(job);
-    errno = failure;
-    return rc;
 }
 
 int
