@@ -246,7 +246,7 @@ class Provider(BaseHTTPRequestHandler):
             return
         count = self.record(packet)
         if self.server.timer_text and self.path == GATEWAY_PATH and self.credential(False):
-            stage = count
+            stage = count - self.server.timer_start
             if self.server.timer_goal:
                 if count == 1:
                     return self.reply(tool_response(count, name="create_goal",
@@ -421,6 +421,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.direct_tool = "irc_state"
         self.server.timer_text = None
         self.server.timer_goal = None
+        self.server.timer_start = 0
         self.server.direct_goal_objective = None
         self.server.direct_partial = False
         self.server.withdraw_after_tool = False
@@ -1757,8 +1758,8 @@ operator_nick = operator_{name}
         self.send_room(peer, f"earlier room marker {CODEX_KEY}", peer_route)
         earlier = chat("earlier room marker")
         no_summary = self.watermark(state_at(max(first_turn["seq"], earlier), False))
-        self.assertEqual(self.public_display(journal, setup, inputs, no_summary)["type"],
-                         "coverage_hold")
+        self.assertEqual(self.public_display(journal, setup, inputs, no_summary,
+                                             timer_wakes=True)["type"], "coverage_hold")
         compact_request = view.command("/compact")
         completion = wait_event(self, journal, "compaction_completed", no_summary["seq"])
         self.assertEqual(view.result(compact_request)["status"], "completed")
@@ -1821,6 +1822,127 @@ operator_nick = operator_{name}
                                      self.watermark(state_at(terminal["seq"], False)))
         self.assertEqual([row["seq"] for row in closed["rows"] if row["kind"] == "message"],
                          [earlier, later, late])
+
+    def test_room_reads_after_native_timer_wake(self):
+        wait_event = ProtectedHistoryTests.wait_event
+        self.server.display_compaction = True
+        self.server.room_prior_compaction = True
+        self.server.extra_compact_responses = (2,)
+        self.server.compaction_release.set()
+        endpoint = b"team/0123456789abcdef0123456789abcdef".ljust(256, b"\0")
+        with patch("test_managed_team_irc.ENDPOINT", endpoint):
+            lead, peer, initial, route = self.start_team()
+        view, journal, *_ = lead
+        peer_route = self.joined_room(peer)
+        setup = dict(self.public_display_setup(journal, initial),
+                     room=dict(instance=view.capabilities["instance"], route=route))
+        inputs = [f"{initial}:{digest(lead[6])}\n"]
+        timer_text = "operator_peer"
+
+        def idle_after(seq):
+            return self.watermark(view.until("state", lambda envelope:
+                not envelope["state"]["active"] and envelope["state"]["seq"] >= seq)["state"])
+
+        def room_row(marker):
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                for event in read_events(journal):
+                    data = event["data"]
+                    route = data.get("routing", {})
+                    if (event["type"] == "irc_event_v2" and route.get("direction") == "incoming" and
+                            route.get("conversation_kind") == "channel" and marker in data.get("text", "")):
+                        return event["seq"]
+                time.sleep(.02)
+            self.fail(f"missing synthetic Room marker {marker}")
+
+        first = wait_event(self, journal, "turn_completed", initial)
+        idle_after(first["seq"])
+        self.send_room(peer, f"before timer {timer_text} {CODEX_KEY}", peer_route)
+        early = room_row("before timer")
+        no_summary = idle_after(early)
+        self.assertEqual(self.public_display(journal, setup, inputs, no_summary)["type"],
+                         "coverage_hold")
+        command = view.command("/compact")
+        summary = wait_event(self, journal, "compaction_completed", early)
+        self.assertEqual(view.result(command)["status"], "completed")
+        bound = idle_after(summary["seq"])
+        with self.server.lock:
+            self.server.timer_start = sum(path == GATEWAY_PATH for path, _ in self.server.calls)
+            self.server.timer_text = timer_text
+        request = view.direct_request("Schedule the fixture timer", bound)
+        view.send(**request)
+        direct = view.result(request["id"])
+        self.assertEqual((direct["status"], direct["event"]), ("committed", "input_received"))
+        inputs.append(f"{direct['seq']}:{bound['end']}:{bound['sha256']}:{digest(request['text'])}\n")
+        scheduled_turn = wait_event(self, journal, "turn_completed", direct["seq"])
+        wake = wait_event(self, journal, "input_received", scheduled_turn["seq"])
+        timer_turn = wait_event(self, journal, "turn_started", wake["seq"])
+        terminal = wait_event(self, journal, "turn_completed", timer_turn["seq"])
+        self.assertEqual((wake["data"]["origin"], wake["data"]["next_due_ms"],
+                          timer_turn["data"]["input_kind"]), ("timer", 0, "timer"))
+        schedule = [row for row in read_events(journal) if row["type"] == "timer_scheduled"]
+        self.assertEqual([row["data"]["timer_id"] for row in schedule], [wake["data"]["timer_id"]] * 2)
+        self.assertLess(early, schedule[0]["seq"])
+        idle_after(terminal["seq"])
+        self.send_room(peer, f"after timer {timer_text} {GATEWAY_KEY}", peer_route)
+        late = room_row("after timer")
+        tip = idle_after(late)
+        active = view.states[-1]
+        self.assertEqual(self.watermark(active), tip)
+        view.send(type="irc_read", **self.chat_scope(view, active, route))
+        self.assertEqual(view.until("irc_read"), {"type": "irc_read", "status": "unavailable"})
+
+        original = journal.read_bytes()
+        calls = len(self.server.calls)
+        page = self.public_display(journal, setup, inputs, tip, timer_wakes=True)
+        self.assertEqual(page["type"], "irc_read")
+        self.assertEqual(set(page), {"type", "status", "session", "instance", "watermark",
+                                     "route", "rows", "next_before", "more"})
+        self.assertEqual((page["status"], page["watermark"], page["route"]), ("ok", tip, route))
+        rows = [row for row in page["rows"] if row["kind"] == "message"]
+        self.assertEqual([row["seq"] for row in rows], [early, late])
+        self.assertEqual([row["text"] for row in rows], [
+            "before timer <redacted:secret> <redacted:secret>",
+            "after timer <redacted:secret> <redacted:secret>"])
+        self.assertEqual([row["nick"] for row in rows], ["<redacted:secret>"] * 2)
+        older = self.public_display(journal, setup, inputs, tip, before=late, timer_wakes=True)
+        self.assertEqual(older["watermark"], tip)
+        self.assertEqual([row for row in older["rows"] if row["kind"] == "message"], rows[:1])
+        for reply in (page, older):
+            self.assertNotIn(timer_text, json.dumps(reply))
+            self.assertNotIn(wake["data"]["timer_id"], json.dumps(reply))
+            self.assertNotIn("Timer reply echoes", json.dumps(reply))
+        for options in ({}, {"timer_wakes": 2}, {"future_timer": True},
+                        {"timer_wakes": True, "future_timer": True}):
+            self.assertEqual(self.public_display(journal, setup, inputs, tip, **options)["type"],
+                             "coverage_hold")
+        self.assertEqual(self.public_display(journal, setup, inputs[:-1], tip, timer_wakes=True)["type"],
+                         "coverage_hold")
+        crossed = dict(setup, room=dict(setup["room"], route=dict(route, endpoint="team/" + "f" * 32)))
+        self.assertEqual(self.public_display(journal, crossed, inputs, tip, timer_wakes=True)["type"],
+                         "coverage_hold")
+
+        copy = self.root / "invalid-wake" / "state" / "sessions" / journal.parent.name
+        copy.mkdir(mode=0o700, parents=True)
+        for directory in (copy.parent, copy.parent.parent):
+            directory.chmod(0o700)
+        copied_journal = copy / journal.name
+        copied_index = copy / "history.idx"
+        shutil.copy2(journal, copied_journal)
+        shutil.copy2(journal.with_name("history.idx"), copied_index)
+        self.assertEqual(read_boundary(copied_journal), tip)
+        self.assertEqual(self.public_display(copied_journal, setup, inputs, tip,
+                                             timer_wakes=True)["type"], "irc_read")
+        # A second wake has no armed schedule to consume.
+        appended = subprocess.run(
+            [str(READER), "--append-pager-fixture", str(copied_journal), str(copied_index)],
+            input=json.dumps([{"type": wake["type"], "data": wake["data"]}]) + "\n",
+            text=True, capture_output=True, check=True, timeout=5)
+        invalid = json.loads(appended.stdout)
+        self.assertEqual(self.public_display(copied_journal, setup, inputs, invalid,
+                                             timer_wakes=True)["type"], "coverage_hold")
+        self.assertEqual(journal.read_bytes(), original)
+        self.assertEqual(len(self.server.calls), calls)
 
     def test_public_display_checks_steering_after_a_compacted_turn(self):
         self.server.display_compaction = True
@@ -2721,7 +2843,7 @@ operator_nick = operator_{name}
         if activity:
             request["activity"] = 1
         if timer_wakes:
-            request["timer_wakes"] = 1
+            request["timer_wakes"] = int(timer_wakes)
         helper = subprocess.run(
             [str(self.display_reader), "--internal-history-v1", str(root / "state"), journal.parent.name,
              "display"], input=(json.dumps(setup) + "\n" + json.dumps(request) + "\n").encode(),
@@ -2733,7 +2855,7 @@ operator_nick = operator_{name}
             return reply[0]
         ready, page = reply
         expected = {"type": "display_ready", "session": journal.parent.name}
-        if "room" not in setup and "startup" not in setup:
+        if "startup" not in setup:
             expected["timer_wakes"] = 1
         self.assertEqual(ready, expected)
         if page["type"] in ("protected_public_page", "protected_goal_objective",

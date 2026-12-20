@@ -68,6 +68,9 @@
   backoff when automatic retry is enabled. Switching to fallback leaves the
   turn retry budget intact across restart.
 
+- Keep protected Team Room history readable after verified scheduled work
+  while keeping timer prompts private.
+
 - Recover managed Team Room history after a verified compaction of earlier turns.
 
 - Show the selected protected objective after verified scheduled work.
