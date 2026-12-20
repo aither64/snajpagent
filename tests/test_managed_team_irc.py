@@ -197,6 +197,7 @@ class ManagedTeamIRCTests(ManagedStartupTests):
         command(self, lead, RUN, HOST, 0, RUNNING)
         for owner, seed in ((lead, lead_seed), (peer, peer_seed)):
             self.assertNotIn("snapshot_ready", owner[0].capabilities["features"])
+            self.assertNotIn("update_drain_v1", owner[0].capabilities["features"])
             self.assertEqual(owner[-1].requests, [])
             events = read_events(owner[1])
             self.assertEqual([(event["seq"], event["type"]) for event in events[:2]],

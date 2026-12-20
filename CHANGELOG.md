@@ -216,6 +216,9 @@
   Startup peers and resumed owners through SV/1. Full teams require current
   Room RUN, and held Update owners refuse the readiness check.
 
+- Qualified managed owners can finish an admitted turn while a supervisor
+  holds new turn admission through an unbound SV/1 Update reservation.
+
 - Let supervisors seal and reopen a fixed-provider forked session even before
   its first local turn. Protected history retains the inherited exchange across
   restarts.
