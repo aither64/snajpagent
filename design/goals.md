@@ -172,11 +172,11 @@ continue to use their existing readers.
 
 The session counts each local turn once. The query tallies `response_started`
 and `response_completed` events separately. Those events cannot account for
-every voice request, compaction or transport attempt. A goal turn also counts
-the same work for every goal active at its start. The next turn uses the new
-membership after a block, resume or other state change. Each original goal
-has one accounting row. A verified replacement moves its latest ID and
-carries the row's totals and any current membership forward.
+every voice request, compaction or transport attempt. A goal turn attributes
+its work to the goal ID recorded at turn start. Older turns without an
+assigned ID attribute work to each goal active at the start. Each original
+goal has one accounting row. A verified replacement moves its latest ID
+and carries the row's totals and any current membership forward.
 Rewording keeps the ID. The ordinary goal turn counter keeps its existing
 replacement reset. Direct, queued and timer turns affect the session only.
 Recovery, checkpoint records and inert copied history add no local work.
@@ -208,10 +208,11 @@ Fresh goal-policy owners require the native goal-work feature in the journal
 header. Core checkpoint version 8 preserves the counters and the frozen turn
 membership. Existing owners keep their original header and checkpoint format.
 
-A local turn counts once for the session. A goal turn also counts once for each
-goal active at its start. Each accepted response start and completion updates
-those same accounts. A same-ID edit leaves the account intact. Replacement
-carries it to the successor and moves any open membership to that ID.
+A local turn counts once for the session. A goal turn also counts once for its
+recorded goal ID, or for each goal active at the start of an older unassigned
+turn. Each accepted response start and completion updates those same
+accounts. A same-ID edit leaves the account intact. Replacement carries it
+to the successor and moves any open membership to that ID.
 
 Only complete, possible input, cache and output counts contribute to the
 measured uncached-input-plus-output sum. Starts, completions and measured

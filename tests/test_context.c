@@ -5426,7 +5426,8 @@ record_goal_policy_stop(struct snag_session *session, const char *goal, const ch
         "class", "provider", "cycle", 1, "message", "fixture policy refusal",
         "partial_public", "response_id", response, "retry_count", 0, "turn_id", turn,
         "policy_stopped", 1, "turn_retry_attempts", (json_int_t)1, "new_input", 0,
-        "policy", "code", "content_filter", "type", "policy", "clarification_skipped", "terminal_policy")));
+        "policy", "code", "content_filter", "type", "policy",
+        "clarification_skipped", "terminal_policy")));
     commit_event(session, "goal_blocked", checked_json(json_pack("{s:s,s:s,s:s,s:s}",
         "goal_id", goal, "actor", "host", "reason", "provider policy stopped the turn",
         "wait_for", SNAG_GOAL_POLICY_WAIT)));
@@ -5718,6 +5719,65 @@ test_shared_reported_goal_work(struct snag_store *store, const char *cwd, bool m
         assert(json_integer_value(json_object_get(snag_goal_find(&session, b),
             "status")) == SNAG_GOAL_ACTIVE);
     }
+    snag_session_close(&session);
+}
+
+static void
+test_scoped_policy_goal_work(struct snag_store *store, const char *cwd)
+{
+    const char *a = "d0000000000000000000000000000001";
+    const char *b = "d0000000000000000000000000000002";
+    const char *refused = "d0000000000000000000000000000011";
+    const char *continued = "d0000000000000000000000000000012";
+    const char *first_response = "d0000000000000000000000000000021";
+    const char *second_response = "d0000000000000000000000000000022";
+    struct snag_session session;
+    char error[256] = {0};
+    snag_session_init(&session);
+    session.goal_work_enabled = true;
+    assert(!snag_session_create(store, &session, cwd, "default", SNAJPAGENT_MODEL,
+        "medium", error, sizeof(error)));
+    commit_event(&session, "goal_started", goal_started_data(a, "assigned goal"));
+    json_t *budgeted = goal_started_data(b, "independent goal");
+    assert(!json_object_set_new(budgeted, "token_budget", json_integer(100)));
+    commit_event(&session, "goal_started", budgeted);
+
+    json_t *start = turn_started(refused, 1u, SNAG_GOAL_CONTINUATION_TEXT, cwd, NULL);
+    assert(!json_object_set_new(start, "input_kind", json_string("goal")));
+    assert(!json_object_set_new(start, "goal_id", json_string(a)));
+    commit_event(&session, "turn_started", start);
+    commit_event(&session, "response_started", response_started(refused, first_response, NULL));
+    struct snag_goal_work open = read_reported_work(&session);
+    record_goal_policy_stop(&session, a, refused, first_response);
+    assert(snag_goal_policy_held(snag_goal_find(&session, a)));
+    assert(json_integer_value(json_object_get(snag_goal_find(&session, b), "status")) ==
+        SNAG_GOAL_ACTIVE);
+    assert(!snag_goal_limit(snag_goal_account(&session, b)));
+    assert(open.goal_count == 2u && open.session.open_turn);
+    assert(!strcmp(open.goals[0].latest_id, a) && open.goals[0].work.open_turn);
+    assert(!strcmp(open.goals[1].latest_id, b) && !open.goals[1].work.open_turn);
+    snag_goal_work_free(&open);
+
+    start = turn_started(continued, 2u, SNAG_GOAL_CONTINUATION_TEXT, cwd, NULL);
+    assert(!json_object_set_new(start, "input_kind", json_string("goal")));
+    assert(!json_object_set_new(start, "goal_id", json_string(b)));
+    commit_event(&session, "turn_started", start);
+    commit_event(&session, "response_started", response_started(continued, second_response, NULL));
+    finish_work_turn(&session, continued, second_response, reported_tokens(8, 2, 1));
+    struct snag_goal_work work = read_reported_work(&session);
+    assert(work.goal_count == 2u && work.session.turns == 2u);
+    assert(work.goals[0].work.turns == 1u && work.goals[0].work.response_starts == 1u &&
+        work.goals[0].work.response_completions == 0u);
+    assert(work.goals[1].work.turns == 1u && work.goals[1].work.response_starts == 1u &&
+        work.goals[1].work.response_completions == 1u);
+    assert_reported_measure(&work.goals[0].work, SNAG_WORK_UNCACHED_PLUS_OUTPUT, 0u, 0u);
+    assert_reported_measure(&work.goals[1].work, SNAG_WORK_UNCACHED_PLUS_OUTPUT, 7u, 1u);
+    const json_t *account = snag_goal_account(&session, b);
+    assert(json_integer_value(json_object_get(account, "starts")) == 1);
+    assert(json_integer_value(json_object_get(account, "known")) == 1);
+    assert(json_integer_value(json_object_get(account, "tokens")) == 7);
+    assert(!snag_goal_limit(account));
+    snag_goal_work_free(&work);
     snag_session_close(&session);
 }
 
@@ -7102,6 +7162,7 @@ main(int argc, char **argv)
     test_policy_goal_checkpoint(&store, cwd);
     test_shared_reported_goal_work(&store, cwd, false);
     test_shared_reported_goal_work(&store, cwd, true);
+    test_scoped_policy_goal_work(&store, cwd);
     test_reported_work_gaps(&store, cwd);
     test_reported_work_refusals(&store, cwd);
     test_prompt_cache_key(&store, cwd);
