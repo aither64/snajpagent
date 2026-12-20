@@ -245,6 +245,10 @@ class Provider(BaseHTTPRequestHandler):
             self.reply({"access_token": RENEWED_KEY, "expires_in": 3600})
             return
         count = self.record(packet)
+        if self.server.timer_steps and self.path == GATEWAY_PATH and self.credential(False):
+            arguments = self.server.timer_steps.pop(0)
+            return self.reply(response() if arguments is None else
+                              tool_response(count, name="timer", arguments=arguments))
         if self.server.timer_text and self.path == GATEWAY_PATH and self.credential(False):
             stage = count - self.server.timer_start
             if self.server.timer_goal:
@@ -424,6 +428,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.held_prefix_items = 1
         self.server.direct_tool = "irc_state"
         self.server.timer_text = None
+        self.server.timer_steps = []
         self.server.timer_goal = None
         self.server.timer_start = 0
         self.server.after_timer_seen = threading.Event()
@@ -2462,6 +2467,65 @@ operator_nick = operator_{name}
     def test_public_display_reads_earlier_page_after_provider_failure(self):
         self.assert_public_display_retains_history(failed=True)
 
+    def test_public_display_reports_startup_peer_timer_until_cancelled(self):
+        lead, peer, route, setup = self.start_compacting_startup_peer()
+        view, journal, *_ = peer
+        timer_texts = ("later member fixture timer", "earlier member fixture timer")
+        previous = read_boundary(journal)
+
+        def finish(prompt, steps):
+            self.server.timer_steps = [*steps, None]
+            self.send_room(lead, f"peer: {prompt}", route)
+            close = ProtectedHistoryTests.wait_event(
+                self, journal, "turn_completed", after=previous["seq"])
+            state = view.until("state", lambda row: not row["state"]["active"] and
+                               row["state"]["seq"] >= close["seq"])["state"]
+            return self.watermark(state)
+
+        previous = finish("Schedule work", [
+            {"delay_ms": 120000, "text": timer_texts[0]},
+            {"delay_ms": 60000, "text": timer_texts[1]},
+        ])
+        later, earlier = [row["data"] for row in read_events(journal)
+                          if row["type"] == "timer_scheduled"]
+        legacy = self.public_display(journal, setup, [], previous, activity=True)
+        self.assertEqual(legacy["type"], "protected_public_page")
+        self.assertNotIn("timer_due_ms", legacy)
+        for invalid in (0, 2, True, None, "1"):
+            denied = self.public_display(journal, dict(setup, timer_due=invalid), [], previous)
+            self.assertEqual(denied, {"type": "error", "code": "unavailable"})
+        setup = dict(setup, timer_due=1)
+        newest = self.public_display(journal, setup, [], previous, activity=True)
+        self.assertEqual(newest["type"], "protected_public_page")
+        self.assert_turn_timing(journal, newest, "turn_completed")
+        self.assertEqual(newest["timer_due_ms"], earlier["due_ms"])
+        self.assertEqual(newest["activity"]["tool_calls"], 2)
+        self.assertEqual({key: value for key, value in newest.items() if key != "timer_due_ms"},
+                         legacy)
+
+        scheduled = previous
+        previous = finish("Cancel the first wake", [
+            {"action": "cancel", "id": earlier["timer_id"]},
+        ])
+        newest = self.public_display(journal, setup, [], previous)
+        self.assertEqual(newest["timer_due_ms"], later["due_ms"])
+        older = self.public_display(journal, setup, [], previous, frozen=scheduled,
+                                    before=scheduled["seq"])
+        self.assertEqual(older["type"], "protected_public_page")
+        self.assertNotIn("timer_due_ms", older)
+        self.assertEqual(self.public_display(journal, setup, [], previous,
+                                             timer_wakes=True)["type"], "coverage_hold")
+        for value in (*timer_texts, later["timer_id"], earlier["timer_id"]):
+            self.assertNotIn(value, json.dumps([newest, older]))
+
+        previous = finish("Cancel the last wake", [{"action": "cancel"}])
+        newest = self.public_display(journal, setup, [], previous)
+        self.assertEqual(newest["type"], "protected_public_page")
+        self.assertNotIn("timer_due_ms", newest)
+        self.assertEqual([row["data"]["timer_id"] for row in read_events(journal)
+                          if row["type"] == "timer_cancelled"],
+                         [earlier["timer_id"], later["timer_id"]])
+
     def test_public_display_retains_send_after_native_timer_wake(self):
         wait_event = ProtectedHistoryTests.wait_event
         self.server.timer_text = "private timer prompt fixture"
@@ -2485,6 +2549,16 @@ operator_nick = operator_{name}
         self.assertEqual(set(proof), {"type", "session", "request", "page_watermark", "due_ms"})
         self.assertEqual((proof["type"], proof["due_ms"]),
                          ("protected_future_timer", scheduled[1]["due_ms"]))
+        compat = self.public_display(journal, setup, inputs, before, timer_wakes=True)
+        self.assertEqual(compat["type"], "protected_public_page")
+        self.assertNotIn("timer_due_ms", compat)
+        setup = dict(setup, timer_due=1)
+        armed = self.public_display(journal, setup, inputs, before, timer_wakes=True)
+        self.assertEqual(armed["timer_due_ms"], scheduled[1]["due_ms"])
+        self.assert_turn_timing(journal, armed, "turn_completed")
+        compat = self.public_display(journal, setup, inputs, before)
+        self.assertEqual(compat["type"], "protected_public_page")
+        self.assertNotIn("timer_due_ms", compat)
         self.assertEqual(self.public_display(journal, setup, [], before,
                                              future_timer=True)["type"], "coverage_hold")
 
@@ -2495,11 +2569,15 @@ operator_nick = operator_{name}
         after = idle_after(terminal["seq"])
         self.assertEqual(self.public_display(journal, setup, inputs, after,
                                              future_timer=True)["due_ms"], 0)
+        expired = self.public_display(journal, setup, inputs, before, timer_wakes=True)
+        self.assertEqual(expired["type"], "protected_public_page")
+        self.assertNotIn("timer_due_ms", expired)
         newest = self.public_display(journal, setup, inputs, after, timer_wakes=True)
         older = self.public_display(journal, setup, inputs, after, timer_wakes=True,
                                     before=fired["seq"])
         for page in (newest, older):
             self.assertEqual(page["type"], "protected_public_page")
+            self.assertNotIn("timer_due_ms", page)
             self.assertEqual([row["id"] for row in page["rows"] if row["role"] == "user"],
                              [f"event/{initial}/input_received"])
             self.assertNotIn(self.server.timer_text, json.dumps(page))
@@ -2521,6 +2599,39 @@ operator_nick = operator_{name}
                                    timer_wakes=True)
         self.assertEqual([row["id"] for row in page["rows"] if row["role"] == "user"],
                          [f"event/{initial}/input_received", f"event/{sent['seq']}/input_received"])
+
+    def test_public_display_reports_rearmed_recurring_timer(self):
+        self.server.timer_steps = [
+            {"delay_ms": 4000, "text": "recurring fixture timer", "recurring": True},
+            {"delay_ms": 120000, "text": "later fixture timer"},
+            None,
+        ]
+        lead, _, initial, _ = self.start_team()
+        view, journal, *_ = lead
+        setup = dict(self.public_display_setup(journal, initial), timer_due=1)
+        inputs = [f"{initial}:{digest(lead[6])}\n"]
+        wait_event = ProtectedHistoryTests.wait_event
+        first = wait_event(self, journal, "turn_completed", after=initial)
+        before = self.watermark(view.until("state", lambda row: not row["state"]["active"] and
+                                           row["state"]["seq"] >= first["seq"])["state"])
+        scheduled, later = [row["data"] for row in read_events(journal)
+                            if row["type"] == "timer_scheduled"]
+        self.assertEqual(self.public_display(journal, setup, inputs, before,
+                                             timer_wakes=True)["timer_due_ms"], scheduled["due_ms"])
+        fired = wait_event(self, journal, "input_received", after=first["seq"])
+        next_due = fired["data"]["next_due_ms"]
+        self.assertEqual(fired["data"]["timer_id"], scheduled["timer_id"])
+        self.assertGreater(next_due, scheduled["due_ms"])
+        self.assertLess(next_due, later["due_ms"])
+        expired = self.public_display(journal, setup, inputs, before, timer_wakes=True)
+        self.assertEqual(expired["type"], "protected_public_page")
+        self.assertNotIn("timer_due_ms", expired)
+        closed = wait_event(self, journal, "turn_completed", after=fired["seq"])
+        newest = self.watermark(view.until("state", lambda row: not row["state"]["active"] and
+                                           row["state"]["seq"] >= closed["seq"])["state"])
+        page = self.public_display(journal, setup, inputs, newest, timer_wakes=True)
+        self.assertEqual(page["timer_due_ms"], next_due)
+        self.assert_turn_timing(journal, page, "turn_completed")
 
     def test_public_display_reads_blocked_goal_after_native_timer_wake(self):
         self.assert_objective_after_timer(masked=False)
@@ -3008,6 +3119,8 @@ operator_nick = operator_{name}
         expected = {"type": "display_ready", "session": journal.parent.name}
         if "startup" not in setup:
             expected["timer_wakes"] = 1
+        if setup.get("timer_due") == 1:
+            expected["timer_due"] = 1
         self.assertEqual(ready, expected)
         if page["type"] in ("protected_public_page", "protected_goal_objective",
                             "protected_failed_direct", "protected_future_timer"):
@@ -3634,7 +3747,9 @@ if __name__ == "__main__":
         "test_room_reads_after_compaction_of_prior_history",
         "test_public_display_checks_steering_after_a_compacted_turn",
         "test_public_display_reads_earlier_page_after_provider_failure",
+        "test_public_display_reports_startup_peer_timer_until_cancelled",
         "test_public_display_retains_send_after_native_timer_wake",
+        "test_public_display_reports_rearmed_recurring_timer",
         "test_public_display_reads_blocked_goal_after_native_timer_wake",
         "test_public_display_holds_goal_matching_a_private_timer_prompt",
         "test_public_display_reads_frozen_page_after_overflow_and_cancel",
