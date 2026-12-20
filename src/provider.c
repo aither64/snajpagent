@@ -367,6 +367,18 @@ process_controls(void *opaque, unsigned int timeout_ms)
     return 0;
 }
 
+bool
+snag_provider_dispatch_guard_available(void)
+{
+#if LIBCURL_VERSION_NUM >= 0x075000
+    if (snag_http_init() != 0) return false;
+    const curl_version_info_data *version = curl_version_info(CURLVERSION_NOW);
+    return version && version->version_num >= 0x075000;
+#else
+    return false;
+#endif
+}
+
 void
 snag_provider_transport_close(struct snag_provider_transport *transport)
 {
@@ -379,11 +391,8 @@ static CURLcode
 perform_request(CURL *curl, snag_provider_pump_fn pump, void *opaque,
     snag_wake_fd wake_fd, int poll_ms, struct snag_provider_transport *transport)
 {
-    bool borrowed = transport && !transport->busy;
-#if LIBCURL_VERSION_NUM < 0x075000
     /* Older libcurl cannot veto a hidden resend on a reused connection. */
-    borrowed = false;
-#endif
+    bool borrowed = transport && !transport->busy && snag_provider_dispatch_guard_available();
     CURLM *multi;
     CURLcode result = CURLE_FAILED_INIT;
     int running = 0;
@@ -656,8 +665,9 @@ bind_first_preview(struct provider_ctx *ctx)
 {
 #if LIBCURL_VERSION_NUM >= 0x075000
     const struct snag_secret_source *key = &ctx->provider->api_key;
-    if (!ctx->preview || ctx->provider->auth != SNAG_AUTH_API_KEY || !key->retained ||
-        !key->snapshot || !ctx->credential.len ||
+    if (!ctx->preview || !snag_provider_dispatch_guard_available() ||
+        ctx->provider->auth != SNAG_AUTH_API_KEY || !key->retained || !key->snapshot ||
+        !ctx->credential.len ||
         strcmp(key->snapshot, ctx->credential.value) ||
         !ctx->secrets.checked_config || ctx->secrets.unresolved_sources)
         return;
@@ -844,13 +854,6 @@ perform_with_retry(
     for (;;) {
         long request_size = 0;
         ctx->check_reconnect = ctx->reconnect_current && (retries || ctx->repeated_rejection);
-#if LIBCURL_VERSION_NUM < 0x075000
-        if (ctx->check_reconnect && !ctx->reconnect_current(ctx->pump_opaque)) {
-            ctx_error(ctx, "pending gateway request is no longer authorized");
-            code = CURLE_ABORTED_BY_CALLBACK;
-            break;
-        }
-#endif
         begin_attempt(ctx);
         bind_first_preview(ctx);
         code = perform_request(curl, process_controls, ctx, snag_ui_wake_fd(ctx->render), 25,
@@ -955,9 +958,11 @@ classify_non2xx(struct provider_ctx *ctx, char *error, size_t error_size)
         ctx->error_body.data, ctx->error_body.len, SNAG_WIRE_BODY_MAX, NULL, 0u);
     if (snag_provider_failure_from_json(failure, &ctx->provider_failure) < 0)
         memset(&ctx->provider_failure, 0, sizeof(ctx->provider_failure));
-    else if (snag_json_exact_keys(failure, "error") &&
-        json_is_object(json_object_get(failure, "error")))
+    else if (ctx->provider_failure.temporary_rejection &&
+        snag_json_exact_keys(failure, "error") &&
+        json_is_object(json_object_get(failure, "error"))) {
         ctx->provider_failure.complete_rejection = true;
+    }
     const struct snag_provider_failure *detail = &ctx->provider_failure;
     const struct snag_provider_failure_classification classification =
         snag_provider_failure_classify(detail);
@@ -1701,10 +1706,12 @@ provider_request_setup(struct provider_ctx *ctx, const struct snag_credential *c
     if (!ctx->curl)
         return snag_fail(error, error_size, ENOMEM, "libcurl easy handle could not initialize");
 #if LIBCURL_VERSION_NUM >= 0x075000
-    if (curl_easy_setopt(ctx->curl, CURLOPT_PREREQFUNCTION, request_prerequisite) != CURLE_OK ||
-        curl_easy_setopt(ctx->curl, CURLOPT_PREREQDATA, ctx) != CURLE_OK ||
-        curl_easy_setopt(ctx->curl, CURLOPT_SOCKOPTFUNCTION, request_socket_options) != CURLE_OK ||
-        curl_easy_setopt(ctx->curl, CURLOPT_SOCKOPTDATA, ctx) != CURLE_OK)
+    if (snag_provider_dispatch_guard_available() &&
+        (curl_easy_setopt(ctx->curl, CURLOPT_PREREQFUNCTION, request_prerequisite) != CURLE_OK ||
+            curl_easy_setopt(ctx->curl, CURLOPT_PREREQDATA, ctx) != CURLE_OK ||
+            curl_easy_setopt(ctx->curl, CURLOPT_SOCKOPTFUNCTION, request_socket_options) !=
+                CURLE_OK ||
+            curl_easy_setopt(ctx->curl, CURLOPT_SOCKOPTDATA, ctx) != CURLE_OK))
         return snag_fail(error, error_size, EIO, "provider request guard setup failed");
 #endif
     if (request_auth_headers(ctx) < 0)
@@ -2365,6 +2372,10 @@ snag_provider_responses_create_observed(const struct snag_provider_connection *c
     if (retry_count) *retry_count = 0u;
     if (!connection_valid(connection) || !create_request || !graph)
         return snag_fail(error, error_size, EINVAL, "invalid provider request");
+    if ((reconnect_current && !snag_provider_dispatch_guard_available()) ||
+        (repeated_rejection && !reconnect_current)) {
+        return snag_fail(error, error_size, ENOTSUP, "provider dispatch guard is unavailable");
+    }
     provider_ctx_init(&ctx, connection, SNAG_CONTEXT_MAX_REQUEST, SNAG_WIRE_BODY_MAX);
     ctx.reconnect_current = reconnect_current;
     ctx.repeated_rejection = repeated_rejection;

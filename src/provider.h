@@ -59,6 +59,8 @@ struct snag_provider_transport {
     void *subscription_owner;
 };
 void snag_provider_transport_close(struct snag_provider_transport *);
+/* Guarded repeats require a final pre-dispatch veto from libcurl. */
+bool snag_provider_dispatch_guard_available(void);
 
 /* Borrowed during synchronous setup. Request state is captured before pumping;
  * refreshed credentials remain private to the request. */
