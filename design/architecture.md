@@ -353,7 +353,7 @@ message, and integral capacity details. The shared provider request loop retries
 known transient failures at most twice, never policy/denied-access/quota or unknown
 structured errors. An HTTP 5xx `upstream_error` with `server_error`, including
 temporary gateway access-verification failure, uses that same unchanged-request
-retry path; it does not use model-facing cyber-policy clarification. Before replay
+retry path. Before replay
 the transport checks output/activity observations and
 fresh input, resets the decoder, and keeps the request bytes unchanged. New
 live chat or queued input suppresses retries without steering healthy responses;
@@ -372,18 +372,7 @@ turn events; retry eligibility is derived while replaying the session.
 Responses with no public items keep their original journal and usage records,
 but their provider-private continuation is excluded from reconstructed input.
 
-Refusal names are explicit: `cyber_policy`, `content_filter`,
-`content_policy_violation`, `misalignment_policy_violation`, `policy_violation`,
-`safety_violation`, `moderation_blocked`, `prohibited_content`, `unsafe_content`,
-`responsible_ai_policy`, `safety_filter` and `blocked_by_policy`. Unknown names
-containing policy, safety, moderation, refusal, content_filter,
-prohibited_content or unsafe_content also take the terminal policy-stop path.
-Gateway error-type metadata retains the same classification, including when
-capacity aliases are present. Retain the diagnostic and public text, discard
-unexecuted tool calls from the failed response, and do not retry, rephrase,
-or switch models. Hold the assigned goal and continue independent work.
-
-For an eligible non-policy provider failure, configured `/fallback` selects
+For an eligible provider failure, configured `/fallback` selects
 one alternative for the failed API call.
 `response_failed` retains the public prefix
 and error provenance, then `turn_fallback_started` changes active selection and
