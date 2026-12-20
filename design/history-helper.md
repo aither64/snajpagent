@@ -647,6 +647,22 @@ operator input digest and the conversation rows. Timer identities and
 prompts remain masked in the visible response. Format, ownership and
 the other display checks still apply.
 
+For lead and Startup Messages, a caller with a qualified reader can include
+`timer_due: 1` in the private setup. The reader echoes it in `display_ready`.
+A verified `protected_public_page` for the existing timed Newest request can
+then include `timer_due_ms`, the earliest pending future deadline as a
+positive JSON-safe integer in Unix milliseconds. It applies to the exact
+returned watermark. An absent field leaves the deadline unknown to the
+caller. A due minimum cannot establish a later wait. The deadline uses the
+same scan as timing and includes no timer identity or prompt.
+
+Lead display with `timer_wakes: 1` uses its verified wake reducer. Startup
+display folds typed schedules and cancellations after its original witness.
+Startup wake and input coverage still follows the existing member rules.
+The supervisor rechecks the owner and watermark before using this metadata
+and expires it at the deadline. Use the existing setup with previous readers,
+which omit both the capability echo and the deadline.
+
 For an original, uninterrupted fixed gateway lead with a qualified native
 writer and reader pair, the caller may add `managed_plain` to the private
 setup. This is a strictly ascending array of receipt-backed plain input
