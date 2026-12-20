@@ -1597,6 +1597,51 @@ operator_nick = operator_{name}
         self.assertEqual(self.public_display(journal, setup, inputs, blocked_cut,
                                              goal_field="blocker")["type"], "coverage_hold")
 
+        copied = self.root / "goal-index" / "state" / "sessions" / journal.parent.name
+        copied.mkdir(mode=0o700, parents=True)
+        for parent in (copied.parent, copied.parent.parent, copied.parent.parent.parent):
+            parent.chmod(0o700)
+        copied_journal = copied / "journal.bin"
+        copied_index = copied / "history.idx"
+        with journal.open("rb") as source:
+            copied_journal.write_bytes(source.read(blocked_cut["end"]))
+        copied_journal.chmod(0o600)
+        copied_index.touch(mode=0o600)
+
+        # A multi-record append adds a valid suffix to the exact blocked cut.
+        banners = [{"type": "banner_updated", "data": {"text": f"fixture banner {i}"}}
+                   for i in range(3)]
+        appended = subprocess.run(
+            [str(READER), "--append-pager-fixture", str(copied_journal), str(copied_index)],
+            input=json.dumps(banners) + "\n", text=True, capture_output=True, check=True,
+            timeout=5)
+        later = json.loads(appended.stdout)
+        self.assertEqual(later["seq"], blocked_cut["seq"] + len(banners))
+
+        def verify_copied(bound):
+            return self.public_display(copied_journal, setup, inputs, bound,
+                                       goal_objective=blocked_selection, goal_field="blocker")
+
+        for bound in (blocked_cut, later):
+            verified = verify_copied(bound)
+            self.assertEqual(verified["type"], "protected_goal_field")
+            self.assertEqual(verified["value"], blocked["data"]["reason"])
+            self.assertEqual(verified["page_watermark"], bound)
+
+        valid_index = copied_index.read_bytes()
+        # The private index starts with a 112-byte header and two 96-byte
+        # leaves followed by their first 32-byte parent.
+        for label, offset in (("entry", 112), ("parent", 112 + 2 * 96)):
+            with self.subTest(index=label):
+                damaged = bytearray(valid_index)
+                damaged[offset] ^= 1
+                copied_index.write_bytes(damaged)
+                self.assertEqual(verify_copied(blocked_cut)["type"], "coverage_hold")
+        copied_index.write_bytes(valid_index[:112])
+        self.assertEqual(verify_copied(blocked_cut)["type"], "coverage_hold")
+        copied_index.write_bytes(valid_index)
+        self.assertEqual(verify_copied(blocked_cut)["type"], "protected_goal_field")
+
         # Replay the verified prefix with the old typed blocker event, which
         # had no wait_for field. The reader must prove and return explicit null.
         old_blocker = {key: value for key, value in blocked["data"].items() if key != "wait_for"}
