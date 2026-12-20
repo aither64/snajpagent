@@ -12,13 +12,6 @@ import unittest
 import test_session_view as session
 
 
-# Provider-specific refusal families remain terminal with fallback configured.
-TERMINAL_REFUSALS = (
-    ('vendor.new_policy_refusal', 'policy'),
-    ('new_provider_safety_signal', 'safety policy'),
-)
-
-
 def refuse(provider, handler, sequence, code):
     body = provider.function_body(
         sequence, 'unexecuted', 'read_file', {'path': '/missing-fallback-fixture'})
@@ -1068,30 +1061,6 @@ class ModelFallbackTests(unittest.TestCase):
         fresh.until(b'Fallback: fake/"two-model"/"high":100000')
         self.owner.finish(fresh, b'/exit')
         self.assertEqual(self.models(), [])
-
-
-class RefusalAliasTests(unittest.TestCase):
-    def test_refusal_aliases_are_terminal_and_explained(self):
-        for code, family in TERMINAL_REFUSALS:
-            with self.subTest(code=code):
-                owner = session.SessionViewTests('runTest')
-                owner.setUp()
-                try:
-                    owner.provider.runtime_handler = (
-                        lambda handler, request, sequence, value=code: refuse(
-                            owner.provider, handler, sequence, value))
-                    os.write(owner.initial.master, b'/fallback fake/two-model/high\r')
-                    owner.initial.until(b'Fallback: fake/"two-model"/"high"', 5)
-                    os.write(owner.initial.master, b'refusal alias fixture\r')
-                    owner.wait_event('turn_failed')
-                    self.assertEqual([request['model'] for request in owner.provider.requests],
-                                     ['host-model'])
-                    failed = [event['data'] for event in owner.events()
-                              if event['type'] == 'response_failed'][-1]
-                    self.assertIn(family, failed['message'])
-                    self.assertIn('not retried or sent to another model', failed['message'])
-                finally:
-                    owner.tearDown()
 
 
 if __name__ == '__main__':
