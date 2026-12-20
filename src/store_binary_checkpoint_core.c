@@ -529,12 +529,16 @@ goal_wait_read(int fd, const struct snag_binary_anchor *through,
     json_t *value = json_object_get(data, "wait_for");
     const char *id = snag_json_string(data, "goal_id");
     const char *actor = snag_json_string(data, "actor");
+    const char *wait = json_string_value(value);
+    bool model = actor && !strcmp(actor, "model");
+    bool policy = actor && !strcmp(actor, "host") && wait &&
+        json_string_length(value) == sizeof(SNAG_GOAL_POLICY_WAIT) - 1u &&
+        !strcmp(wait, SNAG_GOAL_POLICY_WAIT);
     /* Operator replacement keeps the blocked state, reason and wait channel;
      * the retained blocker declaration can belong to an earlier goal ID. */
     bool valid = type && !strcmp(type, "goal_blocked") && id &&
         snag_hex_is_lower(id, SNAG_ID_HEX_LEN) &&
-        actor && !strcmp(actor, "model") &&
-        (value ? reference && snag_goal_wait_valid(json_string_value(value)) : !reference);
+        (model || policy) && (value ? reference && snag_goal_wait_valid(wait) : !reference);
     int rc = valid ? 0 : snag_errno(EINVAL);
     if (!rc && value) rc = json_object_set(state->strings, "goal_wait_for", value);
     json_decref(data);

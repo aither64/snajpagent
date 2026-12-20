@@ -345,9 +345,14 @@ slot_accepts(size_t slot, const struct snag_binary_event *event)
             event->kind == SNAG_BINARY_GOAL_REWORDED ||
             event->kind == SNAG_BINARY_GOAL_REWORDED_BUDGET;
     case SNAG_BINARY_TEXT_GOAL_BLOCKER:
-        return (event->kind == SNAG_BINARY_GOAL_BLOCKED ||
-            event->kind == SNAG_BINARY_GOAL_BLOCKED_WAIT_FOR) &&
-            event->data.goal.actor == SNAG_BINARY_MODEL;
+        if (event->kind != SNAG_BINARY_GOAL_BLOCKED &&
+            event->kind != SNAG_BINARY_GOAL_BLOCKED_WAIT_FOR) return false;
+        return event->data.goal.actor == SNAG_BINARY_MODEL ||
+            (event->kind == SNAG_BINARY_GOAL_BLOCKED_WAIT_FOR &&
+                event->data.goal.actor == SNAG_BINARY_HOST &&
+                event->data.goal.wait_for.size == sizeof(SNAG_GOAL_POLICY_WAIT) - 1u &&
+                !memcmp(event->data.goal.wait_for.data, SNAG_GOAL_POLICY_WAIT,
+                    sizeof(SNAG_GOAL_POLICY_WAIT) - 1u));
     case SNAG_BINARY_TEXT_TIMER: return event->kind == SNAG_BINARY_TIMER_SCHEDULED ||
         event->kind == SNAG_BINARY_TIMER_RECURRING;
     case SNAG_BINARY_TEXT_BANNER: return event->kind == SNAG_BINARY_BANNER_UPDATED;
