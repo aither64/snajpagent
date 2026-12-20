@@ -2544,6 +2544,7 @@ live_snapshot_capture(void)
         "text", "wait for receipt"), NULL, error, sizeof(error)) < 0 && errno == EIO);
     assert(state.next_seq == before_maintenance && state.checkpoint_seq == cadence &&
         state.committed_start == before_maintenance_end && state.committed_end == committed_end);
+    assert(!snag_session_has_adjacent_checkpoint(&state));
     assert(!snag_session_commit(&state, "banner_updated", json_pack("{s:s}",
         "text", "after retried receipt"), &written, error, sizeof(error)));
     assert(written == before_maintenance + 1u && state.next_seq == before_maintenance + 2u &&
@@ -2587,6 +2588,34 @@ live_snapshot_capture(void)
         "cwd", "/");
     assert(turn_receipt && !snag_session_commit(&state, "turn_started", turn_receipt,
         NULL, error, sizeof(error)));
+    cadence = state.checkpoint_seq;
+    while (state.next_seq - 1u - cadence < 127u) {
+        assert(!snag_session_commit(&state, "banner_updated", json_pack("{s:s}",
+            "text", "admission cadence"), NULL, error, sizeof(error)));
+    }
+    assert(state.checkpoint_seq == cadence);
+    uint64_t admission = state.next_seq;
+    int64_t admission_start = state.log_end;
+    assert(!snag_session_commit(&state, "input_admitted",
+        json_pack("{s:[],s:I,s:s}", "steering_ids", "time_ms", (json_int_t)1788739290000ULL,
+            "turn_id", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"), NULL, error, sizeof(error)));
+    assert(state.next_seq == admission + 2u && state.checkpoint_seq == admission + 1u &&
+        state.committed_start == admission_start && state.committed_end == state.checkpoint_offset);
+    assert(state.committed_end < state.log_end);
+    assert(snag_session_has_adjacent_checkpoint(&state));
+    --state.checkpoint_seq;
+    assert(!snag_session_has_adjacent_checkpoint(&state));
+    ++state.checkpoint_seq;
+    --state.checkpoint_offset;
+    assert(!snag_session_has_adjacent_checkpoint(&state));
+    ++state.checkpoint_offset;
+    char digest_byte = state.prev_sha256[0];
+    state.prev_sha256[0] = digest_byte == '0' ? '1' : '0';
+    assert(!snag_session_has_adjacent_checkpoint(&state));
+    state.prev_sha256[0] = digest_byte;
+    state.append_rollback_pending = true;
+    assert(!snag_session_has_adjacent_checkpoint(&state));
+    state.append_rollback_pending = false;
     state.dir_path = strdup(directory_path);
     json_t *empty = json_array();
     assert(state.dir_path && empty);
@@ -2596,6 +2625,9 @@ live_snapshot_capture(void)
             0u, false, NULL, NULL, NULL, NULL, &projection, error, sizeof(error), NULL);
         if (rc < 0) fprintf(stderr, "live native IRC point: %s\n", error);
         assert(!rc);
+        assert(projection.journal_covered && projection.source.next_seq == state.next_seq &&
+            projection.source.offset == state.log_end &&
+            !strcmp(projection.source.prev_sha256, state.prev_sha256));
         const json_t *input = json_object_get(projection.create_request.value, "input");
         size_t copies = 0u;
         for (size_t i = 0u; i < json_array_size(input); ++i) {
@@ -2608,6 +2640,19 @@ live_snapshot_capture(void)
         assert(copies == 1u && projection.irc_seq >= shifted + 1u);
         snag_context_projection_free(&projection);
     }
+    int64_t checkpoint_end = state.log_end;
+    assert(!snag_session_commit(&state, "banner_updated", json_pack("{s:s}", "text",
+        "ordinary successor"), NULL, error, sizeof(error)));
+    assert(state.committed_start == checkpoint_end && state.committed_end == state.log_end);
+    /* Adjacency and a matching current frontier alone cannot certify this batch. */
+    int64_t checkpoint_offset = state.checkpoint_offset;
+    uint64_t checkpoint_seq = state.checkpoint_seq;
+    state.committed_end = state.checkpoint_offset = checkpoint_end;
+    state.checkpoint_seq = state.next_seq - 1u;
+    assert(!snag_session_has_adjacent_checkpoint(&state));
+    state.committed_end = state.log_end;
+    state.checkpoint_offset = checkpoint_offset;
+    state.checkpoint_seq = checkpoint_seq;
     native_factory_open(&state, directory);
     json_decref(empty);
     assert(!snag_binary_checkpoint_index_decode(selection->available.data,

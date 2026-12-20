@@ -537,6 +537,8 @@ int snag_session_append_public_turn(struct snag_session *, uint64_t close_seq,
 int snag_session_checkpoint(struct snag_session *, char *error, size_t error_size);
 /* Return true only after a due checkpoint is acknowledged on the settled writer. */
 bool snag_session_checkpoint_after_turn(struct snag_session *);
+/* The settled native frontier extends the semantic commit by one checkpoint receipt. */
+bool snag_session_has_adjacent_checkpoint(const struct snag_session *);
 /* Capture the existing voice import operation's current durable destination
  * cursor. Native admission retains its identity/count proof until adoption or
  * explicit abandonment; copied source-data records remain inert. */

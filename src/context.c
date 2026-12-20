@@ -4583,7 +4583,9 @@ snag_context_build(struct snag_session *session, const char *model, const char *
         goto out;
     }
     if (!history_recovery_only && !rebased_without_summary && session->binary &&
-        session->committed_end == session->log_end && !session->append_rollback_pending) {
+        !session->append_rollback_pending &&
+        (session->committed_end == session->log_end ||
+            snag_session_has_adjacent_checkpoint(session))) {
         projection->journal_covered = true;
         projection->source.next_seq = session->next_seq;
         projection->source.offset = session->log_end;

@@ -7619,6 +7619,31 @@ checkpoint_due(const struct snag_session *session)
     return session->next_seq - 1u - session->checkpoint_seq >= 128u;
 }
 
+bool
+snag_session_has_adjacent_checkpoint(const struct snag_session *session)
+{
+    const struct snag_binary_session *binary = session->binary;
+    if (!binary || session->snapshot_read_only || session->pending_log ||
+        session->append_rollback_pending || binary->faulted || binary->candidate ||
+        binary->io_pending || binary->receipt_candidate || binary->checkpoint_pending ||
+        binary->checkpoint_failed || binary->checkpoint_published ||
+        session->committed_end <= 0 || session->committed_end != session->checkpoint_offset ||
+        session->committed_end >= session->log_end || !session->checkpoint_seq ||
+        session->next_seq <= 1u || session->checkpoint_seq != session->next_seq - 1u)
+        return false;
+    /* Checkpoint metadata moves out of the candidate only on a durable receipt
+     * ACK. Check both sides of that receipt against the live writer frontier. */
+    const struct snag_binary_anchor *before = &binary->checkpoint_result.boundary;
+    const struct snag_binary_anchor *after = &binary->boundary;
+    if (before->end != (uint64_t)session->committed_end ||
+        before->next_seq != session->checkpoint_seq || after->previous != before->end ||
+        after->end != (uint64_t)session->log_end || after->next_seq != session->next_seq)
+        return false;
+    char digest[65];
+    binary_hex(digest, after->digest, sizeof(after->digest));
+    return !strcmp(digest, session->prev_sha256);
+}
+
 static bool
 checkpoint_after_commit(struct snag_session *session)
 {

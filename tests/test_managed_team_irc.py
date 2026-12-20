@@ -16,7 +16,7 @@ import time
 import unittest
 import uuid
 
-from store_history import read_boundary, read_events
+from store_history import journal_frames, read_boundary, read_events
 from test_managed_irc import (
     ACCEPTED, ACTIVATE, ACTIVATED, OFFER, RECORD, RELEASE, RELEASED, ManagedIRCTests,
 )
@@ -61,6 +61,9 @@ class ManagedTeamIRCTests(ManagedStartupTests):
     completed = ManagedIRCTests.completed
     room_state = ManagedIRCTests.room_state
     chat_scope = staticmethod(ManagedIRCTests.chat_scope)
+    open_protected = ProtectedHistoryTests.open_protected
+    protected_reply = ProtectedHistoryTests.protected_reply
+    close_pipe = ProtectedHistoryTests.close_pipe
 
     def enable_goal_policy(self, view):
         scope = view.goal_scope(view.states[-1])
@@ -609,6 +612,92 @@ class ManagedTeamIRCTests(ManagedStartupTests):
                             "source=current_request" in item.get("content", "")
                             for item in body["input"] if item.get("role") == "developer"))
 
+    def test_managed_checkpoint_after_input_admission(self):
+        lead = self.launch("lead", goal_policy=True)
+        peer = self.launch("peer", peer=True)
+        view, journal, _, _, _, request, first, provider = lead
+        self.enable_goal_policy(view)
+        self.finish_with_text(provider)
+        initial = view.result(view.submit(first, request=request))
+        self.assertEqual((initial["status"], initial["event"]), ("committed", "input_received"))
+        self.attach(lead, peer, 1, 1)
+        self.joined_room(lead)
+        route = self.joined_room(peer)
+        command(self, peer, RUN, CLIENT, 0, RUNNING)
+        command(self, lead, RUN, HOST, 0, RUNNING)
+
+        def settled_after(sequence):
+            return view.until("state", lambda envelope:
+                not envelope["state"]["active"] and
+                envelope["state"].get("last_completed_response", {}).get("seq", 0) > sequence
+            )["state"]
+
+        def optional_records():
+            records = {}
+            for _, _, batch in journal_frames(journal):
+                first_record = int.from_bytes(batch[20:24], "little")
+                kind = bytes(batch[first_record + 24:first_record + 28])
+                if kind in (b"\x01\x80\x02\x00", b"\x02\x80\x04\x00"):
+                    sequence = int.from_bytes(batch[24:32], "little")
+                    records[sequence] = kind
+            return records
+
+        ready = settled_after(initial["seq"])
+        checkpoint = b"\x01\x80\x02\x00"
+        projection = b"\x02\x80\x04\x00"
+        previous = max((seq for seq, kind in optional_records().items()
+                        if kind == checkpoint), default=0)
+        # A plain Room message contributes one passive event; the addressed
+        # request adds the Room event, IRC intent, turn start and admission.
+        padding = previous + 128 - ready["seq"] - 4
+        self.assertGreater(padding, 0)
+        for index in range(padding):
+            self.send_room(peer, f"Room cadence {index}", route)
+        self.room_message(lead, f"Room cadence {padding - 1}")
+        self.assertEqual(read_boundary(journal)["seq"], previous + 124)
+        self.assertEqual(len(provider.requests), 1)
+
+        addressed = "lead: Check the fixture output."
+        self.send_room(peer, addressed, route)
+        idle = settled_after(previous + 124)
+        events = {row["seq"]: row for row in read_events(journal)}
+        admission = previous + 128
+        records = optional_records()
+        self.assertEqual(events[admission]["type"], "input_admitted")
+        self.assertEqual(records.get(admission + 1), checkpoint)
+        self.assertEqual(events[admission + 2]["type"], "response_started")
+        terminal, = [seq for seq, row in events.items()
+                     if seq > admission and row["type"] == "turn_completed"]
+        self.assertEqual(records.get(terminal + 1), projection)
+
+        bound = {key: idle[key] for key in ("seq", "end", "sha256")}
+        root = journal.parents[3]
+        # Use the same scoped reader as portal History and its fixture helpers.
+        values = (provider.credential,)
+        reader = self.open_protected(root, root / "state", journal.parent.name, values)
+        identify = ProtectedHistoryTests.file_identity
+        page = self.protected_reply(reader, values, {
+            "instance": view.capabilities["instance"], "watermark": bound, "through": bound["seq"],
+            "before": 0, "turns": 1, "initial": {"seq": initial["seq"], "id": request},
+            "directory": identify(journal.parent), "journal": identify(journal),
+        })
+        self.assertEqual(page["type"], "protected_turns_page", page.get("reason"))
+        self.assertEqual([proof["v"] for proof in page["proofs"]], [4, 4])
+        self.assertEqual(page["rows"][-1]["text"], "synthetic completion")
+        room_body = provider.requests[1]["body"]
+        self.assertIn(addressed, json.dumps(room_body["input"]))
+        create, = [tool for tool in room_body["tools"] if tool.get("name") == "create_goal"]
+        self.assertEqual(create["parameters"]["required"], ["objective"])
+        self.assertEqual(view.goal_page(view.goal_scope(idle))["goals"], [])
+
+        direct = view.direct_request("Review the fixture scripts.", bound)
+        view.send(**direct)
+        receipt = view.result(direct["id"])
+        self.assertEqual((receipt["status"], receipt["event"]), ("committed", "input_received"))
+        settled_after(receipt["seq"])
+        self.assertEqual(len(provider.requests), 3)
+        self.assert_managed_goal_schema(provider.requests[2]["body"])
+
     def test_managed_goal_onboards_distinct_direct_before_delegation(self):
         lead = self.launch("lead", goal_policy=True, prompt="Review the build scripts.")
         peer = self.launch("peer", peer=True)
@@ -1094,12 +1183,14 @@ class ManagedTeamIRCTests(ManagedStartupTests):
 
 if __name__ == "__main__":
     goals = sys.argv[1:] == ["goals"]
+    checkpoint = sys.argv[1:] == ["checkpoint"]
     cases = [ManagedTeamIRCTests(name) for name in (
         "test_managed_lead_goal_policy", "test_managed_goal_requires_original_unsteered_request",
         "test_managed_goal_amendment_keeps_original_wording", "test_solo_v1_goals_from_direct_requests",
         "test_managed_goal_does_not_duplicate_blocked_objective",
         "test_managed_goal_onboards_distinct_direct_before_delegation",
         "test_managed_goal_holds_after_prior_protection_loss",
+        "test_managed_checkpoint_after_input_admission",
     )] if goals else [
         ManagedStartupTests("test_idle_peer_history_and_resume"),
         ManagedStartupTests("test_context_on_compaction_retry"),
@@ -1108,6 +1199,8 @@ if __name__ == "__main__":
         ManagedTeamIRCTests("test_multiple_peers_share_room_and_reconnect"),
         ManagedTeamIRCTests("test_run_then_immediate_withdrawal"),
     ]
+    if checkpoint:
+        cases = [ManagedTeamIRCTests("test_managed_checkpoint_after_input_admission")]
     result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(cases))
     if goals and result.wasSuccessful() and not result.skipped:
         print("managed Team goal policy package proof passed")
