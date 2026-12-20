@@ -5091,6 +5091,13 @@ display_room_mask(json_t *rows, const struct forward_history *response)
     return 0;
 }
 
+static int
+display_timer_due(json_t *reply, uint64_t due)
+{
+    return due > snag_time_ms() && due <= SNAG_HISTORY_SAFE_INTEGER ?
+        json_object_set_new(reply, "timer_due_ms", json_integer((json_int_t)due)) : 0;
+}
+
 static json_t *
 display_reply(struct display_page *page, const char *id, const json_t *request)
 {
@@ -5145,9 +5152,33 @@ display_reply(struct display_page *page, const char *id, const json_t *request)
     uint64_t due = page->timer_due_valid ? page->timers->timer_due_ms : 0u;
     if (result && ((page->timed && history_set_timing(result, &page->timing) < 0) ||
                    (page->sampled && history_set_activity(result, &page->activity) < 0) ||
-                   (due > snag_time_ms() && due <= SNAG_HISTORY_SAFE_INTEGER &&
-                    json_object_set_new(result, "timer_due_ms",
-                        json_integer((json_int_t)due)) < 0))) {
+                   display_timer_due(result, due) < 0)) {
+        json_decref(result);
+        return NULL;
+    }
+    return result;
+}
+
+struct display_newest {
+    json_t *request, *projection;
+    uint64_t due;
+};
+
+static void
+display_newest_clear(struct display_newest *newest)
+{
+    json_decref(newest->request);
+    json_decref(newest->projection);
+    *newest = (struct display_newest){0};
+}
+
+static json_t *
+display_newest_reply(const struct display_newest *newest, const char *id, const json_t *request)
+{
+    json_t *result = json_pack("{s:s,s:s,s:O}", "type", "protected_public_page",
+        "session", id, "request", request);
+    if (result && (json_object_update(result, newest->projection) < 0 ||
+        display_timer_due(result, newest->due) < 0)) {
         json_decref(result);
         return NULL;
     }
@@ -5292,7 +5323,7 @@ display_failed_direct_reply(const struct display_page *page, const char *id, con
 
 static int
 read_display(struct snag_store *store, const char *id, const struct display_source *source,
-    const json_t *request)
+    json_t *request, struct display_newest *newest)
 {
     struct snag_journal_cursor watermark;
     struct protected_initial identity = {0};
@@ -5300,7 +5331,10 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
     const struct snag_secret_set baseline = {.values = literals,
         .wire = {.values = literals, .count = strcmp(literals[0], literals[1]) ? 2u : 1u}};
     struct display_page *page = calloc(1u, sizeof(*page));
-    if (!page) return -1;
+    if (!page) {
+        display_newest_clear(newest);
+        return -1;
+    }
     page->source = source;
     if (source->room) page->room.seen = json_object();
     page->response.deadline = snag_monotonic_ms() + SNAG_FORWARD_TIMEOUT_MS;
@@ -5313,6 +5347,8 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
     struct snag_history_scan *scan = NULL;
     struct snag_binary_identity binary;
     struct snag_buf reply = {.max = SNAG_HISTORY_PAGE_BYTES};
+    json_t *result = NULL;
+    bool remember = false;
     const char *hold = "contradiction";
     bool transfer = number_is(request, "snapshot", 3u);
     struct role_snapshot snapshot = {0};
@@ -5429,6 +5465,13 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
     do {
         rc = snag_history_scan_stage(scan, &watermark, SNAG_HISTORY_STAGE_BYTES, &staged);
     } while (rc > 0 && !forward_timed_out(&page->response));
+    bool proved_newest = !rc && !source->startup && !source->room && !transfer && !objective &&
+        !failure && !future_timer && !page->before && snag_history_scan_index_verified(scan);
+    if (proved_newest && newest->request && json_equal(newest->request, request)) {
+        result = display_newest_reply(newest, id, request);
+        goto publish;
+    }
+    display_newest_clear(newest);
     if (!rc) do {
         rc = snag_history_scan_records(scan, SNAG_HISTORY_STAGE_BYTES, display_record, page,
             &checked);
@@ -5466,21 +5509,37 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
         hold = forward_timed_out(&page->response) ? "limit" : "contradiction";
         goto done;
     }
-    json_t *result = future_timer ?
+    result = future_timer ?
         json_pack("{s:s,s:s,s:O,s:o,s:I}", "type", "protected_future_timer",
             "session", id, "request", request, "page_watermark", protection_bound(&page->boundary),
             "due_ms", (json_int_t)future_due) :
         failure ? display_failed_direct_reply(page, id, request) :
         objective ? display_goal_reply(page, id, request, goal_field) :
         display_reply(page, id, request);
+    remember = proved_newest && page->turn_started && !page->turn[0] &&
+        !page->response.response_id[0] && !page->input && !page->compact[0] && !page->irc.input;
+publish:
     if (result && json_dump_callback(result, append_json, &reply, JSON_COMPACT) == 0 &&
         snag_buf_putc(&reply, '\n') == 0 &&
         protected_source_matches(&view, &identity, source_stamp) &&
         snag_history_scan_check(scan, watermark.offset) == 0 && display_sources_current(source) &&
-        !forward_timed_out(&page->response) && (!future_due || future_due > snag_time_ms()))
+        !forward_timed_out(&page->response) && (!future_due || future_due > snag_time_ms())) {
         hold = NULL;
-    json_decref(result);
+        if (remember) {
+            /* Keep only bounded, already masked page fields. Rebuild the envelope
+             * and decide whether the verified timer is still due on every reply. */
+            (void)json_object_del(result, "type");
+            (void)json_object_del(result, "session");
+            (void)json_object_del(result, "request");
+            (void)json_object_del(result, "timer_due_ms");
+            newest->request = json_incref(request);
+            newest->projection = json_incref(result);
+            newest->due = page->timer_due_valid ? page->timers->timer_due_ms : 0u;
+        }
+    }
 done:
+    if (hold) display_newest_clear(newest);
+    json_decref(result);
     if (transfer && hold && (forward_timed_out(&page->response) || errno == E2BIG))
         hold = "limit";
     json_decref(snapshot.rows);
@@ -5516,6 +5575,7 @@ run_display(struct snag_store *store, const char *dotdir, const char *id)
     char line[SNAG_HISTORY_SETUP_BYTES];
     size_t length;
     struct display_source source = {.auth.fd = -1};
+    struct display_newest newest = {0};
     snag_config_init(&source.config);
     json_t *setup = read_line(line, sizeof(line), &length) == 1 ?
         json_loadb(line, length, JSON_REJECT_DUPLICATES, NULL) : NULL;
@@ -5550,11 +5610,16 @@ run_display(struct snag_store *store, const char *dotdir, const char *id)
             const char *field = display_goal_field(request);
             if (field) maximum += sizeof(",\"goal_field\":\"\"") - 1u + strlen(field);
         }
-        rc = request && length < maximum ?
-            read_display(store, id, &source, request) : send_error("invalid");
+        if (request && length < maximum) {
+            rc = read_display(store, id, &source, request, &newest);
+        } else {
+            display_newest_clear(&newest);
+            rc = send_error("invalid");
+        }
         json_decref(request);
     }
 done:
+    display_newest_clear(&newest);
     json_decref(setup);
     snag_auth_clear(&source.login);
     snag_credential_clear(&source.gateway);

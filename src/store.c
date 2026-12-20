@@ -5936,6 +5936,12 @@ snag_history_scan_compare_index(struct snag_history_scan *scan)
         snag_binary_index_header_read(scan->index_fd, &scan->pending->identity) == 0;
 }
 
+bool
+snag_history_scan_index_verified(const struct snag_history_scan *scan)
+{
+    return scan->sequential && !scan->pending;
+}
+
 static bool
 history_tail_equal(const struct snag_journal_cursor *a, const struct snag_journal_cursor *b)
 {

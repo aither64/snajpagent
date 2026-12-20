@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Qualify managed Teams with the production binary and disposable providers."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import errno
 import fcntl
 import hashlib
@@ -2745,9 +2745,14 @@ operator_nick = operator_{name}
                                            row["state"]["seq"] >= first["seq"])["state"])
         scheduled, later = [row["data"] for row in read_events(journal)
                             if row["type"] == "timer_scheduled"]
-        self.assertEqual(self.public_display(journal, setup, inputs, before,
-                                             timer_wakes=True)["timer_due_ms"], scheduled["due_ms"])
-        fired = wait_event(self, journal, "input_received", after=first["seq"])
+        armed = self.public_display(journal, setup, inputs, before, timer_wakes=True)
+        self.assertEqual(armed["timer_due_ms"], scheduled["due_ms"])
+        with self.public_display_connection(journal, setup) as (ready, read):
+            self.assertEqual(ready["timer_due"], 1)
+            self.assertEqual(read(armed["request"]), armed)
+            fired = wait_event(self, journal, "input_received", after=first["seq"])
+            expired = {key: value for key, value in armed.items() if key != "timer_due_ms"}
+            self.assertEqual(read(armed["request"]), expired)
         next_due = fired["data"]["next_due_ms"]
         self.assertEqual(fired["data"]["timer_id"], scheduled["timer_id"])
         self.assertGreater(next_due, scheduled["due_ms"])
@@ -3275,6 +3280,27 @@ operator_nick = operator_{name}
         self.assert_masked(helper.stdout.decode())
         return [json.loads(line) for line in helper.stdout.splitlines()]
 
+    @contextmanager
+    def public_display_connection(self, journal, setup):
+        root = journal.parents[3]
+        with subprocess.Popen(
+            [str(self.display_reader), "--internal-history-v1", str(root / "state"),
+             journal.parent.name, "display"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            cwd=root, env={"HOME": str(root)}, text=True,
+        ) as helper:
+            def exchange(frame):
+                helper.stdin.write(json.dumps(frame) + "\n")
+                helper.stdin.flush()
+                line = helper.stdout.readline()
+                self.assert_masked(line)
+                return json.loads(line)
+
+            try:
+                yield exchange(setup), exchange
+            finally:
+                helper.stdin.close()
+                self.assertEqual(helper.wait(timeout=10), 0)
+
     def test_large_protected_groups_keep_text_when_timestamps_fill_the_page(self):
         rows = 30
         # Size the response for the existing HTML-escaped public page budget.
@@ -3363,6 +3389,15 @@ operator_nick = operator_{name}
         self.assertEqual(frozen_older["type"], "protected_public_page")
         self.assertEqual(frozen_older["rows"], public_older["rows"])
         self.assertEqual(frozen_older["page_watermark"], latest)
+        advanced_new = self.public_display(journal, setup, inputs, advanced, activity=True)
+        self.assertEqual(advanced_new["type"], "protected_public_page")
+        _, warm, changed, recovered, appended, old = self.public_display_exchange(journal, setup, [
+            newest_request, dict(newest_request, input_sha256="0" * 64),
+            newest_request, advanced_new["request"], frozen_older["request"],
+        ])
+        self.assertEqual((warm, recovered), (display_new, display_new))
+        self.assertEqual(changed["type"], "coverage_hold")
+        self.assertEqual((appended, old), (advanced_new, frozen_older))
 
         copied = self.root / "page-index" / "state" / "sessions" / journal.parent.name
         copied.mkdir(mode=0o700, parents=True)
@@ -3377,18 +3412,36 @@ operator_nick = operator_{name}
             return self.public_display(copied_journal, setup, inputs, advanced, frozen=latest,
                                        before=display_new["next_before"])
 
-        self.assertEqual(verify_copy()["rows"], public_older["rows"])
         valid_index = copied_index.read_bytes()
-        copied_index.write_bytes(valid_index[:112])
-        self.assertEqual(verify_copy()["type"], "coverage_hold")
-        copied_index.write_bytes(valid_index)
-        self.assertEqual(verify_copy()["rows"], public_older["rows"])
-        with copied_journal.open("r+b") as damaged:
-            damaged.seek(latest["end"] - 1)
-            last = damaged.read(1)
-            damaged.seek(-1, os.SEEK_CUR)
-            damaged.write(bytes([last[0] ^ 1]))
-        self.assertEqual(verify_copy()["type"], "coverage_hold")
+        copied_new = self.public_display(copied_journal, setup, inputs, advanced, activity=True)
+        self.assertEqual(copied_new["type"], "protected_public_page")
+        with self.public_display_connection(copied_journal, setup) as (_, read):
+            request = copied_new["request"]
+            self.assertEqual(read(request), copied_new)
+            copied_index.write_bytes(valid_index[:112])
+            self.assertEqual(read(request)["type"], "coverage_hold")
+            self.assertEqual(verify_copy()["type"], "coverage_hold")
+            copied_index.write_bytes(valid_index)
+            self.assertEqual(verify_copy()["rows"], public_older["rows"])
+            self.assertEqual(read(request), copied_new)
+            gateway = journal.parents[3] / "key"
+            gateway.write_text("changed-fixture-key\n")
+            self.assertEqual(read(request)["type"], "coverage_hold")
+            gateway.write_text(GATEWAY_KEY + "\n")
+            self.assertEqual(read(request), copied_new)
+            with copied_journal.open("r+b") as damaged:
+                damaged.seek(latest["end"] - 1)
+                last = damaged.read(1)
+                damaged.seek(-1, os.SEEK_CUR)
+                damaged.write(bytes([last[0] ^ 1]))
+            self.assertEqual(read(request)["type"], "coverage_hold")
+            self.assertEqual(verify_copy()["type"], "coverage_hold")
+            shutil.copy2(journal, copied_journal)
+            self.assertEqual(read(request), copied_new)
+            replacement = copied_journal.with_suffix(".replacement")
+            shutil.copy2(copied_journal, replacement)
+            replacement.replace(copied_journal)
+            self.assertEqual(read(request)["type"], "coverage_hold")
 
     def assert_public_display_retains_history(self, *, failed, preview_items=1, pages_only=False):
         self.server.long_tools = True

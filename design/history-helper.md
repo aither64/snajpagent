@@ -568,6 +568,10 @@ matches its canonical index prefix on the private descriptor. An incomplete
 comparison uses the verified cursor. Both paths verify the full cut and
 access referenced records through the verified index. Staging derives the
 index entries from each batch before releasing its verified read buffer.
+A display child can reuse one masked, closed lead Newest projection after
+restaging and matching the complete journal cut and index for the identical
+request. It checks the current sources and rebuilds the reply and timer
+expiry on every read. A changed request or failed proof clears the projection.
 A non-null `final_id`
 identifies an included masked row whose response and item match the latest
 proved turn close at the frozen cut. This display selection supplies no
