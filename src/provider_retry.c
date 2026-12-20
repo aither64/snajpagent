@@ -632,8 +632,10 @@ snag_app_recover_call(struct app_state *app, struct turn_retry *retry, const cha
 #if SNAJPAGENT_VM
         app->managed_subscription_transition = managed && action == SNAG_CALL_FALLBACK;
 #endif
-        int rc = record_response_failure(app, retry->attempts, false, turn_id, response_id,
-            cycle, class_name, message, partial, retry_count, NULL, error, size);
+        /* Protected fallback binds the first failed attempt to its next record. */
+        uint64_t attempts = retry->attempts + (managed && action == SNAG_CALL_FALLBACK);
+        int rc = record_response_failure(app, attempts, false, turn_id, response_id, cycle,
+            class_name, message, partial, retry_count, NULL, error, size);
         if (!rc && action == SNAG_CALL_FALLBACK)
             rc = start_call_fallback(app, turn_id, &selected, message, error, size);
 #if SNAJPAGENT_VM
