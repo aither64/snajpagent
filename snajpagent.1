@@ -5111,6 +5111,9 @@ with the uncovered tail and checks the request. Confirmed hard-budget overflow,
 provider capacity rejections and request-body limits can require several stages.
 If the native compaction endpoint is unavailable, the turn continues with its
 current context and skips further proactive compaction for that binding.
+During an active goal, the turn can also continue with its current context
+when the native API-key endpoint rejects a proactive compaction request as
+invalid. The ordinary request still has to pass its capacity checks.
 A long turn can compact completed response/tool groups before its next call.  A recovery rebase clears the
 previous usage measurement while a fresh display estimate remains available.
 Native compaction is used when enabled. Direct ChatGPT/Codex sends a compaction

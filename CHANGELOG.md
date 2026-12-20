@@ -108,6 +108,9 @@
 
 - Include verified event times in protected History pages for the supervisor.
 
+- Keep the current context and continue the active goal if the native API-key
+  endpoint rejects an invalid proactive compaction request.
+
 - Accept Direct on an idle owner while scheduled work is still in the future.
 
 - Let an opted-in managed lead create or amend a goal from the exact
