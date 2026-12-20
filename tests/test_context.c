@@ -5417,6 +5417,64 @@ start_work_turn(struct snag_session *session, const char *cwd, const char *id,
     commit_event(session, "turn_started", event);
 }
 
+static void
+record_goal_policy_stop(struct snag_session *session, const char *goal, const char *turn,
+    const char *response)
+{
+    commit_event(session, "response_failed", checked_json(json_pack(
+        "{s:s,s:i,s:s,s:[],s:s,s:i,s:s,s:b,s:I,s:b,s:{s:s,s:s,s:s}}",
+        "class", "provider", "cycle", 1, "message", "fixture policy refusal",
+        "partial_public", "response_id", response, "retry_count", 0, "turn_id", turn,
+        "policy_stopped", 1, "turn_retry_attempts", (json_int_t)1, "new_input", 0,
+        "policy", "code", "content_filter", "type", "policy", "clarification_skipped", "terminal_policy")));
+    commit_event(session, "goal_blocked", checked_json(json_pack("{s:s,s:s,s:s,s:s}",
+        "goal_id", goal, "actor", "host", "reason", "provider policy stopped the turn",
+        "wait_for", SNAG_GOAL_POLICY_WAIT)));
+    commit_event(session, "turn_failed", checked_json(json_pack("{s:s,s:s,s:s}",
+        "class", "provider", "message", "fixture policy refusal", "turn_id", turn)));
+}
+
+static void
+test_policy_goal_checkpoint(struct snag_store *store, const char *cwd)
+{
+    const char *goal = "c0000000000000000000000000000001";
+    const char *turn = "c0000000000000000000000000000011";
+    const char *response = "c0000000000000000000000000000021";
+    char id[SNAG_ID_HEX_LEN + 1u], error[256] = {0};
+    struct snag_session session;
+    create_session(store, &session, cwd, "medium");
+    memcpy(id, session.id, sizeof(id));
+    commit_event(&session, "goal_started", goal_started_data(goal, "checkpoint policy goal"));
+    json_t *start = turn_started(turn, 1u, SNAG_GOAL_CONTINUATION_TEXT, cwd, NULL);
+    assert(!json_object_set_new(start, "input_kind", json_string("goal")));
+    assert(!json_object_set_new(start, "goal_id", json_string(goal)));
+    commit_event(&session, "turn_started", start);
+
+    struct snag_context_projection projection = {0};
+    struct snag_instruction_set instructions = {0};
+    json_t *steering = checked_json(json_array());
+    build_context_cached(&session, 1u, steering, &instructions, &projection);
+    snag_context_projection_free(&projection);
+    json_decref(steering);
+
+    commit_event(&session, "response_started", response_started(turn, response, NULL));
+    record_goal_policy_stop(&session, goal, turn, response);
+    assert(snag_goal_policy_held(snag_goal_find(&session, goal)));
+    assert(!snag_session_checkpoint(&session, error, sizeof(error)));
+    uint64_t checkpoint = session.checkpoint_seq;
+    int64_t end = session.log_end;
+    assert(checkpoint && checkpoint + 1u == session.next_seq);
+    snag_session_close(&session);
+    int rc = snag_session_open(store, &session, id, error, sizeof(error));
+    if (rc) fprintf(stderr, "policy blocker checkpoint reopen: %s\n", error);
+    assert(!rc);
+    assert(session.checkpoint_seq == checkpoint && session.log_end == end);
+    assert(!session.active_turn && snag_goal_policy_held(snag_goal_find(&session, goal)));
+    assert(!strcmp(session.goal_blocker, "provider policy stopped the turn"));
+    assert(!strcmp(snag_goal_wait_for(&session), SNAG_GOAL_POLICY_WAIT));
+    snag_session_close(&session);
+}
+
 static json_t *
 reported_tokens(json_int_t input, json_int_t cached, json_int_t output)
 {
@@ -7041,6 +7099,7 @@ main(int argc, char **argv)
     test_public_phase_compaction(&store, cwd);
     test_context_meter_usage(&store, cwd);
     test_cache_accounting(&store, cwd);
+    test_policy_goal_checkpoint(&store, cwd);
     test_shared_reported_goal_work(&store, cwd, false);
     test_shared_reported_goal_work(&store, cwd, true);
     test_reported_work_gaps(&store, cwd);
