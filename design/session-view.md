@@ -138,6 +138,7 @@ response lifecycle and wire digest without storing this observation.
 | `submit_direct` with `generation`, `id`, `session`, `instance`, `watermark`, `text`, and optional `protected_direct_revision` | With the optional `submit_direct` capability, accept one plain rollout input only if the named owner is idle at the specified journal boundary. A guarded request also requires the exact protected-history and settings observation. |
 | `prepare_shutdown` with `generation`, `id`, `session`, `instance`, and `watermark` | With the optional `prepare_shutdown` capability, seal a fully idle managed owner at the exact durable journal boundary. The owner retains passive state and receipt lookup until its supervisor stops it. |
 | `snapshot_ready` with `session`, `instance` and `watermark` | With the optional `snapshot_ready` capability, passively confirm that the managed owner is fully idle at the exact source boundary. |
+| `drain_update` with `generation`, `session`, `instance` and `operation_id` | With `update_drain_v1`, hold new turn admission on an unbound reservation while admitted work finishes. |
 | `send` with `id` and `text` | Uses the same rollout input admission and receipts as `submit`, independently of the controlling attachment. Requires hello and the advertised capability; accepts no generation, route, command or draft revision. The existing controller and draft remain unchanged. |
 | `queue` with the same fields as `submit` | Retains the draft as a future rollout turn through ordinary queue admission. Only the rollout route is accepted. The capability is required; older owners retain `/queue TEXT`. Receipt identity includes queued versus immediate intent. |
 | `command` with `generation`, `id`, `text`, `route`, and optional `draft_revision` | `pending`, then `completed` with an immutable report or `terminal` before executing any effect. Uses the same mailbox, receipt and draft-revision rules as submission. |
@@ -729,6 +730,25 @@ both its close and its receipt, entirely on one side of the cut. The helper
 echoes the sealed request and returns the checked producer in each proof,
 including on indexed rereads. Requests without `sealed` retain their original
 single-instance behavior.
+
+### Outgoing Update drain
+
+A qualified native managed source advertises `update_drain_v1`. Reserve the
+ordinary exclusive attachment slot and send `drain_update` in place of
+`commit`. Include the reserved generation, the exact live session and
+instance, and the 32-character lowercase hexadecimal Update operation ID.
+`update_draining` echoes those four fields. The same request on the same
+connection confirms the live fence. The connection remains unbound after
+acknowledgment and carries only drain replies. Use separate passive
+connections for readiness and receipt reads.
+
+The fence prevents new turn admission. The current turn can complete its
+normal work and Room delivery. Incoming Room obligations remain recorded
+and can keep the owner busy. The fence changes no journal, policy, goal or
+queue state on its own. Closing the connection releases that generation
+and wakes the original scheduler to recheck ordinary work eligibility.
+The supervisor still needs a fresh exact `snapshot_ready` and independent
+protected history, Queue, owner and Room checks before Stop.
 
 ### Held Update resume
 

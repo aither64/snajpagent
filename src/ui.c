@@ -115,6 +115,8 @@ struct snag_ui_runtime {
     _Atomic uint64_t interrupt;
     _Atomic uint64_t pause_until;
     _Atomic uint64_t session_pending, session_attachment;
+    _Atomic uint64_t update_drain;
+    atomic_bool update_drain_released;
     _Atomic bool managed_initial_pending;
     pthread_mutex_t view_admission;
     pthread_mutex_t direct_tail_guard;
@@ -1375,6 +1377,35 @@ display_drafts(struct snag_ui_display *display, bool history)
 }
 
 static int
+view_update_drain(void *opaque, uint64_t generation, bool acquire)
+{
+    struct snag_ui_display *display = opaque;
+    struct snag_ui_runtime *runtime = display->runtime;
+    if (acquire) {
+        const char *resume = snag_json_string(
+            json_object_get(display->view_state, "update_resume_v1"), "status");
+        if (!display->view_state || display->input_closed || display->suspended || display->local ||
+            atomic_load(&runtime->session_attachment) || atomic_load(&runtime->session_pending) ||
+            atomic_load(&runtime->exit_requested) ||
+            atomic_load(&runtime->managed_initial_pending) ||
+            atomic_load(&runtime->cancel) || atomic_load(&runtime->interrupt) ||
+            atomic_load(&runtime->yield_requested) || atomic_load(&runtime->dictation_control) ||
+            (resume && strcmp(resume, "released")))
+            return snag_errno(EBUSY);
+    }
+
+    uint64_t expected = acquire ? 0u : generation;
+    if (!atomic_compare_exchange_strong(&runtime->update_drain, &expected,
+            acquire ? generation : 0u))
+        return snag_errno(EBUSY);
+    if (!acquire) {
+        atomic_store(&runtime->update_drain_released, true);
+        snag_wakeup_send(runtime->actions.wake[1]);
+    }
+    return 0;
+}
+
+static int
 view_bound(void *opaque, uint64_t generation)
 {
     struct snag_ui_display *display = opaque;
@@ -2089,7 +2120,8 @@ apply_session(struct snag_ui_display *display, const struct snag_ui_command *com
             view_input_control, view_presented, view_turn_input,
             command->data.listen.submit_direct, command->data.listen.prepare_shutdown,
             command->data.listen.snapshot_ready, command->data.listen.goal_policy,
-            command->data.listen.queue_access, command->data.listen.update_resume};
+            command->data.listen.queue_access, command->data.listen.update_resume,
+            command->data.listen.update_drain ? view_update_drain : NULL};
         display->view =
             display->direct
                 ? snag_view_server_direct(display->direct_channel, session->id, callbacks)
@@ -3917,7 +3949,8 @@ snag_ui_session_listen(struct snag_ui *ui, const struct snag_session *session)
     int rc = snag_ui_send(ui, (struct snag_ui_command){.kind = SNAG_UI_SESSION_LISTEN,
         .data.listen = {session, ui->view_instance, ui->submit_direct, goal_directory,
             ui->goal_access, ui->direct_tail_access, prepare_shutdown, snapshot_ready, irc_read,
-            goal_policy, ui->queue_access, irc_contact, ui->update_resume.operation != NULL}});
+            goal_policy, ui->queue_access, irc_contact, ui->update_resume.operation != NULL,
+            ui->update_drain_access}});
     if (!rc) {
         ui->view_listening = SNAJPAGENT_VM && session != NULL;
         ui->view_goal_directory = ui->view_listening && goal_directory;
@@ -4263,6 +4296,39 @@ snag_ui_view_admission_release(struct snag_ui *ui)
     (void)pthread_mutex_unlock(&ui->runtime->view_admission);
 }
 
+bool
+snag_ui_update_draining(const struct snag_ui *ui)
+{
+    if (!ui->update_drain_access) return false;
+    uint64_t state = atomic_load(&ui->runtime->update_drain);
+    return state && state != UINT64_MAX;
+}
+
+bool
+snag_ui_update_admit(struct snag_ui *ui)
+{
+    if (!ui->update_drain_access) return true;
+    /* UINT64_MAX is reserved for the engine from its scheduling decision
+     * until durable admission. The presenter can only claim a free slot. */
+    uint64_t expected = 0u;
+    return atomic_compare_exchange_strong(&ui->runtime->update_drain, &expected, UINT64_MAX) ||
+        expected == UINT64_MAX;
+}
+
+void
+snag_ui_update_admitted(struct snag_ui *ui)
+{
+    if (!ui->update_drain_access) return;
+    uint64_t expected = UINT64_MAX;
+    (void)atomic_compare_exchange_strong(&ui->runtime->update_drain, &expected, 0u);
+}
+
+bool
+snag_ui_update_drain_released(struct snag_ui *ui)
+{
+    return ui->update_drain_access && atomic_exchange(&ui->runtime->update_drain_released, false);
+}
+
 int
 snag_ui_view_control_result(struct snag_ui *ui, const json_t *result)
 {
@@ -4391,6 +4457,8 @@ snag_ui_init(struct snag_ui *ui)
     atomic_init(&runtime->session_pending, 0u);
     atomic_init(&runtime->managed_initial_pending, false);
     atomic_init(&runtime->session_attachment, 0u);
+    atomic_init(&runtime->update_drain, 0u);
+    atomic_init(&runtime->update_drain_released, false);
     atomic_init(&runtime->session_releasing, 0u);
     atomic_init(&runtime->session_failures, 0u);
     runtime->engine = pthread_self();

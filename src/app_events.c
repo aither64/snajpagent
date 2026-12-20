@@ -783,7 +783,8 @@ snag_app_irc_event(void *opaque, const struct snag_irc_event *event)
         snag_goals_status(&app->session) != SNAG_GOAL_BLOCKED &&
         (snag_goals_status(&app->session) != SNAG_GOAL_ACTIVE || !app->session.active_turn ||
             (!app->session.steering_deferred && irc_background_steering(app)));
-    if (chat && (!app->session.irc_sleep_until_ms || accepted.urgent) &&
+    if (chat && !snag_ui_update_draining(&app->ui) &&
+        (!app->session.irc_sleep_until_ms || accepted.urgent) &&
         (accepted.urgent || background_ready)) {
         ++app->input_generation;
     }
@@ -954,7 +955,7 @@ snag_app_irc_flush_urgent(struct app_state *app, char *error, size_t error_size)
     bool admit_all;
 
     if (!app || !snag_app_model_enabled(app) || !app->session.active_turn ||
-        !snag_app_irc_admitting(app))
+        !snag_app_irc_admitting(app) || snag_ui_update_draining(&app->ui))
         return 0;
     int sleeping = snag_app_irc_sleeping(app, error, error_size);
     if (sleeping) return sleeping < 0 ? -1 : 0;
@@ -997,7 +998,9 @@ snag_app_irc_take_pending(struct app_state *app, bool *local_operator, bool forc
     size_t used;
 
     if (local_operator) *local_operator = false;
-    if (!app || !snag_app_model_enabled(app) || !snag_app_irc_admitting(app)) return NULL;
+    if (!app || !snag_app_model_enabled(app) || !snag_app_irc_admitting(app) ||
+        snag_ui_update_draining(&app->ui))
+        return NULL;
     if (app) {
         int sleeping = snag_app_irc_sleeping(app, NULL, 0);
         if (sleeping < 0) snag_app_hold_work(app);
@@ -1033,11 +1036,17 @@ snag_app_irc_take_pending(struct app_state *app, bool *local_operator, bool forc
     }
     copy = pending_batch(source, &used);
     if (!copy) return NULL;
+    if (!snag_ui_update_admit(&app->ui)) {
+        free(copy);
+        return NULL;
+    }
     char error[256] = {0};
-    if (admit_irc_input(app,
-            source == &app->irc_urgent ? &app->irc_urgent_refs : &app->irc_background_refs, used,
-            "input_received", snag_app_input_received_data(app, copy, false, false), error,
-            sizeof(error)) < 0) {
+    struct snag_buf *refs =
+        source == &app->irc_urgent ? &app->irc_urgent_refs : &app->irc_background_refs;
+    int rc = admit_irc_input(app, refs, used, "input_received",
+        snag_app_input_received_data(app, copy, false, false), error, sizeof(error));
+    snag_ui_update_admitted(&app->ui);
+    if (rc < 0) {
         free(copy);
         (void)snag_ui_text(&app->ui, SNAG_UI_ERROR, error);
         return NULL;
