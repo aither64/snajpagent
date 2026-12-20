@@ -313,8 +313,7 @@ snag_app_provider_compact(struct app_state *app, const json_t *compact_request,
         fixture_goal_compact_failures < 9u) {
         ++fixture_goal_compact_failures;
         json_decref(fixture_output);
-        (void)snag_errorf(error, error_size, "fixture transient compact rejection");
-        return SNAG_PROVIDER_REJECTED;
+        return snag_errorf(error, error_size, "fixture transient compact rejection");
     }
     if (app && app->session.last_user &&
         (snag_string_in(app->session.last_user, "compaction_steer capacity_recovery_steer")))
