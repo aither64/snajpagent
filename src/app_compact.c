@@ -587,7 +587,12 @@ run_compaction_attempt(struct app_state *app, const char *reason, bool active_pr
             }
             if (stage_rc != SNAG_PROVIDER_CONTEXT_OVERFLOW &&
                 stage_rc != SNAG_PROVIDER_COMPACT_TIMEOUT) {
-                rc = stage_rc == SNAG_PROVIDER_REJECTED ? -1 : stage_rc;
+                rc = stage_rc;
+                if (stage_rc == SNAG_PROVIDER_REJECTED &&
+                    (!native || !active_prefix || strcmp(reason, "proactive") ||
+                        snag_goals_status(&app->session) != SNAG_GOAL_ACTIVE)) {
+                    rc = -1;
+                }
                 goto out;
             }
         }

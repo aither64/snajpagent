@@ -9230,11 +9230,14 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 app->history_recovery_rebase = true;
                 goto rebuild_request;
             }
-            if (compact_rc == SNAG_PROVIDER_UNSUPPORTED) {
+            if (compact_rc == SNAG_PROVIDER_UNSUPPORTED ||
+                compact_rc == SNAG_PROVIDER_REJECTED) {
                 /* A soft threshold is not proof that the existing request
                  * cannot fit. Try it without reopening the failed operation. */
                 skip_proactive_compaction = true;
-                if (app_warning(app, "native compaction unavailable; keeping current context") < 0)
+                if (app_warning(app, compact_rc == SNAG_PROVIDER_REJECTED
+                            ? "provider rejected proactive compaction. Keeping current context"
+                            : "native compaction unavailable; keeping current context") < 0)
                     goto output_fail;
                 compact_rc = 0;
             }

@@ -928,6 +928,21 @@ classify_non2xx(struct provider_ctx *ctx, char *error, size_t error_size)
     if (snag_provider_failure_from_json(failure, &ctx->provider_failure) < 0)
         memset(&ctx->provider_failure, 0, sizeof(ctx->provider_failure));
     json_decref(failure);
+    const struct snag_provider_failure *detail = &ctx->provider_failure;
+    const struct snag_provider_failure_classification classification =
+        snag_provider_failure_classify(detail);
+    /* A native API-key compact may reject an optional summary while the
+     * ordinary response endpoint is usable with the intact context. */
+    bool compact_bad_request = ctx->compact && ctx->provider->auth == SNAG_AUTH_API_KEY &&
+        ctx->http_status == 400 && !ctx->retry_after_present && !ctx->new_input &&
+        !classification.capacity && !classification.policy && !classification.usage_limit &&
+        !detail->explicit_availability && !detail->context_limit_tokens &&
+        !detail->requested_input_tokens &&
+        !strcmp(detail->type, "invalid_request_error") && detail->message[0] &&
+        (!detail->code[0] || snag_string_in(detail->code,
+            "invalid_value invalid_type missing_required_parameter "
+            "unknown_parameter unsupported_parameter"));
+
     struct snag_buf redacted = {.max = SNAG_WIRE_BODY_MAX};
     rc = ctx->private_mixed_diagnostics ? -1 : snag_wire_json_redact(ctx->error_body.data,
         ctx->error_body.len, &ctx->secrets.wire, &redacted, NULL, 0u);
@@ -952,6 +967,7 @@ classify_non2xx(struct provider_ctx *ctx, char *error, size_t error_size)
         (void)snprintf(error, error_size, "provider HTTP %ld", ctx->http_status);
     }
     snag_buf_free(&redacted);
+    if (compact_bad_request) return SNAG_PROVIDER_REJECTED;
     return snag_errno(EIO);
 }
 
@@ -1733,9 +1749,9 @@ provider_request_perform(struct provider_ctx *ctx, const char *failure, char *er
         return snag_errno(EIO);
     }
     if (ctx->http_status < 200 || ctx->http_status >= 300) {
-        (void)classify_non2xx(ctx, error, error_size);
+        int rc = classify_non2xx(ctx, error, error_size);
         append_retry_suffix(error, error_size, *retry_out, ctx->request_may_have_been_sent);
-        return -1;
+        return rc;
     }
     return 0;
 }
@@ -2038,8 +2054,9 @@ snag_provider_responses_compact(const struct snag_provider_connection *connectio
     const json_t *compact_request, struct snag_json_document *output, char *error,
     size_t error_size, unsigned int *retry_count)
 {
-    return snag_provider_responses_compact_observed(
+    int rc = snag_provider_responses_compact_observed(
         connection, compact_request, output, NULL, error, error_size, retry_count);
+    return rc == SNAG_PROVIDER_REJECTED ? snag_errno(EIO) : rc;
 }
 
 int
