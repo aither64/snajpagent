@@ -154,63 +154,10 @@ snag_app_shutdown(struct app_state *app)
 }
 
 /* Owned by run_tracked_turn; never retained in app or session state. */
-struct turn_retry {
-    uint64_t attempts;
-    uint32_t limit;
-    enum snag_goal_status goal_status;
-    bool pending, new_input;
-    bool stop_retries;
-    bool settings_invalid;
-    bool attributed_policy_stop;
-    char last_failure_code[64];
-    char last_failure_type[64];
-    char last_failure_message[256];
-};
-
-static const char *
-fallback_model(const struct app_state *app)
-{
-    const char *value = app->session.fallback_model[0] ? app->session.fallback_model
-                                                     : app->config->fallback_model;
-    return value[0] ? value : "off";
-}
-
-bool
-snag_app_retry_allowed(const void *opaque)
-{
-    const struct app_state *app = opaque;
-
-    return app->session.retry_auto ? !strcmp(app->session.retry_auto, "on")
-                                   : app->config->retry_auto;
-}
-
-static bool
-turn_retry_available(const struct app_state *app, const struct turn_retry *retry)
-{
-    return snag_app_retry_allowed(app) && !retry->stop_retries && !app->turn_policy_stopped &&
-           !app->interrupt_requested && !app->input_closed &&
-           (snag_goals_status(&app->session) == SNAG_GOAL_ACTIVE ||
-               (snag_goals_status(&app->session) == retry->goal_status &&
-                   retry->attempts < retry->limit));
-}
-
-static int
-failure_notice(struct app_state *app, const char *message, bool recovering)
-{
-    uint64_t now = snag_monotonic_ms();
-    if ((snag_goals_status(&app->session) == SNAG_GOAL_ACTIVE || app->session.active_turn) &&
-        app->recovery_delay_ms && !strcmp(app->recovery_error, message) &&
-        now - app->recovery_notice_ms < 30000u)
-        return 0;
-    (void)snag_strcpy(app->recovery_error, sizeof(app->recovery_error), message);
-    app->recovery_notice_ms = now;
-    return snag_ui_text(&app->ui, recovering ? SNAG_UI_WARNING : SNAG_UI_ERROR, message);
-}
-
 static int
 app_error(struct app_state *app, const char *message)
 {
-    return failure_notice(app, message, false);
+    return snag_app_failure_notice(app, message, false);
 }
 static int list_row(void *opaque, const char *text, size_t len);
 static unsigned int list_columns(const struct app_state *app);
@@ -243,8 +190,9 @@ persist_session(struct app_state *app, char *error, size_t error_size)
     if (rc == 0) (void)refresh_metrics(app, false);
     return rc;
 }
-static int
-app_textf(struct app_state *app, enum snag_ui_operation operation, const char *fmt, ...)
+#define app_textf snag_app_textf
+int
+snag_app_textf(struct app_state *app, enum snag_ui_operation operation, const char *fmt, ...)
 {
     va_list ap;
     int rc;
@@ -1743,7 +1691,8 @@ render_status(struct app_state *app)
             : app->session.service_tier                             ? "OFF (standard requested)"
                                                                     : "OFF (provider default)",
             snag_app_retry_allowed(app) ? "ON" : "OFF",
-            app->session.retry_auto ? "session override" : "configuration", fallback_model(app),
+            app->session.retry_auto ? "session override" : "configuration",
+            snag_app_fallback_model(app),
             app->session.turn_fallback_active ? " (serving this API call)" : "", app->session.cwd,
             (unsigned long long)app->session.turn_count, app->session.pending_queue_count,
             app->session.pending_queue_count && !app->session.queue_armed ? " paused" : "",
@@ -2758,9 +2707,9 @@ strip_model_save_suffix(char *selector)
     return true;
 }
 
-static int
-resolve_fallback(struct app_state *app, const char *value, struct snag_model_selection *selected,
-    char *error, size_t error_size)
+int
+snag_app_resolve_fallback(struct app_state *app, const char *value,
+    struct snag_model_selection *selected, char *error, size_t error_size)
 {
     struct snag_model_capacity capacity;
     char cache_error[256] = {0};
@@ -2787,7 +2736,7 @@ change_fallback(struct app_state *app, const char *argument)
     struct snag_model_selection selected = {0};
 
     if (!argument)
-        return app_textf(app, SNAG_UI_HOST, "Fallback: %s%s", fallback_model(app),
+        return app_textf(app, SNAG_UI_HOST, "Fallback: %s%s", snag_app_fallback_model(app),
             app->session.turn_fallback_active ? " (serving this API call)" : "");
     if (!snag_strcpy(copy, sizeof(copy), argument))
         return app_error(app, "fallback selector is too long");
@@ -2796,7 +2745,7 @@ change_fallback(struct app_state *app, const char *argument)
     if (!strcmp(selector, "off")) {
         memcpy(value, "off", sizeof("off"));
     } else {
-        if (resolve_fallback(app, selector, &selected, error, sizeof(error)) < 0)
+        if (snag_app_resolve_fallback(app, selector, &selected, error, sizeof(error)) < 0)
             return app_error(app, error);
         char context[32] = "";
         if (selected.context_set) {
@@ -5221,8 +5170,8 @@ snag_app_close_active_processes(struct app_state *app, const char *turn_id, cons
 }
 /* Write an attributed goal's hold before closing the refused turn so owner
  * recovery can finish either boundary without issuing another request. */
-static int
-finish_policy_stop(struct app_state *app, const char *turn_id,
+int
+snag_app_finish_policy_stop(struct app_state *app, const char *turn_id,
     char *error, size_t error_size)
 {
     const struct snag_session *s = &app->session;
@@ -5246,38 +5195,6 @@ finish_policy_stop(struct app_state *app, const char *turn_id,
 }
 
 static int
-fail_turn(struct app_state *app, struct turn_retry *retry, const char *turn_id, const char *cause,
-    const char *class_name, const char *message, char *error, size_t error_size)
-{
-    if (app->turn_policy_stopped) {
-        bool attributed = app->session.active_goal_id[0] != '\0';
-        int stopped = finish_policy_stop(app, turn_id, error, error_size);
-        if (stopped < 0) return -1;
-        if (stopped > 0) {
-            retry->attributed_policy_stop = attributed;
-            return 0;
-        }
-    }
-    if (turn_retry_available(app, retry)) {
-        json_t *data = snag_app_turn_failed_data(turn_id, class_name, message);
-        if (snag_json_set_new(
-                data, "retry_attempts", json_integer((json_int_t)(retry->attempts + 1u))) < 0) {
-            json_decref(data);
-            return -1;
-        }
-        int rc = commit_event(app, "turn_recovery", data, error, error_size);
-        if (rc == 0) retry->pending = true;
-        return rc;
-    }
-    return snag_app_close_active_processes(app, turn_id, cause, false, error, error_size) < 0 ||
-                   commit_event(app, "turn_failed",
-                       snag_app_turn_failed_data(turn_id, class_name, message), error,
-                       error_size) < 0
-               ? -1
-               : 0;
-}
-
-static int
 interrupt_turn(struct app_state *app, const char *turn_id, const char *cause, bool user_interrupt,
     const char *origin, const char *reason, char *error, size_t error_size)
 {
@@ -5294,89 +5211,6 @@ interrupt_turn(struct app_state *app, const char *turn_id, const char *cause, bo
     return commit_event(app, "turn_interrupted",
         json_pack("{s:s,s:s,s:s}", "origin", origin, "reason", reason, "turn_id", id), error,
         error_size);
-}
-
-/* Only a failed turn attempt charges the durable recovery budget. Switching
- * to fallback or backing off within that call leaves the current count intact. */
-static int
-record_response_failure(struct app_state *app, uint64_t attempts, bool new_input,
-    const char *turn_id, const char *response_id, unsigned int cycle, const char *class_name,
-    const char *message, json_t *partial, unsigned int retry_count,
-    const struct snag_provider_failure *provider_failure, char *error, size_t error_size)
-{
-    if (!partial) partial = json_array();
-    json_t *data = json_pack("{s:s,s:I,s:s,s:O,s:s,s:I,s:s}", "class", class_name, "cycle",
-        (json_int_t)cycle, "message", message, "partial_public", partial, "response_id",
-        response_id, "retry_count", (json_int_t)retry_count, "turn_id", turn_id);
-    json_decref(partial);
-    if (data &&
-        (snag_json_set_new(data, "policy_stopped", json_boolean(app->turn_policy_stopped)) < 0 ||
-            snag_json_set_new(data, "turn_retry_attempts",
-                json_integer((json_int_t)attempts)) < 0 ||
-            snag_json_set_new(data, "new_input", json_boolean(new_input)) < 0)) {
-        json_decref(data);
-        data = NULL;
-    }
-    if (data && provider_failure &&
-        snag_provider_failure_classify(provider_failure).policy &&
-        snag_json_set_new(data, "policy",
-            json_pack("{s:s,s:s,s:s}", "code", provider_failure->code, "type",
-                provider_failure->type, "clarification_skipped",
-                provider_failure->clarification_skipped)) < 0) {
-        json_decref(data);
-        data = NULL;
-    }
-    if (!data) return snag_errorf(error, error_size, "cannot allocate response failure event");
-    return commit_event(app, "response_failed", data, error, error_size);
-}
-
-static int
-fail_response(struct app_state *app, struct turn_retry *retry, const char *turn_id,
-    const char *response_id, unsigned int cycle, const char *class_name, const char *message,
-    json_t *partial, unsigned int retry_count, const char *cause,
-    const struct snag_provider_failure *provider_failure, char *error, size_t error_size)
-{
-    return record_response_failure(app, retry->attempts + 1u, retry->new_input, turn_id,
-               response_id, cycle, class_name, message, partial, retry_count, provider_failure,
-               error, error_size) < 0 ||
-            fail_turn(app, retry, turn_id, cause, class_name, message, error, error_size) < 0
-        ? -1 : 0;
-}
-
-static int
-start_turn_fallback(struct app_state *app, struct turn_retry *retry, const char *turn_id,
-    const char *response_id, unsigned int cycle, unsigned int retry_count,
-    const struct snag_provider_failure *failure, char *error, size_t error_size)
-{
-    const struct snag_provider_failure_classification classification =
-        snag_provider_failure_classify(failure);
-    if (app->session.turn_fallback_active || failure->new_input || app->interrupt_requested ||
-        app->input_closed || app->model_switch_requested || app->control_requested ||
-        !classification.fallback ||
-        !strcmp(fallback_model(app), "off")) return 0;
-    struct snag_model_selection selected = {0};
-    char selection_error[256] = {0};
-    if (resolve_fallback(app, fallback_model(app), &selected, selection_error,
-            sizeof(selection_error)) < 0) {
-        if (app_warning(app, selection_error) < 0) return -1;
-        return 0;
-    }
-    json_t *partial = snag_app_partial_public_json(app);
-    if (!partial) return -1;
-    char message[256];
-    (void)snag_strcpy(message, sizeof(message), error[0] ? error : "provider response failed");
-    if (record_response_failure(app, retry->attempts, false, turn_id, response_id, cycle,
-            "provider", message, partial, retry_count, failure, error, error_size) < 0 ||
-        commit_event(app, "turn_fallback_started",
-            json_pack("{s:s,s:s,s:s,s:s,s:s,s:I}", "turn_id", turn_id,
-                "provider", selected.provider->name, "model", selected.model, "effort",
-                selected.effort, "context_mode", snag_context_mode_name(selected.context.mode),
-                "context_tokens", (json_int_t)selected.context.tokens), error, error_size) < 0)
-        return -1;
-    if (app_textf(app, SNAG_UI_HOST, "Fallback for this API call: %s/%s/%s (automatic)",
-            selected.provider->name, selected.model, selected.effort) < 0 ||
-        app_textf(app, SNAG_UI_HOST, "Primary request failed: %s", message) < 0) return -1;
-    return 1;
 }
 
 static int
@@ -5407,7 +5241,7 @@ recover_session(struct app_state *app, char *error, size_t error_size)
         return app_warning(app, "recovered deliberate turn cancellation");
     }
     bool attributed = session->active_goal_id[0] != '\0';
-    int stopped = finish_policy_stop(app, turn_id, error, error_size);
+    int stopped = snag_app_finish_policy_stop(app, turn_id, error, error_size);
     if (stopped < 0) return -1;
     if (stopped > 0) {
         if (!attributed && snag_app_goal_pause(app,
@@ -5869,43 +5703,6 @@ execute_calls(struct app_state *app, const char *turn_id, const struct snag_resp
 /* Return the command exit status after the durable transition. Pre-response
  * failures retain process ownership while a retry remains available. */
 static int
-finish_turn_failure(struct app_state *app, struct turn_retry *retry, const char *turn_id,
-    const char *cause, const char *class_name, const char *message, char *error, size_t error_size)
-{
-    int rc =
-        (cause || turn_retry_available(app, retry) || retry->attempts || app->session.process_count)
-            ? fail_turn(app, retry, turn_id, cause ? cause : "internal_failure", class_name,
-                  message, error, error_size)
-            : commit_event(app, "turn_failed",
-                  snag_app_turn_failed_data(turn_id, class_name, message), error, error_size);
-
-    (void)app_error(app, rc < 0 ? error : message);
-    return rc < 0 ? 3 : 4;
-}
-
-bool
-snag_app_wait_for_usage_limit(struct app_state *app)
-{
-    if (snag_goals_status(&app->session) != SNAG_GOAL_ACTIVE || !snag_app_retry_allowed(app))
-        return false;
-    /* Quota exhaustion can last until someone refills credit. Don't poll it
-     * at the short transport-retry cadence; retain any longer provider hint. */
-    if (app->recovery_delay_ms < 5000u) app->recovery_delay_ms = 5000u;
-    return true;
-}
-
-static int
-handle_usage_limit(struct app_state *app, struct turn_retry *retry, char *error, size_t size)
-{
-    if (snag_app_wait_for_usage_limit(app)) return 0;
-    char pause_error[256] = {0};
-    retry->stop_retries = true;
-    if (snag_app_goal_pause(app, "turn_stopped", pause_error, sizeof(pause_error)) < 0)
-        return snag_errorf(error, size, "%s", pause_error);
-    return 0;
-}
-
-static int
 finish_user_interrupt(struct app_state *app, const char *turn_id, char *error, size_t error_size)
 {
     if (interrupt_turn(
@@ -5918,15 +5715,14 @@ finish_user_interrupt(struct app_state *app, const char *turn_id, char *error, s
 }
 
 /* The caller owns the ordinary-turn budget; active goals have no ceiling. */
-static int
-turn_recovery_wait(struct app_state *app, struct turn_retry *retry)
+int
+snag_app_turn_recovery_wait(struct app_state *app, struct turn_retry *retry)
 {
     enum snag_goal_status initial_goal_status = snag_goals_status(&app->session);
     bool goal = initial_goal_status == SNAG_GOAL_ACTIVE;
     bool settings = retry->settings_invalid;
-    unsigned int delay = app->recovery_delay_ms ? app->recovery_delay_ms : 250u;
+    unsigned int delay = snag_app_recovery_delay(app, settings);
     uint64_t deadline = snag_monotonic_ms() + delay;
-    if (!settings) app->recovery_delay_ms = delay < 30000u / 2u ? delay * 2u : 30000u;
     app->recovery_wait = true;
     /* Retried requests remain steering targets during the backoff. */
     if (!app->execute &&
@@ -6338,6 +6134,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
          * durable pending steers have been admitted to this request, keeping
          * the edge set would spuriously interrupt or add an empty cycle. */
         if (!app->session.steering_deferred) app->steering_requested = false;
+        const char *fit_reason = "provider_rejection";
         bool fallback_call = app->session.turn_fallback_active;
         bool scoped_goal = snag_goal_scope_active(&app->session);
         bool minimal_rebased_request = app->session.context_rebase_seq > app->session.compact_seq &&
@@ -6350,30 +6147,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 app->session.compact_id)) {
             apply_capacity_ceiling(app, app->turn_provider, app->turn_model, &app->turn_capacity);
             if (!minimal_rebased_request && !fallback_call && !app->history_recovery_rebase) {
-                bool compacted = false;
-                int compact_rc = snag_app_compact_for_capacity(app, "provider_rejection",
-                    &credential, &compacted, error, sizeof(error));
-                if (compact_rc == 1 && (app->steering_requested ||
-                        app->control_requested || app->model_switch_requested))
-                    goto steered_before_response;
-                if (compact_rc == 2 && app->interrupt_requested) goto user_interrupted;
-                if (compaction_unavailable(compact_rc)) {
-                    skip_proactive_compaction = true;
-                    if (app_warning(app,
-                            "native compaction unavailable; recovering from durable history") < 0)
-                        goto output_fail;
-                }
-                if (compact_rc != 0 && !compaction_use_history(compact_rc)) {
-                    if (app->compaction_bounded) retry->stop_retries = true;
-                    result = finish_turn_failure(app, retry, turn_id, NULL, "context",
-                        error[0] ? error : "capacity recovery compaction failed",
-                        error, sizeof(error));
-                    goto out;
-                }
-                if (compacted) {
-                    compacted_before_response = true;
-                    goto rebuild_request;
-                }
+                goto fit_rejected_context;
             }
             if (fallback_call) {
                 fallback_history_only = true;
@@ -6386,7 +6160,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         error[0] = '\0';
         if (!steering || snag_random_id(response_id) < 0) {
             if (app->interrupt_requested) goto user_interrupted;
-            result = finish_turn_failure(app, retry, turn_id, NULL, "context",
+            result = snag_app_finish_turn_failure(app, retry, turn_id, NULL, "context",
                 error[0] ? error : "response context projection failed", error, sizeof(error));
             goto out;
         }
@@ -6415,40 +6189,15 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 app->history_recovery_rebase = true;
                 goto rebuild_request;
             }
-            if (request_oversized && !pure_history_recovery) {
-                /* Each checkpoint advances durable coverage. Rebuild and fit
-                 * the uncovered tail before submitting an ordinary response. */
-                bool compacted = false;
-                int compact_rc = snag_app_compact_for_capacity(app, "hard_budget",
-                    &credential, &compacted, error, sizeof(error));
-                if (compact_rc == 1 && (app->steering_requested ||
-                        app->control_requested || app->model_switch_requested))
-                    goto steered_before_response;
-                if (compact_rc == 2 && app->interrupt_requested) goto user_interrupted;
-                if (compaction_unavailable(compact_rc)) {
-                    skip_proactive_compaction = true;
-                    if (app_warning(app,
-                            "native compaction unavailable; recovering from durable history") < 0)
-                        goto output_fail;
-                }
-                if (compact_rc == 0 || compaction_use_history(compact_rc)) {
-                    if (compacted) {
-                        compacted_before_response = true;
-                    } else {
-                        app->history_orientation = SNAG_HISTORY_ORIENTATION_RECOVERY;
-                        app->history_recovery_rebase = true;
-                    }
-                    goto rebuild_request;
-                }
-                if (app->compaction_bounded) retry->stop_retries = true;
-            } else if (request_oversized) {
+            if (request_oversized && !pure_history_recovery) goto fit_hard_context;
+            if (request_oversized) {
                 /* Even the current-turn recovery envelope cannot fit. Repeating
                  * the identical local projection cannot make progress. */
                 retry->stop_retries = true;
             }
             if (snag_goals_status(&app->session) == SNAG_GOAL_ACTIVE)
                 app->history_orientation = SNAG_HISTORY_ORIENTATION_RECOVERY;
-            result = finish_turn_failure(app, retry, turn_id, NULL, "context",
+            result = snag_app_finish_turn_failure(app, retry, turn_id, NULL, "context",
                 error[0] ? error : "response context projection failed", error, sizeof(error));
             goto out;
         }
@@ -6465,46 +6214,13 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 fallback_history_only = true;
                 goto rebuild_request;
             }
-            if (!pure_history_recovery) {
-                bool compacted = false;
-                int compact_rc = snag_app_compact_for_capacity(app, "hard_budget",
-                    &credential, &compacted, error, sizeof(error));
-                if (compact_rc == 1 && (app->steering_requested ||
-                        app->control_requested || app->model_switch_requested))
-                    goto steered_before_response;
-                if (compact_rc == 2 && app->interrupt_requested) goto user_interrupted;
-                if (compaction_unavailable(compact_rc)) {
-                    skip_proactive_compaction = true;
-                    if (app_warning(app,
-                            "native compaction unavailable; recovering from durable history") < 0)
-                        goto output_fail;
-                }
-                if (compact_rc != 0 && !compaction_use_history(compact_rc)) {
-                    if (app->compaction_bounded) retry->stop_retries = true;
-                    result = finish_turn_failure(app, retry, turn_id, NULL, "context",
-                        error[0] ? error : "input-token count recovery compaction failed",
-                        error, sizeof(error));
-                    goto out;
-                }
-                if (compacted) {
-                    compacted_before_response = true;
-                    goto rebuild_request;
-                }
-                app->history_orientation = SNAG_HISTORY_ORIENTATION_RECOVERY;
-                app->history_recovery_rebase = true;
-                goto rebuild_request;
-            }
-            result = finish_turn_failure(app, retry, turn_id, NULL, "context",
+            if (!pure_history_recovery) goto fit_hard_context;
+            result = snag_app_finish_turn_failure(app, retry, turn_id, NULL, "context",
                 "input-token counter rejected the minimal recovery request", error, sizeof(error));
             goto out;
         }
         if (provider_rc != 0 && provider_rc != SNAG_APP_COUNT_SKIPPED) {
-            if (provider_rc == SNAG_PROVIDER_USAGE_LIMIT &&
-                handle_usage_limit(app, retry, error, sizeof(error)) < 0)
-                goto fail;
-            result = finish_turn_failure(app, retry, turn_id, NULL, "provider",
-                error[0] ? error : "input-token count failed", error, sizeof(error));
-            goto out;
+            goto preflight_failure;
         }
         if (app->irc_urgent.len || (app->irc_sleep_released && app->irc_background.len))
             goto rebuild_request;
@@ -6531,7 +6247,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                     "minimal recovery request input count %llu (%s) exceeds hard budget %llu",
                     (unsigned long long)projection.input_tokens_bound, count_method,
                     (unsigned long long)app->turn_capacity.hard_input_tokens);
-                result = finish_turn_failure(
+                result = snag_app_finish_turn_failure(
                     app, retry, turn_id, NULL, "context", failure, error, sizeof(error));
                 goto out;
             }
@@ -6556,6 +6272,10 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 goto steered_before_response;
             }
             if (compact_rc == 2 && app->interrupt_requested) goto user_interrupted;
+            if (snag_provider_preflight_handled(compact_rc)) {
+                provider_rc = compact_rc;
+                goto preflight_failure;
+            }
             /* A soft threshold need not discard restored history. Let the
              * selected model try it, and recover only on actual overflow. */
             if (compact_rc == SNAG_APP_COMPACT_REBASE && !over_hard && !repeated_rejection) {
@@ -6582,11 +6302,15 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                     goto output_fail;
                 compact_rc = 0;
             }
+            if (compact_rc == SNAG_PROVIDER_COMPACT_BUSY) {
+                provider_rc = SNAG_PROVIDER_OVERLOADED;
+                goto preflight_failure;
+            }
             if (compact_rc != 0) {
                 /* The consecutive-failure bound is terminal for this turn:
                  * retrying would only fail again until new input clears it. */
                 if (app->compaction_bounded) retry->stop_retries = true;
-                result = finish_turn_failure(app, retry, turn_id, NULL,
+                result = snag_app_finish_turn_failure(app, retry, turn_id, NULL,
                     (over_hard || repeated_rejection) ? "context" : "provider",
                     error[0] ? error : "pre-response compaction failed", error, sizeof(error));
                 goto out;
@@ -6605,7 +6329,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             strcmp(rejected_request_hash, projection.create_request.sha256) == 0) {
             static const char failure[] =
                 "capacity recovery produced an identical provider request";
-            result = finish_turn_failure(
+            result = snag_app_finish_turn_failure(
                 app, retry, turn_id, NULL, "context", failure, error, sizeof(error));
             goto out;
         }
@@ -6657,8 +6381,8 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             json_t *partial = json_array();
             static const char failure[] = "request diagnostics could not be rendered";
             if (!partial ||
-                fail_response(app, retry, turn_id, response_id, cycle, "output", failure, partial,
-                    0u, "output_failure", NULL, error, sizeof(error)) < 0) {
+                snag_app_fail_response(app, retry, turn_id, response_id, cycle, "output",
+                    failure, partial, 0u, "output_failure", NULL, error, sizeof(error)) < 0) {
                 report_message =
                     error[0] ? error : "diagnostic output failure could not be persisted";
                 goto fail;
@@ -6677,8 +6401,6 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             sizeof(error), &provider_retry_count);
         app->provider_request_ready = false;
         if (snag_app_provider_activity(app, false) < 0) goto fail;
-        if (provider_rc < 0 && provider_failure.retry_after_ms > app->recovery_delay_ms)
-            app->recovery_delay_ms = provider_failure.retry_after_ms;
         if (provider_rc == 0) {
             int control_rc = snag_app_active_input_pump(app, 0u);
             if (control_rc != 0) provider_rc = control_rc;
@@ -6714,10 +6436,8 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             if (steered || controlled) continue;
             goto user_interrupted;
         }
-        const struct snag_provider_failure_classification classification =
-            snag_provider_failure_classify(&provider_failure);
         if (provider_failure.output_correction != SNAG_OUTPUT_CORRECTION_NONE &&
-            !classification.policy && !app->stream_failed) {
+            !app->stream_failed) {
             static const char repeated[] =
                 "assistant output remained invalid after one model-facing correction";
             const char *correction =
@@ -6753,51 +6473,29 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 continue;
             }
         }
-        if (classification.policy && !provider_failure.clarification_skipped[0])
-            (void)snag_strcpy(provider_failure.clarification_skipped,
-                sizeof(provider_failure.clarification_skipped), "terminal_policy");
-        if (provider_rc < 0 && !app->stream_failed) {
-            int fallback_rc = start_turn_fallback(app, retry, turn_id, response_id, cycle,
-                provider_retry_count, &provider_failure, error, sizeof(error));
-            if (fallback_rc < 0) goto fail;
-            if (fallback_rc > 0) {
+        if (provider_rc < 0 || app->stream_failed) {
+            bool can_refit = !pure_history_recovery &&
+                strcmp(rejected_request_hash, projection.create_request.sha256);
+            enum snag_call_action action = snag_app_recover_call(app, retry, turn_id,
+                response_id, cycle, provider_retry_count, &provider_failure, &graph,
+                can_refit, &result, error, sizeof(error));
+            switch (action) {
+            case SNAG_CALL_ERROR:
+                goto fail;
+            case SNAG_CALL_FINISHED:
+                goto out;
+            case SNAG_CALL_INTERRUPT:
+                goto user_interrupted;
+            case SNAG_CALL_FALLBACK:
                 fallback = FALLBACK_PREPARE;
                 continue;
-            }
-        }
-        if (provider_rc < 0 || app->stream_failed) {
-            bool capacity_failure = provider_rc < 0 && classification.capacity;
-            if (!app->stream_failed && !provider_failure.new_input && classification.usage_limit &&
-                handle_usage_limit(app, retry, error, sizeof(error)) < 0)
-                goto fail;
-            bool replay_safe = capacity_failure && !app->stream_failed &&
-                               !provider_failure.new_input && app->partial_count == 0u &&
-                               graph.count == 0u && !app->stream_item_seen;
-            const char *class_name = app->stream_failed
-                                         ? (app->stream_errno == EPROTO         ? "protocol"
-                                               : app->stream_errno == EOVERFLOW ? "resource"
-                                                                                : "output")
-                                     : capacity_failure ? "context"
-                                                        : "provider";
-            int exit_status = app->stream_failed && strcmp(class_name, "output") == 0 ? 6 : 4;
-            char failure[512];
-            json_t *partial;
-            if (!app->stream_failed && classification.policy) {
-                (void)snprintf(failure, sizeof(failure),
-                    "%s The request was not retried or sent to another model. "
-                    "The refused turn is closed.%s%s",
-                    classification.refusal ? classification.refusal
-                                           : "The provider refused this request under its policy.",
-                    error[0] ? " Provider detail: " : "", error[0] ? error : "");
-            } else {
-                (void)snprintf(failure, sizeof(failure), "%s",
-                    app->stream_failed
-                        ? (app->stream_error[0] ? app->stream_error
-                                                : "assistant output could not be delivered")
-                        : (error[0] ? error : "provider response failed"));
-            }
-            if (replay_safe && !pure_history_recovery &&
-                strcmp(rejected_request_hash, projection.create_request.sha256)) {
+            case SNAG_CALL_REPEAT:
+                if (fallback_call) {
+                    fallback = FALLBACK_READY;
+                    fallback_history_only = sent_with_fallback_history_only;
+                }
+                continue;
+            case SNAG_CALL_REFIT: {
                 const struct snag_input_observation *previous = &app->session.capacity_rejection;
                 bool rejected_before = snag_input_observation_matches(previous,
                     app->turn_provider->name, app->turn_model, app->turn_effort,
@@ -6831,83 +6529,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 }
                 continue;
             }
-            partial = snag_app_partial_public_json(app);
-            if (!partial) {
-                report_message = "failed response prefix could not be retained";
-                goto fail;
             }
-            /* Fresh queued/chat input keeps its existing failed-request handoff. */
-            retry->new_input = !app->stream_failed && provider_failure.new_input;
-            if (!provider_failure.new_input && classification.policy)
-                app->turn_policy_stopped = SNAG_POLICY_STOP_PROVIDER;
-            if (!app->stream_failed && provider_failure.new_input &&
-                snag_goals_status(&app->session) != SNAG_GOAL_ACTIVE)
-                retry->limit = retry->attempts;
-            /* Keep the same call pending only when the last transport attempt
-             * was safe to retry. The primary may have failed differently. */
-            if (fallback_call && classification.fallback && provider_failure.retryable &&
-                !retry->new_input && !app->stream_failed && !app->stream_item_seen &&
-                !app->partial_count && !graph.count && snag_app_retry_allowed(app)) {
-                if (record_response_failure(app, retry->attempts, false, turn_id, response_id,
-                        cycle, "provider", failure, partial, provider_retry_count,
-                        &provider_failure, error, sizeof(error)) < 0)
-                    goto fail;
-                (void)failure_notice(app, "Fallback unavailable; retrying the pending call", true);
-                int wait_rc = turn_recovery_wait(app, retry);
-                if (wait_rc < 0) goto fail;
-                if (wait_rc == 2) goto user_interrupted;
-                if (wait_rc == 0) {
-                    if (commit_event(app, "turn_recovery",
-                            snag_app_turn_failed_data(turn_id, "provider",
-                                "Retrying the pending fallback call."),
-                            error, sizeof(error)) < 0)
-                        goto fail;
-                    fallback = FALLBACK_READY;
-                    fallback_history_only = sent_with_fallback_history_only;
-                    continue;
-                }
-                retry->stop_retries = true;
-                const char *reason = wait_rc == 3 ? "Automatic retry disabled."
-                                                   : "Fallback retry stopped.";
-                if (fail_turn(app, retry, turn_id, "provider_failure", "provider", reason,
-                        error, sizeof(error)) < 0)
-                    goto fail;
-                result = 4;
-                goto out;
-            }
-            /* A repeated identical provider rejection would replay byte-identically:
-             * stop the turn instead of burning the whole budget on it. */
-            if (!provider_failure.new_input &&
-                !classification.policy && !capacity_failure &&
-                !app->stream_failed && snag_goals_status(&app->session) != SNAG_GOAL_ACTIVE &&
-                provider_failure.output_correction == SNAG_OUTPUT_CORRECTION_NONE &&
-                (provider_failure.code[0] || provider_failure.type[0]) &&
-                !snag_provider_failure_retryable(0, provider_failure.code, provider_failure.type)) {
-                if (!strcmp(retry->last_failure_code, provider_failure.code) &&
-                    !strcmp(retry->last_failure_type, provider_failure.type) &&
-                    !strcmp(retry->last_failure_message, provider_failure.message))
-                    retry->limit = retry->attempts;
-                else {
-                    (void)snag_strcpy(retry->last_failure_code, sizeof(retry->last_failure_code),
-                        provider_failure.code);
-                    (void)snag_strcpy(retry->last_failure_type, sizeof(retry->last_failure_type),
-                        provider_failure.type);
-                    (void)snag_strcpy(retry->last_failure_message,
-                        sizeof(retry->last_failure_message), provider_failure.message);
-                }
-            }
-            if (fail_response(app, retry, turn_id, response_id, cycle, class_name, failure, partial,
-                    provider_retry_count,
-                    app->stream_failed
-                        ? (app->stream_errno == EPROTO ? "protocol_failure" : "output_failure")
-                        : "provider_failure",
-                    &provider_failure, error, sizeof(error)) < 0) {
-                goto fail;
-            }
-            (void)failure_notice(app, failure, retry->pending && !retry->new_input);
-            result = !app->stream_failed && provider_failure.new_input ? SNAG_APP_INPUT_READY
-                                                                       : exit_status;
-            goto out;
         }
         if (!app->execute) {
             int input_rc = snag_app_active_input_pump(app, 0u);
@@ -6952,8 +6574,9 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 report_message = "invalid response prefix could not be retained";
                 goto fail;
             }
-            if (fail_response(app, retry, turn_id, response_id, cycle, "protocol", failure, partial,
-                    provider_retry_count, "protocol_failure", NULL, error, sizeof(error)) < 0) {
+            if (snag_app_fail_response(app, retry, turn_id, response_id, cycle, "protocol",
+                failure, partial, provider_retry_count, "protocol_failure", NULL, error,
+                    sizeof(error)) < 0) {
                 goto fail;
             }
             (void)app_error(app, failure);
@@ -7054,8 +6677,8 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                                       ? decision.message
                                       : "provider response contained conflicting actions";
             if (terminalize_pending(app, turn_id, "protocol_conflict", error, sizeof(error)) < 0 ||
-                fail_turn(app, retry, turn_id, "protocol_failure", "protocol", message, error,
-                    sizeof(error)) < 0) {
+                snag_app_fail_turn(app, retry, turn_id, "protocol_failure", "protocol",
+                    message, error, sizeof(error)) < 0) {
                 goto fail;
             }
             (void)app_error(app, message);
@@ -7064,7 +6687,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         }
         if (decision.outcome == SNAG_GRAPH_REFUSAL && app->session.active_goal_id[0]) {
             app->turn_policy_stopped = SNAG_POLICY_STOP_REFUSAL;
-            if (fail_turn(app, retry, turn_id, "provider_failure", "provider",
+            if (snag_app_fail_turn(app, retry, turn_id, "provider_failure", "provider",
                     "The response refused this goal turn.", error, sizeof(error)) < 0)
                 goto fail;
             result = 4;
@@ -7093,8 +6716,8 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 if (wait_rc == 0) continue;
             }
             const char *message = SNAG_UNSETTLED_COMMANDS_MESSAGE;
-            if (fail_turn(app, retry, turn_id, "protocol_failure", "protocol", message, error,
-                    sizeof(error)) < 0)
+            if (snag_app_fail_turn(app, retry, turn_id, "protocol_failure", "protocol",
+                message, error, sizeof(error)) < 0)
                 (void)app_error(app, error);
             else
                 (void)app_error(app, message);
@@ -7102,11 +6725,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             goto out;
         }
         if (decision.outcome == SNAG_GRAPH_CALLS || decision.outcome == SNAG_GRAPH_FINAL) {
-            retry->attempts = 0u;
-            retry->last_failure_code[0] = '\0';
-            retry->last_failure_type[0] = '\0';
-            retry->last_failure_message[0] = '\0';
-            app->recovery_delay_ms = 0u;
+            snag_app_retry_progress(app, retry);
         }
         if (app->networked && !app->session.active_read_only && !app->session.steering_deferred &&
             snag_app_irc_replies_pending(app) && !app->session.irc_reply_reminded &&
@@ -7209,8 +6828,56 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         {
             const char *message =
                 decision.message ? decision.message : "provider response was not actionable";
-            result = finish_turn_failure(
+            result = snag_app_finish_turn_failure(
                 app, retry, turn_id, "protocol_failure", "protocol", message, error, sizeof(error));
+            goto out;
+        }
+    fit_hard_context:
+        fit_reason = "hard_budget";
+    fit_rejected_context: {
+        /* Every checkpoint advances durable coverage. Rebuild the tail before
+         * sending the response, or rebase when no complete group fits. */
+        bool compacted = false;
+        provider_rc = snag_app_compact_for_capacity(app, fit_reason, &credential,
+            &compacted, error, sizeof(error));
+        if (provider_rc == 1 && (app->steering_requested || app->control_requested ||
+                app->model_switch_requested)) {
+            goto steered_before_response;
+        }
+        if (provider_rc == 2 && app->interrupt_requested) goto user_interrupted;
+        if (snag_provider_preflight_handled(provider_rc)) goto preflight_failure;
+        if (compaction_unavailable(provider_rc)) {
+            skip_proactive_compaction = true;
+            if (app_warning(app,
+                    "native compaction unavailable; recovering from durable history") < 0) {
+                goto output_fail;
+            }
+        }
+        if (provider_rc != 0 && !compaction_use_history(provider_rc)) {
+            if (app->compaction_bounded) retry->stop_retries = true;
+            result = snag_app_finish_turn_failure(app, retry, turn_id, NULL, "context",
+                error[0] ? error : "capacity recovery compaction failed", error, sizeof(error));
+            goto out;
+        }
+        if (compacted) {
+            compacted_before_response = true;
+        } else {
+            app->history_orientation = SNAG_HISTORY_ORIENTATION_RECOVERY;
+            app->history_recovery_rebase = true;
+        }
+        goto rebuild_request;
+    }
+    preflight_failure:
+        switch (snag_app_recover_preflight(app, retry, turn_id, provider_rc, error,
+                    sizeof(error))) {
+        case SNAG_CALL_REPEAT:
+            goto rebuild_request;
+        case SNAG_CALL_INTERRUPT:
+            goto user_interrupted;
+        case SNAG_CALL_ERROR:
+            goto fail;
+        default:
+            result = 4;
             goto out;
         }
     steered_before_response:
@@ -7220,7 +6887,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
     }
     {
         static const char message[] = "response-cycle counter exhausted";
-        result = finish_turn_failure(
+        result = snag_app_finish_turn_failure(
             app, retry, turn_id, "internal_failure", "resource", message, error, sizeof(error));
     }
     goto out;
@@ -7377,7 +7044,7 @@ run_tracked_turn(struct app_state *app, const char *prompt, const struct snag_qu
             if (strcmp(current->text, retained)) {
                 char *updated = snag_strdup_checked(current->text, SNAG_MAX_QUEUED_TEXT);
                 if (!updated) {
-                    int wait_rc = turn_recovery_wait(app, &retry);
+                    int wait_rc = snag_app_turn_recovery_wait(app, &retry);
                     if (wait_rc) {
                         rc = wait_rc < 0 ? 3 : 1;
                         break;
@@ -7418,8 +7085,7 @@ run_tracked_turn(struct app_state *app, const char *prompt, const struct snag_qu
         }
         bool goal = snag_goals_status(&app->session) == SNAG_GOAL_ACTIVE &&
             snag_app_retry_allowed(app);
-        /* Don't retry a terminal failure. A credit-limited active goal stays
-         * on this turn and follows the ordinary cancellable recovery wait. */
+        /* Pending calls were recovered in place, before ordinary turn recovery. */
         if (app->turn_policy_stopped || retry.stop_retries ||
             (retry.settings_invalid && app->execute) ||
             (!retry.settings_invalid && !goal && !retry.pending) || app->input_closed ||
@@ -7427,14 +7093,15 @@ run_tracked_turn(struct app_state *app, const char *prompt, const struct snag_qu
             (rc == SNAG_APP_INPUT_READY && !app->session.active_turn))
             break;
         if (!goal && !retry.settings_invalid) ++retry.attempts;
-        int wait_rc = turn_recovery_wait(app, &retry);
+        int wait_rc = snag_app_turn_recovery_wait(app, &retry);
         if (wait_rc < 0) {
             rc = 3;
             break;
         }
         if (wait_rc == 3) {
             char error[256] = {0};
-            rc = fail_turn(app, &retry, app->session.active_turn_id, "retry_disabled", "internal",
+            rc = snag_app_fail_turn(app, &retry, app->session.active_turn_id, "retry_disabled",
+                "internal",
                      "Automatic retry disabled; use /retry to continue.", error, sizeof(error)) < 0
                      ? 3
                      : 4;
@@ -7486,7 +7153,7 @@ run_tracked_turn(struct app_state *app, const char *prompt, const struct snag_qu
                 if (!repair) break;
                 (void)app_error(app, error);
                 if (!goal) break;
-                int wait_rc = turn_recovery_wait(app, &retry);
+                int wait_rc = snag_app_turn_recovery_wait(app, &retry);
                 if (wait_rc < 0) {
                     rc = 3;
                     break;

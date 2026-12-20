@@ -231,7 +231,10 @@ A failed active goal keeps its status and requires explicit `/retry` or new work
 view commands and enabling retry alone do not restart its failed turn.
 
 `[agent] max_turn_retries` defaults to five additional attempts; zero disables
-ordinary turn recovery while preserving short transport retries. Capture the
+ordinary turn recovery while preserving short transport and pending-call retries.
+Overload and usage-limit retries have independent limits on any turn, including
+goals. Both default to unlimited. See [provider recovery](architecture.md).
+Capture the ordinary
 limit at logical turn start. A successful actionable response resets consecutive
 failure attempts; a new prompt or manual `/retry` starts a fresh budget. Emit
 `turn_failed` and its hint after exhaustion or disabling. When retry is enabled,

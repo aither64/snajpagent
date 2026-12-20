@@ -77,9 +77,12 @@ An explicit saved resume hook runs once when a new owner resumes the session.
 ### Keep working, or leave and come back
 
 Automatic retry defaults on. `/retry auto` reports its state; `/retry auto on|off`
-sets it; `[agent] retry_auto` sets the default. Failed turns retry five times,
-configurable with `max_turn_retries`. With automatic retry enabled, goals retry
-ordinary errors indefinitely; policy stops pause them.
+sets it; `[agent] retry_auto` sets the default. Ordinary failures retry five
+times (`max_turn_retries`). Overload and exhausted credit keep a safe call on
+its current model, including fallback. Both waits default to unlimited. Set
+`max_turn_retries_overloaded` or `max_turn_retries_overlimit` to a positive
+number to cap that class. Ctrl-C cancels the wait. Active goals retry ordinary
+errors indefinitely; policy stops hold the affected goal.
 
 A final answer ends the turn; a goal continues work:
 

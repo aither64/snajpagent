@@ -20,17 +20,29 @@ struct snag_provider_failure {
     enum snag_output_correction output_correction;
     char clarification_skipped[128];
     bool new_input;
-    bool retryable; /* Last transport attempt exhausted retries without unsafe activity. */
+    /* The final attempt was safe to repeat, but used up the short transport budget. */
+    bool transport_retries_exhausted;
+    bool retry_unsafe;
     uint32_t retry_after_ms;
 };
 
-struct snag_provider_failure_classification {
-    bool policy;
-    bool capacity;
-    bool usage_limit;
-    bool fallback;
-    const char *refusal;
+enum snag_failure_kind {
+    SNAG_FAILURE_OTHER,
+    SNAG_FAILURE_POLICY,
+    SNAG_FAILURE_CONTEXT,
+    SNAG_FAILURE_OVERLIMIT,
+    SNAG_FAILURE_OVERLOADED,
+    SNAG_FAILURE_TRANSIENT,
+    SNAG_FAILURE_ACCESS
 };
+
+struct snag_provider_failure_classification {
+    enum snag_failure_kind kind;
+    const char *refusal;
+    bool transport_retry;
+};
+
+const char *snag_provider_refusal(const char *name);
 
 /* Text fragments are borrowed for the call. A NULL text with zero length closes
  * the message after its first validated completion snapshot; it adds no text. */

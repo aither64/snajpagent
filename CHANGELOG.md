@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+- Keep pending calls on their current provider during overload or credit
+  exhaustion. Set `[agent] max_turn_retries_overloaded` and
+  `max_turn_retries_overlimit` independently. Both default to 0 (unlimited).
+
+- Retain the model discovery connection across nested requests.
+
 - Keep retries from growing with provider-private reasoning from responses that
   produced no user-visible output or tool call. This also applies after resume.
 

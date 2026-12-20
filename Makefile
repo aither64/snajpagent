@@ -316,10 +316,12 @@ tests/test_clipboard:
 	$(CC) $(CPPFLAGS) $(JANSSON_CFLAGS) $(CFLAGS) $(LDFLAGS) -Isrc \
 		-o $@ $(filter %.c,$^) $(LDLIBS) $(CLIPBOARD_TEST_LIBS)
 
-tests/test_responses: $(PLATFORM_SRC) src/json.c src/sse.c src/responses.c src/media.c src/turn.c \
-		tests/test_responses.c src/base.h src/fs.h src/term_host.h src/wake.h src/net.h src/json.h src/sse.h src/responses.h src/turn.h
+tests/test_responses: $(COMMON_OBJ) tests/test_responses.c $(HEADERS)
+tests/test_provider_retry: $(COMMON_OBJ) tests/test_provider_retry.c $(HEADERS)
 
-tests/test_provider_retry: src/provider_retry.c tests/test_provider_retry.c src/provider_retry.h
+tests/test_responses tests/test_provider_retry:
+	$(CC) $(CPPFLAGS) $(JANSSON_CFLAGS) $(CURL_CFLAGS) $(CFLAGS) $(LDFLAGS) -Isrc \
+		-o $@ $(filter %.c %.o,$^) $(LDLIBS) $(CURL_LIBS)
 
 tests/test_audio_backend: tests/test_audio_backend.c src/audio_device.c src/audio_record.inc \
 		src/miniaudio.c src/pcm.c src/base.c src/base64.c src/platform.c src/secret_source.c $(HEADERS)
@@ -445,13 +447,13 @@ tests/test_store: src/app_resume.c src/cli.c tests/test_resume_preferences.c $(H
 
 tests/test_context tests/test_store tests/test_tools tests/test_turn: tests/checked_json.h
 
-tests/test_base tests/test_sse tests/test_provider_retry tests/test_upload_wire:
+tests/test_base tests/test_sse tests/test_upload_wire:
 	$(CC) $(CPPFLAGS) $(JANSSON_CFLAGS) $(CFLAGS) $(LDFLAGS) -Isrc -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/test_metrics:
 	$(CC) $(CPPFLAGS) $(JANSSON_CFLAGS) $(CFLAGS) $(LDFLAGS) -Isrc -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/test_irc tests/test_credential tests/test_instructions tests/test_skills tests/test_store_record $(filter-out tests/test_session_draft tests/test_vm_terminal_wire tests/test_vm_classic_state,$(VM_TEST_BIN)) tests/test_rules tests/test_wire tests/test_responses tests/test_context tests/test_model_cache tests/test_render tests/test_turn tests/test_write:
+tests/test_irc tests/test_credential tests/test_instructions tests/test_skills tests/test_store_record $(filter-out tests/test_session_draft tests/test_vm_terminal_wire tests/test_vm_classic_state,$(VM_TEST_BIN)) tests/test_rules tests/test_wire tests/test_context tests/test_model_cache tests/test_render tests/test_turn tests/test_write:
 	$(CC) $(CPPFLAGS) $(JANSSON_CFLAGS) $(CFLAGS) $(LDFLAGS) -Isrc \
 		-o $@ $(filter %.c %.o,$^) $(LDLIBS)
 

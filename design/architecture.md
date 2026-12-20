@@ -342,6 +342,12 @@ and legacy unbound compact records retain their existing behavior. The private
 0600 journal retains plaintext reasoning when supplied by the provider. Display/history and redacted protocol traces
 omit reasoning payloads, while token usage remains available.
 
+Read `provider_errors[]` in `src/provider_retry.c` across a row to see what
+happens on the primary, on fallback, and during counting or compaction.
+`error_aliases[]` maps provider spellings to those rows. `classify` resolves
+conflicting codes, types and HTTP status. `choose_action` checks whether the
+selected action is safe, and `reserve_retry` enforces the applicable limit.
+
 Structured non-2xx and SSE failures retain their bounded provider code/type,
 message, and integral capacity details. The shared provider request loop retries
 known transient failures at most twice, never policy/denied-access/quota or unknown
@@ -387,10 +393,12 @@ fallback-start event commits, the loop retains that selection through preparatio
 and consumes the override at `response_started`. Before the next call,
 `turn_model_changed` restores primary preferences, including when model identities
 match but context windows differ. Resume also restores primary before sending.
-The transport reports whether its last attempt exhausted retries on a
-retryable failure. With automatic retry enabled and no output or activity,
-that signal keeps the same fallback pending with cancellable backoff and
-no attempt limit. The primary error need not match. Switching routes and
+Overload and account limits keep an inactive request on its serving model.
+`max_turn_retries_overloaded` and `max_turn_retries_overlimit` count paced
+retries independently. Zero means unlimited. These in-memory counts reset on
+actionable progress or restart. Other safe transient fallback failures keep
+the call pending when the transport exhausts its short retries and automatic
+retry is enabled. The primary error need not match. Switching routes and
 retrying the pending call journal the existing turn retry count. Only a
 failed turn attempt consumes that budget. Policy stops remain terminal.
 Each separate primary call

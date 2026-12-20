@@ -9,66 +9,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum refusal_family {
-    REFUSAL_FAMILY_CYBER,
-    REFUSAL_FAMILY_MISALIGNMENT,
-    REFUSAL_FAMILY_CONTENT_FILTER,
-    REFUSAL_FAMILY_CONTENT_POLICY,
-    REFUSAL_FAMILY_SAFETY,
-    REFUSAL_FAMILY_MODERATION,
-    REFUSAL_FAMILY_POLICY,
-};
-
-struct refusal_alias {
-    const char *name;
-    enum refusal_family family;
-};
-
-/* Deliberately file-scope even where used once. Keep these tables here;
- * inlining or removing them requires explicit operator authorization.
- * Named aliases and provider-specific policy families are terminal. */
-static const struct refusal_alias refusal_aliases[] = {
-    {"cyber_policy", REFUSAL_FAMILY_CYBER},
-    {"content_filter", REFUSAL_FAMILY_CONTENT_FILTER},
-    {"content_policy_violation", REFUSAL_FAMILY_CONTENT_POLICY},
-    {"misalignment_policy_violation", REFUSAL_FAMILY_MISALIGNMENT},
-    {"policy_violation", REFUSAL_FAMILY_POLICY},
-    {"safety_violation", REFUSAL_FAMILY_SAFETY},
-    {"moderation_blocked", REFUSAL_FAMILY_MODERATION},
-    {"prohibited_content", REFUSAL_FAMILY_CONTENT_POLICY},
-    {"unsafe_content", REFUSAL_FAMILY_CONTENT_POLICY},
-    {"responsible_ai_policy", REFUSAL_FAMILY_POLICY},
-    {"safety_filter", REFUSAL_FAMILY_SAFETY},
-    {"blocked_by_policy", REFUSAL_FAMILY_POLICY},
-};
-
-static const char *const refusal_descriptions[] = {
-    [REFUSAL_FAMILY_CYBER] = "The provider's cyber-safety policy blocked this request.",
-    [REFUSAL_FAMILY_MISALIGNMENT] =
-        "The provider's safety system flagged this request as potentially misaligned.",
-    [REFUSAL_FAMILY_CONTENT_FILTER] = "The provider's content filter blocked this request.",
-    [REFUSAL_FAMILY_CONTENT_POLICY] = "The provider's content policy blocked this request.",
-    [REFUSAL_FAMILY_SAFETY] = "The provider's safety policy blocked this request.",
-    [REFUSAL_FAMILY_MODERATION] = "The provider's moderation system blocked this request.",
-    [REFUSAL_FAMILY_POLICY] = "The provider's policy blocked this request.",
-};
-
-struct refusal_family_fragment {
-    const char *fragment;
-    enum refusal_family family;
-};
-
-/* Family fragments catch provider-specific names not in the alias table. */
-static const struct refusal_family_fragment refusal_family_fragments[] = {
-    {"safety", REFUSAL_FAMILY_SAFETY},
-    {"moderation", REFUSAL_FAMILY_MODERATION},
-    {"content_filter", REFUSAL_FAMILY_CONTENT_FILTER},
-    {"prohibited_content", REFUSAL_FAMILY_CONTENT_POLICY},
-    {"unsafe_content", REFUSAL_FAMILY_CONTENT_POLICY},
-    {"policy", REFUSAL_FAMILY_POLICY},
-    {"refusal", REFUSAL_FAMILY_POLICY},
-};
-
 /* Deliberately file-scope even where used once. Keep these tables here;
  * inlining or removing them requires explicit operator authorization. */
 static const char *const failure_limit_keys[] = {
@@ -76,49 +16,6 @@ static const char *const failure_limit_keys[] = {
 static const char *const failure_requested_keys[] = {
     "input_tokens", "requested_tokens", "requested_input_tokens", "n_prompt_tokens"};
 static const char *const failure_object_keys[] = {"code", "reason", "type"};
-
-static bool
-is_refusal_alias(const char *value)
-{
-    if (!value || !*value) return false;
-    for (size_t i = 0; i < sizeof(refusal_aliases) / sizeof(refusal_aliases[0]); ++i)
-        if (!strcmp(value, refusal_aliases[i].name)) return true;
-    return false;
-}
-
-static bool
-is_refusal_name(const char *value)
-{
-    if (is_refusal_alias(value)) return true;
-    if (!value || !*value) return false;
-    /* Treat new provider-specific refusal families as terminal too. */
-    for (size_t i = 0; i < sizeof(refusal_family_fragments) / sizeof(refusal_family_fragments[0]);
-         ++i)
-        if (strstr(value, refusal_family_fragments[i].fragment)) return true;
-    return false;
-}
-
-static const char *
-refusal_description(const char *code, const char *type)
-{
-    const char *values[] = {code, type};
-
-    for (size_t v = 0; v < sizeof(values) / sizeof(values[0]); ++v) {
-        if (!values[v] || !*values[v]) continue;
-        if (is_refusal_alias(values[v])) {
-            for (size_t i = 0; i < sizeof(refusal_aliases) / sizeof(refusal_aliases[0]); ++i)
-                if (!strcmp(values[v], refusal_aliases[i].name))
-                    return refusal_descriptions[refusal_aliases[i].family];
-        }
-        if (is_refusal_name(values[v])) {
-            for (size_t i = 0;
-                 i < sizeof(refusal_family_fragments) / sizeof(refusal_family_fragments[0]); ++i)
-                if (strstr(values[v], refusal_family_fragments[i].fragment))
-                    return refusal_descriptions[refusal_family_fragments[i].family];
-        }
-    }
-    return "The provider refused this request under its policy.";
-}
 
 static int
 stream_fail(struct snag_responses_stream *stream, int code, const char *fmt, ...)
@@ -147,27 +44,6 @@ record_diagnostic(struct snag_responses_stream *stream, const struct snag_sse_re
         "Responses record diagnostic: event_bytes=%zu bytes=%zu sha256=%.16s json=%s keys=%zu",
         record->event_len, record->data_len, digest, json_class,
         root && json_is_object(root) ? json_object_size(root) : 0u);
-}
-
-struct snag_provider_failure_classification
-snag_provider_failure_classify(const struct snag_provider_failure *failure)
-{
-    struct snag_provider_failure_classification result = {0};
-
-    if (!failure) return result;
-    result.policy = is_refusal_name(failure->code) || is_refusal_name(failure->type);
-    if (result.policy) {
-        result.refusal = refusal_description(failure->code, failure->type);
-    } else {
-        static const char limits[] = "usage_limit_reached insufficient_quota "
-            "credit_balance_exhausted organization_spend_limit_exceeded "
-            "project_spend_limit_exceeded organization_usage_limit_exceeded";
-        result.capacity = !strcmp(failure->code, "context_length_exceeded");
-        result.usage_limit = snag_string_in(failure->code, limits) ||
-                             snag_string_in(failure->type, limits);
-        result.fallback = !result.capacity && !result.usage_limit;
-    }
-    return result;
 }
 
 int
@@ -202,8 +78,9 @@ snag_provider_failure_from_json(const json_t *root, struct snag_provider_failure
         object = (json_t *)root;
     if (!json_is_object(object)) return object && !json_is_null(object) ? -1 : 0;
     const char *metadata_type = snag_json_string(json_object_get(object, "metadata"), "error_type");
-    if (!typed || (!is_refusal_name(typed) && metadata_type && is_refusal_name(metadata_type)))
+    if (!typed || (!snag_provider_refusal(typed) && snag_provider_refusal(metadata_type))) {
         typed = metadata_type;
+    }
     {
         for (size_t i = 0; i < sizeof(failure_object_keys) / sizeof(failure_object_keys[0]); ++i) {
             json_t *value = json_object_get(object, failure_object_keys[i]);
@@ -224,11 +101,11 @@ snag_provider_failure_from_json(const json_t *root, struct snag_provider_failure
     /* Recognized top-level error categories survive; SSE event names do not. */
     const char *category = snag_json_string(object, "type");
     if (category &&
-        (object != root || is_refusal_name(category) ||
+        (object != root || snag_provider_refusal(category) ||
             snag_string_in(category, "exceed_context_size_error invalid_request_error"))) {
         snprintf(failure->type, sizeof(failure->type), "%s", category);
     }
-    if (typed && is_refusal_name(typed)) {
+    if (typed && snag_provider_refusal(typed)) {
         snprintf(failure->type, sizeof(failure->type), "%s", typed);
     }
     if (snag_text_valid(message, 0u, sizeof(failure->message) - 1u))
@@ -242,7 +119,7 @@ snag_provider_failure_from_json(const json_t *root, struct snag_provider_failure
                 &failure->requested_input_tokens) < 0)
             return -1;
     /* Capacity aliases must not erase an explicit policy rejection. */
-    bool policy = snag_provider_failure_classify(failure).policy;
+    bool policy = snag_provider_failure_classify(failure).kind == SNAG_FAILURE_POLICY;
     if (!policy && ((typed && !strcmp(typed, "context_length_exceeded")) ||
                        !strcmp(failure->type, "exceed_context_size_error")))
         snprintf(failure->code, sizeof(failure->code), "context_length_exceeded");
@@ -1107,7 +984,7 @@ handle_response_completed(struct snag_responses_stream *stream, const json_t *ro
         return -1;
     if (snag_provider_failure_from_json(root, &stream->provider_failure) < 0)
         return stream_fail(stream, EPROTO, "invalid response error details");
-    if (snag_provider_failure_classify(&stream->provider_failure).capacity)
+    if (snag_provider_failure_classify(&stream->provider_failure).kind == SNAG_FAILURE_CONTEXT)
         return stream_fail(stream, EOVERFLOW, "provider context length exceeded");
     if (parse_provider_usage(stream, response) < 0) return -1;
     /* The initial response can say "auto" even when completion reports another tier.

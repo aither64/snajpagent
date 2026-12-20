@@ -1796,11 +1796,14 @@ int
 snag_provider_models_list(const struct snag_provider_connection *connection, json_t **models,
     char *error, size_t error_size)
 {
-    int rc = provider_models_list(connection, models, error, error_size, NULL, NULL);
-    if (rc != 0 || !json_array_size(*models) || provider_uses_codex_catalog(connection->provider) ||
-        strcmp(connection->provider->name, "lmstudio") != 0)
-        return rc;
-    rc = enrich_lmstudio_models(connection, *models, error, error_size);
+    /* The input pump can replace the caller's connection during discovery. */
+    struct snag_provider_connection request = connection ? *connection
+                                                        : (struct snag_provider_connection){0};
+    bool enrich = request.provider && !strcmp(request.provider->name, "lmstudio") &&
+        !provider_uses_codex_catalog(request.provider);
+    int rc = provider_models_list(&request, models, error, error_size, NULL, NULL);
+    if (rc != 0 || !enrich || !json_array_size(*models)) return rc;
+    rc = enrich_lmstudio_models(&request, *models, error, error_size);
     if (rc != 0) {
         json_decref(*models);
         *models = NULL;
@@ -1846,20 +1849,15 @@ snag_provider_responses_count(const struct snag_provider_connection *connection,
             error_size) == 0)
         rc = provider_request_perform(
             &ctx, "input-token count failed", error, error_size, retry_count);
-    if (rc != 0 && endpoint_unsupported) {
-        long status = ctx.http_status ? ctx.http_status : ctx.last_http_status;
+    long status = ctx.http_status ? ctx.http_status : ctx.last_http_status;
+    rc = snag_provider_prepare_failure(&ctx.provider_failure, status, rc, false);
+    if (rc < 0 && !snag_provider_preflight_handled(rc) && endpoint_unsupported) {
         /* Missing optional routes can carry generic structured error codes. */
         if (status == 405 || status == 501 || status == 502 || status == 503 ||
             (status == 404 && strcmp(ctx.provider_failure.code, "model_not_found") &&
-                strcmp(ctx.provider_failure.type, "model_not_found")))
+                strcmp(ctx.provider_failure.type, "model_not_found"))) {
             *endpoint_unsupported = true;
-    }
-    const struct snag_provider_failure_classification classification =
-        snag_provider_failure_classify(&ctx.provider_failure);
-    if (rc < 0 && classification.capacity) rc = SNAG_PROVIDER_CONTEXT_OVERFLOW;
-    if (rc < 0 && classification.usage_limit) {
-        rc = SNAG_PROVIDER_USAGE_LIMIT;
-        if (endpoint_unsupported) *endpoint_unsupported = false;
+        }
     }
     if (rc == 0) rc = parse_count_body(&ctx, input_tokens, error, error_size);
     return provider_ctx_finish(&ctx, rc, error, error_size);
@@ -1987,25 +1985,16 @@ snag_provider_responses_compact(const struct snag_provider_connection *connectio
             &ctx, "compact request failed", error, error_size, retry_count);
     const struct snag_provider_failure *failure =
         ctx.stream.failed ? &ctx.stream.provider_failure : &ctx.provider_failure;
-    const struct snag_provider_failure_classification classification =
-        snag_provider_failure_classify(failure);
     /* A prior transport retry's HTTP status cannot classify this deadline. */
     long status = ctx.compact_timed_out ? ctx.http_status
                                       : (ctx.http_status ? ctx.http_status : ctx.last_http_status);
     if (rc < 0 && ctx.compact_timed_out) rc = SNAG_PROVIDER_COMPACT_TIMEOUT;
-    if (rc < 0 && classification.capacity) rc = SNAG_PROVIDER_CONTEXT_OVERFLOW;
-    if (rc < 0 && classification.usage_limit) rc = SNAG_PROVIDER_USAGE_LIMIT;
-    if (rc < 0 && status == 429 && !classification.policy && !classification.usage_limit &&
-        ((!strcmp(failure->code, "proxy_overloaded") &&
-             (!failure->type[0] ||
-                 snag_string_in(failure->type, "rate_limit_error server_error"))) ||
-            snag_provider_failure_retryable(status, failure->code, failure->type)))
-        rc = SNAG_PROVIDER_COMPACT_BUSY;
+    rc = snag_provider_prepare_failure(failure, status, rc, true);
     if (rc == 0) {
         rc = codex ? codex_compact_output(&ctx, compact_request, output, error, error_size)
                    : parse_compact_body(&ctx, output, error, error_size);
     }
-    if (rc < 0 && !classification.usage_limit &&
+    if (rc < 0 && !snag_provider_preflight_handled(rc) &&
         (status == 404 || status == 405 || status == 501 || status == 502 || status == 503))
         rc = SNAG_PROVIDER_UNSUPPORTED;
     return provider_ctx_finish(&ctx, rc, error, error_size);
@@ -2121,14 +2110,15 @@ out:
         failure->output_correction = ctx.stream.output_correction;
         const struct snag_provider_failure_classification classification =
             snag_provider_failure_classify(failure);
-        if (rc < 0 && classification.policy) {
+        if (rc < 0 && classification.kind == SNAG_FAILURE_POLICY) {
             failure->output_correction = SNAG_OUTPUT_CORRECTION_NONE;
             (void)snag_strcpy(failure->clarification_skipped,
                 sizeof(failure->clarification_skipped), ctx.stream.clarification_skipped[0]
                     ? ctx.stream.clarification_skipped : "terminal_policy");
         }
         failure->new_input = ctx.new_input;
-        failure->retryable = ctx.retry_exhausted;
+        failure->transport_retries_exhausted = ctx.retry_exhausted;
+        failure->retry_unsafe = ctx.stream.retry_unsafe || ctx.stream.terminal;
         failure->retry_after_ms = ctx.retry_after_present ? ctx.retry_after_ms : 0u;
         redact_diagnostic(&ctx.secrets, failure->message, sizeof(failure->message));
     }
@@ -2421,11 +2411,7 @@ snag_provider_voice_call(const struct snag_provider_connection *connection,
             if (failure) *failure = ctx.provider_failure;
             const struct snag_provider_failure_classification classification =
                 snag_provider_failure_classify(&ctx.provider_failure);
-            if (!classification.policy && !classification.capacity &&
-                snag_provider_failure_retryable(
-                    ctx.http_status, ctx.provider_failure.code, ctx.provider_failure.type)) {
-                rc = SNAG_PROVIDER_VOICE_RETRY;
-            }
+            if (classification.transport_retry) rc = SNAG_PROVIDER_VOICE_RETRY;
         }
         goto out;
     }

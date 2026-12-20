@@ -197,6 +197,8 @@ struct snag_config {
     char fallback_model[SNAG_CONFIG_SELECTOR_MAX];
     uint32_t max_goal_prompt_bytes;
     uint32_t max_turn_retries;
+    uint32_t max_turn_retries_overloaded;
+    uint32_t max_turn_retries_overlimit;
     bool retry_auto;
     bool read_agents_md;
     bool allow_model_change;

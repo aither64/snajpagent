@@ -142,17 +142,12 @@ run_responses_compaction(struct app_state *app, const json_t *create_request,
             &app->provider_transport},
         create_request, NULL, NULL, NULL, NULL, NULL, NULL, &graph, &failure, NULL, error,
         error_size, NULL);
-    const struct snag_provider_failure_classification classification =
-        snag_provider_failure_classify(&failure);
-    if (rc != 0 && classification.capacity) rc = SNAG_PROVIDER_CONTEXT_OVERFLOW;
-    /* A provider that answered with an error status rejected this request; only
-     * a lost body (no provider facts) is worth retrying with a smaller source. */
-    if (rc != 0 && !classification.capacity && !classification.usage_limit &&
-        (failure.code[0] || failure.type[0] || failure.message[0]))
+    rc = snag_provider_prepare_failure(&failure, failure.http_status, rc, false);
+    /* A lost body can benefit from shrinking the source. A rejection cannot. */
+    if (rc < 0 && !snag_provider_preflight_handled(rc) &&
+        (failure.code[0] || failure.type[0] || failure.message[0])) {
         rc = SNAG_PROVIDER_REJECTED;
-    if (rc < 0 && classification.usage_limit) rc = SNAG_PROVIDER_USAGE_LIMIT;
-    if (rc != 0 && !failure.new_input && classification.policy)
-        app->turn_policy_stopped = SNAG_POLICY_STOP_PROVIDER;
+    }
     if (rc != 0) goto out;
     rc = -1;
     if (snag_response_graph_classify(&graph, &decision, error, error_size) < 0) {
@@ -616,13 +611,7 @@ run_compaction(struct app_state *app, const char *reason, bool active_prefix,
     }
     int rc = run_compaction_attempt(
         app, reason, active_prefix, credential, &did_compact, error, error_size);
-    if (rc == SNAG_PROVIDER_USAGE_LIMIT && strcmp(reason, "manual") &&
-        !snag_app_wait_for_usage_limit(app)) {
-        app->compaction_bounded = true;
-        char pause_error[256] = {0};
-        if (snag_app_goal_pause(app, "turn_stopped", pause_error, sizeof(pause_error)) < 0)
-            return snag_errorf(error, error_size, "%s", pause_error);
-    }
+    if (snag_provider_preflight_handled(rc) || rc == SNAG_PROVIDER_COMPACT_BUSY) return rc;
     /* Request fitting can recover without a new checkpoint. Manual and idle
      * callers retain their ordinary error contract. */
     if (rc == SNAG_PROVIDER_UNSUPPORTED && (!active_prefix || !strcmp(reason, "manual")))

@@ -465,6 +465,8 @@ numeric_target(struct snag_config *config, unsigned int target)
     if (target == 1u) return &config->max_parallel_commands;
     if (target == 2u) return &config->max_wait_ms;
     if (target == 3u) return &config->max_turn_retries;
+    if (target == 6u) return &config->max_turn_retries_overloaded;
+    if (target == 7u) return &config->max_turn_retries_overlimit;
     if (target == 4u) return &config->default_yield_ms;
     return &config->output_cache_bytes;
 }
@@ -492,6 +494,10 @@ test_numeric_settings(const char *path)
         {"[agent]\nmax_turn_retries=%s\n", "[agent]\nmax_turn_retries=3\nmax_turn_retries=0\n",
             {"0", "1", "3", "17", "4294967295", "4294967296", "-1", "3.5", "never"}, 3u, 5u, 0u, 5u,
             9u, 96u},
+        {"[agent]\nmax_turn_retries_overloaded=%s\n", NULL,
+            {"0", "1", "4294967295", "4294967296", "-1", "never"}, 6u, 0u, 0u, 3u, 6u, 96u},
+        {"[agent]\nmax_turn_retries_overlimit=%s\n", NULL,
+            {"0", "1", "4294967295", "4294967296", "-1", "never"}, 7u, 0u, 0u, 3u, 6u, 96u},
         {"[tool]\nmax_wait_ms=4294967295\ndefault_yield_ms=%s\n", NULL,
             {"0", "1000", "600000", "4294967295", "4294967296", "-1", "never"}, 4u, 10000u, 0u, 4u,
             7u, 128u},

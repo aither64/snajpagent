@@ -465,6 +465,16 @@ class ModelFallbackTests(unittest.TestCase):
     def test_separate_failed_calls_can_fallback_in_same_turn(self):
         self.fallback_call(repeat=True)
 
+    def test_access_denial_switches_once_then_policy_stops(self):
+        def respond(handler, request, sequence):
+            if sequence == 1:
+                body = b'{"error":{"code":"access_denied","type":"permission_error"}}'
+                return self.provider.reply(handler, body, 'application/json', status=403,
+                                           close_header=True)
+            self.deny(handler, sequence, yellow=True, code='content_filter')
+
+        self.assert_policy_stop(respond, ['host-model', 'two-model'], 'content_filter')
+
     def test_fallback_policy_refusal_does_not_return_to_primary(self):
         def respond(handler, request, sequence):
             if sequence == 1:
@@ -712,13 +722,15 @@ class ModelFallbackTests(unittest.TestCase):
         self.command('/retry auto on', 'Automatic retry: ON')
         times = []
         # One call has three transport attempts (initial plus two retries).
-        # Exhaust that budget on the primary and on three fallback calls.
+        # An ordinary server failure switches; repeated overload keeps the fallback.
         transport_attempts = 3
         failed_calls = 4
         failed_attempts = transport_attempts * failed_calls
 
         def respond(handler, request, sequence):
             times.append(time.monotonic())
+            if sequence <= transport_attempts:
+                return self.deny(handler, sequence, yellow=True)
             if sequence <= failed_attempts:
                 return self.overload(handler)
             self.provider.reply(handler, self.provider.response_body(
@@ -751,6 +763,109 @@ class ModelFallbackTests(unittest.TestCase):
         config.write_text(config.read_text().replace('[agent]\n', '[agent]\nmax_turn_retries=0\n'))
         self.command('/configure', 'configuration reloaded:')
 
+    def check_provider_wait(self, *, fallback=False, quota=False, limit=False, count=False):
+        config = self.owner.config
+        settings = 'max_turn_retries=0\n'
+        if limit:
+            key = 'overlimit' if quota else 'overloaded'
+            settings += f'max_turn_retries_{key}=1\n'
+        text = config.read_text().replace('[agent]\n', '[agent]\n' + settings)
+        if count:
+            text = text.replace('exact_token_count = false', 'exact_token_count = true')
+        config.write_text(text)
+        self.command('/configure', 'configuration reloaded:')
+        self.command('/fallback fake/two-model/high')
+        times = []
+
+        def unavailable(handler):
+            times.append(time.monotonic())
+            if quota:
+                error = {'code': 'insufficient_quota', 'type': 'rate_limit_error'}
+                body = json.dumps({'error': error}).encode()
+                return self.provider.reply(handler, body, 'application/json', status=429,
+                                           close_header=True)
+            body = self.provider.event('response.failed', {'response': {'error': {
+                'code': 'service_unavailable', 'message': 'server overloaded'}}})
+            self.provider.reply(handler, body.encode(), close_header=True)
+
+        def counter(handler, request):
+            if request['model'] == 'two-model' and not times:
+                return unavailable(handler)
+            body = b'{"object":"response.input_tokens","input_tokens":32}'
+            self.provider.reply(handler, body, 'application/json', close_header=True)
+
+        def respond(handler, request, sequence):
+            if fallback and sequence == 1:
+                return self.deny(handler, sequence, yellow=True, code='model_not_found')
+            if not count and len(times) < (2 if limit or not quota else 1):
+                return unavailable(handler)
+            body = self.provider.response_body(sequence, 'worksheet recovered')
+            self.provider.reply(handler, body.encode(), close_header=True)
+
+        self.provider.runtime_handler = respond
+        if count:
+            self.provider.runtime_count_handler = counter
+        os.write(self.owner.initial.master, b'Check the worksheet.\r')
+        self.owner.wait_event('turn_failed' if limit else 'turn_completed')
+        expected = ['host-model'] if fallback else []
+        expected += ['two-model' if fallback else 'host-model'] * (
+            1 if count else 2 if limit or quota else 3)
+        self.assertEqual(self.models(), expected)
+        events = self.owner.events()
+        self.assertEqual(sum(e['type'] == 'turn_fallback_started' for e in events), int(fallback))
+        self.assertEqual(sum(e['type'] == 'turn_recovery' for e in events),
+                         1 if limit or quota or count else 2)
+        self.assertTrue(times)
+        if len(times) > 1:
+            self.assertGreaterEqual(times[1] - times[0], 4.9 if quota else .2)
+        if not limit:
+            self.assertFalse(any(e['type'] == 'turn_failed' for e in events))
+            self.assertTrue(all(e['data']['turn_retry_attempts'] == 0 for e in events
+                                if e['type'] == 'response_failed'))
+
+    def test_primary_quota_stays_on_primary(self):
+        self.check_provider_wait(quota=True)
+
+    def test_fallback_quota_stays_on_fallback(self):
+        self.check_provider_wait(quota=True, fallback=True)
+
+    def test_fallback_count_quota_keeps_the_route(self):
+        self.check_provider_wait(quota=True, fallback=True, count=True)
+
+    def test_primary_overload_stays_on_primary(self):
+        self.check_provider_wait()
+
+    def test_primary_quota_respects_explicit_limit(self):
+        self.check_provider_wait(quota=True, limit=True)
+
+    def test_fallback_overload_respects_explicit_limit(self):
+        self.check_provider_wait(fallback=True, limit=True)
+
+    def test_fallback_after_activity_uses_turn_recovery_not_pending_retry(self):
+        self.command('/fallback fake/two-model/high')
+        self.command('/retry auto on', 'Automatic retry: ON')
+
+        def respond(handler, request, sequence):
+            if sequence == 1:
+                return self.deny(handler, sequence, yellow=True, code='invalid_request_error')
+            if sequence == 2:
+                # The fallback proposed a tool, then failed with a temporary error.
+                return self.deny(handler, sequence, code='server_error')
+            body = self.provider.response_body(sequence, 'worksheet recovered')
+            self.provider.reply(handler, body.encode(), close_header=True)
+
+        self.provider.runtime_handler = respond
+        os.write(self.owner.initial.master, b'Check the worksheet.\r')
+        self.completed()
+        self.assertEqual(self.models(), ['host-model', 'two-model', 'host-model'])
+        events = self.owner.events()
+        failed = [e['data'] for e in events if e['type'] == 'response_failed']
+        self.assertEqual([e['retry_count'] for e in failed], [0, 0])
+        self.assertEqual([e['turn_retry_attempts'] for e in failed], [0, 1])
+        recovery, = [e['data'] for e in events if e['type'] == 'turn_recovery']
+        self.assertEqual(recovery['retry_attempts'], 1)
+        self.assertFalse(any(e['type'] == 'tool_started' for e in events))
+
     def test_temporary_fallback_failures_outlast_the_turn_budget(self):
         self.disable_turn_retries()
         self.command('/fallback fake/two-model/high')
@@ -782,6 +897,8 @@ class ModelFallbackTests(unittest.TestCase):
         events = [event['type'] for event in self.owner.events()]
         self.assertEqual(events.count('turn_recovery'), 2)
         self.assertEqual(events.count('turn_fallback_started'), 1)
+        failures = [e['data'] for e in self.owner.events() if e['type'] == 'response_failed']
+        self.assertEqual([e['turn_retry_attempts'] for e in failures], [0, 0, 0])
         self.assertEqual(events.count('tool_started'), 1)
         self.assertNotIn('turn_failed', events)
         results = [item['output'] for item in self.provider.requests[-1]['body']['input']
@@ -791,7 +908,12 @@ class ModelFallbackTests(unittest.TestCase):
     def test_ctrl_c_cancels_the_pending_fallback_after_overload(self):
         self.command('/fallback fake/two-model/high')
         self.command('/retry auto on', 'Automatic retry: ON')
-        self.provider.runtime_handler = lambda handler, request, sequence: self.overload(handler)
+        def respond(handler, request, sequence):
+            if sequence == 1:
+                return self.deny(handler, sequence, yellow=True, code='model_not_found')
+            self.overload(handler)
+
+        self.provider.runtime_handler = respond
         os.write(self.owner.initial.master, b'Finish the harmless worksheet fixture.\r')
         self.owner.initial.until(b'Fallback unavailable; retrying the pending call', 10)
         os.write(self.owner.initial.master, b'\x03')
@@ -806,7 +928,12 @@ class ModelFallbackTests(unittest.TestCase):
     def test_fallback_overload_does_not_override_retry_off(self):
         self.command('/fallback fake/two-model/high')
         self.command('/retry auto off', 'Automatic retry: OFF')
-        self.provider.runtime_handler = lambda handler, request, sequence: self.overload(handler)
+        def respond(handler, request, sequence):
+            if sequence == 1:
+                return self.deny(handler, sequence, yellow=True, code='model_not_found')
+            self.overload(handler)
+
+        self.provider.runtime_handler = respond
         os.write(self.owner.initial.master, b'Finish the harmless worksheet fixture.\r')
         self.owner.wait_event('turn_failed')
         self.assertEqual(self.models(), ['host-model', 'two-model'])

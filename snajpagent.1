@@ -3436,7 +3436,9 @@ to save that default.
 .sp
 A provider policy rejection or an explicit refusal stops the affected turn.
 Snajpagent does not retry, rephrase, or send the refused request to a fallback.
-Eligible non-policy failures can use the fallback for the failed API call.
+An account or model access denial can use the configured fallback once for the
+failed API call. A policy refusal on either model ends the turn.
+Overload and exhausted credit keep the current provider and model.
 Context-capacity errors stay on the selected model and enter staged compaction
 and context recovery.
 The next API call uses the primary model and context window, including tool-result
@@ -3461,7 +3463,8 @@ provider text. Automatic fallback operates independently of /retry auto.
 With automatic retry enabled, a temporary fallback failure before output or
 other activity keeps the same call pending. Network interruptions, rate limits
 and temporary server failures can qualify even if the primary failed differently.
-Snajpagent retries the fallback with increasing delays and no attempt limit.
+Snajpagent retries with increasing delays. Overload and credit limits have
+separate retry settings; other safe transient fallback retries have no limit.
 Ctrl-C or
 .B /retry auto off
 stops the retry. Switching to fallback and waiting for it leave the ordinary
@@ -4333,10 +4336,9 @@ Provider errors and retry diagnostics stay in the operator rollout and session
 journal. Model requests, compaction and the model's history tool omit them.
 Your input, completed work and any model text received before the failure stay
 available. A response containing only provider-private reasoning does not add
-that reasoning to subsequent requests. A provider account usage or spend limit
-ends automatic retries for ordinary turns. With automatic retry enabled,
-active goals wait and retry at a slower pace.
-Automatic retry counts and their original limit survive restart.  A successful
+that reasoning to subsequent requests. Safe calls that hit a usage limit or
+server overload wait on the current provider, even on an ordinary turn.
+The ordinary retry count and its original limit survive restart. A successful
 actionable response or manual retry after terminal failure starts a fresh budget.
 Invalid local model/context settings wait for correction in interactive mode;
 one-shot execution exits with status 2. With automatic retry enabled, active
@@ -5356,6 +5358,23 @@ The configured limit is captured at turn start, including an explicit
 With automatic retry enabled, active goals recover without an attempt limit.
 Temporary failures of a pending fallback call also retry without this limit;
 see /fallback. Paused and blocked goals keep their state while ordinary prompts retry.
+.TP
+.B max_turn_retries_overloaded
+Additional paced retries for server overload, service unavailability and
+temporary rate limits. Default: 0 (unlimited). A positive limit counts retries
+after the short transport retries, not individual HTTP requests.
+.TP
+.B max_turn_retries_overlimit
+Additional paced retries for account usage, credit and spending limits.
+Default: 0 (unlimited). The first wait is at least five seconds.
+.IP
+Both settings accept integers from 0 through 4294967295. They apply to safe
+pending calls on either model, including active goals. Each has its own count.
+Reaching a positive limit stops the turn without switching providers or using
+ordinary turn retries. An actionable response, manual retry or restart resets
+these two counts. Backoff doubles up to 30 seconds. Ctrl-C cancels the turn;
+.B /retry auto off
+stops automatic retries.
 .TP
 .B allow_model_change
 Permit the model to use the
@@ -8099,9 +8118,10 @@ This also works after resuming a session whose previous provider has invalid cre
 Explicit pause, cancellation and exit remain available during backoff.
 An exited process resumes work when its saved session is reopened.
 .PP
-Provider credit and usage limits do not pause an active goal when automatic
-retry is enabled. Its next attempt waits at least five seconds, increases the
-wait on repeated failures, and respects a longer provider retry delay.
+With automatic retry enabled, a credit or usage limit keeps a safe request
+pending on its current provider. The next attempt waits at least five seconds
+and respects a longer accepted retry delay. See
+.BR max_turn_retries_overlimit .
 Refilling credit lets the same turn continue without a manual resume.
 Quota failure messages and retry diagnostics stay in the session log, not in
 model context. Repeated terminal notices are rate-limited.  A provider refusal does not authorize bypassing its
@@ -8133,8 +8153,8 @@ with
 .B server_error
 can include a temporary gateway access-verification failure; it receives the
 same bounded retry of the unchanged request as other transient server errors.
-It does not trigger model-facing policy clarification. Access, quota and unknown
-failures retain paced turn recovery.
+It does not trigger model-facing policy clarification. Access and unknown
+failures can select the configured fallback before ordinary turn recovery.
 A structured policy rejection, such as
 .B cyber_policy
 or

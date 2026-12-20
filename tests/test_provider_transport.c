@@ -2273,7 +2273,7 @@ test_structured_create_failures(void)
         memset(&failure, 0, sizeof(failure));
         assert(snag_provider_responses_create(&connection, request, NULL, NULL, NULL, NULL, NULL,
                    NULL, &graph, &failure, NULL, error, sizeof(error), NULL) < 0);
-        assert(snag_provider_failure_classify(&failure).capacity);
+        assert(snag_provider_failure_classify(&failure).kind == SNAG_FAILURE_CONTEXT);
         assert(!strstr(error, "transport-secret"));
         assert(!strstr(failure.message, "transport-secret"));
         assert(failure.context_limit_tokens ==
@@ -8053,8 +8053,9 @@ test_voice_provider_errors(void)
                 struct snag_provider_failure failure;
                 assert(snag_provider_failure_from_json(report, &failure) == 0);
                 assert(!strcmp(failure.code, code));
-                assert(snag_provider_failure_classify(&failure).capacity == !shape);
-                assert(snag_provider_failure_classify(&failure).policy == (shape >= 5u));
+                enum snag_failure_kind kind = snag_provider_failure_classify(&failure).kind;
+                assert((kind == SNAG_FAILURE_CONTEXT) == !shape);
+                assert((kind == SNAG_FAILURE_POLICY) == (shape >= 5u));
                 assert(snag_provider_failure_retryable(0, failure.code, failure.type) ==
                        (shape == 1u));
                 assert(failure.context_limit_tokens == (!shape ? 12345u : 0u));
@@ -9758,10 +9759,9 @@ test_native_voice_transport(void)
                     assert(rc == (retry ? SNAG_PROVIDER_VOICE_RETRY : -1));
                     assert(failure.http_status == status && !output.len);
                     assert(failure.retry_after_ms == (status && status != 403 ? 2000u : 0u));
-                    assert(snag_provider_failure_classify(&failure).policy ==
-                           (mode == MODEL_NATIVE_CALL_POLICY));
-                    assert(snag_provider_failure_classify(&failure).capacity ==
-                           (mode == MODEL_NATIVE_CALL_CAPACITY));
+                    enum snag_failure_kind kind = snag_provider_failure_classify(&failure).kind;
+                    assert((kind == SNAG_FAILURE_POLICY) == (mode == MODEL_NATIVE_CALL_POLICY));
+                    assert((kind == SNAG_FAILURE_CONTEXT) == (mode == MODEL_NATIVE_CALL_CAPACITY));
                     bool counts =
                         mode == MODEL_NATIVE_CALL_POLICY || mode == MODEL_NATIVE_CALL_CAPACITY;
                     assert(failure.context_limit_tokens == (counts ? 12345u : 0u));

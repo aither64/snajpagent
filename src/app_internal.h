@@ -444,7 +444,51 @@ bool snag_app_model_enabled(const struct app_state *app);
 int snag_app_active_input_pump(void *opaque, unsigned int timeout_ms);
 int snag_app_provider_input_pump(void *opaque, unsigned int timeout_ms);
 bool snag_app_retry_allowed(const void *opaque);
-bool snag_app_wait_for_usage_limit(struct app_state *);
+struct turn_retry {
+    uint64_t attempts;
+    uint32_t limit;
+    uint32_t overloaded;
+    uint32_t overlimit;
+    enum snag_goal_status goal_status;
+    bool pending, new_input;
+    bool stop_retries;
+    bool settings_invalid;
+    bool attributed_policy_stop;
+    char last_failure_code[64];
+    char last_failure_type[64];
+    char last_failure_message[256];
+};
+
+enum snag_call_action {
+    SNAG_CALL_ERROR,
+    SNAG_CALL_FINISHED,
+    SNAG_CALL_INTERRUPT,
+    SNAG_CALL_REFIT,
+    SNAG_CALL_FALLBACK,
+    SNAG_CALL_REPEAT
+};
+
+int snag_app_textf(struct app_state *, enum snag_ui_operation, const char *, ...);
+int snag_app_resolve_fallback(struct app_state *, const char *, struct snag_model_selection *,
+    char *, size_t);
+int snag_app_finish_policy_stop(struct app_state *, const char *, char *, size_t);
+int snag_app_turn_recovery_wait(struct app_state *, struct turn_retry *);
+const char *snag_app_fallback_model(const struct app_state *);
+int snag_app_failure_notice(struct app_state *, const char *, bool);
+int snag_app_fail_turn(struct app_state *, struct turn_retry *, const char *, const char *,
+    const char *, const char *, char *, size_t);
+int snag_app_finish_turn_failure(struct app_state *, struct turn_retry *, const char *,
+    const char *, const char *, const char *, char *, size_t);
+int snag_app_fail_response(struct app_state *, struct turn_retry *, const char *, const char *,
+    unsigned int, const char *, const char *, json_t *, unsigned int, const char *,
+    const struct snag_provider_failure *, char *, size_t);
+unsigned int snag_app_recovery_delay(struct app_state *, bool);
+void snag_app_retry_progress(struct app_state *, struct turn_retry *);
+enum snag_call_action snag_app_recover_call(struct app_state *, struct turn_retry *,
+    const char *, const char *, unsigned int, unsigned int, struct snag_provider_failure *,
+    const struct snag_response_graph *, bool, int *, char *, size_t);
+enum snag_call_action snag_app_recover_preflight(struct app_state *, struct turn_retry *,
+    const char *, int, char *, size_t);
 int snag_app_provider_activity(struct app_state *app, bool active);
 int snag_app_irc_event(void *opaque, const struct snag_irc_event *event);
 int snag_app_irc_trace(void *opaque, unsigned int level, char direction, const char *endpoint,

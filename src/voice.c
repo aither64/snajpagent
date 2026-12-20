@@ -1075,13 +1075,12 @@ snag_voice_failure(
     const char *reason = "Realtime provider reported an error; details retained in session history";
     const struct snag_provider_failure_classification classification =
         snag_provider_failure_classify(failure);
-    if (classification.policy) {
+    if (classification.kind == SNAG_FAILURE_POLICY) {
         reason = "Realtime provider rejected the request under its policy";
-    } else if (classification.capacity) {
+    } else if (classification.kind == SNAG_FAILURE_CONTEXT) {
         reason = "Realtime provider rejected the conversation context";
         outcome = SNAG_VOICE_CAPACITY;
-    } else if (snag_provider_failure_retryable(
-                   failure->http_status, failure->code, failure->type)) {
+    } else if (classification.transport_retry) {
         reason = "Realtime provider reported a temporary service failure";
         outcome = SNAG_VOICE_RETRY;
     }

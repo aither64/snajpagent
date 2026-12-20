@@ -124,6 +124,8 @@ snag_config_init(struct snag_config *config)
     config->provider_count = 1u;
     config->max_goal_prompt_bytes = 4096u;
     config->max_turn_retries = 5u;
+    config->max_turn_retries_overloaded = 0u;
+    config->max_turn_retries_overlimit = 0u;
     config->retry_auto = true;
     config->read_agents_md = true;
 #ifdef SNAJPAGENT_UPDATE_URL
@@ -975,6 +977,10 @@ parse_setting(struct parse_state *state, const char *key, const char *value)
         {SECTION_AGENT, "read_agents_md", SET_BOOL, &config->read_agents_md, 0, 0},
         {SECTION_AGENT, "allow_model_change", SET_BOOL, &config->allow_model_change, 0, 0},
         {SECTION_AGENT, "max_turn_retries", SET_U32, &config->max_turn_retries, 0, UINT32_MAX},
+        {SECTION_AGENT, "max_turn_retries_overloaded", SET_U32,
+            &config->max_turn_retries_overloaded, 0, UINT32_MAX},
+        {SECTION_AGENT, "max_turn_retries_overlimit", SET_U32,
+            &config->max_turn_retries_overlimit, 0, UINT32_MAX},
         {SECTION_AGENT, "retry_auto", SET_BOOL, &config->retry_auto, 0, 0},
         {SECTION_AGENT, "fallback_model", SET_TEXT, config->fallback_model, 0,
             sizeof(config->fallback_model)},
