@@ -345,6 +345,8 @@ int snag_irc_custody_dispatch(struct snag_irc_custody *);
 int snag_irc_custody_fd(const struct snag_irc_custody *);
 bool snag_irc_custody_live(const struct snag_irc_custody *, const struct snag_irc *);
 bool snag_irc_custody_attached(const struct snag_irc_custody *, const struct snag_irc *);
+bool snag_irc_custody_matches_room(const struct snag_irc_custody *, const struct snag_irc *,
+    const char *endpoint, const char *connection, uint64_t generation);
 bool snag_irc_custody_running(const struct snag_irc_custody *);
 bool snag_irc_custody_run_current(const struct snag_irc_custody *, const struct snag_irc *);
 int snag_irc_custody_service(struct snag_irc_custody *, struct snag_irc *,

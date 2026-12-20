@@ -642,6 +642,9 @@ snag_app_irc_event(void *opaque, const struct snag_irc_event *event)
     size_t reply_offset;
 
     if (!app || !event) return -1;
+#if defined(__linux__) && SNAJPAGENT_VM
+    if (snag_app_update_resume_held(app)) return snag_app_update_membership(app, event);
+#endif
     if (snag_app_sync_destinations(app) < 0) return -1;
     if (snag_irc_event_private_query(event)) {
         struct snag_irc_event query = *event;
@@ -830,7 +833,7 @@ snag_app_irc_trace(void *opaque, unsigned int level, char direction, const char 
         return snag_errno(EINVAL);
 #if SNAJPAGENT_VM
     /* Transport diagnostics precede the managed journal's local masking. */
-    if (snag_app_typed_subscription(app)) return 0;
+    if (snag_app_typed_subscription(app) || snag_app_update_resume_held(app)) return 0;
 #endif
     if (!snag_ui_enabled(&app->ui, level == 6u ? SNAG_PRESENT_WIRE : SNAG_PRESENT_PROTOCOL))
         return 0;

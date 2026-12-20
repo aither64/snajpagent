@@ -8,6 +8,7 @@
 #include "irc.h"
 #include "metrics.h"
 #include "session_host.h"
+#include "turn.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -234,6 +235,27 @@ snag_session_open_managed_resume(struct snag_store *store, struct snag_session *
     if (session->delete_requested)
         return snag_fail(error, error_size, EPERM, "managed resume target is retired");
     return 0;
+}
+
+bool
+snag_session_update_cut_eligible(const struct snag_session *session)
+{
+    if (!session->binary || session->delete_requested || session->append_rollback_pending ||
+        session->pending_log || session->active_turn || session->pending_input ||
+        session->response_open || session->pending_controls || session->started_controls ||
+        session->pending_steering_count || session->pending_call_count || session->process_count ||
+        session->active_compact_id[0] || session->cancel_requested || session->last_turn_failed ||
+        session->policy_stopped || session->timer_id[0] || json_object_size(session->timers) ||
+        json_array_size(session->download_queue) ||
+        snag_goals_status(session) == SNAG_GOAL_ACTIVE ||
+        (session->queue_armed && session->pending_queue_count))
+        return false;
+    for (size_t i = 0u; i < session->pending_queue_count; ++i) {
+        const struct snag_queued_turn *entry = &session->pending_queue[i];
+        if (!entry->text || entry->content || entry->read_only || snag_prompt_command(entry->text))
+            return false;
+    }
+    return true;
 }
 
 static int

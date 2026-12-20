@@ -27,6 +27,7 @@
 #include "history_helper.h"
 #include "session_view.h"
 #include "store_binary.h"
+#include "store_binary_legacy.h"
 #include "vm_public.h"
 #include "vm_report.h"
 #endif
@@ -66,6 +67,9 @@ static const char managed_provider_settings[] =
 
 #if defined(__linux__) && SNAJPAGENT_VM
 static int service_managed_irc(void *, bool);
+static void retire_managed_irc(struct app_state *);
+static int managed_fork_direct_start(struct app_state *);
+static bool managed_cold_files(const struct snag_session *, snag_file_info [3]);
 #endif
 
 #if SNAJPAGENT_VM
@@ -391,6 +395,10 @@ direct_tail_snapshot(const struct app_state *app, bool *failed)
 int
 snag_app_publish_view_state(struct app_state *app)
 {
+#if defined(__linux__) && SNAJPAGENT_VM
+    if (snag_app_update_resume_held(app) &&
+        app->update_resume_head.next_seq != app->session.next_seq) return 0;
+#endif
 #if SNAJPAGENT_VM
     refresh_protected_direct(app);
     if (app->ui.direct_tail_access) {
@@ -1280,6 +1288,13 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     const char *request, uint64_t generation, struct snag_app_admission *admission,
     char *error, size_t error_size)
 {
+#if defined(__linux__) && SNAJPAGENT_VM
+    if (snag_app_update_resume_held(app) &&
+        (!app->update_membership_commit || strcmp(type, "irc_event_v2"))) {
+        json_decref(data);
+        return snag_fail(error, error_size, EPERM, "update owner is held");
+    }
+#endif
     /* Reject new steering at admission. Historical steering records still
      * replay through the store so older journals remain readable. */
     if (app->session.policy_stopped && !strcmp(type, "steering_added")) {
@@ -2351,8 +2366,17 @@ tick_irc(struct app_state *app, char *error, size_t error_size)
 {
     uint64_t revision = snag_irc_routing_revision(app->irc);
 
-    if (snag_irc_tick(app->irc, 0, error, error_size) < 0 || snag_app_sync_destinations(app) < 0)
+    if (snag_irc_tick(app->irc, 0, error, error_size) < 0 || snag_app_sync_destinations(app) < 0) {
+#if defined(__linux__) && SNAJPAGENT_VM
+        if (snag_app_update_resume_held(app)) {
+            retire_managed_irc(app);
+            app->networked = false;
+            snag_app_irc_fence(app);
+        }
+#endif
         return -1;
+    }
+    if (snag_app_update_resume_held(app)) return 0;
     if (revision != snag_irc_routing_revision(app->irc)) {
         if (snag_app_irc_snapshot(app, "topology", error, error_size) < 0) return -1;
     }
@@ -6230,6 +6254,12 @@ exact_turn_input(struct app_state *app, enum snag_term_action action, const char
     return 1;
 }
 
+bool
+snag_app_update_resume_held(const struct app_state *app)
+{
+    return app->ui.update_resume.operation && !app->ui.update_resume.released;
+}
+
 /* Local UI commands can finish in the worker without a submitted command line. */
 static int
 poll_input(struct app_state *app, int timeout_ms, enum snag_term_action *action, char **line,
@@ -6243,6 +6273,7 @@ poll_input(struct app_state *app, int timeout_ms, enum snag_term_action *action,
         *action != SNAG_TERM_GOAL_FIELD && *action != SNAG_TERM_SNAPSHOT_READY &&
         *action != SNAG_TERM_QUEUE_READ && *action != SNAG_TERM_QUEUE_MUTATE &&
         !app->managed_initial_sha256 && !app->shutdown_prepared &&
+        !snag_app_update_resume_held(app) && *action != SNAG_TERM_RELEASE_UPDATE &&
         snag_app_save_resume_options(app, error, sizeof(error)) < 0) {
         (void)app_error(app, error);
     }
@@ -8025,7 +8056,7 @@ member_resume_prefix(struct app_state *app, const struct managed_resume *resume,
 }
 
 static bool
-member_resume_restore(struct app_state *app, const struct managed_resume *resume)
+member_resume_restore(struct app_state *app, const struct managed_resume *resume, bool install)
 {
     struct snag_secret_set masks = {0}, file_masks = {0};
     struct snag_protected_turn restored = {0};
@@ -8034,11 +8065,12 @@ member_resume_restore(struct app_state *app, const struct managed_resume *resume
         snag_secret_set_limit(&masks, SNAG_WIRE_BODY_MAX) == 0 &&
         snag_secret_set_build_retained_until(&masks, app->config, NULL,
             deadline, NULL, 0u) == 0;
-    if (!retained || !member_resume_prefix(app, resume, &masks, &file_masks, &restored)) {
+    bool verified = retained && member_resume_prefix(app, resume, &masks, &file_masks, &restored);
+    if (!verified || !install) {
         snag_protected_turn_close(&restored);
         snag_secret_set_free(&masks);
         snag_secret_set_free(&file_masks);
-        return false;
+        return verified;
     }
     app->protected_turn.turn = restored;
     app->protected_turn.annotated = file_masks.checked_config;
@@ -8137,7 +8169,7 @@ managed_resume_restore_protection(struct app_state *app, const struct managed_re
 {
     if (managed_typed_resume_lane(app)) {
         if ((!app->session.fork || json_object_get(app->session.fork, "rows")) &&
-            member_resume_restore(app, resume))
+            member_resume_restore(app, resume, true))
             return 0;
     } else {
         struct managed_resume_scan scan = {0};
@@ -10995,6 +11027,17 @@ owner_idle(const struct app_state *app, bool allow_automatic_hold)
 }
 
 #if defined(__linux__) && SNAJPAGENT_VM
+static void
+retire_managed_irc(struct app_state *app)
+{
+    /* Join before closing the borrowed control. */
+    snag_irc_close(app->irc);
+    app->irc = NULL;
+    app->irc_destinations_ready = false;
+    snag_irc_custody_retire(app->irc_custody);
+    app->ui.irc_control_fd = -1;
+}
+
 static int
 service_managed_irc(void *opaque, bool idle)
 {
@@ -11026,13 +11069,7 @@ service_managed_irc(void *opaque, bool idle)
         !snag_app_goal_policy_pending(app) && snag_app_model_enabled(app);
     int rc = snag_irc_custody_service_contact(custody, app->irc, app->config, app->session.cwd,
         startup_ready || settled, startup_ready, contact_ready);
-    if (rc < 0 && snag_irc_custody_fd(custody) >= 0) {
-        /* Fatal runtime retirement: join before closing the borrowed control. */
-        snag_irc_close(app->irc);
-        app->irc = NULL;
-        app->irc_destinations_ready = false;
-        snag_irc_custody_retire(custody);
-    }
+    if (rc < 0 && snag_irc_custody_fd(custody) >= 0) retire_managed_irc(app);
     app->ui.irc_control_fd = snag_irc_custody_fd(custody);
     app->networked = app->managed_irc_v2 ? snag_irc_custody_attached(custody, app->irc) :
         snag_irc_custody_live(custody, app->irc);
@@ -11049,6 +11086,7 @@ service_managed_irc(void *opaque, bool idle)
     if (startup_ready && snag_irc_custody_running(custody) &&
         (first_submit || (rc >= 0 && app->networked))) {
         app->managed_startup_held = false;
+        if (snag_app_update_resume_held(app)) return 1;
         app->automatic_work_held = false;
         app->member_resume_held = false;
         app->managed_resume_hold_seq = 0u;
@@ -12261,6 +12299,281 @@ view_goal_mutate(struct app_state *app)
     return (create || resume) ? run_ready_chains(app) : 0;
 }
 
+#if defined(__linux__) && SNAJPAGENT_VM
+static bool
+update_resume_queue_matches(const struct app_state *app)
+{
+    const struct snag_session *session = &app->session;
+    const json_t *tracked = app->protected_turn.turn.queue;
+    if (json_object_size(tracked) != session->pending_queue_count) return false;
+
+    uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
+    uint64_t previous = 0u;
+    for (size_t i = 0u; i < session->pending_queue_count; ++i) {
+        const struct snag_queued_turn *entry = &session->pending_queue[i];
+        const json_t *record = json_object_get(tracked, entry->queue_id);
+        const json_t *data = json_object_get(record, "data");
+        struct snag_binary_checkpoint_queue_source source;
+        uint64_t creation, revision;
+        const char *text = snag_json_string(data, "text");
+        if (snag_session_queue_source(session, i, &source) < 0 ||
+            snag_json_integer_u64(record, "origin", &creation) < 0 ||
+            snag_json_integer_u64(record, "seq", &revision) < 0 ||
+            creation != source.creation || revision != source.text || creation <= previous ||
+            !text || strcmp(text, entry->text) ||
+            !protected_literal_unchanged(&app->protected_turn.secrets, text, deadline))
+            return false;
+        previous = creation;
+    }
+    return true;
+}
+
+static bool
+update_membership_route(const struct app_state *app, const struct snag_irc_event *event)
+{
+    const struct snag_irc_event_route *route = &event->route;
+    return event->routed && route->direction == SNAG_IRC_INCOMING &&
+        route->delivery == SNAG_IRC_DELIVERY_NONE && !route->action && !route->revised &&
+        !route->source[0] && !route->send[0] && !route->peer[0] &&
+        !event->input && !event->urgent && !event->reply && !event->reply_captured &&
+        !event->echo_expected && !strcmp(event->endpoint, app->update_room_endpoint) &&
+        !strcmp(route->connection, app->update_room_connection) &&
+        route->generation == app->update_room_generation;
+}
+
+static bool
+update_membership_event(const struct app_state *app, const struct snag_irc_event *event)
+{
+    const struct snag_irc_event_route *route = &event->route;
+    if (!update_membership_route(app, event)) return false;
+    if (route->kind == SNAG_IRC_CONNECTION_EVENTS)
+        return !event->historical && !event->text[0] &&
+            (event->kind == SNAG_IRC_CONNECTED || event->kind == SNAG_IRC_DISCONNECTED);
+    if (route->kind != SNAG_IRC_CHANNEL || strcmp(event->room, "#team") ||
+        strcmp(route->target, "#team"))
+        return false;
+    switch (event->kind) {
+    case SNAG_IRC_CONNECTED:
+        return event->local && !event->historical && route->joined &&
+            (snag_string_in(event->text, "joined resumed") || !strcmp(event->text, "mode changed"));
+    case SNAG_IRC_DISCONNECTED:
+        return event->local && !event->historical && !route->joined && route->rejoin &&
+            (!strcmp(event->text, "resumed") || !strcmp(event->text, "join requested"));
+    case SNAG_IRC_JOIN:
+        return route->joined && !event->text[0];
+    case SNAG_IRC_MODE:
+        /* Room registration grants only operator membership, never arbitrary modes. */
+        return route->joined && !strncmp(event->text, "+o ", 3u) &&
+            event->text[3] && !strchr(event->text + 3u, ' ');
+    case SNAG_IRC_HISTORY_READY:
+        return route->joined && (!event->text[0] || !strcmp(event->text, "replayed"));
+    default:
+        return false;
+    }
+}
+
+static bool
+update_membership_suffix(const struct app_state *app, struct snag_binary_anchor at,
+    const struct snag_binary_anchor *end, const json_t *expected)
+{
+    struct snag_buf scratch = {.max = SNAG_BINARY_BATCH_MAX};
+    uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
+    size_t events = 0u;
+    bool valid = false;
+    while (at.end < end->end) {
+        struct snag_binary_anchor next;
+        struct snag_binary_batch batch;
+        if (snag_monotonic_ms() >= deadline ||
+            snag_binary_batch_read(app->session.log_fd, end->end, &at, &scratch, &batch, &next))
+            goto done;
+        size_t position = SNAG_BINARY_BATCH_HEADER_SIZE;
+        struct snag_binary_record record;
+        uint64_t sequence;
+        int step;
+        while ((step = snag_binary_record_next(&batch, &position, &record, &sequence)) == 0) {
+            if (record.kind == SNAG_BINARY_CHECKPOINT_RECEIPT) {
+                struct snag_binary_checkpoint_receipt receipt;
+                if (snag_binary_checkpoint_receipt_decode(&record, &receipt) != 0) goto done;
+                continue;
+            }
+            const char *type = NULL;
+            json_t *data = NULL;
+            struct snag_irc_event event;
+            bool matched = !record.flags && !record.active_time &&
+                snag_binary_legacy_decode(&record, &type, &data) == 0 &&
+                type && !strcmp(type, "irc_event_v2") &&
+                snag_irc_event_record_read(type, data, &event) == 0 && event.classified &&
+                update_membership_event(app, &event) && (!expected || json_equal(expected, data));
+            json_decref(data);
+            if (!matched) goto done;
+            ++events;
+        }
+        if (step < 0) goto done;
+        at = next;
+    }
+    valid = (expected ? events == 1u : events != 0u) && at.end == end->end &&
+        at.next_seq == end->next_seq && !memcmp(at.digest, end->digest, sizeof(at.digest));
+done:
+    snag_buf_free(&scratch);
+    return valid;
+}
+
+int
+snag_app_update_membership(struct app_state *app, const struct snag_irc_event *event)
+{
+    snag_file_info files[3];
+    struct snag_binary_anchor head;
+    if (!app->managed_irc_v2 || !app->automatic_work_held || !app->managed_resume_hold_seq ||
+        !app->protected_turn.enabled ||
+        !snag_irc_custody_matches_room(app->irc_custody, app->irc,
+            event->endpoint, event->route.connection, event->route.generation) ||
+        !managed_cold_files(&app->session, files) ||
+        !snag_file_unchanged(&app->update_resume_journal, &files[2]))
+        goto refuse;
+    if (!app->update_room_generation) {
+        app->update_room_generation = event->route.generation;
+        memcpy(app->update_room_connection, event->route.connection,
+            sizeof(app->update_room_connection));
+        memcpy(app->update_room_endpoint, event->endpoint, sizeof(app->update_room_endpoint));
+    }
+    /* RPL_TOPIC is part of the stock join greeting. It carries no stream
+     * receipt or membership evidence. Live TOPIC has a nick or stream. */
+    if (event->kind == SNAG_IRC_TOPIC && update_membership_route(app, event) &&
+        !event->nick[0] && !event->stream[0] && !event->sequence && !event->historical &&
+        event->route.kind == SNAG_IRC_CHANNEL && !strcmp(event->room, "#team") &&
+        !strcmp(event->route.target, "#team"))
+        return 0;
+    uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
+    if (!update_membership_event(app, event) ||
+        !protected_literal_unchanged(&app->protected_turn.secrets, event->nick, deadline) ||
+        !protected_literal_unchanged(&app->protected_turn.secrets, event->text, deadline))
+        goto refuse;
+    struct snag_irc_event passive = *event;
+    passive.classified = true;
+    json_t *data = snag_irc_event_data(&passive);
+    if (!data) goto refuse;
+    char error[128] = {0};
+    app->update_membership_commit = true;
+    int committed = snag_app_commit_event(app, "irc_event_v2", json_incref(data), error,
+        sizeof(error));
+    app->update_membership_commit = false;
+    bool verified = committed == 0 && app->protected_turn.enabled &&
+        snag_session_binary_checkpoint_capture(&app->session, &head, NULL, NULL, NULL, 0u) == 0 &&
+        update_membership_suffix(app, app->update_resume_head, &head, data) &&
+        managed_cold_files(&app->session, files);
+    json_decref(data);
+    if (!verified) goto refuse;
+
+    app->update_resume_head = head;
+    app->update_resume_journal = files[2];
+    app->ui.update_resume.joining = true;
+    return snag_app_publish_view_state(app);
+refuse:
+    app->managed_resume_hold_seq = 0u;
+    app->member_resume_held = false;
+    return snag_errno(ESTALE);
+}
+
+static bool
+update_resume_join_current(struct app_state *app)
+{
+    const struct snag_session *session = &app->session;
+    const struct snag_binary_anchor *head = &app->update_resume_head;
+    if (!app->ui.update_resume.joining || app->managed_startup_held ||
+        !snag_irc_custody_run_current(app->irc_custody, app->irc) ||
+        !snag_irc_custody_matches_room(app->irc_custody, app->irc, app->update_room_endpoint,
+            app->update_room_connection, app->update_room_generation) ||
+        session->next_seq != head->next_seq || (uint64_t)session->log_end != head->end ||
+        !update_membership_suffix(app, app->update_resume_start, head, NULL))
+        return false;
+
+    struct managed_resume resume = {
+        .cut = {.seq = session->next_seq - 1u, .end = (uint64_t)session->log_end},
+        .initial_seq = app->managed_original_input_sequence,
+    };
+    memcpy(resume.cut.sha256, session->prev_sha256, sizeof(resume.cut.sha256));
+    memcpy(resume.initial_request, app->managed_original_input_request,
+        sizeof(resume.initial_request));
+    return member_resume_restore(app, &resume, false) &&
+        snag_irc_custody_run_current(app->irc_custody, app->irc) &&
+        snag_irc_custody_live(app->irc_custody, app->irc);
+}
+
+static int
+release_update_action(struct app_state *app)
+{
+    struct snag_ui *ui = &app->ui;
+    const struct snag_session *session = &app->session;
+    const json_t *request = ui->frontend_message;
+    const json_t *requested_cut = json_object_get(request, "cut");
+    const struct snag_journal_cursor *cut = &ui->update_resume.cut;
+    const char *reason = "conflict";
+    uint64_t generation, seq, end;
+    const char *digest = snag_json_string(requested_cut, "sha256");
+    const char *operation = snag_json_string(request, "operation_id");
+    if (!ui->update_resume.operation || !operation ||
+        strcmp(operation, ui->update_resume.operation) ||
+        strcmp(snag_json_string(request, "session"), session->id) ||
+        strcmp(snag_json_string(request, "instance"), ui->view_instance) ||
+        snag_json_integer_u64(request, "generation", &generation) < 0 ||
+        generation != ui->input_attachment ||
+        snag_json_integer_u64(requested_cut, "seq", &seq) < 0 || seq != cut->next_seq - 1u ||
+        snag_json_integer_u64(requested_cut, "end", &end) < 0 || end != (uint64_t)cut->offset ||
+        !digest || strcmp(digest, cut->prev_sha256) ||
+        snag_ui_view_admission_acquire(ui, generation) < 0)
+        return snag_ui_view_result(ui, ui->view_request, "rejected", 0u, reason);
+
+    bool released_already = ui->update_resume.released;
+    if (!released_already) {
+        snag_file_info files[3], config;
+        if (!app->automatic_work_held || !app->managed_resume_hold_seq ||
+            app->shutdown_prepared || app->input_closed || app->interrupt_requested ||
+            atomic_load(&pending_shutdown_signal) || snag_ui_leaving(ui) ||
+            snag_app_goal_policy_pending(app)) {
+            reason = "update owner is not ready";
+        } else if ((!app->managed_irc_v2 && (session->next_seq != cut->next_seq ||
+                session->log_end != cut->offset ||
+                strcmp(session->prev_sha256, cut->prev_sha256))) ||
+            !app->protected_turn.enabled || !snag_session_update_cut_eligible(session) ||
+            !prepare_shutdown_binary_settled(session) || !managed_cold_files(session, files) ||
+            !snag_file_unchanged(&app->update_resume_journal, &files[2]) ||
+            snag_lstat(app->config->source_path, &config) < 0 ||
+            !snag_file_unchanged(&app->update_resume_config, &config) ||
+            !(snag_app_typed_subscription(app) ? managed_typed_subscription_current(app) :
+                managed_gateway_key_current(snag_config_provider(
+                    app->config, app->config->provider))) ||
+            !update_resume_queue_matches(app) || snag_cwd_probe(session->cwd) != 0 ||
+            (app->managed_irc_v2 && !update_resume_join_current(app)) ||
+            !managed_cold_files(session, files) ||
+            !snag_file_unchanged(&app->update_resume_journal, &files[2]) ||
+            snag_lstat(app->config->source_path, &config) < 0 ||
+            !snag_file_unchanged(&app->update_resume_config, &config) ||
+            atomic_load(&pending_shutdown_signal) || snag_ui_leaving(ui)) {
+            reason = "update frontier changed";
+        } else {
+            /* The latch is owner-local and consumed while the controller is still leased. */
+            ui->update_resume.released = true;
+            ui->view_state_seq = UINT64_MAX;
+            reason = NULL;
+        }
+    }
+    snag_ui_view_admission_release(ui);
+    if (!ui->update_resume.released)
+        return snag_ui_view_result(ui, ui->view_request, "rejected", 0u, reason);
+    if (released_already)
+        return snag_ui_view_result(ui, ui->view_request, "committed", 0u, "");
+
+    /* The admitted operation is independent of receipt delivery. */
+    (void)snag_app_publish_view_state(app);
+    (void)snag_ui_view_result(ui, ui->view_request, "committed", 0u, "");
+    app->input_received_ms = ui->input_received_ms = 0u;
+    app->automatic_work_held = false;
+    app->member_resume_held = false;
+    app->managed_resume_hold_seq = 0u;
+    return run_ready_chains(app);
+}
+#endif
+
 static int
 interactive_loop(struct app_state *app, const char *initial)
 {
@@ -12273,7 +12586,7 @@ interactive_loop(struct app_state *app, const char *initial)
         (initial &&
             (snag_app_sync_destinations(app) < 0 || snag_ui_capture_route(&app->ui, initial) < 0)))
         goto operation_failed;
-    if (apply_controls(app) < 0) goto operation_failed;
+    if (!snag_app_update_resume_held(app) && apply_controls(app) < 0) goto operation_failed;
     if (app->input_closed) return 0;
     if (!initial && (app->session.queue_armed || app->goal_armed || app->session.active_turn ||
                         app->session.pending_input || timer_due(app))) {
@@ -12397,7 +12710,8 @@ interactive_loop(struct app_state *app, const char *initial)
                 }
                 continue;
             }
-            snag_app_irc_private_service(app, next_provider(app));
+            if (!snag_app_update_resume_held(app))
+                snag_app_irc_private_service(app, next_provider(app));
             /* A recovered policy/goal stop can retain a turn without a running
              * provider. Keep empty-draft Ctrl-C distinct from draft clearing. */
             if (app->ui.active != app->session.active_turn &&
@@ -12449,6 +12763,24 @@ interactive_loop(struct app_state *app, const char *initial)
                     rc = run_ready_chains(app);
                     if (rc == 3 || rc == 6) goto operation_failed;
                 }
+                continue;
+            }
+#if defined(__linux__) && SNAJPAGENT_VM
+            if (action == SNAG_TERM_RELEASE_UPDATE) {
+                rc = release_update_action(app);
+                app->ui.input_received_ms = 0u;
+                if (rc == 3 || rc == 6) goto operation_failed;
+                if (rc < 0) goto ui_failed;
+                continue;
+            }
+#endif
+            if (snag_app_update_resume_held(app) && action != SNAG_TERM_EXIT &&
+                action != SNAG_TERM_GOAL_POLICY && action != SNAG_TERM_GOAL_FIELD &&
+                action != SNAG_TERM_QUEUE_READ) {
+                if (app->ui.view_request[0] &&
+                    snag_ui_view_result(&app->ui, app->ui.view_request, "rejected", 0u,
+                        "update owner is held") < 0)
+                    goto ui_failed;
                 continue;
             }
             if (action == SNAG_TERM_GOAL_MUTATE) {
@@ -12737,7 +13069,7 @@ direct_ui(struct snag_app_direct *direct, struct snag_ui *ui)
 
 struct managed_new {
     const char *config_sha256, *initial_sha256;
-    const char *context_sha256;
+    const char *context_sha256, *update_operation;
     const struct managed_resume *resume;
     const json_t *fork;
     bool allow_primary_selection, allow_fixed_primary_selection, goal_policy, peer, irc_v2;
@@ -13711,6 +14043,11 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     }
     app.config_allow_create = cli->config_path == NULL;
     if (managed) {
+#if defined(__linux__) && SNAJPAGENT_VM
+        if (managed->update_operation &&
+            snag_lstat(cli->config_path, &app.update_resume_config) < 0)
+            goto invalid;
+#endif
         if (snag_config_load_snapshot(&config, cli->config_path, dotdir, managed->config_sha256,
                 error, sizeof(error)) < 0)
             goto invalid;
@@ -13941,13 +14278,17 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
                 invalid_message = "managed resume goal accounting mode changed";
                 goto invalid;
             }
-            if (app.session.active_turn || app.session.pending_input ||
-                app.session.pending_controls || app.session.pending_queue_count ||
-                app.session.pending_steering_count || app.session.pending_call_count ||
-                app.session.process_count || app.session.timer_id[0] ||
-                json_object_size(app.session.timers) || snag_ui_active_goal_count(&app.session) ||
-                snag_cwd_probe(app.session.cwd) != 0) {
-                invalid_message = "managed resume target is not a settled idle owner";
+            bool idle = !app.session.active_turn && !app.session.pending_input &&
+                !app.session.pending_controls && !app.session.pending_queue_count &&
+                !app.session.pending_steering_count && !app.session.pending_call_count &&
+                !app.session.process_count && !app.session.timer_id[0] &&
+                !json_object_size(app.session.timers) && !snag_ui_active_goal_count(&app.session);
+            bool eligible = managed->update_operation ?
+                snag_session_update_cut_eligible(&app.session) : idle;
+            if (!eligible || snag_cwd_probe(app.session.cwd) != 0) {
+                invalid_message = managed->update_operation ?
+                    "managed update target is not an eligible closed owner" :
+                    "managed resume target is not a settled idle owner";
                 goto invalid;
             }
             if (!resume_provider || !resume_effort ||
@@ -13985,9 +14326,30 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
                 invalid_message = error;
                 goto invalid;
             }
-            if (app.managed_direct && (fork_rows ? managed_fork_direct_start(&app) :
+            if (app.managed_direct &&
+                ((fork_rows || managed->update_operation) ? managed_fork_direct_start(&app) :
                     managed_direct_start(&app, error, sizeof(error))) != 0)
                 goto invalid;
+#if defined(__linux__)
+            if (managed->update_operation) {
+                snag_file_info files[3], current_config;
+                if (!managed_typed_resume_lane(&app) || !update_resume_queue_matches(&app) ||
+                    !managed_cold_files(&app.session, files) ||
+                    snag_session_binary_checkpoint_capture(
+                        &app.session, &app.update_resume_start, NULL, NULL, NULL, 0u) < 0 ||
+                    snag_lstat(config.source_path, &current_config) < 0 ||
+                    !snag_file_unchanged(&app.update_resume_config, &current_config))
+                    goto invalid;
+                app.update_resume_journal = files[2];
+                app.update_resume_head = app.update_resume_start;
+                app.ui.update_resume.operation = managed->update_operation;
+                app.ui.update_resume.cut = (struct snag_journal_cursor){
+                    .offset = app.session.log_end, .next_seq = app.session.next_seq,
+                };
+                memcpy(app.ui.update_resume.cut.prev_sha256, app.session.prev_sha256,
+                    sizeof(app.ui.update_resume.cut.prev_sha256));
+            }
+#endif
             app.managed_resume_hold_seq = app.session.next_seq;
 #endif
         } else {
@@ -14139,7 +14501,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     if (process && report_fd < 0) app.ui.submit_direct = true;
 #endif
     if ((app.ui.native || app.ui.direct) &&
-        (persist_session(&app, error, sizeof(error)) < 0 ||
+        ((!snag_app_update_resume_held(&app) && persist_session(&app, error, sizeof(error)) < 0) ||
             snag_ui_session_listen(&app.ui, &app.session) < 0)) {
         if (!error[0])
             (void)snag_errorf(
@@ -14219,7 +14581,7 @@ out:
             invalid_message[0] ? invalid_message
                                : "Direct session stopped before startup completed");
 #endif
-    if (!app.shutdown_prepared && app.session.log_fd >= 0 &&
+    if (!app.shutdown_prepared && !snag_app_update_resume_held(&app) && app.session.log_fd >= 0 &&
         snag_app_save_resume_options(&app, error, sizeof(error)) < 0) {
         (void)snag_ui_text(&app.ui, SNAG_UI_ERROR, error);
         if (!rc) rc = 3;
@@ -14882,13 +15244,25 @@ snag_app_managed_new_main(int argc, char **argv)
         goal_policy = true;
         --argc;
     }
-    bool selection = argc == 15 && !strcmp(argv[14], "--allow-primary-selection");
+    int selection_index = 14;
+    const char *update_operation = NULL;
+#ifdef __linux__
+    if (argc >= 16 && !strcmp(argv[14], "--update-resume") &&
+        strlen(argv[15]) == SNAG_ID_HEX_LEN && snag_hex_is_lower(argv[15], SNAG_ID_HEX_LEN)) {
+        update_operation = argv[15];
+        selection_index += 2;
+    }
+#endif
+    bool selection = argc == selection_index + 1 &&
+        !strcmp(argv[selection_index], "--allow-primary-selection");
     bool addressed_fork = (argc == 16 || argc == 17) &&
         !strcmp(argv[12], "--fork-sha256") && !strcmp(argv[14], "--fork-address");
     bool fixed_selection = irc_v2 &&
-        ((argc == 15 && !strcmp(argv[14], "--allow-fixed-primary-selection")) ||
+        ((argc == selection_index + 1 &&
+            !strcmp(argv[selection_index], "--allow-fixed-primary-selection")) ||
             (addressed_fork && argc == 17 && !strcmp(argv[16], "--allow-fixed-primary-selection")));
-    bool resuming = (argc == 14 || selection || fixed_selection) && !strcmp(argv[8], "--resume") &&
+    bool resuming = (argc == selection_index || selection || fixed_selection) &&
+        !strcmp(argv[8], "--resume") &&
         !strcmp(argv[12], "--resume-cut") && snag_hex_is_lower(argv[9], SNAG_ID_HEX_LEN) &&
         managed_resume_parse(argv[13], &resume);
     bool creating = (argc == 14 || selection || fixed_selection) && !strcmp(argv[8], "--name") &&
@@ -14912,7 +15286,8 @@ snag_app_managed_new_main(int argc, char **argv)
         (void)close(fork_fd);
         peer = forking && strcmp(fork_address, "lead");
     }
-    if ((creating || resuming || forking || (irc_v2 && peer)) && !strcmp(argv[2], "--dotdir") &&
+    if ((creating || resuming || forking || (irc_v2 && peer)) &&
+        (!update_operation || resuming) && !strcmp(argv[2], "--dotdir") &&
         !strcmp(argv[4], "--config") &&
         !strcmp(argv[6], "--auth-dir") &&
         (irc_v2 == (context_sha256 != NULL)) && (!irc_v2 || (!selection &&
@@ -14954,6 +15329,7 @@ snag_app_managed_new_main(int argc, char **argv)
                 .config_sha256 = argv[11], .initial_sha256 = creating ? argv[13] : NULL,
                 .context_sha256 = context_sha256, .peer = peer, .irc_v2 = irc_v2,
                 .resume = resuming ? &resume : NULL, .fork = fork,
+                .update_operation = update_operation,
                 .allow_primary_selection = selection, .goal_policy = goal_policy,
                 .allow_fixed_primary_selection = fixed_selection,
                 .irc_control = supervised_irc ? &irc_control : NULL,

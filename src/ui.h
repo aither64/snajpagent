@@ -60,6 +60,11 @@ struct snag_ui {
     } fallback_daybreak;
     struct snag_view_response_route last_completed_response;
     struct snag_view_goal_policy goal_policy;
+    struct {
+        const char *operation;
+        struct snag_journal_cursor cut;
+        bool joining, released;
+    } update_resume;
     /* Engine-only semantic output acknowledgement. Borrowed text, no terminal frames. */
     void (*observe)(void *, const char *, const char *, const char *);
     void *observe_opaque;
@@ -136,7 +141,8 @@ struct snag_ui_command {
             const struct snag_session *session;
             char *instance;
             bool submit_direct, goal_directory, goal_access, direct_tail_access,
-                prepare_shutdown, snapshot_ready, irc_read, goal_policy, queue_access, irc_contact;
+                prepare_shutdown, snapshot_ready, irc_read, goal_policy, queue_access, irc_contact,
+                update_resume;
         } listen;
         struct { uint64_t serial; const json_t *result; } irc_read;
         struct {
