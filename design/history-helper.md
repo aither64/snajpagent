@@ -563,7 +563,10 @@ A proved operator Steer uses `event/<seq>/steering_added` and the same
 masking. Room uses the same witness digest and includes channel rows only.
 The supervisor verifies accepted input custody and renders the native row.
 Older pages keep the frozen cut and use `next_before` as an exclusive event
-boundary. A non-null `final_id`
+boundary. Messages can walk the current cut sequentially after staging
+matches its canonical index prefix on the private descriptor. An incomplete
+comparison uses the verified cursor. Both paths verify the full cut and
+access referenced records through the verified index. A non-null `final_id`
 identifies an included masked row whose response and item match the latest
 proved turn close at the frozen cut. This display selection supplies no
 turn receipt, shutdown coverage or mutation grant.

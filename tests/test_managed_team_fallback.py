@@ -3231,7 +3231,6 @@ operator_nick = operator_{name}
                        goal_objective=None, failed_direct=None, timer_wakes=False,
                        future_timer=False, goal_field=None):
         identify = ProtectedHistoryTests.file_identity
-        root = journal.parents[3]
         frozen = frozen or bound
         request = dict(watermark=bound, directory=identify(journal.parent),
                        journal=identify(journal), through=frozen["seq"], before=before,
@@ -3250,13 +3249,7 @@ operator_nick = operator_{name}
             request["activity"] = 1
         if timer_wakes:
             request["timer_wakes"] = int(timer_wakes)
-        helper = subprocess.run(
-            [str(self.display_reader), "--internal-history-v1", str(root / "state"), journal.parent.name,
-             "display"], input=(json.dumps(setup) + "\n" + json.dumps(request) + "\n").encode(),
-            capture_output=True, timeout=10, cwd=root, env={"HOME": str(root)})
-        self.assertEqual(helper.returncode, 0)
-        self.assert_masked(helper.stdout.decode())
-        reply = [json.loads(line) for line in helper.stdout.splitlines()]
+        reply = self.public_display_exchange(journal, setup, [request])
         if reply == [{"type": "error", "code": "unavailable"}]:
             return reply[0]
         ready, page = reply
@@ -3271,6 +3264,17 @@ operator_nick = operator_{name}
             self.assertEqual((page["request"], page["page_watermark"]), (request, frozen))
         return page
 
+    def public_display_exchange(self, journal, setup, requests):
+        root = journal.parents[3]
+        helper = subprocess.run(
+            [str(self.display_reader), "--internal-history-v1", str(root / "state"), journal.parent.name,
+             "display"], input="".join(json.dumps(frame) + "\n"
+                                      for frame in [setup, *requests]).encode(),
+            capture_output=True, timeout=10, cwd=root, env={"HOME": str(root)})
+        self.assertEqual(helper.returncode, 0)
+        self.assert_masked(helper.stdout.decode())
+        return [json.loads(line) for line in helper.stdout.splitlines()]
+
     def test_large_protected_groups_keep_text_when_timestamps_fill_the_page(self):
         rows = 30
         # Size the response for the existing HTML-escaped public page budget.
@@ -3279,7 +3283,7 @@ operator_nick = operator_{name}
         empty_rows = [dict(id="0" * 32 + f"/{i}", role="assistant", text="")
                       for i in range(rows)]
         metadata = sum(len(json.dumps(row, separators=(",", ":"))) + 65 for row in empty_rows)
-        text_bytes = (512 * 1024 - 1024 - 160 - 96 - metadata) // 6
+        text_bytes = (512 * 1024 - 1024 - 2 * 160 - 192 - metadata) // 6
         width, extra = divmod(text_bytes, rows)
         texts = ["<" * (width + (i < extra)) for i in range(rows)]
         self.server.page_budget_body = page_budget_response(texts)
@@ -3322,7 +3326,7 @@ operator_nick = operator_{name}
         inputs.append(f"{seq}:{bound['end']}:{bound['sha256']}:{digest}\n")
         latest = finish(seq)
         strict_new = self.protected(lead, latest, anchor)
-        display_new = self.public_display(journal, setup, inputs, latest)
+        display_new = self.public_display(journal, setup, inputs, latest, activity=True)
         self.assertTrue(strict_new["more"])
         self.assertTrue(display_new["more"])
         older = self.protected(lead, latest, anchor, through=latest["seq"],
@@ -3330,10 +3334,61 @@ operator_nick = operator_{name}
         public_older = self.public_display(journal, setup, inputs, latest,
                                           before=display_new["next_before"])
         self.assertEqual(older["rows"], strict["rows"])
-        self.assertEqual(public_older["rows"], display["rows"])
+        # Older can also fit the input because it carries no timing metadata.
+        self.assertEqual(public_older["rows"][0]["id"], f"event/{initial}/input_received")
+        self.assertEqual(public_older["rows"][1:], display["rows"])
         events = read_events(journal)
         self.assert_row_timestamps(events, dict(strict, rows=strict_dated))
         self.assert_row_timestamps(events, dict(display, rows=display_dated))
+
+        newest_request = display_new["request"]
+        older_request = public_older["request"]
+        ready, first, repeat, warm_older = self.public_display_exchange(
+            journal, setup, [newest_request, newest_request, older_request])
+        self.assertEqual(ready, dict(type="display_ready", session=journal.parent.name, timer_wakes=1))
+        self.assertEqual((first, repeat, warm_older), (display_new, display_new, public_older))
+
+        seq_before_append = latest["seq"]
+        send = view.direct_request("Next native cut", latest)
+        view.send(**send)
+        receipt = view.result(send["id"])
+        self.assertEqual(receipt["status"], "committed")
+        seq = receipt["seq"]
+        self.assertGreater(seq, seq_before_append)
+        digest = hashlib.sha256(send["text"].encode()).hexdigest()
+        inputs.append(f"{seq}:{latest['end']}:{latest['sha256']}:{digest}\n")
+        advanced = finish(seq)
+        frozen_older = self.public_display(journal, setup, inputs, advanced, frozen=latest,
+                                           before=display_new["next_before"])
+        self.assertEqual(frozen_older["type"], "protected_public_page")
+        self.assertEqual(frozen_older["rows"], public_older["rows"])
+        self.assertEqual(frozen_older["page_watermark"], latest)
+
+        copied = self.root / "page-index" / "state" / "sessions" / journal.parent.name
+        copied.mkdir(mode=0o700, parents=True)
+        for parent in copied.parents[:3]:
+            parent.chmod(0o700)
+        copied_journal = copied / journal.name
+        copied_index = copied / "history.idx"
+        shutil.copy2(journal, copied_journal)
+        shutil.copy2(journal.with_name("history.idx"), copied_index)
+
+        def verify_copy():
+            return self.public_display(copied_journal, setup, inputs, advanced, frozen=latest,
+                                       before=display_new["next_before"])
+
+        self.assertEqual(verify_copy()["rows"], public_older["rows"])
+        valid_index = copied_index.read_bytes()
+        copied_index.write_bytes(valid_index[:112])
+        self.assertEqual(verify_copy()["type"], "coverage_hold")
+        copied_index.write_bytes(valid_index)
+        self.assertEqual(verify_copy()["rows"], public_older["rows"])
+        with copied_journal.open("r+b") as damaged:
+            damaged.seek(latest["end"] - 1)
+            last = damaged.read(1)
+            damaged.seek(-1, os.SEEK_CUR)
+            damaged.write(bytes([last[0] ^ 1]))
+        self.assertEqual(verify_copy()["type"], "coverage_hold")
 
     def assert_public_display_retains_history(self, *, failed, preview_items=1, pages_only=False):
         self.server.long_tools = True
@@ -3897,6 +3952,7 @@ if __name__ == "__main__":
         "test_public_display_reads_blocked_goal_after_native_timer_wake",
         "test_public_display_holds_goal_matching_a_private_timer_prompt",
         "test_public_display_reads_frozen_page_after_overflow_and_cancel",
+        "test_large_protected_groups_keep_text_when_timestamps_fill_the_page",
         "test_shared_renewal_retains_masked_chat_and_cold_proofs",
         "test_denial_never_uses_subscription",
         "test_cancel_never_uses_subscription",
