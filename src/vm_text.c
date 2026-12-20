@@ -91,13 +91,13 @@ snag_vm_text_previous(const char *text, size_t length, size_t at)
 }
 
 size_t
-snag_vm_text_column(const char *text, size_t length, size_t at, bool ambiguous)
+snag_vm_text_column(const char *text, size_t length, size_t at)
 {
     at = snag_vm_text_floor(text, length, at);
     size_t cursor = snag_vm_text_line_start(text, length, at), column = 0u;
     while (cursor < at) {
         struct snag_vm_glyph glyph =
-            snag_vm_glyph(text + cursor, length - cursor, column, ambiguous);
+            snag_vm_glyph(text + cursor, length - cursor, column, false);
         if (column > SIZE_MAX - glyph.columns) return SIZE_MAX;
         column += glyph.columns;
         cursor += glyph.bytes;
@@ -106,11 +106,11 @@ snag_vm_text_column(const char *text, size_t length, size_t at, bool ambiguous)
 }
 
 size_t
-snag_vm_text_at_column(const char *text, size_t length, size_t start, size_t target, bool ambiguous)
+snag_vm_text_at_column(const char *text, size_t length, size_t start, size_t target)
 {
     size_t at = snag_vm_text_line_start(text, length, start), column = 0u;
     while (at < length) {
-        struct snag_vm_glyph glyph = snag_vm_glyph(text + at, length - at, column, ambiguous);
+        struct snag_vm_glyph glyph = snag_vm_glyph(text + at, length - at, column, false);
         if (glyph.newline || column >= target || glyph.columns > target - column) break;
         column += glyph.columns;
         at += glyph.bytes;
@@ -119,14 +119,14 @@ snag_vm_text_at_column(const char *text, size_t length, size_t start, size_t tar
 }
 
 int
-snag_vm_text_wrap(const char *text, size_t length, size_t columns, bool ambiguous,
+snag_vm_text_wrap(const char *text, size_t length, size_t columns,
     int (*emit)(void *, const struct snag_vm_text_row *), void *opaque)
 {
     if ((!text && length) || !columns || !emit) return snag_errno(EINVAL);
     struct snag_vm_text_row row = {0};
     size_t at = 0u, column = 0u;
     while (at < length) {
-        struct snag_vm_glyph glyph = snag_vm_glyph(text + at, length - at, column, ambiguous);
+        struct snag_vm_glyph glyph = snag_vm_glyph(text + at, length - at, column, false);
         if (!glyph.newline && row.columns && glyph.columns > columns - row.columns) {
             row.end = at;
             int rc = emit(opaque, &row);

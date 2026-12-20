@@ -30,7 +30,7 @@ override CPPFLAGS += $(ZSTD_CFLAGS)
 override LDLIBS += $(ZSTD_LIBS)
 CURL_CFLAGS =
 CURL_LIBS = -lcurl
-WITH_VM ?= 1
+WITH_VM ?= 0
 ifneq ($(WITH_VM),0)
 ifneq ($(WITH_VM),1)
 $(error WITH_VM must be 1 or 0)
@@ -39,7 +39,7 @@ endif
 override CPPFLAGS += -DSNAJPAGENT_VM=$(WITH_VM)
 VTERM_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags snajpagent-vterm)
 VTERM_LIBS ?= $(shell $(PKG_CONFIG) --libs snajpagent-vterm)
-WITH_AV ?= 1
+WITH_AV ?= 0
 ifeq ($(WITH_AV),1)
 AV_CFLAGS ?= $(shell pkg-config --cflags libavformat libavcodec libavutil libswresample libswscale)
 AV_LIBS ?= $(shell pkg-config --libs libavformat libavcodec libavutil libswresample libswscale)
@@ -51,9 +51,9 @@ $(error WITH_AV must be 1 (linked audio/video) or 0 (custom lean build))
 endif
 override CPPFLAGS += -DSNAJPAGENT_AV=$(WITH_AV) $(AV_CFLAGS)
 override LDLIBS += $(AV_LIBS)
-WITH_PDF ?= 1
-HAVE_POPPLER_NEW_API ?= auto
-HAVE_POPPLER_SUBSTREAM_UNIQUE_PTR ?= auto
+WITH_PDF ?= 0
+HAVE_POPPLER_NEW_API ?= 0
+HAVE_POPPLER_SUBSTREAM_UNIQUE_PTR ?= 0
 ifeq ($(WITH_PDF),1)
 CXX ?= c++
 CXXFLAGS ?= $(filter-out -std=c11,$(CFLAGS)) -std=c++20
@@ -92,7 +92,7 @@ endif
 override CPPFLAGS += -DSNAJPAGENT_AUDIO_DEVICE=$(WITH_AUDIO_DEVICE) $(MINIAUDIO_CFLAGS)
 override LDLIBS += $(AUDIO_DEVICE_LIBS)
 
-WITH_RESIDENT_VOICE ?= 0
+WITH_RESIDENT_VOICE = 0
 ifeq ($(WITH_RESIDENT_VOICE),1)
 ifneq ($(WITH_AUDIO_DEVICE),1)
 $(error resident voice requires WITH_AUDIO_DEVICE=1)
@@ -108,7 +108,7 @@ endif
 override CPPFLAGS += -DSNAJPAGENT_RESIDENT_VOICE=$(WITH_RESIDENT_VOICE)
 
 WITH_OFFICE ?= 0
-WITH_OFFICE_COMMANDS ?= 1
+WITH_OFFICE_COMMANDS ?= 0
 ifeq ($(WITH_OFFICE),1)
 ifeq ($(WITH_OFFICE_COMMANDS),1)
 $(error WITH_OFFICE=1 and WITH_OFFICE_COMMANDS=1 are mutually exclusive Office states)

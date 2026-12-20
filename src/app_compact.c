@@ -140,7 +140,7 @@ run_responses_compaction(struct app_state *app, const json_t *create_request,
             snag_app_provider_input_pump, app, app->session.id,
             app->turn_provider->request_timeout_ms, snag_app_retry_allowed, NULL, NULL,
             &app->provider_transport},
-        create_request, NULL, NULL, NULL, NULL, NULL, NULL, &graph, &failure, NULL, error,
+        create_request, NULL, NULL, NULL, NULL, &graph, &failure, NULL, error,
         error_size, NULL);
     rc = snag_provider_prepare_failure(&failure, failure.http_status, rc, false);
     /* A lost body can benefit from shrinking the source. A rejection cannot. */

@@ -1916,14 +1916,6 @@ emit_capture(void *opaque, size_t item_index, enum snag_item_kind kind, enum sna
     return snag_buf_append(&emitted->text, text, len);
 }
 
-static int
-response_ready(void *opaque)
-{
-    unsigned int *count = opaque;
-    ++*count;
-    return 0;
-}
-
 static void
 credential_set(struct snag_credential *credential, const char *value)
 {
@@ -2090,11 +2082,9 @@ test_session_identity_header(void)
     memset(&emitted, 0, sizeof(emitted));
     snag_buf_init(&emitted.text, 128u);
     request = request_with_marker("transport-create");
-    unsigned int ready_count = 0u;
-    assert(
-        snag_provider_responses_create(&connection, request, emit_capture, &emitted, NULL, NULL,
-            response_ready, &ready_count, &graph, NULL, NULL, error, sizeof(error), &retries) == 0);
-    assert(ready_count == 1u);
+    assert(snag_provider_responses_create(&connection, request, emit_capture, &emitted, NULL, NULL,
+        &graph, NULL, NULL, error, sizeof(error), &retries) == 0);
+    assert(graph.provider_response_id[0]);
     json_decref(request);
     snag_buf_free(&emitted.text);
     snag_response_graph_free(&graph);
@@ -2177,7 +2167,7 @@ test_local_provider_transport(void)
     memset(&emitted, 0, sizeof(emitted));
     snag_buf_init(&emitted.text, 128u);
     assert(snag_provider_responses_create(&connection, request, emit_capture, &emitted, NULL, NULL,
-               NULL, NULL, &graph, NULL, NULL, error, sizeof(error), &retries) == 0);
+               &graph, NULL, NULL, error, sizeof(error), &retries) == 0);
     assert(strcmp(graph.provider_response_id, "resp_transport") == 0);
     assert(graph.count == 1u);
     assert(strcmp(snag_response_graph_item(&graph, 0).text, "local transport") == 0);
@@ -2271,8 +2261,8 @@ test_structured_create_failures(void)
             transport_connection(&config, &credential, server.endpoint);
         struct snag_response_graph graph = {0};
         memset(&failure, 0, sizeof(failure));
-        assert(snag_provider_responses_create(&connection, request, NULL, NULL, NULL, NULL, NULL,
-                   NULL, &graph, &failure, NULL, error, sizeof(error), NULL) < 0);
+        assert(snag_provider_responses_create(&connection, request, NULL, NULL, NULL, NULL,
+            &graph, &failure, NULL, error, sizeof(error), NULL) < 0);
         assert(snag_provider_failure_classify(&failure).kind == SNAG_FAILURE_CONTEXT);
         assert(!strstr(error, "transport-secret"));
         assert(!strstr(failure.message, "transport-secret"));
@@ -2302,8 +2292,8 @@ test_large_completion_transport(void)
     start_server(&server, MODEL_CREATE_LARGE_COMPLETION, false, "/v1");
     struct snag_provider_connection connection =
         transport_connection(&config, &credential, server.endpoint);
-    assert(!snag_provider_responses_create(&connection, request, NULL, NULL, NULL, NULL, NULL,
-        NULL, &graph, &failure, NULL, error, sizeof(error), &retries));
+    assert(!snag_provider_responses_create(&connection, request, NULL, NULL, NULL, NULL,
+        &graph, &failure, NULL, error, sizeof(error), &retries));
     assert(!retries && graph.count == 1u && json_array_size(graph.continuation) == 1u);
     const json_t *item = json_object_get(json_array_get(graph.continuation, 0u), "item");
     const json_t *encrypted = json_object_get(item, "encrypted_content");
@@ -2329,8 +2319,8 @@ test_typeless_create_diagnostic(void)
     start_server(&server, MODEL_CREATE_TYPELESS, false, "/v1");
     struct snag_provider_connection connection =
         transport_connection(&config, &credential, server.endpoint);
-    assert(snag_provider_responses_create(&connection, request, NULL, NULL, NULL, NULL, NULL,
-               NULL, &graph, NULL, NULL, error, sizeof(error), NULL) < 0);
+    assert(snag_provider_responses_create(&connection, request, NULL, NULL, NULL, NULL,
+        &graph, NULL, NULL, error, sizeof(error), NULL) < 0);
     assert(strstr(error, "Responses event has no type") != NULL);
     assert(strstr(error,
                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaatran") == NULL);
@@ -2516,7 +2506,7 @@ test_create_retries(void)
             &(struct snag_provider_connection){&config, &config.providers[0], &credential,
                 cancellation.code ? &ui : NULL, cancellation.code ? cancel_retry : NULL,
                 &cancellation, NULL, 0, NULL, NULL, NULL, NULL},
-            request, emit_capture, &emitted, NULL, NULL, NULL, NULL, &graph, &failure, NULL, error,
+            request, emit_capture, &emitted, NULL, NULL, &graph, &failure, NULL, error,
             sizeof(error), &retries);
         if (cancellation.code) {
             snag_ui_free(&ui);
@@ -2591,7 +2581,7 @@ test_terminal_policy_after_reasoning(void)
         &(struct snag_provider_connection){
             &config, &config.providers[0], &credential, NULL, NULL, NULL, NULL, 0, NULL, NULL,
             NULL, NULL},
-        request, emit_capture, &emitted, NULL, NULL, NULL, NULL, &graph, &failure, NULL, error,
+        request, emit_capture, &emitted, NULL, NULL, &graph, &failure, NULL, error,
         sizeof(error), &retries);
     assert(rc < 0 && retries == 0u && emitted.text.len == 0u);
     assert(!strcmp(failure.code, "cyber_policy"));
@@ -2776,7 +2766,7 @@ test_openrouter_search_transport(void)
     snag_buf_init(&emitted.text, 128u);
     struct snag_response_graph graph = {0};
     assert(snag_provider_responses_create(&connection, request, emit_capture, &emitted, NULL, NULL,
-               NULL, NULL, &graph, NULL, NULL, error, sizeof(error), &retries) == 0);
+               &graph, NULL, NULL, error, sizeof(error), &retries) == 0);
     assert(!retries);
     assert(graph.count == 2u);
     assert(snag_response_graph_item(&graph, 0).kind == SNAG_ITEM_ASSISTANT);
@@ -2799,7 +2789,7 @@ test_openrouter_search_transport(void)
     snag_buf_reset(&emitted.text);
     emitted.calls = 0u;
     assert(snag_provider_responses_create(&connection, request, emit_capture, &emitted, NULL, NULL,
-               NULL, NULL, &graph, NULL, NULL, error, sizeof(error), &retries) == 0);
+               &graph, NULL, NULL, error, sizeof(error), &retries) == 0);
     assert(graph.count == 1u && snag_response_graph_item(&graph, 0).kind == SNAG_ITEM_ASSISTANT);
     assert(strcmp(snag_response_graph_item(&graph, 0).text, "local transport") == 0);
     assert(emitted.calls == 1u && !retries);

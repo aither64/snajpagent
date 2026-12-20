@@ -751,7 +751,7 @@ scan_rows(struct snag_vm_reader *reader, struct snag_vm_read_result *result)
             const char *text = snag_vm_document_text(page.document, &row);
             size_t column =
                 motion->column > SIZE_MAX - row.column ? SIZE_MAX : row.column + motion->column;
-            size_t byte = snag_vm_text_at_column(text, strlen(text), row.begin, column, false);
+            size_t byte = snag_vm_text_at_column(text, strlen(text), row.begin, column);
             if (byte >= row.end)
                 byte = row.end > row.begin ? snag_vm_text_previous(text, strlen(text), row.end)
                                            : row.begin;

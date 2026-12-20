@@ -39,20 +39,20 @@ main(void)
     assert(snag_vm_text_previous(text, length, 0u) == 0u);
     assert(snag_vm_text_line_start(text, length, 22u) == 20u);
     assert(snag_vm_text_line_end(text, length, 3u) == 19u);
-    assert(snag_vm_text_column(text, length, 18u, false) == 8u);
+    assert(snag_vm_text_column(text, length, 18u) == 8u);
     const size_t hits[] = {0u, 3u, 3u, 6u, 6u, 17u, 17u, 17u, 18u, 19u};
     for (size_t col = 0u; col < sizeof(hits) / sizeof(hits[0]); ++col)
-        assert(snag_vm_text_at_column(text, length, 0u, col, false) == hits[col]);
-    assert(snag_vm_text_at_column(text, length, 20u, SIZE_MAX, false) == length);
+        assert(snag_vm_text_at_column(text, length, 0u, col) == hits[col]);
+    assert(snag_vm_text_at_column(text, length, 20u, SIZE_MAX) == length);
     struct rows rows = {0};
-    assert(snag_vm_text_wrap(text, length, 5u, false, collect, &rows) == 0);
+    assert(snag_vm_text_wrap(text, length, 5u, collect, &rows) == 0);
     assert(rows.count == 3u && rows.items[0].begin == 0u && rows.items[0].end == 17u &&
         rows.items[0].columns == 5u && rows.items[1].begin == 17u &&
         rows.items[1].end == 19u && rows.items[1].logical_column == 5u &&
         rows.items[1].columns == 4u && rows.items[2].line == 1u);
     for (size_t width = 1u; width < 20u; ++width) {
         rows = (struct rows){0};
-        assert(snag_vm_text_wrap(text, length, width, false, collect, &rows) == 0);
+        assert(snag_vm_text_wrap(text, length, width, collect, &rows) == 0);
         size_t end = 0u;
         for (size_t i = 0u; i < rows.count; ++i) {
             const struct snag_vm_text_row *row = rows.items + i;
@@ -65,10 +65,10 @@ main(void)
         assert(end == length);
     }
     rows = (struct rows){0};
-    assert(snag_vm_text_wrap("\n\n", 2u, 1u, false, collect, &rows) == 0 && rows.count == 3u);
+    assert(snag_vm_text_wrap("\n\n", 2u, 1u, collect, &rows) == 0 && rows.count == 3u);
     rows = (struct rows){0};
-    assert(snag_vm_text_wrap(NULL, 0u, 1u, false, collect, &rows) == 0 && rows.count == 1u);
-    assert(snag_vm_text_wrap("", 0u, 0u, false, collect, &rows) < 0);
+    assert(snag_vm_text_wrap(NULL, 0u, 1u, collect, &rows) == 0 && rows.count == 1u);
+    assert(snag_vm_text_wrap("", 0u, 0u, collect, &rows) < 0);
     struct snag_vm_grid grid = {0};
     assert(snag_vm_grid_resize(&grid, 3u, 5u) == 0);
     snag_vm_grid_begin(&grid);

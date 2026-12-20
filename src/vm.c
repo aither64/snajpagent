@@ -3962,7 +3962,7 @@ history_rows(struct vm *vm, bool down, size_t count)
     const char *text = snag_vm_document_text(window->document, &row);
     size_t column = window->navigation.column > SIZE_MAX - row.column ? SIZE_MAX :
         row.column + window->navigation.column;
-    size_t byte = snag_vm_text_at_column(text, strlen(text), row.begin, column, false);
+    size_t byte = snag_vm_text_at_column(text, strlen(text), row.begin, column);
     if (byte >= row.end) byte = row.end > row.begin ?
         snag_vm_text_previous(text, strlen(text), row.end) : row.begin;
     history_cursor(vm, &row, byte);
@@ -4128,7 +4128,7 @@ history_key(struct vm *vm, const struct snag_vm_input_event *event,
     }
     window->navigation.operator = window->yank_motion ? 'y' : 0u;
     struct snag_vm_motion motion = snag_vm_editor_motion(&window->navigation, text,
-        length, at, key, count, counted, false, false, window->rectangle.columns,
+        length, at, key, count, counted, false, window->rectangle.columns,
         window->rectangle.rows, window->top, NULL);
     window->navigation.operator = 0u;
     cancel_search(vm);
@@ -6097,16 +6097,16 @@ draw(struct vm *vm)
         const char *prefix = vm->search_command && vm->mode == '/' ? "command › /search " : NULL;
         size_t prefix_bytes = prefix ? strlen(prefix) : 1u;
         size_t prefix_cells = prefix ?
-            snag_vm_text_column(prefix, prefix_bytes, prefix_bytes, false) : 1u;
+            snag_vm_text_column(prefix, prefix_bytes, prefix_bytes) : 1u;
         if (prefix_cells >= columns) prefix_cells = columns > 1u ? columns - 1u : 1u;
         size_t start = 0u;
         size_t column = snag_vm_text_column((const char *)vm->command.data,
-            vm->command.len, vm->command_cursor, false);
+            vm->command.len, vm->command_cursor);
         if (column + prefix_cells + 1u > columns)
             start = snag_vm_text_at_column((const char *)vm->command.data,
-                vm->command.len, 0u, column + prefix_cells + 1u - columns, false);
+                vm->command.len, 0u, column + prefix_cells + 1u - columns);
         size_t start_column = snag_vm_text_column((const char *)vm->command.data,
-            vm->command.len, start, false);
+            vm->command.len, start);
         if (snag_vm_grid_text(&vm->grid, rows - 1u, 0u, prefix_cells,
             prefix ? prefix : &vm->mode, prefix_bytes, SNAG_VM_BOLD) < 0 ||
             snag_vm_grid_text_column(&vm->grid, rows - 1u, prefix_cells, columns - prefix_cells,

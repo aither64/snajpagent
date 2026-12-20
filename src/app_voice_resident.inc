@@ -1413,8 +1413,7 @@ resident_model(struct resident_voice *r)
     bool ready = !rc && revision == r->revision && !r->active;
     if (ready)
         rc = snag_provider_responses_create(&connection, request, resident_emit, r, NULL, NULL,
-                                            NULL, NULL, &graph, &failure, &v->secrets, v->error,
-                                            sizeof(v->error), &retries);
+            &graph, &failure, &v->secrets, v->error, sizeof(v->error), &retries);
     bool background_rejected = ready && rc < 0 && pending == RESIDENT_RESULT && !media_review &&
                                !r->has_pending_user && !r->user_chain && !graph.count &&
                                !allow_tools && failure.http_status == 400 &&

@@ -497,6 +497,14 @@ tests/test_store:
 	$(CC) $(CPPFLAGS) -DSNAJPAGENT_TEST_FIXTURE=1 $(JANSSON_CFLAGS) $(CFLAGS) $(LDFLAGS) -Isrc \
 		-o $@ $(filter-out src/store_binary_wire.c,$(filter %.c %.o,$^)) $(LDLIBS)
 
+.PHONY: tests
+tests: check
+
+ifneq ($(filter check tests,$(MAKECMDGOALS)),)
+# Store fixtures need a physical path; macOS supplies TMPDIR under /var.
+check: export TMPDIR := $(shell CDPATH= cd "$${TMPDIR:-/tmp}" && pwd -P)
+endif
+
 check: $(BIN) $(TEST_BIN) build/voice-eval-driver
 	./tests/test_audio_flac
 	python3 tests/test_native_voice_sources.py
@@ -1018,6 +1026,7 @@ help:
 		'make install          Build/install production by default' \
 		'make DEBUG=1 install  Deliberately build/install debug instead' \
 		'make check            Unit, CLI, terminal (if tmux exists), source/dependency checks' \
+		'make tests            Alias for make check' \
 		'make sanitizercheck   Clean and run unstripped ASan/UBSan checks' \
 		'make tmuxcheck        Local fixture and production IRC terminal tests; needs tmux' \
 		'make releasecheck     GCC/default, available Clang, and sanitizer checks' \

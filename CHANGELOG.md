@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Run the existing `make check` suite with `make tests` as well.
+
 - Keep pending calls on their current provider during overload or credit
   exhaustion. Set `[agent] max_turn_retries_overloaded` and
   `max_turn_retries_overlimit` independently. Both default to 0 (unlimited).

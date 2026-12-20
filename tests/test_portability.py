@@ -148,6 +148,28 @@ class PortabilityTests(unittest.TestCase):
                  '-o', os.devnull], capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_check_resolves_symlinked_tmpdir(self):
+        makefile = (ROOT / 'Makefile').read_text(encoding='utf-8')
+        start = makefile.index('.PHONY: tests\n')
+        end = makefile.index('\ncheck: $(BIN)', start)
+        fixture = makefile[start:end] + '\ncheck:\n\t@printf "%s\\n" "$$TMPDIR"\n'
+        with tempfile.TemporaryDirectory(prefix='snag-test-tmpdir-') as directory:
+            root = Path(directory).resolve()
+            physical = root / 'test temp'
+            physical.mkdir()
+            alias = root / 'alias'
+            alias.symlink_to(physical, target_is_directory=True)
+            (root / 'tests').mkdir()
+            environment = dict(os.environ, TMPDIR=str(alias))
+            for name in ('MAKEFLAGS', 'MFLAGS', 'MAKEOVERRIDES'):
+                environment.pop(name, None)
+            for target in ('check', 'tests'):
+                with self.subTest(target=target):
+                    result = subprocess.run(['make', '-f', '-', target], input=fixture,
+                        cwd=root, env=environment, capture_output=True, text=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), str(physical))
+
     def test_recursive_make_preserves_build_configuration(self):
         with tempfile.TemporaryDirectory(prefix='snag-make-flags-') as directory:
             root = Path(directory)

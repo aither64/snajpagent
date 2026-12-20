@@ -137,7 +137,7 @@ summary_owner(void *opaque)
         .pump = summary_pump, .pump_opaque = job, .retry_allowed = summary_retry_allowed,
         .session_id = job->session_id,
         .low_speed_override_ms = job->provider.request_timeout_ms},
-        job->request, NULL, NULL, NULL, NULL, NULL, NULL, &job->graph, &failure,
+        job->request, NULL, NULL, NULL, NULL, &job->graph, &failure,
         &job->transport_secrets, job->error, sizeof(job->error), NULL);
     atomic_store_explicit(&job->done, true, memory_order_release);
     return NULL;

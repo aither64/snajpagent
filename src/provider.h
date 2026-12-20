@@ -15,8 +15,6 @@ struct snag_ui;
 struct snag_secret_set;
 
 typedef int (*snag_provider_pump_fn)(void *opaque, unsigned int timeout_ms);
-/* Called once after a response.created event has been validated. */
-typedef int (*snag_provider_ready_fn)(void *opaque);
 /* Retained response bytes after a validated SSE record, with pump_opaque. */
 typedef int (*snag_provider_progress_fn)(void *opaque, size_t output_bytes);
 
@@ -163,9 +161,9 @@ int snag_provider_native_compaction_probe(const struct snag_provider_connection 
  * Public consumers retain it before releasing output; private graphs stay intact. */
 int snag_provider_responses_create(const struct snag_provider_connection *connection,
     const json_t *request, snag_responses_emit_fn emit, void *emit_opaque,
-    snag_responses_hosted_fn hosted, void *hosted_opaque, snag_provider_ready_fn ready,
-    void *ready_opaque, struct snag_response_graph *graph, struct snag_provider_failure *failure,
-    struct snag_secret_set *protection, char *error, size_t error_size, unsigned int *retry_count);
+    snag_responses_hosted_fn hosted, void *hosted_opaque, struct snag_response_graph *graph,
+    struct snag_provider_failure *failure, struct snag_secret_set *protection, char *error,
+    size_t error_size, unsigned int *retry_count);
 
 int snag_provider_models_list(const struct snag_provider_connection *connection, json_t **models,
     char *error, size_t error_size);

@@ -180,7 +180,7 @@ display_row(void *opaque, const struct snag_vm_text_row *row)
             return 1;
         }
         motion->result = snag_vm_text_at_column(motion->text, motion->length, row->begin,
-            row->logical_column + motion->column, false);
+            row->logical_column + motion->column);
         if (motion->result >= row->end && row->end > row->begin)
             motion->result = snag_vm_text_previous(motion->text, motion->length, row->end);
         return 1;
@@ -248,9 +248,9 @@ display_move(struct snag_vm_editor *editor, const char *text, size_t length, siz
     if (prompt) return composer_display_move(editor, prompt, text, length, at, count, key,
         columns, rows, top);
     struct display_motion motion = {.text = text, .length = length, .cursor = at, .result = at};
-    motion.logical_column = snag_vm_text_column(text, length, at, false);
+    motion.logical_column = snag_vm_text_column(text, length, at);
     if (!columns) columns = 1u;
-    (void)snag_vm_text_wrap(text, length, columns, false, display_row, &motion);
+    (void)snag_vm_text_wrap(text, length, columns, display_row, &motion);
     if (key == 'j' || key == 'k') {
         if (editor->column_valid && editor->column_display) motion.column = editor->column;
         else editor->column = motion.column;
@@ -272,25 +272,19 @@ display_move(struct snag_vm_editor *editor, const char *text, size_t length, siz
     }
     motion.row = 0u;
     motion.selecting = true;
-    (void)snag_vm_text_wrap(text, length, columns, false, display_row, &motion);
+    (void)snag_vm_text_wrap(text, length, columns, display_row, &motion);
     return motion.result;
 }
 
 struct snag_vm_motion
 snag_vm_editor_motion(struct snag_vm_editor *editor, const char *text, size_t length,
     size_t at, unsigned int key, size_t count, bool counted, bool prefixed,
-    bool insert, size_t columns, size_t rows, size_t top, const char *prompt)
+    size_t columns, size_t rows, size_t top, const char *prompt)
 {
     struct snag_vm_motion motion = {.at = at, .valid = true};
     if (key == 'h' || key == SNAG_VM_KEY_LEFT) {
-        motion.at = insert ? snag_vm_text_previous(text, length, at) :
-            left(text, length, at, count);
+        motion.at = left(text, length, at, count);
     } else if (key == 'l' || key == SNAG_VM_KEY_RIGHT) {
-        if (insert) {
-            motion.at = snag_vm_text_next(text, length, at);
-            editor->column_valid = false;
-            return motion;
-        }
         size_t end = snag_vm_text_line_end(text, length, at);
         if (!editor->operator && end > snag_vm_text_line_start(text, length, at))
             end = snag_vm_text_previous(text, length, end);
@@ -303,7 +297,7 @@ snag_vm_editor_motion(struct snag_vm_editor *editor, const char *text, size_t le
         size_t line = line_number(text, at);
         size_t target = count - 1u > SIZE_MAX - line ? SIZE_MAX : line + count - 1u;
         motion.at = snag_vm_text_line_end(text, length, line_at(text, length, target));
-        if (!insert && motion.at > snag_vm_text_line_start(text, length, motion.at))
+        if (motion.at > snag_vm_text_line_start(text, length, motion.at))
             motion.at = snag_vm_text_previous(text, length, motion.at);
         motion.inclusive = true;
         editor->column = SIZE_MAX;
@@ -331,14 +325,14 @@ snag_vm_editor_motion(struct snag_vm_editor *editor, const char *text, size_t le
             down ? 'j' : 'k', columns, rows, top, prompt);
         else {
             if (!editor->column_valid || editor->column_display) editor->column =
-                snag_vm_text_column(text, length, at, false);
+                snag_vm_text_column(text, length, at);
             editor->column_valid = true;
             editor->column_display = false;
             size_t line = line_number(text, at);
             size_t target = down ? (count > SIZE_MAX - line ? SIZE_MAX : line + count) :
                 count > line ? 0u : line - count;
             motion.at = snag_vm_text_at_column(text, length,
-                line_at(text, length, target), editor->column, false);
+                line_at(text, length, target), editor->column);
             motion.lines = true;
         }
         return motion;
@@ -426,8 +420,8 @@ put_block_row(struct snag_buf *out, const char *draft, size_t length,
     bool extending = *line > length;
     size_t start = extending ? length : *line;
     size_t end = extending ? length : snag_vm_text_line_end(draft, length, start);
-    size_t at = extending ? length : snag_vm_text_at_column(draft, length, start, column, false);
-    size_t actual = extending ? 0u : snag_vm_text_column(draft, length, at, false);
+    size_t at = extending ? length : snag_vm_text_at_column(draft, length, start, column);
+    size_t actual = extending ? 0u : snag_vm_text_column(draft, length, at);
     struct snag_vm_glyph glyph = snag_vm_glyph(draft + at, end - at, actual, false);
     bool split_tab = glyph.tab && column > actual;
     if (snag_buf_append(out, draft + start, at - start) < 0) return -1;
@@ -454,7 +448,7 @@ put_block(struct snag_vm_buffer *buffer, struct snag_vm_register *reg,
     const char *draft = buffer->draft.len ? (const char *)buffer->draft.data : "";
     size_t length = buffer->draft.len, at = buffer->cursor;
     if (after && at < length && draft[at] != '\n') at = snag_vm_text_next(draft, length, at);
-    size_t column = snag_vm_text_column(draft, length, at, false);
+    size_t column = snag_vm_text_column(draft, length, at);
     size_t line = snag_vm_text_line_start(draft, length, at), cursor = SIZE_MAX;
     struct snag_buf out = {.max = SNAG_MAX_DIRECT_PROMPT};
     struct snag_buf row = {.max = SNAG_MAX_DIRECT_PROMPT};
@@ -701,7 +695,7 @@ snag_vm_editor_key(struct snag_vm_buffer *buffer, struct snag_vm_register *reg,
     if (!control && editor->prefix == 'z' && key == 'z') {
         if (counted) {
             struct snag_vm_motion motion = snag_vm_editor_motion(editor, text, length, at,
-                'G', count, true, false, false, columns, rows, top, prompt);
+                'G', count, true, false, columns, rows, top, prompt);
             snag_vm_draft_cursor(buffer, motion.at);
         }
         snag_vm_editor_normal(buffer, false);
@@ -761,7 +755,7 @@ snag_vm_editor_key(struct snag_vm_buffer *buffer, struct snag_vm_register *reg,
             motion = (struct snag_vm_motion){.at = line_at(text, length, target),
                 .valid = true, .lines = true};
         } else if (!control) motion = snag_vm_editor_motion(editor, text, length, at,
-            key, count, counted, prefixed, false, columns, rows, top, prompt);
+            key, count, counted, prefixed, columns, rows, top, prompt);
         if (motion.valid) {
             if (operator) result = operate(buffer, reg, motion, operator);
             else {

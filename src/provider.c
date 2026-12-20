@@ -95,9 +95,6 @@ struct provider_ctx {
     snag_provider_progress_fn progress;
     bool (*retry_allowed)(const void *opaque);
     void *pump_opaque;
-    snag_provider_ready_fn ready;
-    void *ready_opaque;
-    bool ready_announced;
     const char *accept;
     bool has_body;
     bool multipart;
@@ -648,7 +645,6 @@ begin_attempt(struct provider_ctx *ctx)
         snag_responses_stream_set_hosted(&ctx->stream, hosted, hosted_opaque);
         snag_sse_init(&ctx->sse, record, record_opaque);
     }
-    ctx->ready_announced = false;
     ctx->http_status = 0;
     ctx->cancel_code = 0;
     ctx->retry_after_ms = 0u;
@@ -2048,13 +2044,6 @@ response_record(void *opaque, const struct snag_sse_record *record)
     struct provider_ctx *ctx = opaque;
     int rc = snag_responses_sse_record(&ctx->stream, record);
 
-    if (rc == 0 && ctx->stream.created && !ctx->ready_announced) {
-        ctx->ready_announced = true;
-        if (ctx->ready && ctx->ready(ctx->ready_opaque) < 0) {
-            ctx_error(ctx, "cannot report provider request readiness");
-            return -1;
-        }
-    }
     /* Encrypted continuation size does not measure newly generated tokens. */
     if (rc == 0 && ctx->progress &&
         ctx->progress(ctx->pump_opaque, ctx->stream.text_bytes) < 0) {
@@ -2067,9 +2056,9 @@ response_record(void *opaque, const struct snag_sse_record *record)
 int
 snag_provider_responses_create(const struct snag_provider_connection *connection,
     const json_t *create_request, snag_responses_emit_fn emit, void *emit_opaque,
-    snag_responses_hosted_fn hosted, void *hosted_opaque, snag_provider_ready_fn ready,
-    void *ready_opaque, struct snag_response_graph *graph, struct snag_provider_failure *failure,
-    struct snag_secret_set *protection, char *error, size_t error_size, unsigned int *retry_count)
+    snag_responses_hosted_fn hosted, void *hosted_opaque, struct snag_response_graph *graph,
+    struct snag_provider_failure *failure, struct snag_secret_set *protection, char *error,
+    size_t error_size, unsigned int *retry_count)
 {
     struct provider_ctx ctx;
     char diagnostic[sizeof(ctx.stream.diagnostic)] = {0};
@@ -2080,9 +2069,7 @@ snag_provider_responses_create(const struct snag_provider_connection *connection
     if (!connection_valid(connection) || !create_request || !graph)
         return snag_fail(error, error_size, EINVAL, "invalid provider request");
     provider_ctx_init(&ctx, connection, SNAG_CONTEXT_MAX_REQUEST, SNAG_WIRE_BODY_MAX);
-    ctx.ready = ready;
     ctx.protection_out = protection;
-    ctx.ready_opaque = ready_opaque;
     snag_responses_stream_init(&ctx.stream, emit, emit_opaque);
     snag_responses_stream_set_hosted(&ctx.stream, hosted, hosted_opaque);
     snag_sse_init(&ctx.sse, response_record, &ctx);
