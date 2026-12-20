@@ -463,7 +463,7 @@ forward_same_response(const struct forward_history *forward, const json_t *data)
 }
 
 static int
-forward_fragment(struct forward_history *forward, const json_t *data)
+forward_fragment(struct forward_history *forward, const json_t *data, bool preview)
 {
     if (forward->status != FORWARD_OK) return 0;
     if (!forward_same_response(forward, data)) return snag_errno(EINVAL);
@@ -509,6 +509,7 @@ forward_fragment(struct forward_history *forward, const json_t *data)
         return snag_errno(EINVAL);
     }
     row->end += length;
+    if (!preview) return 0;
     return snag_vm_preview_append(&row->preview, text, length, forward->secrets, forward->deadline);
 }
 
@@ -526,7 +527,7 @@ forward_event(void *opaque, const struct snag_session *state, uint64_t seq, cons
     if (!strcmp(type, "response_started")) {
         rc = forward_start(forward, data);
     } else if (!strcmp(type, "response_output")) {
-        rc = forward_fragment(forward, data);
+        rc = forward_fragment(forward, data, true);
     } else if (response_closed(type)) {
         if (forward->status == FORWARD_OK && !forward_same_response(forward, data)) {
             return snag_errno(EINVAL);
@@ -4246,6 +4247,14 @@ display_terminal(struct display_page *page, uint64_t seq, uint64_t milliseconds,
     json_t *item;
     json_array_foreach((json_t *)items, i, item) {
         if (!snag_string_in(snag_json_string(item, "kind"), "assistant refusal")) continue;
+        if (page->goals) {
+            const json_t *value = json_object_get(item, "text");
+            const char *text = json_string_value(value);
+            size_t length = json_string_length(value);
+            if (ordinal >= SNAG_VM_TERMINAL_ROWS || !text || length > SNAG_MAX_PUBLIC_ITEM ||
+                strlen(text) != length || forward_timed_out(response))
+                return snag_errno(EBADMSG);
+        }
         if (ordinal < response->count) {
             const struct forward_item *seen = &response->rows[ordinal];
             if (!string_is(item, "kind", seen->kind) || !string_is(item, "phase", seen->phase) ||
@@ -4266,6 +4275,9 @@ display_terminal(struct display_page *page, uint64_t seq, uint64_t milliseconds,
         }
     }
     if (ordinal < response->count) return snag_errno(EBADMSG);
+    if (page->goals)
+        return protected_id(data, "response_id") && !forward_timed_out(response) ?
+            0 : snag_errno(EBADMSG);
     if (page->snapshot) return 0;
     if (page->source->room) return display_room_promote(page);
     if (seq > page->through || (page->before && seq >= page->before)) return 0;
@@ -4293,6 +4305,7 @@ static int
 display_user_row(struct display_page *page, uint64_t seq, uint64_t milliseconds, const char *type,
     const char *text, size_t length, const size_t *caption, bool native_plain)
 {
+    if (page->goals) return 0;
     bool visible = !page->source->room && seq <= page->through &&
         (!page->before || seq < page->before);
     if (!visible && !caption) return 0;
@@ -4437,7 +4450,8 @@ static int
 display_preview(struct display_page *page, uint64_t seq)
 {
     struct forward_history *response = &page->response;
-    if (page->source->room || page->source->startup || !response->count || page->before ||
+    if (page->goals || page->source->room || page->source->startup || !response->count ||
+        page->before ||
         page->cancelled || response->status != FORWARD_OK)
         return 0;
     json_t *rows = json_array();
@@ -4964,7 +4978,7 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
             return -1;
         page->final_item[0] = '\0';
     } else if (!strcmp(type, "response_output")) {
-        if (forward_fragment(response, data) < 0) return -1;
+        if (forward_fragment(response, data, !page->goals) < 0) return -1;
     } else if (!strcmp(type, "response_completed")) {
         if (display_terminal(page, seq, record->timestamp_ms, data) < 0) return -1;
         memcpy(page->completed_response, response->response_id, sizeof(page->completed_response));
@@ -5140,19 +5154,22 @@ display_reply(struct display_page *page, const char *id, const json_t *request)
     return result;
 }
 
+static const char *
+display_goal_field(const json_t *request)
+{
+    const char *field = snag_json_bounded_string(json_object_get(request, "goal_field"),
+        sizeof("wait_for") - 1u);
+    return snag_string_in(field, "blocker wait_for") ? field : NULL;
+}
+
 static json_t *
-display_objective_reply(const struct display_page *page, const char *id, const json_t *request)
+display_goal_reply(const struct display_page *page, const char *id, const json_t *request,
+    const char *field)
 {
     const json_t *selection = json_object_get(request, "goal_objective");
     const char *selected_id = protected_id(selection, "id");
     const json_t *goal = snag_goal_find(page->goals, selected_id);
-    const char *prompt = snag_json_bounded_string(json_object_get(goal, "prompt"),
-        SNAG_MAX_GOAL_PROMPT);
-    uint64_t prompt_seq;
-    if (!prompt || snag_json_integer_u64(goal, "prompt_seq", &prompt_seq) < 0 ||
-        !prompt_seq || prompt_seq > page->goal_set_revision ||
-        !protected_chat_text(prompt, page->response.secrets, page->response.deadline))
-        return NULL;
+    if (!goal) return NULL;
     const char *parent = snag_json_string(goal, "parent");
     const char *replacement = snag_json_string(goal, "replaced_by");
     const char *status = replacement ? "replaced" :
@@ -5166,9 +5183,36 @@ display_objective_reply(const struct display_page *page, const char *id, const j
     bool matches = observed && json_equal(observed, selection);
     json_decref(observed);
     if (!matches) return NULL;
+    if (field && strcmp(status, "blocked")) return NULL;
+
+    uint64_t source_seq;
+    if (snag_json_integer_u64(goal, field ? "blocker_seq" : "prompt_seq", &source_seq) < 0 ||
+        !source_seq || source_seq > page->goal_set_revision)
+        return NULL;
+    const char *value;
+    if (field && !strcmp(field, "wait_for")) {
+        const json_t *waiting = json_object_get(goal, field);
+        value = json_string_value(waiting);
+        if (!value || strlen(value) != json_string_length(waiting)) return NULL;
+        if (!*value || !strcmp(value, "unspecified (older goal record)"))
+            value = NULL;
+        else if (!snag_goal_wait_valid(value))
+            return NULL;
+    } else {
+        value = snag_json_bounded_string(json_object_get(goal, field ? "blocker" : "prompt"),
+            field ? SNAG_MAX_GOAL_BLOCKER : SNAG_MAX_GOAL_PROMPT);
+        if (!value) return NULL;
+    }
+    if (value && !protected_chat_text(value, page->response.secrets, page->response.deadline))
+        return NULL;
+    if (field) {
+        return json_pack("{s:s,s:s,s:O,s:o,s:s?}", "type", "protected_goal_field",
+            "session", id, "request", request, "page_watermark", protection_bound(&page->boundary),
+            "value", value);
+    }
     return json_pack("{s:s,s:s,s:O,s:o,s:s}", "type", "protected_goal_objective",
         "session", id, "request", request, "page_watermark", protection_bound(&page->boundary),
-        "objective", prompt);
+        "objective", value);
 }
 
 static int
@@ -5277,11 +5321,14 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
     page->timed = json_object_get(request, "timing") != NULL;
     page->sampled = json_object_get(request, "activity") != NULL;
     const json_t *objective = json_object_get(request, "goal_objective");
+    const char *goal_field = display_goal_field(request);
     const json_t *failure = json_object_get(request, "failed_direct");
     bool future_timer = json_object_get(request, "future_timer") != NULL;
     bool timer_wakes = json_object_get(request, "timer_wakes") != NULL;
     uint64_t future_due = 0u;
     const snag_file_info *source_stamp = transfer || failure || future_timer ? &stamp : NULL;
+    if (json_object_get(request, "goal_field") && (!goal_field || !objective || transfer))
+        goto done;
     if (source->managed_plain && (transfer || failure || (!timer_wakes && !future_timer)))
         goto done;
     if (transfer) {
@@ -5303,7 +5350,8 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
         page->through = watermark.next_seq - 1u;
     } else if (!snag_json_arg_keys(request,
             "watermark directory journal through before input_sha256",
-            "timing activity goal_objective failed_direct future_timer timer_wakes", NULL, 0u) ||
+            "timing activity goal_objective goal_field failed_direct future_timer timer_wakes",
+            NULL, 0u) ||
         (page->timed && !number_is(request, "timing", 1u)) ||
         (page->sampled && !number_is(request, "activity", 1u)) ||
         (source->room && (!page->room.seen || page->timed || page->sampled)) ||
@@ -5419,7 +5467,8 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
             "session", id, "request", request, "page_watermark", protection_bound(&page->boundary),
             "due_ms", (json_int_t)future_due) :
         failure ? display_failed_direct_reply(page, id, request) :
-        objective ? display_objective_reply(page, id, request) : display_reply(page, id, request);
+        objective ? display_goal_reply(page, id, request, goal_field) :
+        display_reply(page, id, request);
     if (result && json_dump_callback(result, append_json, &reply, JSON_COMPACT) == 0 &&
         snag_buf_putc(&reply, '\n') == 0 &&
         protected_source_matches(&view, &identity, source_stamp) &&
@@ -5492,8 +5541,11 @@ run_display(struct snag_store *store, const char *dotdir, const char *id)
         if (number_is(request, "activity", 1u)) maximum += SNAG_HISTORY_ACTIVITY_REQUEST_BYTES;
         if (number_is(request, "timer_wakes", 1u))
             maximum += SNAG_HISTORY_TIMER_WAKES_REQUEST_BYTES;
-        if (json_object_get(request, "goal_objective"))
+        if (json_object_get(request, "goal_objective")) {
             maximum += SNAG_HISTORY_OBJECTIVE_REQUEST_BYTES;
+            const char *field = display_goal_field(request);
+            if (field) maximum += sizeof(",\"goal_field\":\"\"") - 1u + strlen(field);
+        }
         rc = request && length < maximum ?
             read_display(store, id, &source, request) : send_error("invalid");
         json_decref(request);
