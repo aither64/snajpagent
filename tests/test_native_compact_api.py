@@ -108,6 +108,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.reply(429, json.dumps({"error": {"code": code,
                 "type": "rate_limit_error", "message": "fixture compact lane overloaded"}}).encode())
             return
+        compact_error = getattr(self.server, "compact_error", None)
+        if compact_error:
+            self.reply(400, json.dumps(compact_error).encode())
+            return
         if self.server.failure:
             error = {"error": {"code": "server_error" if self.server.failure == 500 else "not_found",
                                "type": "server_error", "message": "fixture-native-failure"}}
@@ -1111,10 +1115,132 @@ def check_compact_unavailable(binary, *, reject=False):
     print(f"Unavailable native compaction, provider rejection={reject}: ok", flush=True)
 
 
+def check_proactive_compact_bad_request(binary, *, failure_code="invalid_value",
+                                        hard=False, transient=False, error_extra=None,
+                                        envelope_extra=None):
+    with tempfile.TemporaryDirectory(prefix="snag-proactive-compact-400-") as directory:
+        root = Path(directory).resolve()
+        state, config = root / "state", root / "config.ini"
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.requests, server.count_requests = [], []
+        server.v2, server.catalog_status, server.catalog_delay = True, 200, False
+        server.failure, server.invalid_output, server.input_usage = 0, None, 50000
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        text = ("[agent]\nmodel=gpt-fixture\nread_agents_md=false\nmax_turn_retries=0\n"
+                f"[provider fixture]\nbase_url=http://127.0.0.1:{server.server_port}/v1\n"
+                'api_key="fixture-secret"\nnative_compaction=true\nexact_token_count=false\n'
+                "auto_compact_input_tokens=0\n[ui]\ncolor=never\n")
+        config.write_text(text)
+        config.chmod(0o600)
+        env = {**os.environ, "HOME": str(root), "PAGER": "", "NO_PROXY": "127.0.0.1",
+               "no_proxy": "127.0.0.1"}
+        prefix = [str(binary), "--dotdir", str(state), "--config", str(config)]
+        child = None
+        try:
+            journal = create_legacy(state, root, "fixture", "gpt-fixture")
+            sid = journal.parent.name
+            result = subprocess.run([*prefix, "--resume", sid, "-e"], input="Retain this history.",
+                                    text=True, capture_output=True, cwd=root, env=env, timeout=15)
+            assert result.returncode == 0, result.stderr
+            append_event(journal, "goal_started", {"goal_id": "a" * 32,
+                         "prompt": "Continue from retained history."})
+            previous = sum(e["type"] == "turn_completed" for e in read_events(journal))
+            result = subprocess.run([str(binary), "convert", "--dotdir", str(state)],
+                                    capture_output=True, cwd=root, env=env, timeout=15)
+            assert result.returncode == 0, result.stderr
+            journal = journal.with_name("journal.bin")
+            cut = read_events(journal)[-1]["seq"]
+            active_config = text.replace("auto_compact_input_tokens=0",
+                                         "auto_compact_input_tokens=30000")
+            if hard:
+                active_config += "\n[model-limit fixture/gpt-fixture]\nmax_input_tokens=40000\n"
+            config.write_text(active_config)
+            server.requests.clear()
+            server.input_usage = 1
+            server.response_text = "Fixture continued with the retained goal."
+            if transient:
+                server.compact_prior_status = 500
+            else:
+                error = {"type": "invalid_request_error", "code": failure_code,
+                         "message": "fixture validation error fixture-secret",
+                         **(error_extra or {})}
+                server.compact_error = {"error": error, **(envelope_extra or {})}
+            child = RemoteProcess(root, [*prefix, "--resume", sid], wrapped=None,
+                                  extra_env=env, winsize=(24, 180))
+            validates = (failure_code in ("invalid_value", None) and
+                         error_extra is None and envelope_extra is None)
+            if not hard and (transient or validates):
+                child.until(b"Fixture continued with the retained goal.", timeout=8)
+                events = wait_event_count(state, "turn_completed", previous + 1)
+                turn_done = next(e for e in events if e["seq"] > cut and
+                                 e["type"] == "turn_completed")
+                tail = [e for e in events if cut < e["seq"] <= turn_done["seq"]]
+                turn, = [e for e in tail if e["type"] == "turn_started"]
+                start, = [e for e in tail if e["type"] == "compaction_started"]
+                close_event = "compaction_completed" if transient else "compaction_interrupted"
+                stop, = [e for e in tail if e["type"] == close_event]
+                sent, = [e for e in tail if e["type"] == "response_started"]
+                assert start["data"]["reason"] == "proactive"
+                assert stop["data"]["compact_id"] == start["data"]["compact_id"]
+                assert turn["seq"] < start["seq"] < stop["seq"] < sent["seq"] < turn_done["seq"]
+                assert turn["data"]["turn_id"] == sent["data"]["turn_id"] == turn_done["data"]["turn_id"]
+                assert not any(e["type"] in ("context_rebased",
+                    "turn_failed", "turn_recovery", "goal_paused", "goal_blocked") for e in tail)
+                if transient:
+                    assert not any(e["type"] == "compaction_interrupted" for e in tail)
+                    assert [r[0] for r in server.requests[:3]] == [
+                        "/v1/responses/compact", "/v1/responses/compact", "/v1/responses"]
+                    assert server.requests[0][3] == server.requests[1][3]
+                    assert b"opaque-api-continuation" in server.requests[2][3]
+                else:
+                    assert stop["data"]["reason"] == "error"
+                    assert not any(e["type"] == "compaction_completed" for e in tail)
+                    assert [r[0] for r in server.requests[:2]] == [
+                        "/v1/responses/compact", "/v1/responses"]
+                    assert b"Retain this history." in server.requests[1][3]
+                    assert b"fixture validation error" not in server.requests[1][3]
+                    assert b"fixture-secret" not in child.output
+            else:
+                expected_event = ("compaction_interrupted" if failure_code == "context_length_exceeded"
+                                  else "turn_recovery")
+                events = wait_event_count(state, expected_event, 1)
+                started = next(e for e in events if e["type"] == "compaction_started")
+                stopped = next(e for e in events if e["type"] == "compaction_interrupted")
+                expected = "context_rejected" if failure_code == "context_length_exceeded" else "error"
+                assert started["data"]["reason"] == ("hard_budget" if hard else "proactive")
+                assert stopped["data"]["reason"] == expected
+                assert not any(e["type"] == "response_started" and e["seq"] > cut for e in events)
+                assert all(row[0] == "/v1/responses/compact" for row in server.requests)
+            os.write(child.master, b"/exit\r")
+            child.wait(0)
+        finally:
+            if child is not None:
+                child.close()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+    print(f"Proactive compact code={failure_code}, hard={hard}, transient={transient}, "
+          f"error_extra={error_extra}, envelope_extra={envelope_extra}: ok", flush=True)
+
+
+def check_proactive_compact_controls(binary):
+    for code in ("invalid_value", None, "invalid_api_key", "server_error", "content_filter",
+                 "insufficient_quota", "context_length_exceeded", "unknown_failure", [],
+                 401, 429):
+        check_proactive_compact_bad_request(binary, failure_code=code)
+    check_proactive_compact_bad_request(binary, error_extra={"status": 429})
+    check_proactive_compact_bad_request(binary, error_extra={"param": []})
+    check_proactive_compact_bad_request(binary, envelope_extra={"error_type": "authentication_error"})
+    check_proactive_compact_bad_request(binary, hard=True)
+    check_proactive_compact_bad_request(binary, transient=True)
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     for reject in (False, True):
         check_compact_unavailable(binary, reject=reject)
+    check_proactive_compact_controls(binary)
     for goal in (False, True):
         check_usage_limit_with_goal(binary, goal=goal)
     check_usage_limit_with_goal(binary, exit_during_next_compaction=True)
