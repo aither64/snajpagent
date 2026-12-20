@@ -137,7 +137,7 @@ response lifecycle and wire digest without storing this observation.
 | `irc_read` with `session`, `instance`, `watermark`, `route`, and `before` | With the optional `irc_read` capability, read one protected page for the current channel or query. The peer can remain passive. |
 | `submit_direct` with `generation`, `id`, `session`, `instance`, `watermark`, `text`, and optional `protected_direct_revision` | With the optional `submit_direct` capability, accept one plain rollout input only if the named owner is idle at the specified journal boundary. A guarded request also requires the exact protected-history and settings observation. |
 | `prepare_shutdown` with `generation`, `id`, `session`, `instance`, and `watermark` | With the optional `prepare_shutdown` capability, seal a fully idle managed owner at the exact durable journal boundary. The owner retains passive state and receipt lookup until its supervisor stops it. |
-| `snapshot_ready` with `session`, `instance` and `watermark` | With the optional `snapshot_ready` capability, passively confirm that the original managed owner is still fully idle at the exact source boundary before a supervisor starts a forked child. |
+| `snapshot_ready` with `session`, `instance` and `watermark` | With the optional `snapshot_ready` capability, passively confirm that the managed owner is fully idle at the exact source boundary. |
 | `send` with `id` and `text` | Uses the same rollout input admission and receipts as `submit`, independently of the controlling attachment. Requires hello and the advertised capability; accepts no generation, route, command or draft revision. The existing controller and draft remain unchanged. |
 | `queue` with the same fields as `submit` | Retains the draft as a future rollout turn through ordinary queue admission. Only the rollout route is accepted. The capability is required; older owners retain `/queue TEXT`. Receipt identity includes queued versus immediate intent. |
 | `command` with `generation`, `id`, `text`, `route`, and optional `draft_revision` | `pending`, then `completed` with an immutable report or `terminal` before executing any effect. Uses the same mailbox, receipt and draft-revision rules as submission. |
@@ -762,6 +762,16 @@ cut, the owner consumes the latch once. The existing scoped result echoes
 result has `seq: 0`, an empty `event`, and `draft_cleared: 0`. Reconciliation
 uses state from the same issued instance even after subsequent journal growth.
 The latch belongs to that instance and does not create a durable extra receipt.
+
+For a later forward step, positively verified protected managed v2 Startup
+peers and managed Resume owners on covered non-Fork paths advertise the same
+passive `snapshot_ready` capability at listener creation. A positive reply
+requires current coverage, an exact settled native journal, settled goal
+policy and an idle owner free of startup dispatch and automatic or Update
+holds. Full also requires live Room custody and a current RUN, even without
+goal policy. Held and joining owners return a typed refusal. The supervisor
+still verifies every outgoing seat, its protected history, and custody before
+Stop. The capability grants no control rights.
 
 ### Managed fork snapshot
 

@@ -1174,7 +1174,28 @@ operator_nick = operator_{name}
     def test_update_owner_enrollment_and_room_stay_held_until_release(self):
         self.check_cold_owner_enrollment(update=True)
 
-    def check_cold_owner_enrollment(self, update):
+    def test_update_snapshot_ready_for_peers_and_resumed_owners(self):
+        self.check_cold_owner_enrollment(update=True, snapshot=True)
+
+    def assert_snapshot_ready(self, owner, status="ok", **overrides):
+        _, journal, *_ = owner
+        before = journal.read_bytes()
+        calls = len(self.server.calls)
+        with closing(View(journal.parent)) as observer:
+            self.assertIn("snapshot_ready", observer.capabilities["features"])
+            scope = dict(session=observer.capabilities["session"],
+                         instance=observer.capabilities["instance"],
+                         watermark=read_boundary(journal))
+            scope.update(overrides)
+            observer.send(type="snapshot_ready", **scope)
+            expected = dict(type="snapshot_ready", status=status)
+            if status == "ok":
+                expected.update(scope)
+            self.assertEqual(observer.until("snapshot_ready"), expected)
+        self.assertEqual(journal.read_bytes(), before)
+        self.assertEqual(len(self.server.calls), calls)
+
+    def check_cold_owner_enrollment(self, update, snapshot=False):
         self.server.hosted_search = True
         lead, peer, initial, tail = self.start_fixed_primary(None)
         view, journal, *_ = lead
@@ -1193,10 +1214,18 @@ operator_nick = operator_{name}
             self.completed(view, receipt["seq"])
             self.server.runtime_response = None
             second = self.owner("second", peer=True)
+            if snapshot:
+                self.assert_snapshot_ready(second, "busy")
             self.attach(lead, second, 2, 1)
+            if snapshot:
+                self.assert_snapshot_ready(second, "busy")
             command(self, second, RUN, CLIENT, 0, RUNNING)
             peers["second"] = second
         owners = [lead, *peers.values()]
+        if snapshot:
+            for owner in owners:
+                self.assert_snapshot_ready(owner)
+            self.assert_snapshot_ready(peer, "conflict", session=view.capabilities["session"])
         witnesses = [self.cold_owner_witness(owner) for owner in owners]
         witness = witnesses[0]
         self.assertLess(witness["startup"]["seq"], initial)
@@ -1229,6 +1258,7 @@ operator_nick = operator_{name}
         lead_cut = prefix(journal, witness) + f":{initial}:{lead[5]}"
         operation_id = uuid.uuid4().hex if update else None
         originals = {path: (path.read_bytes(), read_boundary(path)) for _, path, *_ in owners}
+        before_instances = {path: view.capabilities["instance"] for view, path, *_ in owners}
         launch = dict(root=journal.parents[3], auth_dir=self.auth, environment=self.environment,
                       goal_policy=True, fixed_primary=True, update_operation=operation_id)
         wrong_revision = ("4" if revision[0] != "4" else "5") + revision[1:]
@@ -1259,6 +1289,8 @@ operator_nick = operator_{name}
                 self.assertEqual(state["update_resume_v1"],
                     {"status": "held", "operation_id": operation_id, "cut": cut})
                 self.assertEqual(restored_path.read_bytes(), before)
+                if snapshot:
+                    self.assert_snapshot_ready(successor, "busy")
 
         for transfer, peer_restored in enumerate(restored_peers, start=1):
             self.attach(restored, peer_restored, transfer, 1)
@@ -1288,6 +1320,8 @@ operator_nick = operator_{name}
                     successor_view.submit("Unadmitted work in the held room"))["status"], "rejected")
                 self.assertEqual(successor_view.states[-1]["update_resume_v1"],
                     {"status": "joining", "operation_id": operation_id, "cut": cut})
+                if snapshot:
+                    self.assert_snapshot_ready(successor, "busy")
                 suffix = [item for item in read_events(path) if item["seq"] > cut["seq"]]
                 self.assertTrue(suffix)
                 self.assertLessEqual({item["type"] for item in suffix},
@@ -1301,6 +1335,11 @@ operator_nick = operator_{name}
                 successor_view.until("state", lambda message:
                     message["state"].get("update_resume_v1") ==
                         {"status": "released", "operation_id": operation_id, "cut": cut})
+                if snapshot:
+                    self.assert_snapshot_ready(successor)
+                    self.assert_snapshot_ready(successor, "conflict", watermark=cut)
+                    self.assert_snapshot_ready(successor, "conflict",
+                                               instance=before_instances[path])
         received = new_view.result(new_view.submit("One new request after cold rejoin"))
         self.assertEqual(received["status"], "committed", received)
         self.completed(new_view, received["seq"])
@@ -1319,6 +1358,52 @@ operator_nick = operator_{name}
             self.assertNotIn(file_path, json.dumps(protected["rows"]))
         self.assertEqual([row["seq"] for row in events if row["type"] == "input_received"],
                          expected_inputs)
+        if snapshot:
+            self.assert_snapshot_ready(restored)
+            self.assert_snapshot_coverage_and_room(restored, restored_peers)
+
+    def assert_snapshot_coverage_and_room(self, lead, peers):
+        view, journal, *_ = lead
+        failure = event("response.failed", response={"error": {
+            "code": "no_accounts", "message": "fixture provider unavailable"}})
+        entered, release = threading.Event(), threading.Event()
+
+        def partial_failure(_):
+            entered.set()
+            release.wait(8)
+            return response(partial=True) + failure
+
+        self.server.runtime_response = partial_failure
+        refused = view.result(view.submit("Synthetic partial provider failure"))
+        try:
+            self.assertEqual(refused["status"], "committed")
+            self.assertTrue(entered.wait(5))
+            self.assert_snapshot_ready(lead, "busy")
+        finally:
+            release.set()
+        self.idle_after_terminal(view, journal, refused, "turn_failed")
+        self.server.runtime_response = lambda _: response(text="Synthetic later completion")
+        fresh = view.result(view.submit("Complete one independent turn"))
+        self.assertEqual(fresh["status"], "committed")
+        self.idle_after_terminal(view, journal, fresh)
+        self.joined_room(lead)
+        self.assert_snapshot_ready(lead, "unavailable")
+
+        peer = peers[-1]
+        old_route = self.joined_room(peer)
+        command(self, peer, RELEASE, CLIENT, 1, RELEASED)
+        command(self, lead, RELEASE, HOST, 2, RELEASED)
+        self.assert_snapshot_ready(peer, "unavailable")
+        self.attach(lead, peer, 3, 2)
+        with closing(View(peer[1].parent)) as observer:
+            observer.until("state", lambda message: any(
+                row["joined"] and row["connected"]["operator"] and
+                row["route"]["identity"] == "operator" and
+                row["route"]["membership"] != old_route["membership"]
+                for row in message["state"]["channels"]))
+        self.assert_snapshot_ready(peer, "unavailable")
+        command(self, peer, RUN, CLIENT, 0, RUNNING)
+        self.assert_snapshot_ready(peer)
 
     def test_substantive_rows_keep_the_projection_limit(self):
         self.server.fill_with_messages = True
@@ -5335,6 +5420,7 @@ if __name__ == "__main__":
         "test_fixed_gateway_hosted_search_keeps_full_protection",
         "test_cold_owner_enrollment_survives_an_unprepared_stop",
         "test_update_owner_enrollment_and_room_stay_held_until_release",
+        "test_update_snapshot_ready_for_peers_and_resumed_owners",
         "test_gateway_only_cold_witness_has_no_enrollment",
     )
     if activity:
