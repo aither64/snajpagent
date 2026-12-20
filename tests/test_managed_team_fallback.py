@@ -1567,6 +1567,77 @@ operator_nick = operator_{name}
     def test_gateway_retries_clean_rejection_after_tool(self):
         self.assert_gateway_repeats_clean_rejection(stream=False)
 
+    def assert_gateway_failure_does_not_repeat(self, body, status=200, *, policy=False, partial=False):
+        def gateway(handler, _packet, count):
+            if count == 1:
+                return handler.reply(body, status)
+            return handler.reply(response(text="Unexpected replay"))
+
+        self.server.gateway_handler = gateway
+        lead, peer, initial, _ = self.start_team(recovery=True)
+        _, rows = self.gateway_closed(lead, initial)
+        self.assertEqual([path for path, _ in self.server.calls], [GATEWAY_PATH])
+        self.assertEqual([row["type"] for row in rows if row["type"].startswith("turn_")],
+                         ["turn_started", "turn_failed"])
+        failed, = [row["data"] for row in rows if row["type"] == "response_failed"]
+        self.assertEqual(failed["policy_stopped"], policy)
+        self.assertEqual(bool(failed["partial_public"]), partial)
+        self.release_team(lead, peer)
+
+    def test_gateway_overload_cannot_mask_policy_reason(self):
+        self.assert_gateway_failure_does_not_repeat(
+            {"error": {"code": "rate_limit_exceeded", "reason": "content_filter"}},
+            429, policy=True)
+
+    def test_gateway_stream_overload_cannot_mask_policy_reason(self):
+        started = event("response.created",
+                        response={"id": "current", "status": "in_progress", "output": []})
+        failed = event("response.failed", reason="blocked_by_policy", response={
+            "id": "current", "status": "failed", "output": [],
+            "error": {"code": "rate_limit_exceeded"},
+        })
+        self.assert_gateway_failure_does_not_repeat(started + failed, policy=True)
+
+    def test_gateway_generic_error_cannot_certify_nested_rejection(self):
+        started = event("response.created",
+                        response={"id": "current", "status": "in_progress", "output": []})
+        crossed = event("error", response={"id": "another", "status": "failed", "output": [],
+                                           "error": {"code": "rate_limit_exceeded"}})
+        self.assert_gateway_failure_does_not_repeat(started + crossed)
+
+    def test_gateway_generic_error_with_response_id_is_not_request_rejection(self):
+        crossed = event("error", response_id="another", code="rate_limit_exceeded")
+        self.assert_gateway_failure_does_not_repeat(crossed)
+
+    def test_gateway_failed_snapshot_requires_terminal_state(self):
+        started = event("response.created",
+                        response={"id": "current", "status": "in_progress", "output": []})
+        incomplete = event("response.failed", response={
+            "id": "current", "status": "in_progress", "output": [],
+            "error": {"code": "rate_limit_exceeded"},
+        })
+        self.assert_gateway_failure_does_not_repeat(started + incomplete)
+
+    def test_gateway_failed_snapshot_requires_matching_identity(self):
+        started = event("response.created",
+                        response={"id": "current", "status": "in_progress", "output": []})
+        crossed = event("response.failed", response={
+            "id": "another", "status": "failed", "output": [],
+            "error": {"code": "rate_limit_exceeded"},
+        })
+        self.assert_gateway_failure_does_not_repeat(started + crossed)
+
+    def test_gateway_conflicting_nonpolicy_reason_is_not_a_clean_rejection(self):
+        self.assert_gateway_failure_does_not_repeat(
+            {"error": {"code": "rate_limit_exceeded", "reason": "permission_denied"}}, 429)
+
+    def test_gateway_rejection_after_partial_output_does_not_repeat(self):
+        failed = event("response.failed", response={
+            "id": "response", "status": "failed", "output": [],
+            "error": {"code": "rate_limit_exceeded"},
+        })
+        self.assert_gateway_failure_does_not_repeat(response(partial=True) + failed, partial=True)
+
     def test_gateway_retries_complete_stream_rejection_after_tool(self):
         self.assert_gateway_repeats_clean_rejection(stream=True)
 
@@ -5069,6 +5140,11 @@ if __name__ == "__main__":
              ) if direct else (
         "test_gateway_retries_clean_rejection_after_tool",
         "test_gateway_retries_complete_stream_rejection_after_tool",
+        "test_gateway_overload_cannot_mask_policy_reason",
+        "test_gateway_generic_error_cannot_certify_nested_rejection",
+        "test_gateway_failed_snapshot_requires_current_terminal_identity",
+        "test_gateway_conflicting_nonpolicy_reason_is_not_a_clean_rejection",
+        "test_gateway_rejection_after_partial_output_does_not_repeat",
         "test_gateway_transport_backoff_can_be_cancelled",
         "test_gateway_transport_rechecks_authorization_before_reconnect",
         "test_gateway_reconnects_after_clean_idle_timeout",

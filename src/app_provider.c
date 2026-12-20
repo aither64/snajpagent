@@ -418,7 +418,8 @@ snag_app_provider_run(struct app_state *app, const char *prompt, const json_t *s
 #if SNAJPAGENT_VM
     if (app->assistant_preview.input_seq) preview = snag_app_preview_observe;
 #endif
-    bool managed_gateway = snag_app_managed_gateway_primary(app);
+    bool managed_gateway = snag_app_managed_gateway_primary(app) &&
+        snag_provider_dispatch_guard_available();
     const struct snag_provider_connection connection = {
         .config = app->config,
         .provider = app->turn_provider,

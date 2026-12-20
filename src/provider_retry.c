@@ -564,10 +564,10 @@ gateway_rejection_can_repeat(const struct app_state *app,
     unsigned int retry_count)
 {
 #if SNAJPAGENT_VM
-    return app->protected_turn.enabled && !app->managed_subscription_protection_failed &&
+    return snag_provider_dispatch_guard_available() && app->protected_turn.enabled &&
+        !app->managed_subscription_protection_failed &&
         app->protected_turn.checked_dispatches == cycle && !retry_count &&
         failure->complete_rejection && (failure->code[0] || failure->type[0]) &&
-        strcmp(failure->code, "upstream_error") &&
         classified.transport_retry &&
         (classified.kind == SNAG_FAILURE_OVERLOADED || classified.kind == SNAG_FAILURE_TRANSIENT) &&
         !failure->new_input && !failure->retry_unsafe &&

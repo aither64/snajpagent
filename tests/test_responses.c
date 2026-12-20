@@ -65,6 +65,10 @@ static const char *const policy_errors[] = {
     "\"error_type\":\"misalignment_policy_violation\"}}",
     "{\"code\":\"context_length_exceeded\",\"type\":\"misalignment_policy_violation\"}",
     "{\"error_type\":\"misalignment_policy_violation\"}",
+    "{\"error\":{\"code\":\"rate_limit_exceeded\",\"reason\":\"content_filter\"}}",
+    "{\"error\":{\"code\":\"server_is_overloaded\",\"error_type\":\"cyber_policy\"}}",
+    "{\"response\":{\"error\":{\"code\":\"rate_limit_exceeded\"}},"
+    "\"error_type\":\"content_filter\"}",
 };
 
 struct parsed_stream {

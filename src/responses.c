@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "responses.h"
 #include "config.h"
+#include "provider_retry.h"
 
 #include <errno.h>
 #include <stdarg.h>
@@ -66,6 +67,37 @@ record_diagnostic(struct snag_responses_stream *stream, const struct snag_sse_re
         "Responses record diagnostic: event_bytes=%zu bytes=%zu sha256=%.16s json=%s keys=%zu",
         record->event_len, record->data_len, digest, json_class,
         root && json_is_object(root) ? json_object_size(root) : 0u);
+}
+
+/* Keep ordinary diagnostics and retry classification separate from the
+ * stronger evidence required to repeat a managed rejection. */
+static bool
+temporary_rejection_facts(const json_t *root, const json_t *response, const json_t *error,
+    struct snag_provider_failure *failure)
+{
+    const json_t *type = json_object_get(error, "type");
+    if (error == root && snag_string_in(snag_json_bounded_string(type, 63u), "error")) type = NULL;
+    const json_t *fields[] = {
+        json_object_get(error, "code"), json_object_get(error, "reason"), type,
+        json_object_get(error, "error_type"),
+        json_object_get(json_object_get(error, "metadata"), "error_type"),
+        json_object_get(root, "code"), json_object_get(root, "reason"),
+        json_object_get(response, "code"), json_object_get(response, "reason"),
+        json_object_get(root, "error_type"), json_object_get(response, "error_type")
+    };
+    bool named = false;
+    bool temporary = true;
+    for (size_t i = 0u; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+        if (!fields[i] || json_is_null(fields[i])) continue;
+        const char *name = snag_json_bounded_string(fields[i], 63u);
+        if (snag_provider_refusal(name) && !snag_provider_refusal(failure->code) &&
+            !snag_provider_refusal(failure->type)) {
+            (void)snag_strcpy(failure->type, sizeof(failure->type), name);
+        }
+        if (!name || !snag_provider_failure_retryable(0, name, NULL)) temporary = false;
+        named = true;
+    }
+    return named && temporary;
 }
 
 int
@@ -141,6 +173,7 @@ snag_provider_failure_from_json(const json_t *root, struct snag_provider_failure
         if (snag_json_merge_limit(object, failure_requested_keys[i], SNAG_CONFIG_TOKEN_LIMIT_MAX,
                 &failure->requested_input_tokens) < 0)
             return -1;
+    failure->temporary_rejection = temporary_rejection_facts(root, response, object, failure);
     /* Capacity aliases must not erase an explicit policy rejection. */
     bool policy = snag_provider_failure_classify(failure).kind == SNAG_FAILURE_POLICY;
     if (!policy && ((typed && !strcmp(typed, "context_length_exceeded")) ||
@@ -1039,20 +1072,26 @@ handle_provider_failure(struct snag_responses_stream *stream, const json_t *root
     const char *message = NULL;
     struct snag_provider_failure *failure = &stream->provider_failure;
 
-    /* An explicit, complete failure event can close a call before it has
-     * produced any output. An incomplete snapshot is not a rejection. */
-    const char *response_id = snag_json_string(response, "id");
-    failure->complete_rejection = !stream->item_count && !stream->observed_auxiliary_output &&
-        !stream->retry_unsafe &&
-        (!strcmp(type, "error") ||
-            (!strcmp(type, "response.failed") && stream->created &&
-                snag_string_in(snag_json_string(response, "status"), "failed") &&
-                response_id && !strcmp(response_id, stream->response_id)));
+    /* A request-level error precedes creation. Once a response is known,
+     * only its own terminal failed snapshot can establish rejection. */
+    const char *response_id = snag_json_bounded_string(
+        json_object_get(response, "id"), SNAG_MAX_PROVIDER_ID);
+    const char *status = snag_json_bounded_string(json_object_get(response, "status"), 32u);
+    const json_t *nested = json_object_get(response, "error");
+    const json_t *incomplete = json_object_get(response, "incomplete_details");
+    bool request_error = !strcmp(type, "error") && !stream->created && !response &&
+        (!error || (json_is_object(error) &&
+            !json_object_get(root, "code") && !json_object_get(root, "reason")));
+    bool response_error = !strcmp(type, "response.failed") && stream->created && !error &&
+        json_is_object(nested) && (!incomplete || json_is_null(incomplete)) &&
+        snag_string_in(status, "failed") && response_id &&
+        !strcmp(response_id, stream->response_id);
+    failure->complete_rejection = failure->temporary_rejection && !stream->item_count &&
+        !stream->observed_auxiliary_output && !stream->retry_unsafe &&
+        !json_object_get(root, "response_id") && !json_object_get(root, "output") &&
+        (request_error || response_error);
 
-    if (json_is_object(response)) {
-        json_t *nested = json_object_get(response, "error");
-        if (json_is_object(nested)) message = snag_json_string(nested, "message");
-    }
+    if (json_is_object(nested)) message = snag_json_string(nested, "message");
     if (!message && json_is_object(error)) message = snag_json_string(error, "message");
     if (!message && strcmp(type, "error") == 0) message = snag_json_string(root, "message");
     const char *kind = failure->code[0] ? failure->code : failure->type;

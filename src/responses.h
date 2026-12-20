@@ -22,7 +22,8 @@ struct snag_provider_failure {
     enum snag_output_correction output_correction;
     char clarification_skipped[128];
     bool explicit_availability; /* Structured provider reason, independent of HTTP status. */
-    bool complete_rejection; /* Complete structured rejection, with no output. */
+    bool temporary_rejection; /* Structured facts with no conflicting nonretryable reason. */
+    bool complete_rejection; /* Complete, unambiguous temporary rejection with no output. */
     bool new_input;
     /* The final attempt was safe to repeat, but used up the short transport budget. */
     bool transport_retries_exhausted;

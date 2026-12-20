@@ -8474,10 +8474,11 @@ Transport retries can restart a request containing only private reasoning:
 the unfinished reasoning is discarded before the next attempt. Delivered text,
 tool activity, unknown events and incomplete SSE records prevent that replay.
 With automatic retry enabled, managed teams can reconnect to the primary
-gateway if the connection drops before output begins. If the gateway reports a
-temporary rejection, Snajpagent can wait and retry the pending request on the
-same route. Completed tools keep their results and run only once. You can
-interrupt the wait.
+gateway if the connection drops before output begins. Reconnecting and retrying
+a temporary gateway rejection require a build with libcurl 7.80 or later.
+If the gateway reports a temporary rejection, Snajpagent can wait and retry the
+pending request on the same route. Completed tools keep their results and run
+only once. You can interrupt the wait.
 Disconnect diagnostics include the elapsed request time and whether output or
 only reasoning had arrived. A repeated cutoff at the same elapsed time can
 indicate an upstream request deadline; client retries cannot extend that deadline.
@@ -8513,13 +8514,16 @@ one 64 MiB wire budget per response. Completed output remains subject to the
 8 MiB response graph budget and individual output limits. Budget errors omit
 provider content.
 .PP
-With automatic retry enabled, an active goal retries failed work indefinitely
-with paced, interruptible waits.
+With automatic retry enabled, an active goal normally retries failed work
+indefinitely with paced, interruptible waits.
 This includes compaction failures and exhausted preparation-attempt budgets.
 Provider capacity exhaustion, protocol errors, context recovery failures and
-local prerequisites do not pause or block the goal.  Recovery preserves
-completed tool effects, partial output and unsettled command handles.  Unsafe
-local state must be reconciled before new tools are admitted. Credentials come
+local prerequisites do not pause or block the goal during ordinary recovery.
+Managed teams retry a pending gateway request only while it remains safe to send.
+A policy refusal or an exhausted gateway retry limit can end the turn with work
+unfinished. Recovery preserves completed tool effects, partial output and
+unsettled command handles. Unsafe local state must be reconciled before new
+tools are admitted. Credentials come
 from the owner's retained snapshot. After correcting a stored login, use
 .B /configure
 to reload it. To continue the unfinished turn with another configured provider,
