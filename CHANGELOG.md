@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Let managed teams recover from an early disconnect or a temporary rejection
+  on their primary gateway without repeating completed tools.
+
 - Keep pending calls on their current provider during overload or credit
   exhaustion. Set `[agent] max_turn_retries_overloaded` and
   `max_turn_retries_overlimit` independently. Both default to 0 (unlimited).

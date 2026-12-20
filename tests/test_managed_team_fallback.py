@@ -15,6 +15,7 @@ import select
 import shlex
 import shutil
 import signal
+import socket
 import ssl
 import subprocess
 import sys
@@ -164,7 +165,7 @@ class Provider(BaseHTTPRequestHandler):
         super().setup()
         self.connection.settimeout(5)
 
-    def reply(self, body, status=200):
+    def reply(self, body, status=200, *, retry_after=None):
         content_type = "text/event-stream"
         if isinstance(body, dict):
             body = json.dumps(body).encode()
@@ -172,6 +173,8 @@ class Provider(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        if retry_after is not None:
+            self.send_header("Retry-After", str(retry_after))
         try:
             self.end_headers()
             self.wfile.write(body)
@@ -369,6 +372,8 @@ class Provider(BaseHTTPRequestHandler):
                 return self.reply(response(text=self.server.snapshot_final or
                     f"Public final {CODEX_KEY} then {GATEWAY_KEY}"))
         if self.path == GATEWAY_PATH and self.credential(subscription=False):
+            if self.server.gateway_handler:
+                return self.server.gateway_handler(self, packet, count)
             if self.server.runtime_response:
                 return self.reply(self.server.runtime_response(count))
             if self.server.hosted_search_full:
@@ -468,6 +473,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.lock = threading.Lock()
         self.server.calls = []
         self.server.failure = "service_unavailable"
+        self.server.gateway_handler = None
         self.server.runtime_response = None
         self.server.long_tool_cycles = 0
         self.server.fill_with_messages = False
@@ -550,6 +556,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
 
     def owner(self, name, peer=False, *, direct=None, refused=False, irc_v2=True, goal_policy=False,
               fixed_primary=False, fork=None, recovery=False,
+              retry_limit=None, gateway_idle=None,
               prompt=f"fixture Team input {GATEWAY_KEY} then {CODEX_KEY}", read_agents=False):
         root = self.root / name
         root.mkdir(mode=0o700)
@@ -565,6 +572,9 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         effort = "high" if direct is None else "low"
         fallback = f"fallback_model = codex/{FALLBACK_MODEL}/low\n" if direct is None and irc_v2 else ""
         retry = "retry_auto = true\nmax_turn_retries = 1" if recovery else "retry_auto = false"
+        if retry_limit is not None:
+            retry += f"\nmax_turn_retries_overloaded = {retry_limit}"
+        idle = f"idle_timeout_ms = {gateway_idle}\n" if gateway_idle else ""
         daybreak = ("fallback_daybreak = true\n" if direct is None else
                     "primary_daybreak = true\n" if direct else "")
         private_pair = (f'[model-limit codex-lb/{FALLBACK_MODEL}]\nreasoning_efforts = ["low"]\n'
@@ -585,7 +595,7 @@ auth = api_key
 base_url = {self.endpoint}/v1
 api_key = {gateway}
 exact_token_count = false
-{compact}[provider codex]
+{idle}{compact}[provider codex]
 auth = chatgpt
 base_url = {CODEX_BASE}
 exact_token_count = false
@@ -681,8 +691,9 @@ operator_nick = operator_{name}
         for literal in (GATEWAY_KEY, CODEX_KEY, RENEWED_KEY, REFRESH_KEY, ACCOUNT):
             self.assertFalse(literal in value, "credential in protected readback")
 
-    def start_team(self, **lead_options):
-        lead, peer = self.owner("lead", **lead_options), self.owner("peer", peer=True)
+    def start_team(self, *, peer_recovery=False, **lead_options):
+        lead = self.owner("lead", **lead_options)
+        peer = self.owner("peer", peer=True, recovery=peer_recovery)
         for owner in (lead, peer):
             self.assertEqual(owner[0].states[-1]["managed_new_off_v1"], 1)
         receipt = lead[0].result(lead[0].submit(lead[6], request=lead[5]))
@@ -866,16 +877,16 @@ operator_nick = operator_{name}
         }})
 
         def respond(sequence):
-            if sequence in (2, 3):
+            if sequence == 2:
                 return failure
-            if sequence == 4:
+            if sequence == 3:
                 return tool_response(sequence, name="create_goal",
                                      arguments={"source": "current_request"})
-            if sequence == 6:
+            if sequence == 5:
                 return tool_response(sequence, name="update_goal", arguments={"action": "complete"})
-            if sequence in (8, 9):
+            if sequence == 7:
                 return response(partial=True) + failure
-            if sequence == 10:
+            if sequence == 8:
                 return tool_response(sequence, name="create_goal",
                                      arguments={"source": "current_request"})
             return response(text=f"fixture answer {sequence} {GATEWAY_KEY} {CODEX_KEY}")
@@ -920,9 +931,9 @@ operator_nick = operator_{name}
         failed_events = [event for event in read_events(journal) if event["seq"] > failed_input["seq"]]
         self.assertEqual([event["type"] for event in failed_events if event["type"] in
                           ("response_failed", "turn_recovery", "turn_failed", "goal_started")],
-                         ["response_failed", "turn_recovery", "response_failed", "turn_failed"])
+                         ["response_failed", "turn_failed"])
         self.assertEqual(failed["active_goal_count"], 0)
-        self.assertEqual(len(self.server.calls), 3)
+        self.assertEqual(len(self.server.calls), 2)
         self.assertEqual([row["start"] for row in self.turn_receipts(journal)], [initial["seq"]])
 
         fresh = submit(goal_prompt, failed)
@@ -934,8 +945,8 @@ operator_nick = operator_{name}
         goal, = view.goal_page(scope)["goals"]
         self.assertEqual(goal["status"], "completed")
         self.assertEqual(view.goal_field(scope, goal["id"], "objective")["value"], goal_prompt)
-        self.assertEqual([path for path, _ in self.server.calls], [GATEWAY_PATH] * 7)
-        create, = [tool for tool in self.server.calls[3][1]["tools"]
+        self.assertEqual([path for path, _ in self.server.calls], [GATEWAY_PATH] * 6)
+        create, = [tool for tool in self.server.calls[2][1]["tools"]
                    if tool.get("name") == "create_goal"]
         self.assertEqual(create["parameters"]["required"], ["source"])
         self.assertEqual(self.protected(lead, self.watermark(goal_state), anchor)["type"],
@@ -949,8 +960,8 @@ operator_nick = operator_{name}
         lost = self.idle_after_terminal(view, journal, submit(lost_prompt, goal_state), "turn_failed")
         denied = self.idle_after_terminal(view, journal, submit(denied_prompt, lost))
         self.assertEqual(denied["goal_set_revision"], goal_state["goal_set_revision"])
-        self.assertEqual([path for path, _ in self.server.calls], [GATEWAY_PATH] * 11)
-        create, = [tool for tool in self.server.calls[9][1]["tools"]
+        self.assertEqual([path for path, _ in self.server.calls], [GATEWAY_PATH] * 9)
+        create, = [tool for tool in self.server.calls[7][1]["tools"]
                    if tool.get("name") == "create_goal"]
         self.assertEqual(create["parameters"]["required"], ["objective"])
         events = read_events(journal)
@@ -1262,6 +1273,342 @@ operator_nick = operator_{name}
         overflow = self.protected(lead, self.watermark(settled(receipt["seq"])), anchor)
         self.assertEqual(overflow["type"], "coverage_hold")
         self.assertEqual([path for path, _ in self.server.calls], [GATEWAY_PATH, GATEWAY_PATH])
+        self.release_team(lead, peer)
+
+    def gateway_closed(self, owner, after):
+        view, journal, *_ = owner
+        terminal_kind = {"turn_completed", "turn_failed", "turn_interrupted"}
+        deadline = time.monotonic() + 8
+        close = None
+        while close is None and time.monotonic() < deadline:
+            rows = [row for row in read_events(journal) if row["seq"] >= after]
+            close = next((row for row in rows if row["type"] in terminal_kind), None)
+            if close is None:
+                time.sleep(.02)
+        self.assertIsNotNone(close, "missing settled gateway turn")
+        terminal = view.until("state", lambda envelope: not envelope["state"]["active"] and
+                              envelope["state"]["seq"] >= close["seq"])["state"]
+        return terminal, rows
+
+    def assert_gateway_transport(self, fault, *, completes, requests, recovery=True):
+        stalled = threading.Event()
+        self.addCleanup(stalled.set)
+        command_text = "Single fixture effect"
+
+        def gateway(handler, _packet, count):
+            if count == 1:
+                return handler.reply(tool_response(1, name="irc_send",
+                                                  arguments={"text": command_text}))
+            if fault == "exhaust" or count == 2:
+                if fault in ("drop", "exhaust"):
+                    handler.close_connection = True
+                    return
+                if fault in ("timeout", "trailer"):
+                    body = (event("response.created", response={
+                        "id": "stalled", "status": "in_progress", "output": []
+                    }) if fault == "timeout" else response(text="Completed before trailer loss"))
+                    handler.send_response(200)
+                    handler.send_header("Content-Type", "text/event-stream")
+                    handler.send_header("Content-Length", str(len(body) + 1))
+                    handler.end_headers()
+                    handler.wfile.write(body)
+                    handler.wfile.flush()
+                    if fault == "timeout":
+                        stalled.wait(4)
+                    return
+                if fault == "visible":
+                    return handler.reply(response(partial=True))
+                if fault == "tool":
+                    body = tool_response(2, name="irc_send",
+                                         arguments={"text": "Uncommitted second effect"})
+                    return handler.reply(body.removesuffix(b"\n\n").rsplit(b"\n\n", 1)[0] + b"\n\n")
+                if fault == "split":
+                    return handler.reply(b'data: {"type":"response.out')
+                if fault == "hosted":
+                    return handler.reply(event("response.web_search_call.in_progress"))
+                if fault == "delay":
+                    time.sleep(.35)
+            return handler.reply(response(text="Completed gateway exchange"))
+
+        self.server.gateway_handler = gateway
+        lead, peer, initial, _ = self.start_team(
+            recovery=recovery, gateway_idle=1000 if fault == "timeout" else None)
+        _, rows = self.gateway_closed(lead, initial)
+        stalled.set()
+        types = [row["type"] for row in rows]
+        for name in ("input_received", "turn_started", "tool_started", "tool_finished"):
+            self.assertEqual(types.count(name), 1, (name, types))
+        self.assertEqual([path for path, _ in self.server.calls], [GATEWAY_PATH] * requests)
+        self.assertEqual(types.count("turn_completed"), int(completes), types)
+        self.assertEqual(types.count("turn_failed"), int(not completes), types)
+        self.assertEqual(types.count("response_started"), 2, types)
+        self.assertNotIn("turn_recovery", types)
+        _, original, *repeats = [body for _, body in self.server.calls]
+        self.assertTrue(all(call == original for call in repeats))
+        self.room_message(peer, command_text)
+        self.release_team(lead, peer)
+
+    def test_gateway_reconnects_after_clean_disconnect(self):
+        self.assert_gateway_transport("drop", completes=True, requests=3)
+
+    def test_gateway_accepts_delayed_response(self):
+        self.assert_gateway_transport("delay", completes=True, requests=2)
+
+    def test_gateway_does_not_reconnect_after_visible_output(self):
+        self.assert_gateway_transport("visible", completes=False, requests=2)
+
+    def test_gateway_does_not_reconnect_after_tool_activity(self):
+        self.assert_gateway_transport("tool", completes=False, requests=2)
+
+    def test_gateway_does_not_reconnect_after_split_frame(self):
+        self.assert_gateway_transport("split", completes=False, requests=2)
+
+    def test_gateway_does_not_reconnect_after_hosted_activity(self):
+        self.assert_gateway_transport("hosted", completes=False, requests=2)
+
+    def test_gateway_exhausts_retry_before_any_connection(self):
+        with closing(socket.socket()) as refused:
+            refused.bind(("127.0.0.1", 0))
+            self.endpoint = f"http://127.0.0.1:{refused.getsockname()[1]}"
+            lead, peer, initial, _ = self.start_team(recovery=True)
+            _, rows = self.gateway_closed(lead, initial)
+            self.assertEqual(self.server.calls, [])
+            types = [row["type"] for row in rows]
+            self.assertEqual(types.count("response_started"), 1)
+            failure, = (row["data"] for row in rows if row["type"] == "response_failed")
+            self.assertEqual(failure["retry_count"], 2)
+            self.assertEqual(types.count("turn_failed"), 1)
+            self.assertNotIn("turn_recovery", types)
+            self.release_team(lead, peer)
+
+    def test_gateway_reconnects_after_clean_idle_timeout(self):
+        self.assert_gateway_transport("timeout", completes=True, requests=3)
+
+    def test_gateway_preserves_complete_response_after_trailer_loss(self):
+        self.assert_gateway_transport("trailer", completes=True, requests=2)
+
+    def test_gateway_transport_retry_exhaustion_closes_once(self):
+        self.assert_gateway_transport("exhaust", completes=False, requests=4)
+
+    def assert_gateway_transport_backoff_stops(self, *, cancel):
+        dropped = threading.Event()
+
+        def gateway(handler, _packet, count):
+            if count > 1:
+                return handler.reply(response(text="Unexpected replay"))
+            body = event("response.created",
+                         response={"id": "stopped", "status": "in_progress", "output": []})
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Content-Length", str(len(body) + 1))
+            handler.send_header("Retry-After", "2")
+            handler.end_headers()
+            handler.wfile.write(body)
+            handler.wfile.flush()
+            handler.connection.shutdown(socket.SHUT_WR)
+            dropped.set()
+
+        self.server.gateway_handler = gateway
+        lead, peer, initial, _ = self.start_team(recovery=True)
+        self.assertTrue(dropped.wait(5))
+        view, _, *_ = lead
+        if cancel:
+            active = view.until("state", lambda envelope: envelope["state"]["active"])["state"]
+            request = uuid.uuid4().hex
+            view.send(type="cancel_turn", generation=view.generation, id=request,
+                      turn_id=active["active_turn_id"])
+            receipt = view.result(request)
+            self.assertEqual((receipt["status"], receipt["event"]),
+                             ("committed", "turn_cancel_requested"))
+        else:
+            self.write_credential(3600, account="different-fixture-account")
+        _, rows = self.gateway_closed(lead, initial)
+        types = [row["type"] for row in rows]
+        self.assertEqual([path for path, _ in self.server.calls], [GATEWAY_PATH])
+        self.assertEqual(types.count("turn_interrupted" if cancel else "turn_failed"), 1)
+        self.assertNotIn("turn_completed", types)
+        self.assertNotIn("turn_recovery", types)
+        self.release_team(lead, peer)
+
+    def test_gateway_transport_backoff_can_be_cancelled(self):
+        self.assert_gateway_transport_backoff_stops(cancel=True)
+
+    def test_gateway_transport_rechecks_authorization_before_reconnect(self):
+        self.assert_gateway_transport_backoff_stops(cancel=False)
+
+    def test_gateway_transport_retry_off(self):
+        self.assert_gateway_transport("drop", completes=False, requests=2, recovery=False)
+
+    def test_gateway_reconnects_worker_once_after_scoped_assignment(self):
+        def gateway(handler, _packet, count):
+            if count == 2:
+                return handler.reply(tool_response(2, name="irc_send",
+                                                  arguments={"text": "Single worker effect"}))
+            if count == 3:
+                handler.close_connection = True
+                return
+            return handler.reply(response(text="Completed gateway exchange"))
+
+        self.server.gateway_handler = gateway
+        lead, peer, initial, route = self.start_team(peer_recovery=True)
+        self.gateway_closed(lead, initial)
+        start = read_boundary(peer[1])["seq"]
+        self.send_room(lead, "@peer synthetic scoped task", route)
+        terminal, rows = self.gateway_closed(peer, start + 1)
+        types = [row["type"] for row in rows]
+        for kind in ("irc_admitted", "turn_started", "tool_started", "tool_finished",
+                     "turn_completed"):
+            self.assertEqual(types.count(kind), 1, (kind, types))
+        self.assertEqual(terminal["active_goal_count"], 0)
+        self.assertEqual(types.count("response_started"), 2, types)
+        self.assertEqual([path for path, _ in self.server.calls], [GATEWAY_PATH] * 4)
+        self.assertEqual(self.server.calls[2][1], self.server.calls[3][1])
+        self.room_message(lead, "Single worker effect")
+        self.release_team(lead, peer)
+
+    def test_gateway_reconnects_after_an_existing_protected_gap(self):
+        def gateway(handler, _packet, count):
+            if count == 1:
+                return handler.reply(response(partial=True))
+            if count == 2:
+                handler.close_connection = True
+                return
+            return handler.reply(response(text="Completed after the earlier gap"))
+
+        self.server.gateway_handler = gateway
+        lead, peer, initial, _ = self.start_team(recovery=True)
+        first, rows = self.gateway_closed(lead, initial)
+        self.assertEqual(rows[-1]["type"], "turn_failed")
+        anchor = {"initial": {"seq": initial, "id": lead[5]}}
+        self.assertEqual(self.protected(lead, self.watermark(first), anchor)["type"], "coverage_hold")
+        view, journal, *_ = lead
+        submit = view.result(view.submit("New request after the earlier failure"))
+        self.assertEqual((submit["status"], submit["event"]), ("committed", "input_received"))
+        terminal, rows = self.gateway_closed(lead, submit["seq"])
+        types = [row["type"] for row in rows]
+        self.assertEqual([kind for kind in types if kind in
+                          ("input_received", "turn_started", "response_started", "turn_completed")],
+                         ["input_received", "turn_started", "response_started", "turn_completed"])
+        self.assertEqual([path for path, _ in self.server.calls], [GATEWAY_PATH] * 3)
+        self.assertEqual(self.server.calls[1][1], self.server.calls[2][1])
+        self.assertEqual(self.protected(lead, self.watermark(terminal), anchor)["type"],
+                         "coverage_hold")
+        self.assertEqual(list(self.turn_receipts(journal)), [])
+        self.release_team(lead, peer)
+
+    def assert_gateway_rejection_stops(self, status, error, *, requests=1, retry_limit=None,
+                                       recovery=True, during_wait=None):
+        self.server.gateway_handler = lambda handler, _packet, _count: handler.reply(
+            {"error": error}, status, retry_after=2 if during_wait else None)
+        lead, peer, initial, _ = self.start_team(recovery=recovery, retry_limit=retry_limit)
+        view, journal, *_ = lead
+        if during_wait:
+            wait = ProtectedHistoryTests.wait_event(self, journal, "turn_recovery", after=initial)
+            if during_wait == "stop":
+                active = view.until("state", lambda envelope: envelope["state"]["active"] and
+                                    envelope["state"]["seq"] >= wait["seq"])["state"]
+                request = uuid.uuid4().hex
+                view.send(type="cancel_turn", generation=view.generation, id=request,
+                          turn_id=active["active_turn_id"])
+                receipt = view.result(request)
+                self.assertEqual((receipt["status"], receipt["event"]),
+                                 ("committed", "turn_cancel_requested"))
+            else:
+                self.write_credential(3600, account="different-fixture-account")
+        _, rows = self.gateway_closed(lead, initial)
+        types = [row["type"] for row in rows]
+        self.assertEqual([path for path, _ in self.server.calls], [GATEWAY_PATH] * requests)
+        self.assertEqual(types.count("turn_started"), 1)
+        self.assertEqual(types.count("turn_interrupted" if during_wait == "stop" else "turn_failed"), 1)
+        self.assertNotIn("turn_completed", types)
+        self.assertEqual(types.count("turn_recovery"), requests - 1 + bool(during_wait))
+        self.release_team(lead, peer)
+
+    def test_gateway_rejection_can_be_cancelled_before_repeat(self):
+        self.assert_gateway_rejection_stops(429, {"code": "rate_limit_exceeded"},
+                                            during_wait="stop")
+
+    def test_gateway_rejection_rechecks_authorization_after_wait(self):
+        self.assert_gateway_rejection_stops(429, {"code": "rate_limit_exceeded"},
+                                            during_wait="account")
+
+    def test_gateway_rejection_does_not_make_retry_a_fresh_fallback(self):
+        def gateway(handler, _packet, count):
+            if count == 1:
+                return handler.reply({"error": {"code": "rate_limit_exceeded"}}, 429)
+            return handler.reply({"error": {"code": "service_unavailable"}}, 503)
+
+        self.server.gateway_handler = gateway
+        lead, peer, initial, _ = self.start_team(recovery=True)
+        _, rows = self.gateway_closed(lead, initial)
+        types = [row["type"] for row in rows]
+        self.assertEqual([path for path, _ in self.server.calls], [GATEWAY_PATH] * 2)
+        self.assertEqual(types.count("turn_recovery"), 1)
+        self.assertEqual(types.count("turn_failed"), 1)
+        self.assertNotIn("turn_fallback_started", types)
+        self.release_team(lead, peer)
+
+    def test_gateway_rejection_respects_overload_limit(self):
+        self.assert_gateway_rejection_stops(429, {"code": "rate_limit_exceeded"},
+                                            requests=2, retry_limit=1)
+
+    def test_gateway_transient_rejection_respects_turn_budget(self):
+        self.assert_gateway_rejection_stops(500, {"code": "internal_server_error"}, requests=2)
+
+    def test_gateway_rejection_respects_retry_off(self):
+        self.assert_gateway_rejection_stops(429, {"code": "rate_limit_exceeded"}, recovery=False)
+
+    def test_gateway_rejection_requires_structured_classification(self):
+        self.assert_gateway_rejection_stops(429, {"message": "fixture status only"})
+
+    def test_gateway_credit_exhaustion_does_not_repeat(self):
+        self.assert_gateway_rejection_stops(429, {"code": "insufficient_quota"})
+
+    def test_gateway_retries_clean_rejection_after_tool(self):
+        self.assert_gateway_repeats_clean_rejection(stream=False)
+
+    def test_gateway_retries_complete_stream_rejection_after_tool(self):
+        self.assert_gateway_repeats_clean_rejection(stream=True)
+
+    def assert_gateway_repeats_clean_rejection(self, *, stream):
+        def gateway(handler, _packet, count):
+            if count == 1:
+                return handler.reply(tool_response(1, name="irc_send",
+                                                  arguments={"text": "Single fixture effect"}))
+            if count == 2:
+                error = {"code": "rate_limit_exceeded"}
+                if stream:
+                    opened = dict(id="reject", status="in_progress", output=[])
+                    closed = dict(opened, status="failed", error=error)
+                    return handler.reply(event("response.created", response=opened) +
+                                         event("response.failed", response=closed))
+                return handler.reply({"error": error}, 429)
+            return handler.reply(response(text="Completed after clean rejection"))
+
+        self.server.gateway_handler = gateway
+        lead, peer, initial, _ = self.start_team(recovery=True)
+        view, journal, *_ = lead
+        terminal, rows = self.gateway_closed(lead, initial)
+        types = [row["type"] for row in rows]
+        self.assertIn("turn_completed", types, types)
+        self.assertNotIn("turn_failed", types)
+        for name in ("input_received", "turn_started", "tool_started", "tool_finished",
+                     "response_failed", "turn_recovery", "turn_completed"):
+            self.assertEqual(types.count(name), 1, name)
+        self.assertEqual([path for path, _ in self.server.calls], [GATEWAY_PATH] * 3)
+        _, rejected, repeated = [body for _, body in self.server.calls]
+        self.assertEqual(repeated["input"], rejected["input"])
+        outputs = [item for item in repeated["input"]
+                   if item.get("type") == "function_call_output"]
+        self.assertEqual([item["call_id"] for item in outputs], ["call-1"])
+        completed_usage = [row["data"]["usage"]["total_tokens"] for row in rows
+                           if row["type"] == "response_completed"]
+        self.assertEqual(completed_usage, [4, 4])
+        self.room_message(peer, "Single fixture effect")
+        page = self.protected(lead, self.watermark(terminal),
+                              {"initial": {"seq": initial, "id": lead[5]}})
+        self.assertEqual(page["type"], "protected_turns_page", page)
+        self.assertEqual(page["rows"][-1]["text"], "Completed after clean rejection")
         self.release_team(lead, peer)
 
     def test_exact_fallback_then_gateway_and_covered_peer_cut(self):
@@ -3631,12 +3978,15 @@ operator_nick = operator_{name}
         self.assertEqual(self.public_display(journal, setup, inputs, failed, failed_direct=query,
                                              activity=True)["type"], "coverage_hold")
 
-        for text in ("First conditional refusal", "Second conditional refusal"):
-            refused = view.direct_request(text, failed)
+        for bound, guard, detail in (
+                (before, {}, "stale direct input frontier"),
+                (failed, {"protected_direct_revision": "0" * 64},
+                 "protected direct observation is stale")):
+            refused = view.direct_request("Reject a stale conditional submission", bound, **guard)
             view.send(**refused)
             denied = view.result(refused["id"])
             self.assertEqual((denied["status"], denied["seq"], denied["event"]),
-                             ("rejected", 0, "owner is busy"))
+                             ("rejected", 0, detail))
         self.assertEqual(read_boundary(journal), failed)
 
         self.server.long_action = None
@@ -4717,6 +5067,31 @@ if __name__ == "__main__":
              "test_fixed_primary_catalog_allows_detach_and_rebind",
              "test_fixed_primary_refuses_login_expiry_during_catalog",
              ) if direct else (
+        "test_gateway_retries_clean_rejection_after_tool",
+        "test_gateway_retries_complete_stream_rejection_after_tool",
+        "test_gateway_transport_backoff_can_be_cancelled",
+        "test_gateway_transport_rechecks_authorization_before_reconnect",
+        "test_gateway_reconnects_after_clean_idle_timeout",
+        "test_gateway_does_not_reconnect_after_hosted_activity",
+        "test_gateway_exhausts_retry_before_any_connection",
+        "test_gateway_preserves_complete_response_after_trailer_loss",
+        "test_gateway_transport_retry_exhaustion_closes_once",
+        "test_gateway_transport_retry_off",
+        "test_gateway_reconnects_worker_once_after_scoped_assignment",
+        "test_gateway_reconnects_after_an_existing_protected_gap",
+        "test_gateway_rejection_can_be_cancelled_before_repeat",
+        "test_gateway_rejection_rechecks_authorization_after_wait",
+        "test_gateway_rejection_does_not_make_retry_a_fresh_fallback",
+        "test_gateway_rejection_respects_overload_limit",
+        "test_gateway_transient_rejection_respects_turn_budget",
+        "test_gateway_rejection_respects_retry_off",
+        "test_gateway_rejection_requires_structured_classification",
+        "test_gateway_credit_exhaustion_does_not_repeat",
+        "test_gateway_reconnects_after_clean_disconnect",
+        "test_gateway_accepts_delayed_response",
+        "test_gateway_does_not_reconnect_after_visible_output",
+        "test_gateway_does_not_reconnect_after_tool_activity",
+        "test_gateway_does_not_reconnect_after_split_frame",
         "test_exact_fallback_then_gateway_and_covered_peer_cut",
         "test_fresh_direct_goal_after_settled_provider_failure",
         "test_fresh_direct_preserves_future_timer_and_blocked_goal",

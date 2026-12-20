@@ -193,7 +193,8 @@ int snag_provider_responses_create_observed(const struct snag_provider_connectio
     const json_t *request, snag_responses_emit_fn emit, void *emit_opaque,
     snag_responses_hosted_fn hosted, void *hosted_opaque, snag_provider_ready_fn ready,
     void *ready_opaque, struct snag_response_graph *graph, struct snag_provider_failure *failure,
-    struct snag_secret_set *protection, snag_provider_preview_fn preview, char *error,
+    struct snag_secret_set *protection, snag_provider_preview_fn preview,
+    bool (*reconnect_current)(const void *), bool repeated_rejection, char *error,
     size_t error_size, unsigned int *retry_count);
 
 int snag_provider_models_list(const struct snag_provider_connection *connection, json_t **models,

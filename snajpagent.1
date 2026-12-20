@@ -8481,6 +8481,11 @@ recovery while the session continues working.
 Transport retries can restart a request containing only private reasoning:
 the unfinished reasoning is discarded before the next attempt. Delivered text,
 tool activity, unknown events and incomplete SSE records prevent that replay.
+With automatic retry enabled, managed teams can reconnect to the primary
+gateway if the connection drops before output begins. If the gateway reports a
+temporary rejection, Snajpagent can wait and retry the pending request on the
+same route. Completed tools keep their results and run only once. You can
+interrupt the wait.
 Disconnect diagnostics include the elapsed request time and whether output or
 only reasoning had arrived. A repeated cutoff at the same elapsed time can
 indicate an upstream request deadline; client retries cannot extend that deadline.

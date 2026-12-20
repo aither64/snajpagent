@@ -343,9 +343,11 @@ int
 snag_app_provider_run(struct app_state *app, const char *prompt, const json_t *steering,
     unsigned int cycle, const json_t *create_request, const struct snag_credential *credential,
     struct snag_response_graph *graph, struct snag_provider_failure *failure,
-    struct snag_secret_set *protection, char *error, size_t error_size, unsigned int *retry_count)
+    struct snag_secret_set *protection, bool repeat_gateway_rejection, char *error,
+    size_t error_size, unsigned int *retry_count)
 {
 #ifdef SNAJPAGENT_TEST_FIXTURE
+    (void)repeat_gateway_rejection;
     (void)credential;
     (void)protection;
     if (failure) memset(failure, 0, sizeof(*failure));
@@ -416,6 +418,7 @@ snag_app_provider_run(struct app_state *app, const char *prompt, const json_t *s
 #if SNAJPAGENT_VM
     if (app->assistant_preview.input_seq) preview = snag_app_preview_observe;
 #endif
+    bool managed_gateway = snag_app_managed_gateway_primary(app);
     const struct snag_provider_connection connection = {
         .config = app->config,
         .provider = app->turn_provider,
@@ -424,7 +427,8 @@ snag_app_provider_run(struct app_state *app, const char *prompt, const json_t *s
         .pump = snag_app_provider_input_pump,
         .pump_opaque = app,
         .session_id = app->session.id,
-        .retry_allowed = snag_app_provider_retry_allowed,
+        .retry_allowed = managed_gateway ? snag_app_managed_gateway_retry_allowed
+                                          : snag_app_provider_retry_allowed,
         .progress = snag_app_context_progress,
         .transport = &app->provider_transport,
     };
@@ -442,7 +446,9 @@ snag_app_provider_run(struct app_state *app, const char *prompt, const json_t *s
 #endif
     return snag_provider_responses_create_observed(&connection, create_request,
         snag_app_stream_public, app, hosted_search_activity, app, snag_app_request_ready, app,
-        graph, failure, protection, preview, error, error_size, retry_count);
+        graph, failure, protection, preview,
+        managed_gateway ? snag_app_managed_gateway_retry_current : NULL,
+        repeat_gateway_rejection, error, error_size, retry_count);
 #endif
 }
 

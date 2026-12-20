@@ -9124,7 +9124,8 @@ test_assistant_preview(void)
         json_t *request = request_with_marker("Existing work");
         int rc = snag_provider_responses_create_observed(&connection,
             request, emit_preview_fixture, &probe, NULL, NULL, NULL, NULL,
-            &graph, NULL, &protection, observe_preview_fixture, error, sizeof(error), &retries);
+            &graph, NULL, &protection, observe_preview_fixture, NULL, false, error,
+            sizeof(error), &retries);
         json_decref(request);
         if (rc != (probe.reject_append ? 2 : 0))
             fprintf(stderr, "preview case %u: %s\n", pass, error);

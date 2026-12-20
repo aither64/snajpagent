@@ -622,6 +622,7 @@ struct turn_retry {
     bool stop_retries;
     bool settings_invalid;
     bool attributed_policy_stop;
+    bool repeated_gateway_call;
     char last_failure_code[64];
     char last_failure_type[64];
     char last_failure_message[256];
@@ -661,6 +662,9 @@ enum snag_call_action snag_app_recover_call(struct app_state *, struct turn_retr
 enum snag_call_action snag_app_recover_preflight(struct app_state *, struct turn_retry *,
     const char *, int, char *, size_t);
 bool snag_app_provider_retry_allowed(const void *opaque);
+bool snag_app_managed_gateway_primary(const struct app_state *);
+bool snag_app_managed_gateway_retry_allowed(const void *opaque);
+bool snag_app_managed_gateway_retry_current(const void *opaque);
 bool snag_app_goal_policy_pending(const struct app_state *);
 bool snag_app_scoped_goal_armed(const struct app_state *);
 bool snag_app_managed_model_goal(const struct app_state *);
@@ -755,7 +759,8 @@ struct snag_secret_set;
 int snag_app_provider_run(struct app_state *app, const char *prompt, const json_t *steering,
     unsigned int cycle, const json_t *create_request, const struct snag_credential *credential,
     struct snag_response_graph *graph, struct snag_provider_failure *failure,
-    struct snag_secret_set *protection, char *error, size_t error_size, unsigned int *retry_count);
+    struct snag_secret_set *protection, bool repeat_gateway_rejection, char *error,
+    size_t error_size, unsigned int *retry_count);
 int snag_app_tool_run(struct app_state *app, const struct snag_response_item *call,
     const struct snag_credential *credential, json_t **result, char *error, size_t error_size);
 
