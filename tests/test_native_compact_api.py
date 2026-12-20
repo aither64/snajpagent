@@ -1202,9 +1202,15 @@ def check_proactive_compact_bad_request(binary, *, failure_code="invalid_value",
                     assert b"fixture validation error" not in server.requests[1][3]
                     assert b"fixture-secret" not in child.output
             else:
-                expected_event = ("compaction_interrupted" if failure_code == "context_length_exceeded"
-                                  else "turn_recovery")
+                if failure_code == "content_filter":
+                    expected_event = "goals_paused"
+                elif failure_code == "context_length_exceeded":
+                    expected_event = "compaction_interrupted"
+                else:
+                    expected_event = "turn_recovery"
                 events = wait_event_count(state, expected_event, 1)
+                if failure_code == "content_filter":
+                    assert not any(e["type"] == "turn_recovery" and e["seq"] > cut for e in events)
                 started = next(e for e in events if e["type"] == "compaction_started")
                 stopped = next(e for e in events if e["type"] == "compaction_interrupted")
                 expected = "context_rejected" if failure_code == "context_length_exceeded" else "error"
