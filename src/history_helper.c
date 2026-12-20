@@ -4977,6 +4977,40 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
     return seq == page->through ? display_preview(page, seq) : 0;
 }
 
+static int
+display_room_mask_field(json_t *row, const char *key, const struct forward_history *response)
+{
+    const json_t *value = json_object_get(row, key);
+    const char *text = json_string_value(value);
+    if (!text) return snag_errno(EINVAL);
+    struct snag_buf current = {.data = (unsigned char *)text, .len = json_string_length(value)};
+    if (snag_vm_preview_rescan(&current, response->secrets, response->deadline) == 0) return 0;
+    if (errno != EINVAL) return -1;
+
+    struct snag_buf masked = {.max = SNAG_VM_PREVIEW_BYTES};
+    int rc = snag_vm_terminal_preview(&masked, text, current.len, response->secrets,
+        response->deadline);
+    if (!rc) {
+        rc = json_object_set_new(row, key,
+            json_stringn(masked.len ? (const char *)masked.data : "", masked.len));
+    }
+    snag_buf_free(&masked);
+    return rc;
+}
+
+static int
+display_room_mask(json_t *rows, const struct forward_history *response)
+{
+    size_t i;
+    json_t *row;
+    json_array_foreach(rows, i, row) {
+        if (display_room_mask_field(row, "nick", response) < 0 ||
+            display_room_mask_field(row, "text", response) < 0)
+            return -1;
+    }
+    return 0;
+}
+
 static json_t *
 display_reply(struct display_page *page, const char *id, const json_t *request)
 {
@@ -4993,6 +5027,11 @@ display_reply(struct display_page *page, const char *id, const json_t *request)
     }
     json_int_t next = (json_int_t)(window->more ? window->groups[0].seq : 0u);
     if (room) {
+        /* Schedules later in the cut can add masks after a row was buffered. */
+        if (page->timers && display_room_mask(rows, &page->response) < 0) {
+            json_decref(rows);
+            return NULL;
+        }
         return json_pack("{s:s,s:s,s:s,s:O,s:O,s:O,s:o,s:I,s:b}",
             "type", "irc_read", "status", "ok", "session", id,
             "instance", json_object_get(room, "instance"), "watermark",
@@ -5213,9 +5252,10 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
         display_failed_direct_request(page, failure) < 0 ||
         !snapshot_source_before(store, id, &identity, watermark.offset, &stamp)))
         goto done;
-    if ((timer_wakes || future_timer) && (transfer || source->room || source->startup ||
+    if ((timer_wakes || future_timer) && (transfer || source->startup ||
         failure || (timer_wakes && !number_is(request, "timer_wakes", 1u)) ||
-        (future_timer && (objective || timer_wakes || !number_is(request, "future_timer", 1u) ||
+        (future_timer && (objective || timer_wakes || source->room ||
+            !number_is(request, "future_timer", 1u) ||
             page->before || page->timed || page->sampled ||
             json_string_length(json_object_get(request, "input_sha256")) != SNAG_SHA256_HEX_LEN ||
             json_string_length(json_object_get(json_object_get(request, "watermark"), "sha256")) !=
@@ -5351,7 +5391,7 @@ run_display(struct snag_store *store, const char *dotdir, const char *id)
         rc = send_error("unavailable");
         goto done;
     }
-    const char *features = source.room || source.startup ? "" : ",\"timer_wakes\":1";
+    const char *features = source.startup ? "" : ",\"timer_wakes\":1";
     int n = snprintf(line, sizeof(line),
         "{\"type\":\"display_ready\",\"session\":\"%s\"%s}\n", id, features);
     rc = n < 0 ? -1 : snag_write_full(STDOUT_FILENO, line, (size_t)n);

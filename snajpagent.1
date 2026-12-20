@@ -3187,6 +3187,12 @@ the completed reply.
 Protected history can retain verified conversation rows from a managed turn
 that used provider-hosted search. Search details stay private.
 .PP
+A paired managed reader can recover public Team channel history after
+scheduled work when the client requests timer coverage and the reader
+verifies a completed compaction and the timer records. Nicknames and
+message text are masked through the selected history position. Timer
+prompts stay private.
+.PP
 To stop a managed session, send
 .B prepare_shutdown
 with the exact watermark from the idle owner. A
