@@ -33,6 +33,7 @@ struct stop_request {
     struct snag_journal_cursor from;
     struct snag_journal_cursor through;
     const char *turn;
+    bool settled_chain;
 };
 
 struct stop_terminal {
@@ -117,8 +118,17 @@ static const char *
 parse_request(const json_t *value, struct stop_request *request)
 {
     const json_t *turn = json_object_get(value, "turn_id");
-    if (!snag_json_exact_keys(value,
-            turn ? "directory journal from through turn_id" : "directory journal from through") ||
+    const char *keys = "directory journal from through";
+    if (json_object_get(value, "settled_chain")) {
+        uint64_t version;
+        if (turn || snag_json_integer_u64(value, "settled_chain", &version) < 0 || version != 1u)
+            return "unsupported";
+        request->settled_chain = true;
+        keys = "directory journal from through settled_chain";
+    } else if (turn) {
+        keys = "directory journal from through turn_id";
+    }
+    if (!snag_json_exact_keys(value, keys) ||
         !read_identity(json_object_get(value, "directory"), &request->directory) ||
         !read_identity(json_object_get(value, "journal"), &request->journal) ||
         !read_bound(json_object_get(value, "from"), &request->from) ||
@@ -135,9 +145,10 @@ parse_request(const json_t *value, struct stop_request *request)
         (through->offset <= from->offset || through->next_seq <= from->next_seq)) {
         return "invalid_chain";
     }
-    if (from->offset > SNAG_STOP_PREFIX_BYTES ||
-        through->offset - from->offset > SNAG_STOP_INTERVAL_BYTES ||
-        through->next_seq - from->next_seq > SNAG_STOP_INTERVAL_RECORDS) return "limit";
+    if (!request->settled_chain &&
+        (from->offset > SNAG_STOP_PREFIX_BYTES ||
+         through->offset - from->offset > SNAG_STOP_INTERVAL_BYTES ||
+         through->next_seq - from->next_seq > SNAG_STOP_INTERVAL_RECORDS)) return "limit";
     return NULL;
 }
 
@@ -312,11 +323,23 @@ verify_source(const char *dotdir, const char *id, const struct stop_request *req
 
     const char *failure = "custody";
     if (snag_store_open_history(&store, dotdir, NULL, 0u) < 0) goto done;
-    int opened = snag_session_history_open(&store, &session, id, &request->from, NULL, 0u);
+    /* Check binary custody on the open descriptors before walking the prefix. */
+    const struct snag_journal_cursor empty = {
+        .next_seq = 1u,
+        .prev_sha256 = "0000000000000000000000000000000000000000000000000000000000000000",
+    };
+    const struct snag_journal_cursor *start = request->settled_chain ? &empty : &request->from;
+    int opened = snag_session_history_open(&store, &session, id, start, NULL, 0u);
     bool native;
     if (!source_matches(&session, request, &native)) goto done;
+    if (request->settled_chain && !native) {
+        failure = "unsupported";
+        goto done;
+    }
     failure = "invalid_chain";
     if (opened < 0 || native != (session.binary != NULL)) goto done;
+    if (request->settled_chain &&
+        snag_session_history_refresh(&session, &request->from, NULL, 0u) < 0) goto recheck;
     struct snag_binary_anchor lower;
     if (native && request->turn &&
         snag_session_binary_checkpoint_capture(&session, &lower, NULL, NULL, NULL, 0u) < 0) {
@@ -360,6 +383,11 @@ success_reply(const json_t *request, const char *id, const struct stop_scan *sca
         "directory", json_object_get(request, "directory"),
         "journal", json_object_get(request, "journal"), "from", json_object_get(request, "from"),
         "through", json_object_get(request, "through"));
+    json_t *settled_chain = json_object_get(request, "settled_chain");
+    if (reply && settled_chain && json_object_set(reply, "settled_chain", settled_chain) < 0) {
+        json_decref(reply);
+        return NULL;
+    }
     if (!reply || !scan->target) return reply;
     const struct stop_terminal *terminal = &scan->terminal;
     if (snag_json_set_new(reply, "terminal", json_pack("{s:s,s:s,s:I,s:s,s:s}",

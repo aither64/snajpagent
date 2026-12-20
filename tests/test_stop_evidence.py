@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Verify exact turn-ending metadata against disposable native and JSONL sources."""
+"""Verify exact Stop evidence against disposable native and JSONL sources."""
 import hashlib
 import json
 import os
@@ -197,7 +197,7 @@ class StopEvidenceTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         return Journal(Path(temporary.name).resolve(), native)
 
-    def reply(self, journal, request, *, terminal=None, error=None, wire=None):
+    def reply(self, journal, request, *, terminal=None, settled_chain=False, error=None, wire=None):
         before = journal.inventory()
         result = subprocess.run(journal.command(),
                                 input=json.dumps(request).encode() if wire is None else wire,
@@ -214,9 +214,13 @@ class StopEvidenceTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         expected = {"type": "verified", "session_id": journal.session,
                     **{key: request[key] for key in ("directory", "journal", "from", "through")}}
+        reply = json.loads(result.stdout)
+        if settled_chain:
+            self.assertIs(type(reply.get("settled_chain")), int)
+            expected["settled_chain"] = 1
         if terminal is not None:
             expected["terminal"] = terminal
-        self.assertEqual(json.loads(result.stdout), expected)
+        self.assertEqual(reply, expected)
 
     def test_exact_terminal_kinds_and_later_turn(self):
         for native in (False, True):
@@ -363,6 +367,84 @@ class StopEvidenceTests(unittest.TestCase):
             (dict(source.lower, end=32 * 1024**2 + 1), dict(source.lower, end=32 * 1024**2 + 1)),
         ):
             self.reply(source, source.request(through=through, lower=lower), error="limit")
+
+    def test_settled_chain_across_long_history(self):
+        source = self.journal(True)
+        lower = source.append(ending("turn_failed"))
+        for _ in range(24):
+            source.append(*(("optional", b""),) * 100)
+        source.append(*(("optional", b""),) * 18)
+        request = source.request(lower=lower)
+        self.assertEqual(request["through"]["seq"] - request["from"]["seq"], 2418)
+        self.reply(source, request, error="limit")
+        self.reply(source, dict(request, settled_chain=1), settled_chain=True)
+
+    def test_settled_chain_across_legacy_byte_limits(self):
+        source = self.journal(True)
+        lower = source.append(ending("turn_failed"))
+        mib = 1024**2
+        record = ("optional", b"x" * mib)
+        for _ in range(5):
+            source.append(record)
+        request = source.request(lower=lower)
+        self.assertGreater(request["through"]["end"] - lower["end"], 4 * mib)
+        self.reply(source, request, error="limit")
+        self.reply(source, dict(request, settled_chain=1), settled_chain=True)
+
+        for _ in range(27):
+            source.append(record)
+        lower = source.bound
+        source.append(("optional", b""))
+        request = source.request(lower=lower)
+        self.assertGreater(lower["end"], 32 * mib)
+        self.reply(source, request, error="limit")
+        self.reply(source, dict(request, settled_chain=1), settled_chain=True)
+
+    def test_settled_chain_requires_exact_request_and_binary_owner(self):
+        source = self.journal(True)
+        lower = source.append(ending("turn_failed"))
+        request = dict(source.request(lower=lower), settled_chain=1)
+        self.reply(source, request, settled_chain=True)
+        for value in (0, 2, True, 1.0, "1", None):
+            with self.subTest(value=value):
+                self.reply(source, dict(request, settled_chain=value), error="unsupported")
+        for extra in ({"turn_id": TURN}, {"unknown": True}):
+            self.reply(source, dict(request, **extra), error="unsupported")
+        duplicate = json.dumps(request).encode()[:-1] + b', "settled_chain": 1}'
+        self.reply(source, request, wire=duplicate, error="unsupported")
+
+        legacy = self.journal(False)
+        legacy.append(ending("turn_failed"))
+        self.reply(legacy, dict(legacy.request(), settled_chain=1), error="unsupported")
+        other = self.journal(True)
+        other.append(ending("turn_failed"))
+        for key in ("directory", "journal"):
+            self.reply(source, dict(request, **{key: other.request()[key]}), error="custody")
+        source.path.write_bytes(other.path.read_bytes())
+        self.reply(source, dict(source.request(lower=other.bound, through=other.bound),
+                                settled_chain=1), error="invalid_chain")
+
+    def test_settled_chain_requires_both_exact_cuts_and_intact_source(self):
+        source = self.journal(True)
+        lower = source.append(ending("turn_failed"))
+        source.append(("optional", b""))
+        upper = source.append(("optional", b""), ("optional", b""))
+        request = dict(source.request(lower=lower), settled_chain=1)
+        for key in ("from", "through"):
+            for change in (dict(sha256="0" * 64), dict(end=request[key]["end"] - 1),
+                           dict(seq=request[key]["seq"] - 1)):
+                self.reply(source, dict(request, **{key: dict(request[key], **change)}),
+                           error="invalid_chain")
+        interior = lower["end"] + 12
+        data = source.path.read_bytes()
+        source.path.write_bytes(data[:interior] + bytes([data[interior] ^ 1]) + data[interior + 1:])
+        self.reply(source, request, error="invalid_chain")
+        source.path.write_bytes(data[:upper["end"] - 1])
+        self.reply(source, request, error="custody")
+        source.path.rename(source.path.with_suffix(".original"))
+        source.path.write_bytes(data)
+        source.path.chmod(0o600)
+        self.reply(source, request, error="custody")
 
     def test_pipe_deadline_without_eof(self):
         source = self.journal(True)
