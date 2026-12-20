@@ -1555,6 +1555,8 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
 #endif
         if (generation_lease) snag_ui_view_admission_release(&app->ui);
     }
+    if (snag_string_in(type, "input_received turn_started"))
+        snag_ui_update_admitted(&app->ui);
     if (finish_clock || committed < 0) app->goal_work_clock = 0u;
     else if (start_clock || measured) app->goal_work_clock = clock;
 #if SNAJPAGENT_VM
@@ -6929,8 +6931,9 @@ run_call_batch(struct app_state *app, const char *turn_id, const struct snag_cre
                 handoff = "turn_cancelled";
                 goto handoff;
             }
-            if (control == 1 || app->irc_urgent.len ||
-                (app->irc_sleep_released && app->irc_background.len)) {
+            if (control == 1 || (!snag_ui_update_draining(&app->ui) &&
+                    (app->irc_urgent.len ||
+                        (app->irc_sleep_released && app->irc_background.len)))) {
                 if (snag_app_irc_flush_urgent(app, error, error_size) < 0) return -1;
                 steering_handoff = true;
             }
@@ -7277,7 +7280,8 @@ wait_for_command_or_input(struct app_state *app)
         }
         /* There is no open response for the input pump to interrupt here. */
         if (app->model_switch_requested || app->steering_requested || app->yield_requested ||
-            app->irc_urgent.len || (app->irc_sleep_released && app->irc_background.len))
+            (!snag_ui_update_draining(&app->ui) &&
+                (app->irc_urgent.len || (app->irc_sleep_released && app->irc_background.len))))
             break;
         bool ready = false;
         for (size_t i = 0u; i < app->session.process_count; ++i)
@@ -9009,7 +9013,8 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         if (provider_rc != 0 && provider_rc != SNAG_APP_COUNT_SKIPPED) {
             goto preflight_failure;
         }
-        if (app->irc_urgent.len || (app->irc_sleep_released && app->irc_background.len))
+        if (!snag_ui_update_draining(&app->ui) &&
+            (app->irc_urgent.len || (app->irc_sleep_released && app->irc_background.len)))
             goto rebuild_request;
         {
             bool compacted = false;
@@ -10604,9 +10609,11 @@ run_queued_chain(struct app_state *app)
 {
     while (
         !app->input_closed && app->session.queue_armed && app->session.pending_queue_count != 0u) {
+        if (atomic_load(&pending_shutdown_signal) || !snag_ui_update_admit(&app->ui)) return 0;
         const struct snag_queued_turn *queued = &app->session.pending_queue[0];
         int turn_rc = run_tracked_turn(
             app, queued->text, queued, false, queued->read_only, queued->content, false);
+        snag_ui_update_admitted(&app->ui);
         if (turn_rc != 0 && turn_rc != SNAG_APP_INPUT_READY) {
             if (!app->input_closed && !app->interrupt_requested &&
                 snag_app_queue_arm(app, false) < 0) return 3;
@@ -10620,6 +10627,7 @@ static bool
 timer_due(const struct app_state *app)
 {
     return app && !app->automatic_work_held && !app->interrupt_requested &&
+           !snag_ui_update_draining(&app->ui) &&
            !snag_app_goal_policy_pending(app) && snag_app_model_enabled(app) &&
            app->session.timer_id[0] &&
            app->session.timer_due_ms &&
@@ -10669,6 +10677,7 @@ idle_poll_timeout(const struct app_state *app)
     if (json_array_size(app->session.download_queue) && (timeout < 0 || timeout > 250))
         timeout = 250;
     if (!app->automatic_work_held && !app->interrupt_requested &&
+        !snag_ui_update_draining(&app->ui) &&
         !snag_app_goal_policy_pending(app) &&
         snag_app_model_enabled(app) && app->session.timer_id[0] && app->session.timer_due_ms) {
         uint64_t now = snag_time_ms();
@@ -10687,6 +10696,7 @@ run_ready_chains(struct app_state *app)
     for (;;) {
         int turn_rc;
 
+        if (atomic_load(&pending_shutdown_signal)) return 0;
         if (app->input_closed || snag_ui_leaving(&app->ui)) {
             app->goal_armed = false;
             return 0;
@@ -10713,6 +10723,7 @@ run_ready_chains(struct app_state *app)
             if (turn_rc != 0 && turn_rc != SNAG_APP_INPUT_READY) return turn_rc;
             continue;
         }
+        if (snag_ui_update_draining(&app->ui)) return 0;
         if (app->irc_urgent.len || (app->irc_sleep_released && app->irc_background.len) ||
             ((!app->session.queue_armed || app->session.pending_queue_count == 0u) &&
                 app->goal_armed && app->irc_background.len)) {
@@ -10734,7 +10745,9 @@ run_ready_chains(struct app_state *app)
         /* Ctrl-C stops automatic work, but keeps explicitly queued user work. */
         if (app->interrupt_requested) return 0;
         if (timer_due(app)) {
+            if (!snag_ui_update_admit(&app->ui)) return 0;
             turn_rc = run_due_timer(app);
+            snag_ui_update_admitted(&app->ui);
             if (turn_rc != 0 && turn_rc != SNAG_APP_INPUT_READY) return turn_rc;
             continue;
         }
@@ -10742,8 +10755,10 @@ run_ready_chains(struct app_state *app)
             (!app->session.last_turn_failed || app->session.goal_policy_handoff) &&
             app->session.pending_queue_count == 0u &&
             snag_goals_status(&app->session) == SNAG_GOAL_ACTIVE) {
+            if (!snag_ui_update_admit(&app->ui)) return 0;
             turn_rc =
                 run_tracked_turn(app, SNAG_GOAL_CONTINUATION_TEXT, NULL, true, false, NULL, false);
+            snag_ui_update_admitted(&app->ui);
             if (turn_rc != 0 && turn_rc != SNAG_APP_INPUT_READY) return turn_rc;
             continue;
         }
@@ -11333,7 +11348,10 @@ snapshot_ready_refusal(struct app_state *app)
         session->pending_call_count || session->process_count || session->timer_id[0] ||
         json_object_size(session->timers) || (!goals && json_object_size(session->goals)) ||
         app->queue_edit_id[0] || app->draft_content || app->attaching || app->transfer ||
-        app->tool_active || app->provider_request_ready)
+        app->tool_active || app->provider_request_ready ||
+        (snag_ui_update_draining(ui) &&
+            (app->irc_background_refs.len || app->irc_summary ||
+                json_array_size(session->download_queue) || snag_tools_pinned_busy())))
         return "busy";
 #if defined(__linux__)
     if (app->managed_irc_v2 &&
@@ -11341,7 +11359,7 @@ snapshot_ready_refusal(struct app_state *app)
             !snag_irc_custody_live(app->irc_custody, app->irc)))
         return "unavailable";
 #endif
-    if ((app->managed_irc_v2 || app->managed_resume) &&
+    if ((app->managed_irc_v2 || app->managed_resume || snag_ui_update_draining(ui)) &&
         (!snapshot_ready_covered(app) || app->protected_turn.turn.compact[0] ||
             !prepare_shutdown_binary_settled(session)))
         return "unavailable";
@@ -11650,7 +11668,8 @@ direct_input_refusal(struct app_state *app, bool submit_origin)
     const char *protected_revision =
         snag_json_string(request, "protected_direct_revision");
     if (!ui->submit_direct || app->managed_initial_sha256 ||
-        snag_app_goal_policy_pending(app) || !snag_app_model_enabled(app))
+        snag_ui_update_draining(ui) || snag_app_goal_policy_pending(app) ||
+        !snag_app_model_enabled(app))
         return "direct submission unavailable";
     bool resume_guard = app->managed_resume && protected_revision;
 #if SNAJPAGENT_VM
@@ -12666,6 +12685,12 @@ interactive_loop(struct app_state *app, const char *initial)
                 goto ui_failed;
             continue;
         }
+        if (!prompt && snag_ui_update_drain_released(&app->ui) &&
+            !app->session.active_turn && !app->interrupt_requested &&
+            !snag_ui_update_draining(&app->ui)) {
+            rc = run_ready_chains(app);
+            if (rc == 3 || rc == 6) goto operation_failed;
+        }
         if (app->managed_startup_dispatch && app->session.pending_input &&
             !app->automatic_work_held && !app->interrupt_requested &&
             !app->session.cancel_requested &&
@@ -12710,7 +12735,8 @@ interactive_loop(struct app_state *app, const char *initial)
             }
         }
         if (!prompt && !app->automatic_work_held && !snag_app_goal_policy_pending(app) &&
-            snag_app_model_enabled(app) && !snag_ui_leaving(&app->ui) &&
+            !snag_ui_update_draining(&app->ui) && snag_app_model_enabled(app) &&
+            !snag_ui_leaving(&app->ui) &&
             !app->session.active_turn &&
             app->session.queue_armed &&
             !app->queue_edit_id[0] && app->session.pending_queue_count) {
@@ -13001,10 +13027,20 @@ interactive_loop(struct app_state *app, const char *initial)
                 app->ui.input_view == SNAG_RENDER_CHAT)
                 remember_input(app, prompt);
         }
+        if (!snag_ui_update_admit(&app->ui)) {
+            if (app->ui.view_request[0] &&
+                snag_ui_view_result(&app->ui, app->ui.view_request, "rejected", 0u,
+                    "update is draining") < 0)
+                goto ui_failed;
+            if (owned && terminal_composer_input(&app->ui))
+                (void)snag_ui_restore_input(&app->ui, owned);
+            continue;
+        }
         uint64_t before = app->session.next_seq;
         rc = submit_idle(
             app, prompt, owned ? app->ui.input_view : snag_ui_view(&app->ui), owned != NULL,
             &prompt_ready);
+        snag_ui_update_admitted(&app->ui);
         app->ui.input_received_ms = 0u;
         if (rc == 3 || rc == 6) {
             if (app->session.next_seq == before && terminal_composer_input(&app->ui) &&
@@ -14513,6 +14549,10 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         ((managed->initial_sha256 && !cli->resume) ||
             ((app.managed_resume || (app.managed_irc_v2 && app.ui.managed_peer_startup)) &&
                 snapshot_ready_covered(&app)));
+#if defined(__linux__)
+    app.ui.update_drain_access = app.ui.snapshot_ready_access &&
+        managed_typed_resume_lane(&app) && snapshot_ready_covered(&app);
+#endif
     app.ui.queue_access = app.ui.native && managed && app.session.binary;
     app.peer_direct_tail = app.managed_irc_v2 && app.ui.managed_peer_startup &&
         app.managed_team_fallback && !app.managed_direct && !app.managed_primary_selection &&

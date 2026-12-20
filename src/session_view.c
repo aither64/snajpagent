@@ -271,6 +271,7 @@ struct view_peer {
     struct view_receipt *waiting;
     uint64_t irc_read, irc_reply_revision;
     bool irc_read_retained;
+    char drain_operation[SNAG_ID_HEX_LEN + 1u];
     struct view_peer *next;
 };
 
@@ -288,7 +289,7 @@ struct snag_view_server {
     pthread_mutex_t *direct_tail_mutex;
     const bool *direct_tail_closed;
     unsigned int exit_status;
-    struct view_peer *peers, *read_peer;
+    struct view_peer *peers, *read_peer, *drain_peer;
     struct view_receipt *receipts, *pending;
     int (*irc_reader)(void *, uint64_t, const json_t *);
     uint64_t irc_read_serial;
@@ -348,6 +349,10 @@ release_peer(struct snag_view_server *server, struct view_peer *peer)
     if (server->read_peer == peer) server->read_peer = NULL;
     if (!peer->generation) return;
     if (server->relay) snag_session_relay_view_release(server->relay, peer->generation);
+    if (server->drain_peer == peer) {
+        server->drain_peer = NULL;
+        (void)server->callbacks.update_drain(server->callbacks.opaque, peer->generation, false);
+    }
     if (peer->bound) (void)server->callbacks.bound(server->callbacks.opaque, 0u);
     peer->generation = 0u;
     peer->bound = false;
@@ -1149,6 +1154,7 @@ submit(struct snag_view_server *server, struct view_peer *peer, const json_t *me
             return refuse_request(peer, message, "request ID already used");
         return reply(peer, json_incref(receipt->result));
     }
+    if (server->drain_peer) return refuse_request(peer, message, "update is draining");
     if (server->pending)
         return refuse_request(peer, message, "submission awaiting owner admission");
     uint64_t draft_revision = 0u;
@@ -1856,10 +1862,47 @@ snapshot_ready(struct snag_view_server *server, struct view_peer *peer, const js
 }
 
 static int
+drain_update(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
+{
+    const char *session = snag_json_bounded_string(json_object_get(message, "session"),
+        SNAG_ID_HEX_LEN);
+    const char *instance = snag_json_bounded_string(json_object_get(message, "instance"),
+        SNAG_ID_HEX_LEN);
+    const char *operation = snag_json_bounded_string(json_object_get(message, "operation_id"),
+        SNAG_ID_HEX_LEN);
+    uint64_t generation;
+    if (!request_id(session) || !request_id(instance) || !request_id(operation) ||
+        snag_json_integer_u64(message, "generation", &generation) < 0 ||
+        !generation || generation != peer->generation ||
+        strcmp(session, server->session) || strcmp(instance, server->instance))
+        return refuse(peer, "invalid update drain scope");
+    if (!server->relay || !server->callbacks.update_drain || peer->bound ||
+        !server->relay->view_reserved || server->relay->view_attached ||
+        server->relay->generation != generation)
+        return refuse(peer, "update drain requires an unbound reservation");
+    if (server->drain_peer == peer) {
+        if (strcmp(peer->drain_operation, operation))
+            return refuse(peer, "update drain operation changed");
+    } else {
+        if (server->drain_peer || server->pending ||
+            server->callbacks.update_drain(server->callbacks.opaque, generation, true) < 0)
+            return refuse(peer, "update drain admission unavailable");
+        server->drain_peer = peer;
+        memcpy(peer->drain_operation, operation, sizeof(peer->drain_operation));
+        peer->deadline = 0u;
+    }
+    return reply(peer, json_pack("{s:s,s:I,s:s,s:s,s:s}", "type", "update_draining",
+        "generation", (json_int_t)generation, "session", session, "instance", instance,
+        "operation_id", operation));
+}
+
+static int
 dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
 {
     const char *type = snag_json_string(message, "type");
     if (!type) return snag_errno(EPROTO);
+    if (server->drain_peer == peer && strcmp(type, "drain_update"))
+        return refuse(peer, "update drain connection is reserved");
     if (peer->hello && !strcmp(type, "irc_read")) return read_irc(server, peer, message);
     const char *fields = !strcmp(type, "hello") ? "type version" :
         (!strcmp(type, "reserve") || !strcmp(type, "reports")) ? "type" :
@@ -1891,6 +1934,7 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             "type generation id session instance goal_set_revision policy_generation "
             "action enabled" :
         !strcmp(type, "release_update") ? "type generation id session instance operation_id cut" :
+        !strcmp(type, "drain_update") ? "type generation session instance operation_id" :
         !strcmp(type, "prepare_shutdown") ?
             "type generation id session instance watermark" :
         (!strcmp(type, "dictate_done") || !strcmp(type, "dictate_cancel")) ?
@@ -2023,6 +2067,11 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             json_decref(capabilities);
             return -1;
         }
+        if (server->relay && server->callbacks.update_drain &&
+            json_array_append_new(features, json_string("update_drain_v1")) < 0) {
+            json_decref(capabilities);
+            return -1;
+        }
         if (server->relay && server->callbacks.queue_access &&
             (json_array_append_new(features, json_string("queue_read")) < 0 ||
                 json_array_append_new(features, json_string("queue_mutate")) < 0)) {
@@ -2072,6 +2121,7 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
     if (!strcmp(type, "goal_mutate")) return goal_mutate(server, peer, message);
     if (!strcmp(type, "prepare_shutdown")) return prepare_shutdown(server, peer, message);
     if (!strcmp(type, "release_update")) return release_update(server, peer, message);
+    if (!strcmp(type, "drain_update")) return drain_update(server, peer, message);
     if (!strcmp(type, "submit_direct")) return submit_direct(server, peer, message);
     if (!strcmp(type, "send")) return submit(server, peer, message);
     if (!strcmp(type, "reserve")) {
@@ -2217,7 +2267,7 @@ step_peer(struct snag_view_server *server, struct view_peer *peer)
         return rc == 0 ? 0 : -1;
     }
     if (server->exiting) {
-        if (!peer->hello) return -1;
+        if (!peer->hello || server->drain_peer == peer) return -1;
         peer->closing = true;
         return reply(peer, json_pack("{s:s,s:i}", "type", "exit",
             "status", (int)server->exit_status));
@@ -2231,6 +2281,7 @@ step_peer(struct snag_view_server *server, struct view_peer *peer)
         json_decref(message);
         return rc;
     }
+    if (server->drain_peer == peer) return 0;
     if (peer->hello && peer->revision != server->revision && server->state) {
         peer->revision = server->revision;
         return reply(peer, json_pack("{s:s,s:O}", "type", "state", "state", server->state));
