@@ -378,7 +378,10 @@ snag_app_irc_admitting(const struct app_state *app)
 bool
 snag_app_irc_key_only(const struct app_state *app)
 {
-    if (app->managed_subscription_primary || app->irc_history_sources_changed) return false;
+#if SNAJPAGENT_VM
+    if (app->managed_subscription_primary) return false;
+#endif
+    if (app->irc_history_sources_changed) return false;
     for (size_t i = 0u; i < app->config->provider_count; ++i) {
         const struct snag_provider_config *provider = &app->config->providers[i];
         if (provider->auth != SNAG_AUTH_API_KEY || !provider->api_key.retained ||

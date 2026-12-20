@@ -568,6 +568,7 @@ snag_app_recover_call(struct app_state *app, struct turn_retry *retry, const cha
     bool managed = app->managed_subscription_primary;
 #else
     bool managed = false;
+    *fallback_protected = false;
 #endif
     bool available = kind != SNAG_FAILURE_POLICY && failure->explicit_availability &&
         (failure->http_status == 502 || failure->http_status == 503 ||

@@ -8504,7 +8504,9 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
     bool fallback_daybreak = false;
     bool fallback_history_only = false;
     bool fallback_protected = false;
+#if SNAJPAGENT_VM
     bool direct = false;
+#endif
     unsigned int next_cycle = continuing ? app->session.active_cycle + 1u : 1u;
     struct snag_credential credential;
     struct snag_response_graph graph;

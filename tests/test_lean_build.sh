@@ -83,7 +83,7 @@ if [ "$fails" -ne 0 ]; then
 fi
 
 # The workspace-off UI should not depend on the JSON route decoder.
-if ! "${NM:-nm}" -P -u "$tmp/ui.o" >"$tmp/ui.undefined"; then
+if ! "${NM:-nm}" -P -u "$tmp/minimal/src/ui.o" >"$tmp/ui.undefined"; then
 	printf '%s\n' 'test_lean_build: FAIL workspace off: cannot inspect src/ui.o symbols'
 	exit 1
 fi

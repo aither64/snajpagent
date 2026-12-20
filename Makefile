@@ -110,9 +110,12 @@ COMMON_SRC += src/app_resume.c src/commands.c src/unicode.c src/presentation.c s
 COMMON_SRC += src/ui_frontend.c
 COMMON_SRC += src/store_convert.c src/send.c
 COMMON_SRC += src/mcp.c src/mcp_http.c src/mcp_catalog.c src/mcp_snapshot.c src/mcp_auth.c src/mcp_cli.c
-COMMON_SRC += src/irc_address.c src/app_irc.c src/edit_history.c src/host_tool.c
+COMMON_SRC += src/irc_address.c src/app_irc.c src/edit_history.c
 COMMON_SRC += src/vm.c src/stop_evidence.c
 ifeq ($(WITH_VM),1)
+ifeq ($(TARGET_OS),Linux)
+COMMON_SRC += src/host_tool.c
+endif
 COMMON_SRC += src/session_view.c src/vm_connection.c src/vm_report.c
 COMMON_SRC += src/vm_editor.c src/vm_selection.c src/vm_navigation.c
 COMMON_SRC += src/vm_reader.c src/vm_search.c src/vm_grid.c src/vm_workspace.c src/vm_layout.c

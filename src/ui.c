@@ -2622,7 +2622,11 @@ apply_message(struct snag_ui_display *display, struct snag_ui_command *command, 
     case SNAG_UI_VIEW_CONTROL_RESULT:
         return snag_view_server_control_result(display->view, command->data.voice);
     case SNAG_UI_VIEW_READ:
+#if SNAJPAGENT_VM
         return snag_view_server_read_result(display->view, command->data.voice);
+#else
+        return 0;
+#endif
     case SNAG_UI_IRC_READ_RESULT:
 #if SNAJPAGENT_VM
         return snag_view_server_irc_reply(display->view, command->data.irc_read.serial,
