@@ -416,7 +416,6 @@ snag_store_open_published_session_files(const struct snag_store *store,
 #endif
 }
 
-
 int
 snag_store_open_session_files_strict(
     struct snag_session *session, char *error, size_t error_size)

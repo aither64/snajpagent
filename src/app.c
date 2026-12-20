@@ -7080,7 +7080,9 @@ fail_daybreak_setup(struct app_state *app, struct turn_retry *retry, const char 
         (void)app_error(app, rc < 0 ? error : message);
         return rc < 0 ? 3 : 4;
     }
-    return snag_app_finish_turn_failure(app, retry, turn_id, NULL, "provider", message, error, error_size);}
+    return snag_app_finish_turn_failure(
+        app, retry, turn_id, NULL, "provider", message, error, error_size);
+}
 
 static int
 finish_user_interrupt(struct app_state *app, const char *turn_id, char *error, size_t error_size)
@@ -8684,8 +8686,8 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         if (snag_goal_turn_limit(&app->session) &&
             (!app->goal_budget_wrapup || wrapup_requested)) {
             retry->stop_retries = true;
-            result = snag_app_finish_turn_failure(app, retry, turn_id, "provider_failure", "provider",
-                "The goal limit prevents another request.", error, sizeof(error));
+            result = snag_app_finish_turn_failure(app, retry, turn_id, "provider_failure",
+                "provider", "The goal limit prevents another request.", error, sizeof(error));
             goto out;
         }
         bool reconfigured =
@@ -9186,8 +9188,8 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 !snag_string_in(snag_json_string(request, "tool_choice"), "none") ||
                 snag_json_integer_u64(request, "max_output_tokens", &max_output) < 0 ||
                 !max_output || max_output > 512u) {
-                result = snag_app_finish_turn_failure(app, retry, turn_id, "provider_failure", "provider",
-                    "The goal limit prevents another request.", error, sizeof(error));
+                result = snag_app_finish_turn_failure(app, retry, turn_id, "provider_failure",
+                    "provider", "The goal limit prevents another request.", error, sizeof(error));
                 goto out;
             }
             wrapup_requested = true;
@@ -9639,8 +9641,8 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 const char *message = app->goal_budget_wrapup ?
                     "The summary requested a tool. Tools are unavailable during goal wrap-up." :
                     "The goal limit prevents another request.";
-                result = snag_app_finish_turn_failure(app, retry, turn_id, "provider_failure", "provider",
-                    message, error, sizeof(error));
+                result = snag_app_finish_turn_failure(app, retry, turn_id, "provider_failure",
+                    "provider", message, error, sizeof(error));
                 goto out;
             }
             app->goal_budget_wrapup = true;
@@ -9776,8 +9778,9 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         if (decision.outcome == SNAG_GRAPH_CALLS || decision.outcome == SNAG_GRAPH_FINAL) {
             snag_app_retry_progress(app, retry);
         }
-        if (!limited && app->networked && !app->session.active_read_only && !app->session.steering_deferred &&
-            snag_app_irc_replies_pending(app) && !app->session.irc_reply_reminded &&
+        if (!limited && app->networked && !app->session.active_read_only &&
+            !app->session.steering_deferred && snag_app_irc_replies_pending(app) &&
+            !app->session.irc_reply_reminded &&
             (decision.outcome == SNAG_GRAPH_NONPRODUCTIVE ||
                 decision.outcome == SNAG_GRAPH_FINAL)) {
             char steering_id[SNAG_ID_HEX_LEN + 1u];

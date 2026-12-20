@@ -64,9 +64,14 @@ test_preflight_routing(void)
     const struct snag_provider_failure busy = {.code = "proxy_overloaded"};
     const struct snag_provider_failure quota = {.code = "insufficient_quota"};
     const struct snag_provider_failure denied = {.code = "access_denied"};
+    const struct snag_provider_failure policy = {
+        .code = "access_denied", .type = "content_filter"};
     assert(snag_provider_prepare_failure(&busy, 429, -1, false) == SNAG_PROVIDER_OVERLOADED);
     assert(snag_provider_prepare_failure(&busy, 429, -1, true) == SNAG_PROVIDER_COMPACT_BUSY);
     assert(snag_provider_prepare_failure(&quota, 429, -1, true) == SNAG_PROVIDER_USAGE_LIMIT);
+    assert(snag_provider_prepare_failure(&policy, 403, -1, false) ==
+        SNAG_PROVIDER_POLICY_STOP);
+    assert(snag_provider_preflight_handled(SNAG_PROVIDER_POLICY_STOP));
     assert(snag_provider_prepare_failure(&denied, 403, -1, false) == -1);
     assert(snag_provider_prepare_failure(&quota, 429, 2, true) == 2);
     assert(!snag_provider_preflight_handled(SNAG_PROVIDER_CONTEXT_OVERFLOW));

@@ -227,8 +227,8 @@ snag_app_retry_allowed(const void *opaque)
 static bool
 turn_retry_available(const struct app_state *app, const struct turn_retry *retry)
 {
-    return snag_app_provider_retry_allowed(app) && !retry->stop_retries && !app->turn_policy_stopped &&
-           !app->interrupt_requested && !app->input_closed &&
+    return snag_app_provider_retry_allowed(app) && !retry->stop_retries &&
+           !app->turn_policy_stopped && !app->interrupt_requested && !app->input_closed &&
            (snag_goals_status(&app->session) == SNAG_GOAL_ACTIVE ||
                (snag_goals_status(&app->session) == retry->goal_status &&
                    retry->attempts < retry->limit));
@@ -529,8 +529,9 @@ choose_action(struct app_state *app, struct turn_retry *retry,
     if (failure->new_input || app->stream_failed || action == RECOVER_TURN)
         return SNAG_CALL_FINISHED;
     if (action == TRY_FALLBACK) {
-        if (snag_goal_turn_budgeted(&app->session) || app->interrupt_requested || app->input_closed || app->model_switch_requested ||
-            app->control_requested || !strcmp(snag_app_fallback_model(app), "off")) {
+        if (snag_goal_turn_budgeted(&app->session) || app->interrupt_requested ||
+            app->input_closed || app->model_switch_requested || app->control_requested ||
+            !strcmp(snag_app_fallback_model(app), "off")) {
             return SNAG_CALL_FINISHED;
         }
         return SNAG_CALL_FALLBACK;
@@ -599,7 +600,8 @@ snag_app_recover_call(struct app_state *app, struct turn_retry *retry, const cha
         char warning[256] = {0};
         if (managed) {
             action = SNAG_CALL_FINISHED;
-        } else if (snag_app_resolve_fallback(app, fallback, &selected, warning, sizeof(warning)) < 0) {
+        } else if (snag_app_resolve_fallback(app, fallback, &selected, warning,
+                       sizeof(warning)) < 0) {
             if (snag_ui_text(&app->ui, SNAG_UI_WARNING, warning) < 0) return SNAG_CALL_ERROR;
             action = SNAG_CALL_FINISHED;
         } else if (selected.provider->fallback_daybreak) {
