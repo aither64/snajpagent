@@ -1203,7 +1203,7 @@ def check_proactive_compact_bad_request(binary, *, failure_code="invalid_value",
                     assert b"fixture-secret" not in child.output
             else:
                 if failure_code == "content_filter":
-                    expected_event = "goals_paused"
+                    expected_event = "goal_paused"
                 elif failure_code == "context_length_exceeded":
                     expected_event = "compaction_interrupted"
                 else:

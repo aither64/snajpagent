@@ -4997,7 +4997,7 @@ test_tool_result_statuses(void)
         "owner_lost", "unreaped_after_sigkill", "user_denied", "timeout_handoff", "wait_timeout",
         "steering_handoff", "output_drain_timeout", "mcp_tool_not_in_turn_catalog",
         "mcp_approval_required", "mcp_invalid_header_arguments", "mcp_transport",
-        "mcp_outcome_unknown", "invalid"};
+        "mcp_outcome_unknown", "goal_budget", "invalid"};
     json_t *values[] = {json_null(), json_integer(0), json_integer(INT64_MIN),
         json_pack("[n]"), json_pack("{s:b}", "x", 1)};
     struct snag_buf bytes[5] = {{.max = 128u}, {.max = 128u}, {.max = 128u},
@@ -6135,6 +6135,19 @@ test_event_names(void)
         enum snag_binary_kind kind = SNAG_BINARY_GOAL_CANCELLED;
         assert(!snag_binary_event_kind(expected[i].name, &kind) && kind == expected[i].kind);
     }
+    static const struct {
+        enum snag_binary_kind kind;
+        const char *name;
+    } variants[] = {
+        {SNAG_BINARY_SESSION_FORKED_GOALS, "session_forked"},
+        {SNAG_BINARY_SESSION_FORKED_ROWS, "session_forked"},
+        {SNAG_BINARY_GOAL_STARTED_BUDGET, "goal_started"},
+        {SNAG_BINARY_GOAL_REWORDED_BUDGET, "goal_reworded"},
+    };
+    for (size_t i = 0u; i < sizeof(variants) / sizeof(variants[0]); ++i) {
+        const char *name = snag_binary_event_name(variants[i].kind);
+        assert(name && !strcmp(name, variants[i].name));
+    }
     size_t count = 0u;
     for (uint32_t i = 0u; i <= UINT16_MAX; ++i) {
         enum snag_binary_kind kind = (enum snag_binary_kind)i;
@@ -6142,7 +6155,8 @@ test_event_names(void)
         assert(!!name == !!snag_binary_event_version(kind));
         if (name) count++;
     }
-    assert(count == sizeof(expected) / sizeof(expected[0]));
+    assert(count == sizeof(expected) / sizeof(expected[0]) +
+        sizeof(variants) / sizeof(variants[0]));
     assert(!snag_binary_event_name((enum snag_binary_kind)-1));
     const char *invalid[] = {"", "goal_changed", "model_selected", "voice_caption",
         "timer_fired ", "session_created\n", "GOAL_STARTED", "unknown"};

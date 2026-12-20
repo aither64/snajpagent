@@ -3949,10 +3949,15 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             pager = self.open_protected(root, dotdir, sid, values)
             second_request = self.pair_request(first, second_bound)
             page = self.protected_reply(pager, values, second_request)
+            events = {event["seq"]: event for event in read_events(journal)}
+            positions = [sequence for proof in second["proofs"]
+                         for sequence in (proof["input"]["seq"], proof["terminal"]["seq"])]
+            stamped = [dict(row, timestamp=event_timestamp(events[sequence]))
+                       for row, sequence in zip(second["rows"], positions, strict=True)]
             self.assertEqual(page, {
                 "type": "protected_pairs_page", "session": sid, "request": second_request,
                 "page_watermark": second_bound, "proofs": second["proofs"],
-                "rows": second["rows"], "next_before": 0, "more": False,
+                "rows": stamped, "next_before": 0, "more": False,
             })
             conditional = None
             after_submit = second_bound
@@ -4030,7 +4035,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
                 self.assertEqual(newest["type"], "protected_pairs_page")
                 self.assertEqual((newest["request"], newest["page_watermark"]), (request, final_bound))
                 self.assertEqual(newest["proofs"][:2], second["proofs"])
-                self.assertEqual(newest["rows"][:4], second["rows"])
+                self.assertEqual(newest["rows"][:4], stamped)
                 self.assertEqual(newest["next_before"], 0)
                 self.assertFalse(newest["more"])
                 self.assertEqual(len(newest["rows"]), 10)
