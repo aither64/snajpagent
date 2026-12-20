@@ -178,6 +178,13 @@ int snag_binary_index_tree_append(struct snag_buf *, struct snag_binary_index_tr
 int snag_binary_index_tree_append_batch(struct snag_buf *, struct snag_binary_index_tree *,
     const struct snag_binary_identity *, const struct snag_binary_anchor *before,
     const struct snag_binary_anchor *after, const void *data, size_t size);
+/* Read and verify one journal batch, then advance its anchor and index frontier
+ * together. If optional index bytes cannot be emitted, out remains unchanged.
+ * Returns the batch reader's status, or -1 on logical index failure.
+ * A NULL budget uses the unbudgeted reader. */
+int snag_binary_index_tree_read_batch(struct snag_buf *, struct snag_binary_index_tree *,
+    const struct snag_binary_identity *, int fd, uint64_t end,
+    struct snag_binary_anchor *, struct snag_buf *scratch, size_t *remaining);
 /* Load only the logarithmic forest frontier; compare against an independently
  * established root for this journal prefix before replacing the caller's tree. */
 int snag_binary_index_tree_load(int fd, const struct snag_binary_identity *, uint64_t count,

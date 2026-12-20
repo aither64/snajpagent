@@ -566,7 +566,9 @@ Older pages keep the frozen cut and use `next_before` as an exclusive event
 boundary. Messages can walk the current cut sequentially after staging
 matches its canonical index prefix on the private descriptor. An incomplete
 comparison uses the verified cursor. Both paths verify the full cut and
-access referenced records through the verified index. A non-null `final_id`
+access referenced records through the verified index. Staging derives the
+index entries from each batch before releasing its verified read buffer.
+A non-null `final_id`
 identifies an included masked row whose response and item match the latest
 proved turn close at the frozen cut. This display selection supplies no
 turn receipt, shutdown coverage or mutation grant.

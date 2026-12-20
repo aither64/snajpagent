@@ -5759,12 +5759,14 @@ native_history_stage_batches(struct snag_session *session, struct snag_binary_se
             rc = snag_errno(ECANCELED);
             break;
         }
-        struct snag_binary_batch batch;
-        struct snag_binary_anchor after;
-        rc = remaining ?
-            snag_binary_batch_read_budgeted(session->log_fd, end, &next->boundary, &scratch,
-                &batch, &after, remaining) :
-            snag_binary_batch_read(session->log_fd, end, &next->boundary, &scratch, &batch, &after);
+        int64_t start;
+        bool compare = comparison && comparison->matched;
+        if (compare && snag_binary_index_end(next->tree.count, &start) < 0)
+            comparison->matched = compare = false;
+        snag_buf_reset(&index);
+        rc = snag_binary_index_tree_read_batch(compare ? &index : NULL,
+            &next->tree, &next->identity, session->log_fd, end, &next->boundary,
+            &scratch, remaining);
         if (rc) {
             if (rc == 1) {
                 *partial = true;
@@ -5772,28 +5774,12 @@ native_history_stage_batches(struct snag_session *session, struct snag_binary_se
             }
             break;
         }
-        bool compare = comparison && comparison->matched;
-        int64_t start;
-        int64_t finish;
         if (compare) {
-            compare = snag_binary_index_end(next->tree.count, &start) == 0 &&
-                snag_binary_index_end(after.next_seq - 1u, &finish) == 0;
-            comparison->matched = compare;
-        }
-        snag_buf_reset(&index);
-        rc = snag_binary_index_tree_append_batch(compare ? &index : NULL,
-            &next->tree, &next->identity,
-            &next->boundary, &after, batch.data, batch.size);
-        if (compare) {
-            comparison->matched = rc == 0 && (uint64_t)(finish - start) == index.len &&
+            int64_t finish;
+            comparison->matched = snag_binary_index_end(next->tree.count, &finish) == 0 &&
+                (uint64_t)(finish - start) == index.len &&
                 history_index_compare(comparison->fd, start, index.data, index.len) == 0;
-            if (rc < 0) {
-                rc = snag_binary_index_tree_append_batch(NULL, &next->tree, &next->identity,
-                    &next->boundary, &after, batch.data, batch.size);
-            }
         }
-        if (rc < 0) break;
-        next->boundary = after;
     }
     snag_buf_free(&scratch);
     snag_buf_free(&index);
