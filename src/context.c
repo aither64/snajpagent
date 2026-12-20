@@ -4652,10 +4652,13 @@ snag_context_build(struct snag_session *session, const char *model, const char *
         goto out;
     if (control && control->managed_goal_maintenance &&
         append_message(&builder, "developer",
-            "Automatic goals are enabled. For an actionable direct operator request, establish "
-            "a goal before doing the work, or at the next eligible response if a goal is still "
-            "needed. Use create_goal with source=current_request. Continue the same active goal "
-            "without creating another. On an explicit scope change, use update_goal with "
+            "Automatic goals are enabled. For a distinct actionable direct operator request, "
+            "use create_goal with source=current_request before delegating or starting work. "
+            "The goal call can accompany the first work calls. If a goal is still needed, "
+            "use the next eligible response. Check the tool result before relying on automatic "
+            "continuation. Blocked goals for other work do not prevent creating this goal. "
+            "Continue the same active goal without creating another. On an explicit scope "
+            "change, use update_goal with "
             "action=rewrite, the exact active unlocked goal ID and source=current_request. "
             "Use one goal call in the response. Other tool calls may accompany it. "
             "Questions, status checks, quotes, background, reports, reminders and suggestions "

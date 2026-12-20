@@ -16,12 +16,13 @@ import time
 import unittest
 import uuid
 
-from store_history import read_events
+from store_history import read_boundary, read_events
 from test_managed_irc import (
     ACCEPTED, ACTIVATE, ACTIVATED, OFFER, RECORD, RELEASE, RELEASED, ManagedIRCTests,
 )
 from test_managed_startup import ManagedStartupTests
 from test_history_helper import ProtectedHistoryTests
+from test_provider_https import event, response
 from test_session_view import View
 
 
@@ -608,6 +609,213 @@ class ManagedTeamIRCTests(ManagedStartupTests):
                             "source=current_request" in item.get("content", "")
                             for item in body["input"] if item.get("role") == "developer"))
 
+    def test_managed_goal_onboards_distinct_direct_before_delegation(self):
+        lead = self.launch("lead", goal_policy=True, prompt="Review the build scripts.")
+        peer = self.launch("peer", peer=True)
+        view, journal, _, _, _, request, first, provider = lead
+        self.enable_goal_policy(view)
+        second = "Review the packaging scripts."
+        objective = "Have the peer check the test scripts and finish the review."
+        delegation = "peer: Check the test scripts."
+        report = "lead: The test scripts passed the review."
+        received_report = threading.Event()
+        self.addCleanup(received_report.set)
+        goal_ids = {}
+
+        def result_of(body, call_id):
+            output, = [item["output"] for item in body["input"] if
+                       item.get("type") == "function_call_output" and item["call_id"] == call_id]
+            return output
+
+        def respond(handler, body, sequence):
+            if sequence in (1, 5, 12):
+                reply = provider.function_body(sequence, f"create-{sequence}", "create_goal",
+                                               {"source": "current_request"})
+            elif sequence in (3, 7):
+                prior = {3: 1, 7: 5}[sequence]
+                reply = provider.function_body(sequence, f"block-{sequence}", "update_goal", {
+                    "action": "block", "id": goal_ids[prior],
+                    "text": "wait for operator", "wait_for": "operator"})
+            elif sequence in (2, 6, 13):
+                result = result_of(body, f"create-{sequence - 1}")
+                matched = re.fullmatch(r"goal ([0-9a-f]{32}) started; .*", result)
+                self.assertIsNotNone(matched, result)
+                goal_ids[sequence - 1] = matched.group(1)
+                if sequence == 13:
+                    reply = provider.function_body(sequence, "delegate", "irc_send",
+                                                   {"text": delegation})
+                else:
+                    reply = provider.response_body(sequence, "Fixture turn returned.")
+            elif sequence == 10:
+                reply = provider.function_body(sequence, "duplicate", "create_goal",
+                                               {"source": "current_request"})
+            elif sequence == 14:
+                self.assertTrue(received_report.wait(5), "addressed peer reply was not received")
+                reply = provider.response_body(sequence, "Delegation complete.")
+            elif sequence == 16:
+                reply = provider.function_body(sequence, "complete", "update_goal",
+                                               {"action": "complete", "id": goal_ids[12]})
+            else:
+                self.assertIn(sequence, (4, 8, 9, 11, 15, 17))
+                reply = provider.response_body(sequence, "Fixture turn returned.")
+            reply = reply.replace('"input_tokens":1,',
+                                  '"input_tokens":1,"input_tokens_details":{"cached_tokens":0},')
+            provider.reply(handler, reply.encode(), close_header=True)
+
+        peer_provider = peer[-1]
+
+        def return_report(handler, body, sequence):
+            reply = (peer_provider.function_body(sequence, "report", "irc_send", {"text": report})
+                     if sequence == 1 else peer_provider.response_body(sequence, "Review complete."))
+            peer_provider.reply(handler, reply.encode(), close_header=True)
+
+        def settled_after(sequence):
+            return view.until("state", lambda envelope:
+                not envelope["state"]["active"] and not envelope["state"]["active_goal_count"] and
+                envelope["state"].get("last_completed_response", {}).get("seq", 0) > sequence
+            )["state"]
+
+        def submit_direct(text, state):
+            direct = view.direct_request(text, {key: state[key] for key in ("seq", "end", "sha256")})
+            view.send(**direct)
+            outcome = view.result(direct["id"])
+            self.assertEqual((outcome["status"], outcome["event"]), ("committed", "input_received"))
+            return outcome["seq"]
+
+        provider.runtime_handler = respond
+        peer_provider.runtime_handler = return_report
+        receipt = view.result(view.submit(first, request=request))
+        self.assertEqual((receipt["status"], receipt["event"]), ("committed", "input_received"))
+        self.attach(lead, peer, 1, 1)
+        self.joined_room(lead)
+        command(self, peer, RUN, CLIENT, 0, RUNNING)
+        command(self, lead, RUN, HOST, 0, RUNNING)
+        idle = settled_after(receipt["seq"])
+        idle = settled_after(submit_direct(second, idle))
+        blocked_scope = view.goal_scope(idle)
+        blocked = {goal["id"]: goal for goal in view.goal_page(blocked_scope)["goals"]}
+        self.assertEqual([goal["status"] for goal in blocked.values()], ["blocked", "blocked"])
+        wording = {goal_id: view.goal_field(blocked_scope, goal_id, "objective")["value"]
+                   for goal_id in blocked}
+        self.assertEqual(set(wording.values()), {first, second})
+
+        idle = settled_after(submit_direct("What is the current review status?", idle))
+        self.assertEqual(len(provider.requests), 9)
+        self.assertEqual(view.goal_scope(idle), blocked_scope)
+        idle = settled_after(submit_direct(first, idle))
+        self.assertIn("eligible response", result_of(provider.requests[10]["body"], "duplicate"))
+        self.assertEqual(view.goal_scope(idle), blocked_scope)
+
+        direct_seq = submit_direct(objective, idle)
+        self.room_message(peer, delegation)
+        self.room_message(lead, report)
+        received_report.set()
+        final = settled_after(direct_seq)
+        self.assert_role_context(peer_provider, "peer", count=2)
+        self.assertIn(delegation, json.dumps(peer_provider.requests[0]["body"]["input"]))
+        self.assertEqual(len(provider.requests), 17)
+        self.assertIn(report, json.dumps(provider.requests[14]["body"]["input"]))
+        self.assert_managed_goal_schema(provider.requests[11]["body"])
+        for observed in provider.requests[12:]:
+            body = observed["body"]
+            self.assertFalse(any("Automatic goals are enabled." in item.get("content", "")
+                                 for item in body["input"] if item.get("role") == "developer"))
+            create, = [tool for tool in body["tools"] if tool.get("name") == "create_goal"]
+            self.assertEqual(create["parameters"]["required"], ["objective"])
+        scope = view.goal_scope(final)
+        goals = {goal["id"]: goal for goal in view.goal_page(scope)["goals"]}
+        new_id, = goals.keys() - blocked.keys()
+        self.assertEqual((goals[new_id]["status"], goals[new_id]["turns"]), ("completed", 1))
+        self.assertEqual(view.goal_field(scope, new_id, "objective")["value"], objective)
+        for goal_id, old in blocked.items():
+            self.assertEqual(goals[goal_id], old)
+            self.assertEqual(view.goal_field(scope, goal_id, "objective")["value"], wording[goal_id])
+        events = read_events(journal)
+        start, = [event for event in events if event["type"] == "goal_started" and
+                  event["data"]["goal_id"] == new_id]
+        delegated, returned = [event for event in events if event["type"] == "irc_event_v2" and
+                               event["data"]["text"] in (delegation, report)]
+        self.assertEqual((delegated["data"]["text"], returned["data"]["text"]), (delegation, report))
+        self.assertLess(direct_seq, start["seq"])
+        self.assertLess(start["seq"], delegated["seq"])
+        self.assertEqual([event["data"]["input_kind"] for event in events
+                          if event["type"] == "turn_started" and event["seq"] > direct_seq],
+                         ["direct", "goal"])
+
+        instruction, = [item["content"] for item in provider.requests[11]["body"]["input"]
+                        if item.get("role") == "developer" and
+                        "Automatic goals are enabled." in item.get("content", "")]
+        self.assertIn("before delegating", instruction)
+        self.assertIn("Check the tool result", instruction)
+        self.assertIn("Blocked goals for other work", instruction)
+
+    def test_managed_goal_holds_after_prior_protection_loss(self):
+        lead = self.launch("lead", goal_policy=True)
+        peer = self.launch("peer", peer=True)
+        view, journal, _, _, _, request, first, provider = lead
+        self.enable_goal_policy(view)
+        self.finish_with_text(provider)
+        initial = view.result(view.submit(first, request=request))
+        self.assertEqual(initial["status"], "committed")
+        self.attach(lead, peer, 1, 1)
+        self.joined_room(lead)
+        command(self, peer, RUN, CLIENT, 0, RUNNING)
+        command(self, lead, RUN, HOST, 0, RUNNING)
+
+        def idle_after(receipt, terminal="turn_completed"):
+            return view.until("state", lambda envelope:
+                not envelope["state"]["active"] and envelope["state"]["seq"] > receipt["seq"] and
+                read_boundary(journal) ==
+                {key: envelope["state"][key] for key in ("seq", "end", "sha256")} and
+                any(row["type"] == terminal and row["seq"] > receipt["seq"]
+                    for row in read_events(journal))
+            )["state"]
+
+        def submit_direct(text, state):
+            direct = view.direct_request(text, {key: state[key] for key in ("seq", "end", "sha256")})
+            view.send(**direct)
+            receipt = view.result(direct["id"])
+            self.assertEqual((receipt["status"], receipt["event"]), ("committed", "input_received"))
+            return receipt
+
+        ready = idle_after(initial)
+        self.assert_managed_goal_schema(provider.requests[0]["body"])
+        failure = response(partial=True, text="Partial fixture response") + event(
+            "response.failed", response={"error": {
+                "code": "no_accounts", "message": "fixture provider unavailable",
+            }})
+        provider.runtime_handler = lambda handler, *_: provider.reply(
+            handler, failure, close_header=True)
+        failed = idle_after(submit_direct("Check the fixture response.", ready), "turn_failed")
+        events = read_events(journal)
+        self.assertTrue(any(row["type"] == "response_failed" and row["data"]["partial_public"]
+                            for row in events if row["seq"] > ready["seq"]))
+        self.assertTrue(any(row["type"] == "turn_failed"
+                            for row in events if row["seq"] > ready["seq"]))
+        prior_calls = len(provider.requests)
+
+        def propose_denied(handler, body, sequence):
+            if sequence == prior_calls + 1:
+                create, = [tool for tool in body["tools"] if tool.get("name") == "create_goal"]
+                self.assertEqual(create["parameters"]["required"], ["objective"])
+                self.assertFalse(any("Automatic goals are enabled." in item.get("content", "")
+                                     for item in body["input"] if item.get("role") == "developer"))
+                reply = provider.function_body(sequence, "blocked-create", "create_goal",
+                                               {"source": "current_request"})
+            else:
+                self.assertEqual(sequence, prior_calls + 2)
+                denied, = [item["output"] for item in body["input"]
+                           if item.get("call_id") == "blocked-create" and
+                           item.get("type") == "function_call_output"]
+                self.assertIn("unavailable for this turn", denied)
+                reply = provider.response_body(sequence, "Fixture turn returned.")
+            provider.reply(handler, reply.encode(), close_header=True)
+
+        provider.runtime_handler = propose_denied
+        final = idle_after(submit_direct("Verify the fixture result.", failed))
+        self.assertEqual(len(provider.requests), prior_calls + 2)
+        self.assertEqual(view.goal_page(view.goal_scope(final))["goals"], [])
+
     def test_solo_v1_goals_from_direct_requests(self):
         solo = self.launch("solo", goal_policy=True, irc_v2=False,
                            prompt="Check the build output.")
@@ -761,6 +969,11 @@ class ManagedTeamIRCTests(ManagedStartupTests):
         )["state"]
         mixed = provider.requests[6:]
         self.assertTrue(any(peer_text in json.dumps(row["body"]["input"]) for row in mixed))
+        for observed in mixed:
+            body = observed["body"]
+            if peer_text in json.dumps(body["input"]):
+                self.assertFalse(any("Automatic goals are enabled." in item.get("content", "")
+                                     for item in body["input"] if item.get("role") == "developer"))
         denied, = [item["output"] for row in mixed for item in row["body"]["input"] if
                    item.get("type") == "function_call_output" and item["call_id"] == "mixed"]
         self.assertIn("unavailable for this turn", denied)
@@ -885,6 +1098,8 @@ if __name__ == "__main__":
         "test_managed_lead_goal_policy", "test_managed_goal_requires_original_unsteered_request",
         "test_managed_goal_amendment_keeps_original_wording", "test_solo_v1_goals_from_direct_requests",
         "test_managed_goal_does_not_duplicate_blocked_objective",
+        "test_managed_goal_onboards_distinct_direct_before_delegation",
+        "test_managed_goal_holds_after_prior_protection_loss",
     )] if goals else [
         ManagedStartupTests("test_idle_peer_history_and_resume"),
         ManagedStartupTests("test_context_on_compaction_retry"),
