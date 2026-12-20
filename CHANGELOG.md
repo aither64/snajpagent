@@ -70,6 +70,9 @@
   backoff when automatic retry is enabled. Switching to fallback leaves the
   turn retry budget intact across restart.
 
+- Show masked plain messages entered through Attach on a qualified managed
+  lead after a verified timer schedule.
+
 - Keep protected Team Room history readable after verified scheduled work
   while keeping timer prompts private.
 

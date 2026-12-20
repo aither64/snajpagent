@@ -647,6 +647,26 @@ operator input digest and the conversation rows. Timer identities and
 prompts remain masked in the visible response. Format, ownership and
 the other display checks still apply.
 
+For an original, uninterrupted fixed gateway lead with a qualified native
+writer and reader pair, the caller may add `managed_plain` to the private
+setup. This is a strictly ascending array of receipt-backed plain input
+sequences after `initial_seq`, bounded by the existing setup frame. An empty
+array enables the opt-in with zero later managed plain inputs. The inventory
+covers the request watermark, including when Older returns a frozen page.
+The initial, private and Steer witnesses use their existing fields. The
+reader checks every declared position and keeps their existing input digest.
+
+An unlisted plain input requires a prior validated native timer schedule.
+On the qualified original writer, that schedule disables private input
+protection for the rest of the owner lifetime, and the writer refuses any
+later input that needs a private annotation. The reader accepts only the
+typed plain event without origin, voice, attached content or read-only
+admission. It marks that user row with `source: "native_plain"` and checks
+its text against the masks for the complete scanned cut. The row supplies no
+issuance or terminal provenance. Use this setup only for masked lead
+History, selected objective, Room or the passive future timer proof and
+keep the corresponding timer option and publication checks.
+
 The selected objective request accepts the same explicit `timer_wakes: 1`
 when the caller qualifies the lead for this projection. The reader also
 reduces the goal at that cut and returns only the exact, unchanged
