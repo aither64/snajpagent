@@ -475,7 +475,7 @@ snag_app_irc_history_read(void *opaque, const json_t *request)
     if (!app->irc_supervised || app->irc_history_sources_changed ||
         (!mixed && !snag_app_irc_key_only(app)) || !session ||
         strcmp(session, app->session.id) || !instance || strcmp(instance, app->ui.view_instance) ||
-        snag_view_conversation_read(json_object_get(request, "route"), &target) < 0 ||
+        snag_irc_conversation_read(json_object_get(request, "route"), &target) < 0 ||
         (target.kind == SNAG_IRC_QUERY &&
             !snag_irc_saved_query(app->session.irc_conversations, &target)) ||
         (retained ? target.kind != SNAG_IRC_QUERY :

@@ -4050,7 +4050,7 @@ display_room_setup(struct display_source *source)
     const char *instance = protected_id(room, "instance");
     struct snag_irc_conversation_target *target = &source->room_target;
     return snag_json_exact_keys(room, "instance route") && instance &&
-        snag_view_conversation_read(json_object_get(room, "route"), target) == 0 &&
+        snag_irc_conversation_read(json_object_get(room, "route"), target) == 0 &&
         target->kind == SNAG_IRC_CHANNEL && target->identity == SNAG_IRC_OPERATOR &&
         !strcmp(target->room, "#team") && !strncmp(target->endpoint, "team/", 5u) &&
         snag_hex_is_lower(target->endpoint + 5u, SNAG_ID_HEX_LEN);

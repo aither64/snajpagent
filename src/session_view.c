@@ -807,7 +807,7 @@ irc_read_scope(const struct snag_view_server *server, const json_t *message)
         return false;
     bool retained = json_integer_value(json_object_get(message, "retained")) == 1;
     struct snag_irc_conversation_target target;
-    if (snag_view_conversation_read(route, &target) < 0 ||
+    if (snag_irc_conversation_read(route, &target) < 0 ||
         target.kind == SNAG_IRC_CONNECTION_EVENTS ||
         (retained && (target.kind != SNAG_IRC_QUERY || target.identity != SNAG_IRC_OPERATOR)))
         return false;

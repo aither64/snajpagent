@@ -7085,7 +7085,9 @@ fail_daybreak_setup(struct app_state *app, struct turn_retry *retry, const char 
         (void)app_error(app, rc < 0 ? error : message);
         return rc < 0 ? 3 : 4;
     }
-    return snag_app_finish_turn_failure(app, retry, turn_id, NULL, "provider", message, error, error_size);}
+    return snag_app_finish_turn_failure(
+        app, retry, turn_id, NULL, "provider", message, error, error_size);
+}
 
 static int
 finish_user_interrupt(struct app_state *app, const char *turn_id, char *error, size_t error_size)
@@ -7100,8 +7102,8 @@ finish_user_interrupt(struct app_state *app, const char *turn_id, char *error, s
 }
 
 /* The caller owns the ordinary-turn budget; active goals have no ceiling. */
-int
-snag_app_turn_recovery_wait(struct app_state *app, struct turn_retry *retry)
+static int
+wait_for_turn_recovery(struct app_state *app, struct turn_retry *retry)
 {
     enum snag_goal_status initial_goal_status = snag_goals_status(&app->session);
     bool goal = initial_goal_status == SNAG_GOAL_ACTIVE;
@@ -7169,8 +7171,8 @@ snag_app_turn_recovery_wait(struct app_state *app, struct turn_retry *retry)
     return 0;
 }
 
-static int
-turn_recovery_wait(struct app_state *app, struct turn_retry *retry)
+int
+snag_app_turn_recovery_wait(struct app_state *app, struct turn_retry *retry)
 {
     uint64_t before = app->goal_work_clock ? snag_monotonic_ms() : 0u;
     int rc = wait_for_turn_recovery(app, retry);
@@ -7882,7 +7884,7 @@ managed_gateway_masks(const struct app_state *app, const struct snag_secret_set 
     const struct snag_config *config = app->config;
     const struct snag_provider_config *gateway = config->provider[0]
         ? snag_config_provider(config, config->provider) : NULL;
-    if (!gateway || config->provider_count > 2u || strcmp(fallback_model(app), "off") ||
+    if (!gateway || config->provider_count > 2u || strcmp(snag_app_fallback_model(app), "off") ||
         strcmp(gateway->name, app->session.default_provider) ||
         config->secret_count || json_array_size(config->mcp_credentials) ||
         json_object_size(config->mcp_servers) ||
@@ -8687,8 +8689,8 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         if (snag_goal_turn_limit(&app->session) &&
             (!app->goal_budget_wrapup || wrapup_requested)) {
             retry->stop_retries = true;
-            result = finish_turn_failure(app, retry, turn_id, "provider_failure", "provider",
-                "The goal limit prevents another request.", error, sizeof(error));
+            result = snag_app_finish_turn_failure(app, retry, turn_id, "provider_failure",
+                "provider", "The goal limit prevents another request.", error, sizeof(error));
             goto out;
         }
         bool reconfigured =
@@ -8805,7 +8807,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                             "returns.");
                     }
                 } else {
-                    result = finish_turn_failure(app, retry, turn_id, NULL, "provider",
+                    result = snag_app_finish_turn_failure(app, retry, turn_id, NULL, "provider",
                         error[0] ? error : "Subscription selection is unavailable",
                         error, sizeof(error));
                 }
@@ -9189,8 +9191,8 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 !snag_string_in(snag_json_string(request, "tool_choice"), "none") ||
                 snag_json_integer_u64(request, "max_output_tokens", &max_output) < 0 ||
                 !max_output || max_output > 512u) {
-                result = finish_turn_failure(app, retry, turn_id, "provider_failure", "provider",
-                    "The goal limit prevents another request.", error, sizeof(error));
+                result = snag_app_finish_turn_failure(app, retry, turn_id, "provider_failure",
+                    "provider", "The goal limit prevents another request.", error, sizeof(error));
                 goto out;
             }
             wrapup_requested = true;
@@ -9270,7 +9272,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         if (app->managed_team_fallback && daybreak_call &&
             (!protected_cycle || !managed_subscription_sources_current(app, NULL))) {
             if (snag_app_provider_activity(app, false) < 0) goto fail;
-            result = fail_response(app, retry, turn_id, response_id, cycle, "provider",
+            result = snag_app_fail_response(app, retry, turn_id, response_id, cycle, "provider",
                 "Protected fallback request changed before dispatch", NULL, 0u,
                 "provider_failure", NULL, error, sizeof(error)) < 0 ? 3 : 4;
             goto out;
@@ -9281,7 +9283,7 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 !managed_direct_credential_current(app, &credential, revision) ||
                 strcmp(revision, primary_revision)) {
                 if (snag_app_provider_activity(app, false) < 0) goto fail;
-                result = fail_response(app, retry, turn_id, response_id, cycle, "provider",
+                result = snag_app_fail_response(app, retry, turn_id, response_id, cycle, "provider",
                     "Protected subscription selection changed before dispatch", NULL, 0u,
                     "provider_failure", NULL, error, sizeof(error)) < 0 ? 3 : 4;
                 goto out;
@@ -9642,8 +9644,8 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 const char *message = app->goal_budget_wrapup ?
                     "The summary requested a tool. Tools are unavailable during goal wrap-up." :
                     "The goal limit prevents another request.";
-                result = snag_app_finish_turn_failure(app, retry, turn_id, "provider_failure", "provider",
-                    message, error, sizeof(error));
+                result = snag_app_finish_turn_failure(app, retry, turn_id, "provider_failure",
+                    "provider", message, error, sizeof(error));
                 goto out;
             }
             app->goal_budget_wrapup = true;
@@ -9779,8 +9781,9 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
         if (decision.outcome == SNAG_GRAPH_CALLS || decision.outcome == SNAG_GRAPH_FINAL) {
             snag_app_retry_progress(app, retry);
         }
-        if (!limited && app->networked && !app->session.active_read_only && !app->session.steering_deferred &&
-            snag_app_irc_replies_pending(app) && !app->session.irc_reply_reminded &&
+        if (!limited && app->networked && !app->session.active_read_only &&
+            !app->session.steering_deferred && snag_app_irc_replies_pending(app) &&
+            !app->session.irc_reply_reminded &&
             (decision.outcome == SNAG_GRAPH_NONPRODUCTIVE ||
                 decision.outcome == SNAG_GRAPH_FINAL)) {
             char steering_id[SNAG_ID_HEX_LEN + 1u];
