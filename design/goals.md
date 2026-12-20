@@ -229,12 +229,14 @@ It stays separate from the event's wall-clock timestamp and text projection.
 A positive token budget applies to the measured uncached-input-plus-output sum.
 A missing or impossible report holds further budgeted work. Each member keeps
 its own budget, and its accounting continues through the end of the turn.
-Crossing a limit pauses that goal and skips unstarted calls. A single tool-free
-summary can finish the same turn if usage is known and the serving route
-preserves the output limit. The summary uses at most 512 output tokens and
-charges the same frozen membership. A route that strips the limit ends the turn
-without a summary. Ordinary authorization and budget checks apply again to the
-next turn. Editing a budget never reactivates a paused goal.
+Crossing a limit pauses that goal and skips unstarted calls. When a response
+stops its assigned goal for policy, the host blocker takes precedence over
+the accounting pause. Any usage gap still holds further budgeted work.
+A single tool-free summary can finish the same turn if usage is known and the
+serving route preserves the output limit. The summary uses at most 512 output
+tokens and charges the same frozen membership. A route that strips the limit
+ends the turn without a summary. Ordinary authorization and budget checks
+apply again to the next turn. Editing a budget never reactivates a paused goal.
 
 A goal-bearing Fork stores the protected pair and the ordered goal directory
 in one sequence-2 seed event. The child allocates new goal IDs and remaps

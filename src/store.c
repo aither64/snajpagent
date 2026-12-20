@@ -4079,6 +4079,11 @@ limit_goal_members(struct snag_session *s, const json_t *accounts, json_t *membe
         const json_t *goal = snag_goal_find(s, id);
         if (!snag_goal_limit(json_object_get(accounts, id)) ||
             json_integer_value(json_object_get(goal, "status")) != SNAG_GOAL_ACTIVE) continue;
+        /* Keep the accounted usage gap and let the policy finisher record the blocker. */
+        if (s->active_turn && !s->response_open && s->policy_stopped &&
+            !strcmp(id, s->active_goal_id)) {
+            continue;
+        }
         if (!goals) goals = json_copy(s->goals);
         json_t *paused = json_copy((json_t *)goal);
         if (!goals || !paused || json_object_set_new(paused, "status",
