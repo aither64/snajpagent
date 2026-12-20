@@ -11227,6 +11227,13 @@ prepare_shutdown_action(struct app_state *app)
     return rc < 0 ? -1 : 0;
 }
 
+static bool
+snapshot_ready_covered(const struct app_state *app)
+{
+    return app->protected_turn.enabled && !app->managed_subscription_protection_failed &&
+        app->protected_turn.covered_turns == app->session.turn_count;
+}
+
 static const char *
 snapshot_ready_refusal(struct app_state *app)
 {
@@ -11242,6 +11249,10 @@ snapshot_ready_refusal(struct app_state *app)
             ui->goal_policy.phase == SNAG_GOAL_POLICY_ABSENT)))
         return "unavailable";
     if (!owner_idle(app, false) || app->interrupt_requested || app->recovery_wait ||
+        app->managed_startup_held || app->managed_startup_dispatch ||
+        snag_app_update_resume_held(app) || snag_app_goal_policy_pending(app) ||
+        atomic_load(&pending_shutdown_signal) || session->cancel_requested ||
+        session->active_compact_id[0] ||
         session->last_turn_failed || session->policy_stopped || session->response_open ||
         session->pending_queue_count || session->pending_steering_count ||
         session->pending_call_count || session->process_count || session->timer_id[0] ||
@@ -11249,6 +11260,16 @@ snapshot_ready_refusal(struct app_state *app)
         app->queue_edit_id[0] || app->draft_content || app->attaching || app->transfer ||
         app->tool_active || app->provider_request_ready)
         return "busy";
+#if defined(__linux__)
+    if (app->managed_irc_v2 &&
+        (!snag_irc_custody_run_current(app->irc_custody, app->irc) ||
+            !snag_irc_custody_live(app->irc_custody, app->irc)))
+        return "unavailable";
+#endif
+    if ((app->managed_irc_v2 || app->managed_resume) &&
+        (!snapshot_ready_covered(app) || app->protected_turn.turn.compact[0] ||
+            !prepare_shutdown_binary_settled(session)))
+        return "unavailable";
     if (strcmp(snag_json_string(request, "session"), session->id) ||
         strcmp(snag_json_string(request, "instance"), ui->view_instance) ||
         (uint64_t)json_integer_value(json_object_get(bound, "seq")) != session->next_seq - 1u ||
@@ -12566,6 +12587,8 @@ interactive_loop(struct app_state *app, const char *initial)
                 break;
             }
             if (poll_rc < 0) goto ui_failed;
+            if (action == SNAG_TERM_SNAPSHOT_READY && snapshot_ready_action(app) < 0)
+                goto ui_failed;
             continue;
         }
         if (app->managed_startup_dispatch && app->session.pending_input &&
@@ -12699,6 +12722,12 @@ interactive_loop(struct app_state *app, const char *initial)
                 continue;
             }
 #endif
+            if (action == SNAG_TERM_SNAPSHOT_READY) {
+                rc = snapshot_ready_action(app);
+                app->ui.input_received_ms = 0u;
+                if (rc < 0) goto ui_failed;
+                continue;
+            }
             if (snag_app_update_resume_held(app) && action != SNAG_TERM_EXIT &&
                 action != SNAG_TERM_GOAL_POLICY && action != SNAG_TERM_GOAL_FIELD &&
                 action != SNAG_TERM_QUEUE_READ) {
@@ -12797,12 +12826,6 @@ interactive_loop(struct app_state *app, const char *initial)
                 continue;
             }
 #endif
-            if (action == SNAG_TERM_SNAPSHOT_READY) {
-                rc = snapshot_ready_action(app);
-                app->ui.input_received_ms = 0u;
-                if (rc < 0) goto ui_failed;
-                continue;
-            }
             if (action == SNAG_TERM_SUBMIT_DIRECT) {
                 rc = admit_direct_input(app);
                 app->input_received_ms = app->ui.input_received_ms = 0u;
@@ -14405,8 +14428,11 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     app.ui.submit_direct = managed != NULL;
     app.ui.goal_access = app.ui.native && !managed && !app.managed_config_sha256;
 #if SNAJPAGENT_VM
-    app.ui.snapshot_ready_access = app.ui.native && managed && managed->initial_sha256 &&
-        !cli->resume && !managed->fork;
+    app.ui.snapshot_ready_access = app.ui.native && managed && !managed->fork &&
+        !app.session.fork &&
+        ((managed->initial_sha256 && !cli->resume) ||
+            ((app.managed_resume || (app.managed_irc_v2 && app.ui.managed_peer_startup)) &&
+                snapshot_ready_covered(&app)));
     app.ui.queue_access = app.ui.native && managed && app.session.binary;
     app.peer_direct_tail = app.managed_irc_v2 && app.ui.managed_peer_startup &&
         app.managed_team_fallback && !app.managed_direct && !app.managed_primary_selection &&
