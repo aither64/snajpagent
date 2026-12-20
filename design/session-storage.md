@@ -45,6 +45,18 @@ state and recovery work depend on the retained working set and a bounded suffix,
 while history may grow to the filesystem and checked 64-bit representation
 limits. There is no session byte, event or turn quota.
 
+### Writer compatibility for assigned goals
+
+A native automatic goal turn can record its assigned `goal_id` in
+`turn_started`. A provider policy stop can record a host-authored
+`goal_blocked` with the policy wait destination. Both variants extend the
+typed payloads under the existing journal header.
+
+After either variant is written, the journal is forward-only for writers.
+Open it for resume or repair only with a writer that understands both
+variants. An earlier writer can mistake a valid, unsupported record for a
+damaged suffix and truncate the journal during exclusive resume.
+
 ### Tool-result text sharing
 
 Native `tool_finished` and `process_closed` payload version 3 can share an
