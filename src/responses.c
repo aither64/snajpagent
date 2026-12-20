@@ -1037,7 +1037,17 @@ handle_provider_failure(struct snag_responses_stream *stream, const json_t *root
     json_t *response = json_object_get(root, "response");
     json_t *error = json_object_get(root, "error");
     const char *message = NULL;
-    const struct snag_provider_failure *failure = &stream->provider_failure;
+    struct snag_provider_failure *failure = &stream->provider_failure;
+
+    /* An explicit, complete failure event can close a call before it has
+     * produced any output. An incomplete snapshot is not a rejection. */
+    const char *response_id = snag_json_string(response, "id");
+    failure->complete_rejection = !stream->item_count && !stream->observed_auxiliary_output &&
+        !stream->retry_unsafe &&
+        (!strcmp(type, "error") ||
+            (!strcmp(type, "response.failed") && stream->created &&
+                snag_string_in(snag_json_string(response, "status"), "failed") &&
+                response_id && !strcmp(response_id, stream->response_id)));
 
     if (json_is_object(response)) {
         json_t *nested = json_object_get(response, "error");

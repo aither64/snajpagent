@@ -2757,7 +2757,7 @@ test_observed_create_readiness(void)
         json_t *request = request_with_marker("observed-readiness");
         int rc = snag_provider_responses_create_observed(&connection, request, NULL, NULL,
             NULL, NULL, count_observed_ready, &observation, &graph, NULL, NULL, NULL,
-            error, sizeof(error), &retries);
+            NULL, false, error, sizeof(error), &retries);
         if (cases[i].diagnostic) {
             assert(rc < 0 && strstr(error, cases[i].diagnostic));
             assert(!observation.progress && !retries);
@@ -9190,7 +9190,8 @@ test_assistant_preview(void)
         json_t *request = request_with_marker("Existing work");
         int rc = snag_provider_responses_create_observed(&connection,
             request, emit_preview_fixture, &probe, NULL, NULL, NULL, NULL,
-            &graph, NULL, &protection, observe_preview_fixture, error, sizeof(error), &retries);
+            &graph, NULL, &protection, observe_preview_fixture, NULL, false, error,
+            sizeof(error), &retries);
         json_decref(request);
         if (rc != (probe.reject_append ? 2 : 0))
             fprintf(stderr, "preview case %u: %s\n", pass, error);

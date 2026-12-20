@@ -279,8 +279,8 @@ snag_app_fail_turn(struct app_state *app, struct turn_retry *retry, const char *
                : 0;
 }
 
-/* Only a failed turn attempt charges the durable recovery budget. Switching
- * to fallback or backing off within that call leaves the current count intact. */
+/* Preserve the caller's recovery count. A managed transient rejection can
+ * spend that budget without closing the turn, while overload has its own counter. */
 static int
 record_response_failure(struct app_state *app, uint64_t attempts, bool new_input,
     const char *turn_id, const char *response_id, unsigned int cycle, const char *class_name,
@@ -375,6 +375,7 @@ snag_app_retry_progress(struct app_state *app, struct turn_retry *retry)
     retry->attempts = 0u;
     retry->overloaded = 0u;
     retry->overlimit = 0u;
+    retry->repeated_gateway_call = false;
     retry->last_failure_code[0] = '\0';
     retry->last_failure_type[0] = '\0';
     retry->last_failure_message[0] = '\0';
@@ -394,11 +395,19 @@ snag_app_recovery_delay(struct app_state *app, bool settings)
 /* The two availability counters belong to the pending work, not the turn's
  * ordinary failure count. Zero is unlimited: never increment an unbounded counter. */
 static bool
-reserve_retry(struct app_state *app, struct turn_retry *retry, enum snag_failure_kind kind)
+reserve_retry(struct app_state *app, struct turn_retry *retry, enum snag_failure_kind kind,
+    bool gateway_rejection)
 {
-    if (!snag_app_provider_retry_allowed(app) || app->interrupt_requested || app->input_closed ||
+    bool allowed = gateway_rejection ? snag_app_managed_gateway_retry_current(app)
+                                    : snag_app_provider_retry_allowed(app);
+    if (!allowed || app->interrupt_requested || app->input_closed ||
         app->turn_policy_stopped || retry->stop_retries) {
         return false;
+    }
+    if (gateway_rejection && kind == SNAG_FAILURE_TRANSIENT) {
+        if (retry->attempts >= retry->limit) return false;
+        ++retry->attempts;
+        return true;
     }
     uint32_t *used;
     uint32_t limit;
@@ -474,7 +483,7 @@ snag_app_recover_preflight(struct app_state *app, struct turn_retry *retry,
     if (kind != SNAG_FAILURE_OTHER) {
         if (kind == SNAG_FAILURE_POLICY) {
             app->turn_policy_stopped = SNAG_POLICY_STOP_PROVIDER;
-        } else if (reserve_retry(app, retry, kind)) {
+        } else if (reserve_retry(app, retry, kind, false)) {
             return wait_pending(app, retry, turn_id, message, error, size);
         }
         retry->stop_retries = true;
@@ -543,9 +552,36 @@ choose_action(struct app_state *app, struct turn_retry *retry,
     if (action == RETRY_IF_TRANSIENT && !failure->transport_retries_exhausted) {
         return SNAG_CALL_FINISHED;
     }
-    if (reserve_retry(app, retry, kind)) return SNAG_CALL_REPEAT;
+    if (reserve_retry(app, retry, kind, false)) return SNAG_CALL_REPEAT;
     if (action == RETRY_SAME) retry->stop_retries = true;
     return SNAG_CALL_FINISHED;
+}
+
+static bool
+gateway_rejection_can_repeat(const struct app_state *app,
+    const struct snag_provider_failure *failure, const struct snag_response_graph *graph,
+    struct snag_provider_failure_classification classified, unsigned int cycle,
+    unsigned int retry_count)
+{
+#if SNAJPAGENT_VM
+    return app->protected_turn.enabled && !app->managed_subscription_protection_failed &&
+        app->protected_turn.checked_dispatches == cycle && !retry_count &&
+        failure->complete_rejection && (failure->code[0] || failure->type[0]) &&
+        strcmp(failure->code, "upstream_error") &&
+        classified.transport_retry &&
+        (classified.kind == SNAG_FAILURE_OVERLOADED || classified.kind == SNAG_FAILURE_TRANSIENT) &&
+        !failure->new_input && !failure->retry_unsafe &&
+        failure->output_correction == SNAG_OUTPUT_CORRECTION_NONE &&
+        !app->stream_item_seen && !app->partial_count && !graph->count;
+#else
+    (void)app;
+    (void)failure;
+    (void)graph;
+    (void)classified;
+    (void)cycle;
+    (void)retry_count;
+    return false;
+#endif
 }
 
 enum snag_call_action
@@ -570,11 +606,12 @@ snag_app_recover_call(struct app_state *app, struct turn_retry *retry, const cha
     bool managed = false;
     *fallback_protected = false;
 #endif
+    bool gateway_primary = snag_app_managed_gateway_primary(app);
     bool available = kind != SNAG_FAILURE_POLICY && failure->explicit_availability &&
         (failure->http_status == 502 || failure->http_status == 503 ||
             failure->http_status == 504);
     struct snag_model_selection selected = {0};
-    if (available && !snag_goal_turn_budgeted(&app->session) &&
+    if (available && !retry->repeated_gateway_call && !snag_goal_turn_budgeted(&app->session) &&
         !app->session.turn_fallback_active && !failure->new_input &&
         !app->stream_failed && !app->interrupt_requested && !app->input_closed &&
         !app->model_switch_requested && !app->control_requested && strcmp(fallback, "off")) {
@@ -587,8 +624,12 @@ snag_app_recover_call(struct app_state *app, struct turn_retry *retry, const cha
                 selected.provider = NULL;
         }
     }
-    enum snag_call_action action = selected.provider ? SNAG_CALL_FALLBACK
-        : choose_action(app, retry, failure, kind, graph, can_refit);
+    bool gateway_rejection = !selected.provider && gateway_primary &&
+        gateway_rejection_can_repeat(app, failure, graph, classified, cycle, retry_count) &&
+        reserve_retry(app, retry, kind, true);
+    enum snag_call_action action = selected.provider ? SNAG_CALL_FALLBACK :
+        gateway_rejection ? SNAG_CALL_REPEAT :
+        choose_action(app, retry, failure, kind, graph, can_refit);
     if (daybreak_call && kind != SNAG_FAILURE_POLICY) {
         retry->stop_retries = true;
         action = SNAG_CALL_FINISHED;
@@ -644,8 +685,18 @@ snag_app_recover_call(struct app_state *app, struct turn_retry *retry, const cha
         if (rc < 0 && managed) managed_subscription_protection_lost(app);
 #endif
         if (rc < 0) return SNAG_CALL_ERROR;
-        if (action == SNAG_CALL_REPEAT)
-            return wait_pending(app, retry, turn_id, message, error, size);
+        if (action == SNAG_CALL_REPEAT) {
+            uint64_t input_generation = app->input_generation;
+            enum snag_call_action next = wait_pending(app, retry, turn_id, message, error, size);
+            if (!gateway_rejection || next != SNAG_CALL_REPEAT) return next;
+            retry->repeated_gateway_call = true;
+            if (input_generation == app->input_generation &&
+                snag_app_managed_gateway_retry_current(app))
+                return SNAG_CALL_REPEAT;
+            retry->stop_retries = true;
+            return snag_app_fail_turn(app, retry, turn_id, cause, "provider", message,
+                       error, size) < 0 ? SNAG_CALL_ERROR : SNAG_CALL_FINISHED;
+        }
         if (managed) {
             retry->stop_retries = true;
 #if SNAJPAGENT_VM
@@ -656,6 +707,8 @@ snag_app_recover_call(struct app_state *app, struct turn_retry *retry, const cha
         return action;
     }
 
+    /* A closed managed response must not re-enter through the active-goal loop. */
+    if (gateway_primary) retry->stop_retries = true;
     retry->new_input = !app->stream_failed && failure->new_input;
     if (snag_goals_status(&app->session) != SNAG_GOAL_ACTIVE) {
         if (retry->new_input) retry->limit = retry->attempts;

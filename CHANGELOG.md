@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Let managed teams recover from an early disconnect or a temporary rejection
+  on their primary gateway without repeating completed tools.
+
 - Run the existing `make check` suite with `make tests` as well.
 
 - Keep pending calls on their current provider during overload or credit

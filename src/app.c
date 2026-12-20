@@ -974,6 +974,54 @@ snag_app_provider_retry_allowed(const void *opaque)
     return managed_goal_turn_authorized(app) && snag_app_retry_allowed(app);
 }
 
+bool
+snag_app_managed_gateway_primary(const struct app_state *app)
+{
+#if defined(__linux__) && SNAJPAGENT_VM
+    return app->managed_subscription_primary && app->managed_team_fallback &&
+        !app->session.turn_fallback_active && app->turn_provider == &app->config->providers[0] &&
+        app->turn_provider->auth == SNAG_AUTH_API_KEY;
+#else
+    (void)app;
+    return false;
+#endif
+}
+
+bool
+snag_app_managed_gateway_retry_allowed(const void *opaque)
+{
+#if defined(__linux__) && SNAJPAGENT_VM
+    const struct app_state *app = opaque;
+    const struct snag_session *session = &app->session;
+    return snag_app_managed_gateway_primary(app) && snag_app_retry_allowed(app) &&
+        session->active_turn && !session->cancel_requested && !session->policy_stopped &&
+        !session->pending_input && !session->pending_controls && !session->pending_call_count &&
+        !session->process_count && !session->output_correction_used &&
+        !app->interrupt_requested && !app->input_closed && !app->stream_failed &&
+        !app->steering_requested && !app->model_switch_requested && !app->control_requested &&
+        !app->shutdown_prepared && !atomic_load(&pending_shutdown_signal) &&
+        !app->turn_policy_stopped && !app->goal_budget_wrapup &&
+        !snag_goal_turn_budgeted(session) && !snag_goal_turn_limit(session) &&
+        managed_goal_turn_authorized(app) &&
+        snag_irc_custody_run_current(app->irc_custody, app->irc);
+#else
+    (void)opaque;
+    return false;
+#endif
+}
+
+bool
+snag_app_managed_gateway_retry_current(const void *opaque)
+{
+#if defined(__linux__) && SNAJPAGENT_VM
+    return snag_app_managed_gateway_retry_allowed(opaque) &&
+        managed_subscription_sources_current(opaque, NULL);
+#else
+    (void)opaque;
+    return false;
+#endif
+}
+
 static bool
 managed_initial_matches(const struct app_state *app, const char *text)
 {
@@ -8490,6 +8538,10 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
     const char *report_message = error;
     char provider_source_hash[SNAG_SHA256_HEX_LEN + 1u];
     char rejected_request_hash[SNAG_SHA256_HEX_LEN + 1u] = {0};
+#if SNAJPAGENT_VM
+    char repeated_gateway_request[SNAG_SHA256_HEX_LEN + 1u] = {0};
+    uint64_t repeated_gateway_input_generation = 0u;
+#endif
     bool compacted_before_response = false;
     bool skip_proactive_compaction = false;
     bool wrapup_requested = false;
@@ -9259,11 +9311,25 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
             arm_assistant_preview(app, turn_id, response_id, later);
 #endif
         bool protected_cycle = false;
+        bool repeat_gateway_rejection = false;
 #if SNAJPAGENT_VM
+        repeat_gateway_rejection = repeated_gateway_request[0] != '\0';
         if (app->protected_turn.enabled) {
             protected_cycle = protected_dispatch_matches(app, &projection, &protected_dispatch);
             if (!protected_cycle) protected_turn_hold(app);
         }
+        if (repeat_gateway_rejection &&
+            (!protected_cycle || !snag_app_managed_gateway_retry_allowed(app) ||
+                repeated_gateway_input_generation != app->input_generation ||
+                strcmp(repeated_gateway_request, projection.create_request.sha256))) {
+            if (snag_app_provider_activity(app, false) < 0) goto fail;
+            retry->stop_retries = true;
+            result = snag_app_fail_response(app, retry, turn_id, response_id, cycle, "provider",
+                "Pending gateway request changed before dispatch", NULL, 0u,
+                "provider_failure", NULL, error, sizeof(error)) < 0 ? 3 : 4;
+            goto out;
+        }
+        repeated_gateway_request[0] = '\0';
         if (protected_cycle) activate_peer_direct_tail(app, &credential);
         if (app->managed_team_fallback && daybreak_call &&
             (!protected_cycle || !managed_subscription_sources_current(app, NULL))) {
@@ -9288,7 +9354,8 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
 #endif
         provider_rc = snag_app_provider_run(app, prompt, steering, cycle,
             projection.create_request.value, &credential, &graph, &provider_failure,
-            capture_protection || protected_cycle ? &protection : NULL, error, sizeof(error),
+            capture_protection || protected_cycle ? &protection : NULL,
+            repeat_gateway_rejection, error, sizeof(error),
             &provider_retry_count);
 #if SNAJPAGENT_VM
         if (protected_cycle && app->protected_turn.enabled) {
@@ -9393,7 +9460,8 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                     !atomic_load(&pending_shutdown_signal)
                 : direct && cycle == 1u;
             if (app->managed_subscription_primary && eligible_request &&
-                !retry->attempts && !provider_retry_count && !app->partial_count &&
+                !retry->repeated_gateway_call && !retry->attempts && !provider_retry_count &&
+                !app->partial_count &&
                 !graph.count && !app->stream_item_seen &&
                 provider_failure.output_correction == SNAG_OUTPUT_CORRECTION_NONE &&
                 app->turn_provider == &app->config->providers[0] &&
@@ -9430,6 +9498,13 @@ run_turn(struct app_state *app, struct turn_retry *retry, const char *prompt,
                 fallback = FALLBACK_PREPARE;
                 continue;
             case SNAG_CALL_REPEAT:
+#if SNAJPAGENT_VM
+                if (retry->repeated_gateway_call && !fallback_call) {
+                    memcpy(repeated_gateway_request, projection.create_request.sha256,
+                        sizeof(repeated_gateway_request));
+                    repeated_gateway_input_generation = app->input_generation;
+                }
+#endif
                 if (fallback_call) {
                     fallback = FALLBACK_READY;
                     fallback_history_only = sent_with_fallback_history_only;

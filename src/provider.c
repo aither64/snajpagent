@@ -94,6 +94,7 @@ struct provider_ctx {
     struct snag_ui *render;
     snag_provider_pump_fn pump;
     snag_provider_progress_fn progress;
+    bool (*reconnect_current)(const void *opaque);
     bool (*retry_allowed)(const void *opaque);
     void *pump_opaque;
     snag_provider_ready_fn ready;
@@ -125,6 +126,7 @@ struct provider_ctx {
     bool semantic_body_seen;
     bool request_may_have_been_sent;
     bool request_started;
+    bool repeated_rejection, check_reconnect;
     bool private_mixed_diagnostics;
     bool implicit_retry;
     bool new_input;
@@ -770,9 +772,19 @@ retry_wait(struct provider_ctx *ctx, unsigned int retries_done, const char *reas
 }
 
 static bool
-retryable_attempt(struct provider_ctx *ctx, CURLcode code)
+retryable_attempt(struct provider_ctx *ctx, CURLcode code, bool dispatched)
 {
     if (ctx->body_failed || code == CURLE_ABORTED_BY_CALLBACK) return false;
+    if (ctx->reconnect_current) {
+        /* The owner handles explicit rejections at the response boundary. */
+        if (ctx->new_input || ctx->cancel_code || ctx->http_status >= 300 ||
+            ctx->error_body.len || ctx->stream.failed || ctx->stream.item_count ||
+            ctx->stream.observed_auxiliary_output ||
+            (dispatched && code != CURLE_OPERATION_TIMEDOUT && code != CURLE_RECV_ERROR &&
+                code != CURLE_GOT_NOTHING && code != CURLE_PARTIAL_FILE)) {
+            return false;
+        }
+    }
     if (ctx->http_status >= 300 || ctx->http_status < 200) {
         if (ctx->error_body.len) {
             json_t *root = snag_json_load_strict(
@@ -831,6 +843,14 @@ perform_with_retry(
     if (retry_count) *retry_count = 0u;
     for (;;) {
         long request_size = 0;
+        ctx->check_reconnect = ctx->reconnect_current && (retries || ctx->repeated_rejection);
+#if LIBCURL_VERSION_NUM < 0x075000
+        if (ctx->check_reconnect && !ctx->reconnect_current(ctx->pump_opaque)) {
+            ctx_error(ctx, "pending gateway request is no longer authorized");
+            code = CURLE_ABORTED_BY_CALLBACK;
+            break;
+        }
+#endif
         begin_attempt(ctx);
         bind_first_preview(ctx);
         code = perform_request(curl, process_controls, ctx, snag_ui_wake_fd(ctx->render), 25,
@@ -873,7 +893,8 @@ perform_with_retry(
             ctx->compact_timed_out = true;
             break;
         }
-        if (!retry_allowed(ctx) || !retryable_attempt(ctx, code)) break;
+        bool dispatched = ctx->request_started || request_size > 0;
+        if (!retry_allowed(ctx) || !retryable_attempt(ctx, code, dispatched)) break;
         if (retries >= SNAG_PROVIDER_MAX_RETRIES) {
             ctx->retry_exhausted = true;
             break;
@@ -934,6 +955,9 @@ classify_non2xx(struct provider_ctx *ctx, char *error, size_t error_size)
         ctx->error_body.data, ctx->error_body.len, SNAG_WIRE_BODY_MAX, NULL, 0u);
     if (snag_provider_failure_from_json(failure, &ctx->provider_failure) < 0)
         memset(&ctx->provider_failure, 0, sizeof(ctx->provider_failure));
+    else if (snag_json_exact_keys(failure, "error") &&
+        json_is_object(json_object_get(failure, "error")))
+        ctx->provider_failure.complete_rejection = true;
     const struct snag_provider_failure *detail = &ctx->provider_failure;
     const struct snag_provider_failure_classification classification =
         snag_provider_failure_classify(detail);
@@ -1621,7 +1645,11 @@ request_prerequisite(void *opaque, char *remote_ip, char *local_ip, int remote_p
     (void)local_ip;
     (void)remote_port;
     (void)local_port;
-    if (!request_subscription_current(ctx)) return CURL_PREREQFUNC_ABORT;
+    if (!request_subscription_current(ctx) ||
+        (ctx->check_reconnect &&
+            (ctx->new_input || ctx->cancel_code || !ctx->reconnect_current(ctx->pump_opaque)))) {
+        return CURL_PREREQFUNC_ABORT;
+    }
     if (ctx->request_started) {
         ctx->implicit_retry = true;
         return CURL_PREREQFUNC_ABORT;
@@ -2299,8 +2327,8 @@ snag_provider_responses_create(const struct snag_provider_connection *connection
     size_t error_size, unsigned int *retry_count)
 {
     return snag_provider_responses_create_observed(connection, create_request, emit, emit_opaque,
-        hosted, hosted_opaque, NULL, NULL, graph, failure, protection, NULL, error,
-        error_size, retry_count);
+        hosted, hosted_opaque, NULL, NULL, graph, failure, protection, NULL, NULL,
+        false, error, error_size, retry_count);
 }
 
 static void
@@ -2325,7 +2353,8 @@ snag_provider_responses_create_observed(const struct snag_provider_connection *c
     const json_t *create_request, snag_responses_emit_fn emit, void *emit_opaque,
     snag_responses_hosted_fn hosted, void *hosted_opaque, snag_provider_ready_fn ready,
     void *ready_opaque, struct snag_response_graph *graph, struct snag_provider_failure *failure,
-    struct snag_secret_set *protection, snag_provider_preview_fn preview, char *error,
+    struct snag_secret_set *protection, snag_provider_preview_fn preview,
+    bool (*reconnect_current)(const void *), bool repeated_rejection, char *error,
     size_t error_size, unsigned int *retry_count)
 {
     struct provider_ctx ctx;
@@ -2337,6 +2366,8 @@ snag_provider_responses_create_observed(const struct snag_provider_connection *c
     if (!connection_valid(connection) || !create_request || !graph)
         return snag_fail(error, error_size, EINVAL, "invalid provider request");
     provider_ctx_init(&ctx, connection, SNAG_CONTEXT_MAX_REQUEST, SNAG_WIRE_BODY_MAX);
+    ctx.reconnect_current = reconnect_current;
+    ctx.repeated_rejection = repeated_rejection;
     ctx.ready = ready;
     ctx.ready_opaque = ready_opaque;
     ctx.preview = preview;
