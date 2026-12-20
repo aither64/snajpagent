@@ -1072,12 +1072,25 @@ Its origin is `user`, `recovery` or `output` and its reason is `cancelled`,
 `process_lost`, `output_lost` or `session_recovered`. Other endings use empty
 strings for both fields.
 
+To verify continuity from a settled point in a binary journal, first
+establish independently that the turn has settled. Send only `directory`,
+`journal`, `from`, `through` and `settled_chain`. Set `settled_chain` to the
+JSON integer `1`. The helper checks the native session and file identities
+before scanning the prefix, verifies both bounds on the same read-only
+descriptors, and rechecks file custody before replying. A successful
+`verified` reply includes the usual chain fields and echoes `settled_chain`
+as the integer `1`.
+
+The 32 MiB lower-prefix cap and the 4 MiB and 100-record interval caps
+apply to requests without `settled_chain`, including terminal requests.
+A `settled_chain` request uses the supplied `through` bound and native
+binary format limits. All requests retain the 2048-byte frame cap and the
+five-second cooperative deadline.
+
 Refusal returns only `{"type":"error","code":CODE}` and exits with status 2.
 Codes are `absent`, `custody`, `invalid_chain`, `unsupported` and `limit`.
-Success exits with status 0. Frames are capped at 2048 bytes. The lower
-prefix is capped at 32 MiB and the interval at 4 MiB and 100 records. The
-five-second deadline is cooperative. The caller can impose an earlier
-process deadline and rechecks custody and authority before using a reply.
+Success exits with status 0. The caller can impose an earlier process
+deadline and rechecks custody and authority before using a reply.
 
 ## Verification
 
