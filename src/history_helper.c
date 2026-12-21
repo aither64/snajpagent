@@ -2471,7 +2471,7 @@ static int
 snapshot_turn(struct protected_pager *pager, const json_t *input, const json_t *rows)
 {
     const struct snag_protected_turn *turn = &pager->turn;
-    if (!strcmp(turn->outcome, "turn_interrupted") ||
+    if (snag_string_in(turn->outcome, "turn_interrupted turn_failed") ||
         (!pager->startup && !pager->count && !string_is(input, "source", "submit")) ||
         json_object_get(input, "private_input_sha256") || !strcmp(turn->kind, "queued") ||
         (input && !turn->input_irc && !string_is(input, "source", "submit")))
@@ -2540,13 +2540,48 @@ restore_file_rows(struct protected_pager *pager, const json_t *input, const json
         json_decref(annotation);
         if (!valid) return false;
     }
-    if (!masks || !masks->checked_config) return true;
+    if (!masks || !masks->checked_config) {
+        if (strcmp(pager->turn.outcome, "turn_failed")) return true;
+        masks = NULL;
+    }
 
-    json_t *projected = snag_protected_turn_rows(&pager->turn, &masks->wire,
+    const struct snag_secret_set *current = masks ? masks : pager->base_masks;
+    if (!current || !current->checked_config) return false;
+    json_t *projected = snag_protected_turn_rows(&pager->turn, &current->wire,
         digest ? &visible : NULL, deadline);
     bool exact = projected && json_equal(projected, rows);
     json_decref(projected);
     return exact;
+}
+
+static json_t *
+turn_receipt_payload(const struct snag_binary_record *record,
+    const struct snag_binary_anchor *before, const struct snag_protected_turn *turn,
+    const char *session, uint64_t created_ms)
+{
+    if (record->kind != SNAG_BINARY_PUBLIC_PROJECTION ||
+        record->version != SNAG_BINARY_TURN_PROJECTION_VERSION ||
+        record->flags != SNAG_BINARY_RECORD_OPTIONAL ||
+        record->size > SNAG_BINARY_PUBLIC_PROJECTION_BYTES)
+        return NULL;
+
+    json_t *payload = json_loadb((const char *)record->payload, record->size,
+        JSON_REJECT_DUPLICATES, NULL);
+    json_t *anchor = protection_bound(before);
+    const json_t *input = json_object_get(payload, "input");
+    bool matches = anchor && protected_id(payload, "instance") &&
+        snag_json_exact_keys(payload, input ?
+            "session created_ms instance policy turn start kind outcome close rows input" :
+            "session created_ms instance policy turn start kind outcome close rows") &&
+        string_is(payload, "session", session) && number_is(payload, "created_ms", created_ms) &&
+        number_is(payload, "policy", 1u) && string_is(payload, "turn", turn->turn) &&
+        number_is(payload, "start", turn->start) && string_is(payload, "kind", turn->kind) &&
+        string_is(payload, "outcome", turn->outcome) &&
+        json_equal(json_object_get(payload, "close"), anchor);
+    json_decref(anchor);
+    if (matches) return payload;
+    json_decref(payload);
+    return NULL;
 }
 
 static int
@@ -2559,24 +2594,19 @@ protected_turn_receipt(struct protected_pager *pager, const struct snag_binary_r
         (!pager->fork && !pager->startup && !pager->count && turn->start != pager->first) ||
         !pager->turn_close || sequence != pager->turn_close + 1u ||
         before->next_seq != sequence || after->next_seq != sequence + 1u ||
-        before->end >= after->end || record->flags != SNAG_BINARY_RECORD_OPTIONAL ||
-        record->size > SNAG_BINARY_PUBLIC_PROJECTION_BYTES)
+        before->end >= after->end)
         return snag_errno(ENOTSUP);
-    json_t *payload = json_loadb((const char *)record->payload, record->size,
-        JSON_REJECT_DUPLICATES, NULL);
-    json_t *anchor = protection_bound(before);
+    json_t *payload = turn_receipt_payload(record, before, turn, pager->view.id,
+        pager->read.identity.created_ms);
     const char *instance = protected_id(payload, "instance");
     const json_t *input = json_object_get(payload, "input");
     const json_t *rows = json_object_get(payload, "rows");
-    bool matches = anchor && instance && snag_json_exact_keys(payload, input ?
-        "session created_ms instance policy turn start kind outcome close rows input" :
-        "session created_ms instance policy turn start kind outcome close rows") &&
-        string_is(payload, "session", pager->view.id) &&
-        number_is(payload, "created_ms", pager->read.identity.created_ms) &&
-        number_is(payload, "policy", 1u) && string_is(payload, "turn", turn->turn) &&
-        number_is(payload, "start", turn->start) && string_is(payload, "kind", turn->kind) &&
-        string_is(payload, "outcome", turn->outcome) &&
-        json_equal(json_object_get(payload, "close"), anchor) &&
+    bool failed = !strcmp(turn->outcome, "turn_failed");
+    bool matches = payload &&
+        (!failed || (!pager->fork && (!pager->read.restoring || turn->mixed) &&
+            (turn->input_irc ||
+            (!pager->startup && pager->count && string_is(input, "source", "submit"))) &&
+            !json_object_get(input, "private_input_sha256"))) &&
         turn_input_matches(pager, input, turn->kind, turn->start) &&
         snag_protected_turn_rows_match(turn, rows,
             json_object_get(input, "private_input_sha256") != NULL) &&
@@ -2603,7 +2633,6 @@ protected_turn_receipt(struct protected_pager *pager, const struct snag_binary_r
         }
     }
     json_decref(payload);
-    json_decref(anchor);
     return rc < 0 ? snag_errno(EBADMSG) : 0;
 }
 
@@ -2653,9 +2682,12 @@ protected_pair_record(void *opaque, const struct snag_binary_record *record, uin
         pager->clean_possible = false;
         return 0;
     }
-    if (pager->turn_possible && type &&
-        snag_protected_turn_event(&pager->turn, sequence, type, data) < 0)
-        pager->turn_possible = false;
+    if (pager->turn_possible && type) {
+        int rc = !strcmp(type, "turn_failed") ?
+            snag_protected_turn_fail(&pager->turn, sequence, data) :
+            snag_protected_turn_event(&pager->turn, sequence, type, data);
+        if (rc < 0) pager->turn_possible = false;
+    }
     if (type && pager->collect_activity) {
         if (pager->turn_possible) {
             struct history_turn_activity *activity = &pager->activity;
@@ -2693,7 +2725,8 @@ protected_pair_record(void *opaque, const struct snag_binary_record *record, uin
 
     if (!type && (record->kind != SNAG_BINARY_PUBLIC_PROJECTION || !pager->clean_possible))
         return snag_errno(ENOTSUP);
-    if (type && snag_string_in(type, "turn_completed turn_completed_silent turn_interrupted")) {
+    if (type && snag_string_in(type,
+            "turn_completed turn_completed_silent turn_interrupted turn_failed")) {
         if (!pager->turn_possible || before->before.next_seq != sequence ||
             after->before.next_seq != sequence + 1u)
             return snag_errno(ENOTSUP);
@@ -4174,10 +4207,11 @@ struct display_room {
 
 struct display_failed_direct {
     struct snag_journal_cursor predecessor;
-    const char *wire_sha;
-    uint64_t input, failed;
+    struct snag_protected_turn proof;
+    const char *wire_sha, *session, *request_id, *instance;
+    uint64_t input, failed, created_ms;
     char turn[SNAG_ID_HEX_LEN + 1u];
-    bool admitted;
+    bool admitted, proof_possible, receipt_matched;
 };
 
 struct display_page {
@@ -4954,6 +4988,34 @@ display_timer_turn(const struct snag_binary_record *record, const json_t *turn,
 }
 
 static int
+display_failed_receipt(struct display_page *page, const struct snag_binary_record *record,
+    uint64_t seq, const struct snag_binary_cursor *before, const struct snag_binary_cursor *after)
+{
+    struct display_failed_direct *failure = &page->failed_direct;
+    const struct snag_protected_turn *turn = &failure->proof;
+    if (!failure->request_id || !failure->instance || !failure->proof_possible ||
+        !snag_string_in(turn->outcome, "turn_failed") ||
+        seq != failure->failed + 1u || before->before.next_seq != seq ||
+        after->before.next_seq != seq + 1u || before->before.end >= after->before.end)
+        return snag_errno(ENOTSUP);
+
+    json_t *payload = turn_receipt_payload(record, &before->before, turn,
+        failure->session, failure->created_ms);
+    const json_t *input = json_object_get(payload, "input");
+    json_t *rows = payload ? snag_protected_turn_rows(turn, page->response.secrets, NULL,
+        page->response.deadline) : NULL;
+    bool exact = rows && json_equal(rows, json_object_get(payload, "rows")) &&
+        snag_json_exact_keys(input, "seq source request") &&
+        number_is(input, "seq", failure->input) && string_is(input, "source", "submit") &&
+        string_is(input, "request", failure->request_id) &&
+        string_is(payload, "instance", failure->instance);
+    json_decref(rows);
+    json_decref(payload);
+    failure->receipt_matched = exact;
+    return exact ? 0 : snag_errno(EBADMSG);
+}
+
+static int
 display_record(void *opaque, const struct snag_binary_record *record, uint64_t seq,
     const struct snag_binary_cursor *before, const struct snag_binary_cursor *after,
     const char *type, json_t *data)
@@ -4965,11 +5027,21 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
     if (forward_timed_out(response)) return snag_errno(ETIMEDOUT);
     if (failure->failed && record->kind != SNAG_BINARY_CHECKPOINT_RECEIPT &&
         record->kind != SNAG_BINARY_LEGACY_CHECKPOINT)
-        return snag_errno(ENOTSUP);
+        return display_failed_receipt(page, record, seq, before, after);
     if (page->source->startup && !page->witness_verified &&
         !display_peer_startup(page, record, seq, &after->before, type))
         return snag_errno(ENOTSUP);
     if (!type) return 0;
+    if (failure->input == seq) {
+        failure->proof_possible = record->kind == SNAG_BINARY_INPUT_RECEIVED;
+        memcpy(failure->proof.summary, page->summary, sizeof(page->summary));
+    }
+    if (failure->proof_possible) {
+        int rc = !strcmp(type, "turn_failed") ?
+            snag_protected_turn_fail(&failure->proof, seq, data) :
+            snag_protected_turn_event(&failure->proof, seq, type, data);
+        if (rc < 0) failure->proof_possible = false;
+    }
     bool peer_transfer = page->snapshot && page->source->startup;
     if (page->snapshot && !snapshot_event_allowed(record, type, data, peer_transfer))
         return snag_errno(ENOTSUP);
@@ -5324,8 +5396,13 @@ display_failed_direct_request(struct display_page *page, const json_t *query)
     const struct display_source *source = page->source;
     const json_t *predecessor = json_object_get(query, "predecessor");
     failure->wire_sha = snag_json_string(query, "wire_sha256");
+    failure->request_id = protected_id(query, "request_id");
+    failure->instance = protected_id(query, "instance");
+    bool bound = json_object_get(query, "request_id") || json_object_get(query, "instance");
     if (source->room || source->startup || page->before || page->timed || page->sampled ||
-        !snag_json_exact_keys(query, "seq predecessor wire_sha256") ||
+        !snag_json_exact_keys(query, bound ? "seq predecessor wire_sha256 request_id instance" :
+            "seq predecessor wire_sha256") ||
+        (bound && (!failure->request_id || !failure->instance)) ||
         !failure->wire_sha ||
         json_string_length(json_object_get(query, "wire_sha256")) != SNAG_SHA256_HEX_LEN ||
         !snag_hex_is_lower(failure->wire_sha, SNAG_SHA256_HEX_LEN) ||
@@ -5509,6 +5586,10 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
     scan = snag_history_scan_open(store, &view, id, &binary);
     if (!scan || !protected_source_matches(&view, &identity, source_stamp) ||
         (transfer && (binary.required_read & SNAG_BINARY_FEATURE_FORK))) goto done;
+    if (failure) {
+        page->failed_direct.session = id;
+        page->failed_direct.created_ms = binary.created_ms;
+    }
     if (objective) {
         if (!(binary.required_read & SNAG_BINARY_FEATURE_GOAL_WORK)) goto done;
         snag_history_scan_compare_index(scan);
@@ -5558,7 +5639,8 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
             hold = NULL;
         goto done;
     }
-    if ((failure && !page->failed_direct.failed) ||
+    if ((failure && (!page->failed_direct.failed ||
+            (page->failed_direct.request_id && !page->failed_direct.receipt_matched))) ||
         ((failure || future_timer) &&
             !display_input_settled(store, id, &identity, &watermark, &stamp, &page->response,
                 future_timer ? &future_due : NULL))) {
@@ -5587,6 +5669,7 @@ done:
     forward_clear(&page->response, FORWARD_OK);
     snag_secret_set_free(&page->masks);
     snag_protected_turn_close(&page->irc);
+    snag_protected_turn_close(&page->failed_direct.proof);
     history_activity_clear(&page->activity);
     json_decref(page->admitted);
     json_decref(page->corrections);

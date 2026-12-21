@@ -19,7 +19,7 @@ struct snag_protected_turn {
     uint64_t last_close;
     uint64_t fallback_failure;
     size_t final_row; /* One-based position of a completed assistant final answer. */
-    bool input_irc, sampled, response_open, cancelled;
+    bool input_irc, sampled, response_open, cancelled, provider_failed, failure_unsafe;
     bool unsettled_process, unknown_process_outcome;
     bool mixed, direct_subscription, primary_response, fallback_dispatched;
 };
@@ -31,6 +31,7 @@ void snag_protected_turn_close(struct snag_protected_turn *);
 void snag_protected_turn_advance(struct snag_protected_turn *);
 int snag_protected_turn_event(struct snag_protected_turn *, uint64_t sequence,
     const char *type, const json_t *data);
+int snag_protected_turn_fail(struct snag_protected_turn *, uint64_t sequence, const json_t *data);
 bool snag_protected_turn_can_withdraw_subscription(const struct snag_protected_turn *);
 json_t *snag_protected_turn_user_row(const struct snag_protected_turn *,
     const struct snag_wire_secrets *, uint64_t);

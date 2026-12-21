@@ -96,7 +96,12 @@ pager_fixture_batch(const json_t *input, struct snag_binary_anchor *before,
         struct snag_buf *payload = &payloads[i];
         payload->max = SNAG_MAX_EVENT_LINE;
         assert(type && data);
-        if (!strcmp(type, "projection")) {
+        if (!strcmp(type, "turn_projection")) {
+            assert(count == 1u && !snag_json_canonical(data, payload));
+            records[i].kind = SNAG_BINARY_PUBLIC_PROJECTION;
+            records[i].flags = SNAG_BINARY_RECORD_OPTIONAL;
+            records[i].version = SNAG_BINARY_TURN_PROJECTION_VERSION;
+        } else if (!strcmp(type, "projection")) {
             assert(count == 1u);
             char hash[SNAG_SHA256_HEX_LEN + 1u];
             for (size_t j = 0u; j < sizeof(before->digest); ++j)

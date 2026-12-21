@@ -98,6 +98,10 @@ static bool managed_subscription_auth_current(
 static bool managed_subscription_sources_current(const struct app_state *, char *);
 static bool managed_typed_subscription_current(struct app_state *);
 static bool managed_gateway_key_current(const struct snag_provider_config *);
+#if SNAJPAGENT_VM
+static bool snapshot_ready_room(const struct app_state *);
+static bool update_room_delivery_pending(const struct app_state *);
+#endif
 static bool managed_direct_credential_current(const struct app_state *,
     const struct snag_credential *, char *);
 static bool managed_direct_selection_available(struct app_state *, const char *, const char *,
@@ -1189,7 +1193,10 @@ protected_turn_stage(struct app_state *app, const char *type, const json_t *data
 {
     struct snag_protected_turn *turn = &app->protected_turn.turn;
     bool unsent = app->managed_direct && !turn->sampled;
-    if (snag_protected_turn_event(turn, app->session.next_seq, type, data) < 0 ||
+    uint64_t seq = app->session.next_seq;
+    int reduced = !strcmp(type, "turn_failed") ? snag_protected_turn_fail(turn, seq, data) :
+        snag_protected_turn_event(turn, seq, type, data);
+    if (reduced < 0 ||
         (!app->protected_turn.checked_dispatches && !unsent) ||
         (!strcmp(turn->kind, "direct") && !app->protected_turn.input)) {
         protected_turn_hold(app);
@@ -1238,36 +1245,49 @@ protected_turn_next(struct app_state *app)
 }
 
 static bool
-protected_provider_failure(struct app_state *app, const json_t *data)
+protected_provider_failure(struct app_state *app, const json_t *data, bool durable)
 {
     const struct snag_session *session = &app->session;
     const struct snag_protected_turn *turn = &app->protected_turn.turn;
     const json_t *input = app->protected_turn.input;
     const char *id = snag_json_string(data, "turn_id");
-    const char *request = snag_json_string(input, "request");
-    /* Managed goal capability excludes the legacy host-tool launch. A Solo
-     * owner can have v1 custody, while Full must still prove its joined RUN.
-     * Fixed-primary selection keeps the configured gateway provider. */
     bool fixed_full = app->managed_team_fallback && !app->managed_direct &&
         !app->managed_primary_selection;
     if (!app->protected_turn.enabled || app->managed_subscription_protection_failed ||
         !app->managed_owner || !app->managed_config_sha256 ||
-        app->ui.managed_peer_startup || (app->managed_irc_v2 && !fixed_full) ||
-        app->ui.goal_policy.phase != SNAG_GOAL_POLICY_ACTIVE || !app->ui.goal_policy.enabled ||
-        !session->goal_work_enabled || !snag_app_managed_goal_room_ready(app) ||
         !snag_string_in(snag_json_string(data, "class"), "provider"))
         return false;
 
-    bool plain_submit = session->active_turn && !session->active_read_only &&
+    if (durable) {
+        /* Only the negotiated Full owner tracks raw sends and receipt delivery. */
+        if (!app->managed_irc_v2 || !fixed_full || !app->ui.update_drain_access || session->fork ||
+            app->managed_startup_held || app->managed_startup_dispatch || app->irc_summary ||
+            !snapshot_ready_room(app) || update_room_delivery_pending(app) ||
+            !strcmp(app->irc_tool_queued_turn, turn->turn) ||
+            !turn->provider_failed || turn->failure_unsafe ||
+            app->protected_turn.covered_turns + 1u != session->turn_count ||
+            (!app->ui.managed_peer_startup &&
+                (!app->managed_original_input_sequence ||
+                 turn->input_seq <= app->managed_original_input_sequence)))
+            return false;
+    } else if (app->ui.managed_peer_startup || (app->managed_irc_v2 && !fixed_full) ||
+        app->ui.goal_policy.phase != SNAG_GOAL_POLICY_ACTIVE || !app->ui.goal_policy.enabled ||
+        !session->goal_work_enabled || !snag_app_managed_goal_room_ready(app)) {
+        return false;
+    }
+
+    const char *request = snag_json_string(input, "request");
+    const char *source = snag_json_string(input, "source");
+    bool plain_submit = !turn->input_irc && snag_string_in(source, "submit") && request &&
+        snag_hex_is_lower(request, SNAG_ID_HEX_LEN) && turn->last_irc_input < turn->input_seq &&
+        (!durable || !app->ui.managed_peer_startup);
+    bool room_input = durable && turn->input_irc && snag_string_in(source, "irc") && !request;
+    bool plain_input = session->active_turn && !session->active_read_only &&
         !session->active_queued && !session->active_goal && id &&
-        !strcmp(id, session->active_turn_id) && !strcmp(id, turn->turn) &&
-        snag_string_in(turn->kind, "direct") &&
-        snag_string_in(snag_json_string(input, "source"), "submit") && request &&
-        snag_hex_is_lower(request, SNAG_ID_HEX_LEN) && turn->input_seq &&
+        !strcmp(id, session->active_turn_id) && !strcmp(id, turn->turn) && turn->input_seq &&
+        snag_string_in(turn->kind, "direct") && (plain_submit || room_input) &&
         json_integer_value(json_object_get(input, "seq")) == (json_int_t)turn->input_seq &&
-        !json_object_get(input, "private_input_sha256") && !turn->input_irc &&
-        turn->last_irc_input < turn->input_seq && !json_object_size(turn->steers);
-    /* The still-enabled reducer checked this cycle's empty response_failed. */
+        !json_object_get(input, "private_input_sha256") && !json_object_size(turn->steers);
     bool settled_failure = session->response_terminal == SNAG_RESPONSE_TERMINAL_FAILED &&
         turn->response[0] && !strcmp(turn->response, session->active_response_id) &&
         turn->cycle && turn->cycle == session->active_cycle &&
@@ -1287,7 +1307,7 @@ protected_provider_failure(struct app_state *app, const json_t *data)
         !app->steering_requested && !app->interrupt_requested && !app->input_closed &&
         !app->shutdown_prepared && !snag_ui_interrupt_pending(&app->ui) &&
         !atomic_load(&pending_shutdown_signal);
-    if (!plain_submit || !settled_failure || !no_waiting_work) return false;
+    if (!plain_input || !settled_failure || !no_waiting_work) return false;
     return snag_app_typed_subscription(app) ? managed_typed_subscription_current(app) :
         managed_gateway_key_current(app->turn_provider);
 }
@@ -1438,10 +1458,13 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     struct snag_secret_set private_masks = {0};
     size_t private_caption = 0u;
     bool private_bound = false;
-    bool turn_close = app->protected_turn.enabled &&
-        snag_string_in(type, "turn_completed turn_completed_silent turn_interrupted");
     /* The store clears the active response when the failed turn closes. */
-    bool live_failure = !strcmp(type, "turn_failed") && protected_provider_failure(app, data);
+    bool failed_close = !strcmp(type, "turn_failed");
+    bool proved_failure = failed_close && protected_provider_failure(app, data, true);
+    bool live_failure = failed_close && !proved_failure &&
+        protected_provider_failure(app, data, false);
+    bool turn_close = app->protected_turn.enabled && (proved_failure ||
+        snag_string_in(type, "turn_completed turn_completed_silent turn_interrupted"));
     bool checkpoint_after_close = app->managed_owner && app->ui.submit_direct &&
         !strcmp(type, "turn_completed");
     json_t *turn_receipt = turn_close ? protected_turn_stage(app, type, data) : NULL;

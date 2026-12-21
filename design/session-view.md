@@ -376,9 +376,35 @@ A policy-enabled managed Solo or fixed gateway Full lead can keep its live
 protection after a checked provider failure with no partial output. The durable
 close drops the failed turn's input and response state and retains accumulated
 masks. A new scoped Direct must prove its own input before automatic goal
-maintenance can use it. The failed turn has no projection receipt. The sealed
-prefix ends before that gap even when later turns earn their own receipts.
-Protected revisions and Resume still require complete coverage.
+maintenance can use it.
+
+A fixed gateway Full owner with typed Team fallback and current Room RUN can
+also retain a proved provider failure in the protected prefix. This covers a
+later plain lead Submit or ordered, model-visible shared Room input on the
+lead or a Startup peer. The failed response must match the checked turn and
+cycle. All dispatches must be covered, tools and processes settled, and Room
+delivery tracked and resolved. A raw Room send or untracked topic command
+precludes a failed projection for that turn. Existing owner, input and mask
+checks still apply.
+
+The existing v4 turn receipt follows `turn_failed` at the next sequence.
+It uses `kind: "direct"` and `outcome: "turn_failed"`. The ordinary masked
+Submit row and request provenance remain. Room input uses `source: "irc"`
+and the admission sequence, and can have no visible rows. The receipt carries
+no diagnostics or final answer. Strict paging and Restore check the entire
+prefix and the adjacent close proof. The separate passive failed-Direct
+lookup may accept that same adjacent receipt and still returns the event's
+original failure sequence. Role snapshot transfer excludes failed groups.
+
+The private `failed_direct` query supplies both `request_id` and `instance`
+from the saved, committed Direct. Both are 32 lowercase hexadecimal
+characters and must match the adjacent receipt's input request and producing
+instance. The bound query requires that receipt. The original three-key
+query proves only a legacy failure without a receipt.
+
+Only the durable receipt can advance contiguous coverage. Earlier gaps stay
+uncovered. The last-turn-failed Prepare veto still applies until a later
+independently authorized turn succeeds.
 
 With the same capability, once the owner commits the cancellation and records
 the matching turn interruption, a controller can submit new input to that same
