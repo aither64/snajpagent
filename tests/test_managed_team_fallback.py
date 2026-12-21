@@ -1423,6 +1423,146 @@ operator_nick = operator_{name}
     def test_update_interrupt_closes_foreground_command(self):
         self.check_update_interrupt_command(yielded=False)
 
+    def test_update_interrupt_holds_queued_default_room_send(self):
+        self.check_update_interrupt_after_queued_room_send(numbered=False)
+
+    def test_update_interrupt_holds_queued_numbered_room_send(self):
+        self.check_update_interrupt_after_queued_room_send(numbered=True)
+
+    def check_update_interrupt_after_queued_room_send(self, *, numbered):
+        blocked, followup, finish = threading.Event(), threading.Event(), threading.Event()
+        outgoing = bytearray()
+        member_stream = []
+
+        def attach(lead, member, host_transfer, client_transfer):
+            host, server = self.pair()
+            client, peer = self.pair()
+            operator = self.pair()
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            member_stream.append(client)
+            stop = threading.Event()
+
+            def bridge():
+                while not stop.is_set():
+                    inputs = [server] if blocked.is_set() else [server, peer]
+                    readable, _, _ = select.select(inputs, [], [], .01)
+                    for source in readable:
+                        if source is peer and blocked.is_set():
+                            continue
+                        chunk = source.recv(65536)
+                        if not chunk:
+                            return
+                        if source is peer:
+                            outgoing.extend(chunk)
+                            server.sendall(chunk)
+                        else:
+                            peer.sendall(chunk)
+
+            relay = threading.Thread(target=bridge)
+            relay.start()
+
+            def close_relay():
+                stop.set()
+                relay.join(2)
+                self.assertFalse(relay.is_alive())
+
+            self.addCleanup(close_relay)
+            for owner, side, transfer, sockets in (
+                    (lead, HOST, host_transfer, (host, operator[0])),
+                    (member, CLIENT, client_transfer, (client, operator[1]))):
+                offer_pair(self, owner, side, transfer, sockets)
+                command(self, owner, ACTIVATE, side, transfer, ACTIVATED)
+            self.joined_room(member)
+
+        with patch.object(self, "attach", attach):
+            lead, member, _, _ = self.start_fixed_primary(None)
+        view, journal, *_ = member
+        self.addCleanup(blocked.clear)
+        self.addCleanup(finish.set)
+        # Exceed the socket's write buffer with individually valid Room lines.
+        bodies = [f"Queued synthetic Room line {i:02} " + "x" * 360 for i in range(32)]
+        arguments = {"text": "\n".join(bodies)}
+        if numbered:
+            arguments.update(destination="1", notice=True)
+        calls = sum(path == GATEWAY_PATH for path, _ in self.server.calls)
+
+        def respond(count):
+            if count == calls + 1:
+                return tool_response(count, name="irc_send", arguments=arguments)
+            followup.set()
+            finish.wait(8)
+            return response(text="Synthetic natural Room completion")
+
+        self.server.runtime_response = respond
+        blocked.set()
+        receipt = view.result(view.submit("Run the synthetic Room queue once"))
+        self.assertEqual(receipt["status"], "committed")
+        self.assertTrue(followup.wait(5))
+        result = ProtectedHistoryTests.wait_event(self, journal, "tool_finished", after=receipt["seq"])
+        self.assertEqual(result["data"]["result"]["status"], "succeeded", result)
+        deadline = time.monotonic() + 3
+        while select.select([], member_stream, [], 0)[1] and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertFalse(select.select([], member_stream, [], 0)[1], "Room writer never backed up")
+        self.assertNotIn(bodies[0].encode(), outgoing)
+        active = view.until("state", lambda row: row["state"]["active"] and
+                            row["state"]["seq"] >= result["seq"])["state"]
+        view.close()
+        drain, scope = self.reserve_update_interrupt(journal)
+        target = dict(turn_id=active["active_turn_id"],
+                      goal_set_revision=active["goal_set_revision"])
+        refusal = dict(type="error", message="update interruption is not eligible")
+        with closing(drain):
+            drain.send(type="interrupt_update", **scope, **target)
+            self.assertEqual(drain.receive(), refusal)
+            self.assert_snapshot_ready(member, "busy")
+
+        later, later_scope = self.reserve_update_interrupt(journal)
+        with closing(later):
+            blocked.clear()
+            self.room_message(lead, bodies[-1])
+            # A socket flush and ordinary Room echo still supply no receipt.
+            later.send(type="interrupt_update", **later_scope, **target)
+            self.assertEqual(later.receive(), refusal)
+            finish.set()
+            with closing(View(journal.parent)) as observer:
+                self.idle_after_terminal(observer, journal, receipt)
+            self.assert_snapshot_ready(member)
+            records = [row for row in read_events(journal) if row["seq"] > receipt["seq"]]
+            self.assertFalse(any(row["type"] in ("goal_paused", "turn_cancel_requested")
+                                 for row in records))
+            kind = b"NOTICE" if numbered else b"PRIVMSG"
+            prefix = kind + b" #team :"
+            frames = [line[len(prefix):].decode() for line in outgoing.split(b"\r\n")
+                      if line.startswith(prefix)]
+            self.assertEqual(frames, bodies)
+            self.assertEqual(sum(path == GATEWAY_PATH for path, _ in self.server.calls), calls + 2)
+
+        if not numbered:
+            # The same owner can interrupt a later turn that never used the raw route.
+            finish.clear()
+            followup.clear()
+            with closing(View(journal.parent)) as next_view:
+                next_view.bind()
+                next_receipt = next_view.result(next_view.submit("Run the next synthetic turn"))
+                self.assertEqual(next_receipt["status"], "committed")
+                self.assertTrue(followup.wait(5))
+                next_turn = next_view.until("state", lambda row: row["state"]["active"])["state"]
+                self.assertNotEqual(next_turn["active_turn_id"], target["turn_id"])
+            next_drain, next_scope = self.reserve_update_interrupt(journal)
+            with closing(next_drain):
+                request = dict(next_scope, turn_id=next_turn["active_turn_id"],
+                               goal_set_revision=next_turn["goal_set_revision"])
+                next_drain.send(type="interrupt_update", **request)
+                self.assertEqual(next_drain.receive(), dict(type="update_interrupt_accepted", **request))
+                finish.set()
+                with closing(View(journal.parent)) as observer:
+                    self.idle_after_terminal(observer, journal, next_receipt, "turn_interrupted")
+                self.assert_snapshot_ready(member)
+                frames = [line[len(prefix):].decode() for line in outgoing.split(b"\r\n")
+                          if line.startswith(prefix)]
+                self.assertEqual(frames, bodies)
+
     def test_update_interrupt_holds_room_send_until_exact_ack(self):
         self.check_update_room_send_receipts("acknowledged")
 
