@@ -309,8 +309,9 @@ class RuntimeSkills(SkillsCase):
         provider = harness.FakeResponses()
         self.addCleanup(provider.close)
         config = self.dotdir / "config.ini"
+        # Resume tests drive /retry explicitly, without provider backoff.
         config.write_text(
-            "[agent]\nprovider=fixture\nmodel=host-model\nmax_turn_retries=0\n"
+            "[agent]\nprovider=fixture\nmodel=host-model\nretry_auto=false\nmax_turn_retries=0\n"
             "[provider fixture]\n"
             f"base_url=http://127.0.0.1:{provider.port}\n"
             'api_key="irc-ui-secret"\nexact_token_count=false\n'
@@ -636,7 +637,8 @@ class RuntimeSkills(SkillsCase):
                     status=503, close_header=True)
         provider.runtime_handler = fail_after_bindings
         failed = self.execute("Load skill arguments before retry.")
-        self.assertNotEqual(failed.returncode, 0)
+        self.assertNotEqual(failed.returncode, 0, failed.stderr)
+        self.assertEqual(len(requests), 3, failed.stderr)
         session = max((self.dotdir / "sessions").iterdir(), key=lambda path: path.stat().st_mtime_ns)
         requests.clear()
         def resumed(handler, request, sequence):
@@ -649,11 +651,11 @@ class RuntimeSkills(SkillsCase):
         result = self.execute("/retry", session=session.name)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(requests), 2, result.stderr)
-        for index, present in [(0, True), (1, False)]:
+        for index, count in [(0, 1), (1, 0)]:
             guidance = json.dumps([message for message in requests[index]["input"]
                 if message.get("role") in ("system", "developer")])
             for arguments in ("first", "second"):
-                self.assertEqual("RESUMED-PIN " + arguments in guidance, present, guidance)
+                self.assertEqual(guidance.count("RESUMED-PIN " + arguments), count, guidance)
         outputs = [item["output"] for item in requests[1]["input"]
             if item.get("type") == "function_call_output"]
         self.assertEqual(json.loads(outputs[-1])["removed"], 2)
