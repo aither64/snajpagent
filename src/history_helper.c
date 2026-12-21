@@ -4208,10 +4208,10 @@ struct display_room {
 struct display_failed_direct {
     struct snag_journal_cursor predecessor;
     struct snag_protected_turn proof;
-    const char *wire_sha, *session;
+    const char *wire_sha, *session, *request_id, *instance;
     uint64_t input, failed, created_ms;
     char turn[SNAG_ID_HEX_LEN + 1u];
-    bool admitted, proof_possible;
+    bool admitted, proof_possible, receipt_matched;
 };
 
 struct display_page {
@@ -4988,12 +4988,13 @@ display_timer_turn(const struct snag_binary_record *record, const json_t *turn,
 }
 
 static int
-display_failed_receipt(const struct display_page *page, const struct snag_binary_record *record,
+display_failed_receipt(struct display_page *page, const struct snag_binary_record *record,
     uint64_t seq, const struct snag_binary_cursor *before, const struct snag_binary_cursor *after)
 {
-    const struct display_failed_direct *failure = &page->failed_direct;
+    struct display_failed_direct *failure = &page->failed_direct;
     const struct snag_protected_turn *turn = &failure->proof;
-    if (!failure->proof_possible || !snag_string_in(turn->outcome, "turn_failed") ||
+    if (!failure->request_id || !failure->instance || !failure->proof_possible ||
+        !snag_string_in(turn->outcome, "turn_failed") ||
         seq != failure->failed + 1u || before->before.next_seq != seq ||
         after->before.next_seq != seq + 1u || before->before.end >= after->before.end)
         return snag_errno(ENOTSUP);
@@ -5006,9 +5007,11 @@ display_failed_receipt(const struct display_page *page, const struct snag_binary
     bool exact = rows && json_equal(rows, json_object_get(payload, "rows")) &&
         snag_json_exact_keys(input, "seq source request") &&
         number_is(input, "seq", failure->input) && string_is(input, "source", "submit") &&
-        protected_id(input, "request");
+        string_is(input, "request", failure->request_id) &&
+        string_is(payload, "instance", failure->instance);
     json_decref(rows);
     json_decref(payload);
+    failure->receipt_matched = exact;
     return exact ? 0 : snag_errno(EBADMSG);
 }
 
@@ -5393,8 +5396,13 @@ display_failed_direct_request(struct display_page *page, const json_t *query)
     const struct display_source *source = page->source;
     const json_t *predecessor = json_object_get(query, "predecessor");
     failure->wire_sha = snag_json_string(query, "wire_sha256");
+    failure->request_id = protected_id(query, "request_id");
+    failure->instance = protected_id(query, "instance");
+    bool bound = json_object_get(query, "request_id") || json_object_get(query, "instance");
     if (source->room || source->startup || page->before || page->timed || page->sampled ||
-        !snag_json_exact_keys(query, "seq predecessor wire_sha256") ||
+        !snag_json_exact_keys(query, bound ? "seq predecessor wire_sha256 request_id instance" :
+            "seq predecessor wire_sha256") ||
+        (bound && (!failure->request_id || !failure->instance)) ||
         !failure->wire_sha ||
         json_string_length(json_object_get(query, "wire_sha256")) != SNAG_SHA256_HEX_LEN ||
         !snag_hex_is_lower(failure->wire_sha, SNAG_SHA256_HEX_LEN) ||
@@ -5631,7 +5639,8 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
             hold = NULL;
         goto done;
     }
-    if ((failure && !page->failed_direct.failed) ||
+    if ((failure && (!page->failed_direct.failed ||
+            (page->failed_direct.request_id && !page->failed_direct.receipt_matched))) ||
         ((failure || future_timer) &&
             !display_input_settled(store, id, &identity, &watermark, &stamp, &page->response,
                 future_timer ? &future_due : NULL))) {

@@ -386,7 +386,11 @@ row and original request. A shared Room input uses the IRC admission
 sequence and may produce an empty group. A failed group has no final
 answer and cannot be transferred in a role snapshot. The separate passive
 failed-Direct lookup retains the original event sequence when the exact
-adjacent receipt is present.
+adjacent receipt is present. The private `failed_direct` query supplies both
+`request_id` and `instance` from the saved, committed Direct, each 32
+lowercase hexadecimal characters. They must match the receipt's input
+request and producing instance. The bound query requires that receipt.
+The original three-key query proves only a legacy failure without a receipt.
 
 The failed group requires settled effects. A Room topic command can queue
 without a delivery receipt, so the reader holds the failed group when it

@@ -4442,6 +4442,59 @@ operator_nick = operator_{name}
         self.assertEqual(self.public_display(journal, setup, inputs, bound, goal_objective=selected,
                                              future_timer=True)["type"], "coverage_hold")
 
+    def test_receipted_failed_direct_matches_saved_ids(self):
+        # The paired test runner supplies the Full writer and the independent reader.
+        self.server.runtime_response = lambda _: response(text="Earlier fixture answer")
+        lead, peer, initial, _ = self.start_fixed_primary(None)
+        view, journal, *_ = lead
+        before = read_boundary(journal)
+        prompt = "Fixture plain Direct"
+        direct = view.direct_request(prompt, before)
+        calls = len(self.server.calls)
+        failure = event("response.failed", response={"error": {"code": "no_accounts"}})
+        self.server.runtime_response = lambda _: failure
+        view.send(**direct)
+        accepted = view.result(direct["id"])
+        self.assertEqual((accepted["status"], accepted["event"], accepted["seq"]),
+                         ("committed", "input_received", before["seq"] + 1))
+        self.idle_after_terminal(view, journal, accepted, "turn_failed")
+        close, = (row["seq"] for row in read_events(journal)
+                  if row["type"] == "turn_failed" and row["seq"] > accepted["seq"])
+        self.assertEqual(len(self.server.calls), calls + 1)
+        receipt, = (proof for proof in self.turn_receipts(journal)
+                    if proof["outcome"] == "turn_failed")
+        self.assertEqual(receipt["close"]["seq"], close)
+        identities = dict(request_id=direct["id"], instance=view.capabilities["instance"])
+        self.assertEqual(receipt["input"],
+                         dict(seq=accepted["seq"], source="submit", request=identities["request_id"]))
+        self.assertEqual(receipt["instance"], identities["instance"])
+        cut = read_boundary(journal)
+        wire_sha = digest(prompt)
+        seq = accepted["seq"]
+        inputs = [f"{initial}:{digest(lead[6])}\n",
+                  f"{seq}:{before['end']}:{before['sha256']}:{wire_sha}\n"]
+        setup = self.public_display_setup(journal, initial)
+
+        def prove(**identity):
+            query = dict(seq=seq, predecessor=before, wire_sha256=wire_sha, **identity)
+            return self.public_display(journal, setup, inputs, cut, failed_direct=query)
+
+        positive = prove(**identities)
+        self.assertEqual(positive["type"], "protected_failed_direct", positive)
+        self.assertEqual(positive["failed_seq"], close)
+        self.assertEqual(prove()["type"], "coverage_hold")
+        for field in identities:
+            with self.subTest(field=field):
+                other = "1" * 32 if identities[field] != "1" * 32 else "2" * 32
+                self.assertEqual(prove(**dict(identities, **{field: other}))["type"],
+                                 "coverage_hold")
+                self.assertEqual(prove(**dict(identities, **{field: None}))["type"],
+                                 "coverage_hold")
+                self.assertEqual(prove(**{k: v for k, v in identities.items() if k != field})["type"],
+                                 "coverage_hold")
+        self.assertEqual(prove(**identities, extra="unexpected")["type"], "coverage_hold")
+        self.release_team(lead, peer)
+
     def test_retained_provider_failure_proof_and_ordinary_submit(self):
         self.server.long_tools = True
         self.server.long_tool_count = 1
@@ -4481,6 +4534,8 @@ operator_nick = operator_{name}
                          {"type", "session", "request", "page_watermark", "turn_id", "failed_seq"})
         self.assertEqual((proof["type"], proof["turn_id"], proof["failed_seq"]),
                          ("protected_failed_direct", terminal["data"]["turn_id"], terminal["seq"]))
+        self.assertEqual(prove(failed, request_id=direct["id"],
+                               instance=view.capabilities["instance"])["type"], "coverage_hold")
         for bad in (dict(wire_sha256="0" * 64),
                     dict(predecessor=dict(before, sha256="0" * 64)), dict(seq=initial)):
             self.assertEqual(prove(failed, **bad)["type"], "coverage_hold")
