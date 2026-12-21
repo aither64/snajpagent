@@ -1722,6 +1722,48 @@ test_goal_wait_channel(struct snag_store *store, const char *cwd)
 }
 
 static void
+test_update_goal_resume_checkpoint(struct snag_store *store, const char *cwd)
+{
+    const char *goal = "12121212121212121212121212121212";
+    for (unsigned int due = 0u; due < 2u; ++due) {
+        struct snag_session session;
+        char error[256];
+        snag_session_init(&session);
+        assert(!snag_session_create(
+            store, &session, cwd, "default", "model", "high", error, sizeof(error)));
+        assert(session.binary && session.checkpoint_seq);
+        commit_event(&session, "goal_started", goal_started_data(goal, "checkpoint goal"));
+
+        /* A pause can end immediately before or at the maintenance threshold.
+         * Closure events do not advance the checkpoint themselves. */
+        const uint64_t pause = session.checkpoint_seq + 127u + due;
+        while (session.next_seq < pause)
+            commit_event(&session, "goal_lock_changed", goal_lock_data(goal, !session.goal_locked));
+        commit_event(&session, "goal_paused",
+            goal_reason_data(goal, NULL, "reason", "turn_stopped"));
+
+        struct snag_journal_cursor verified = {
+            .next_seq = session.next_seq,
+            .offset = session.log_end,
+        };
+        memcpy(verified.prev_sha256, session.prev_sha256, sizeof(verified.prev_sha256));
+        uint64_t seq = 0u;
+        assert(snag_session_commit_goal_resume_at(&session, json_pack("{s:s}", "goal_id", goal),
+                   &verified, &seq, error, sizeof(error)) == (int)due);
+        assert(session.log_end > verified.offset);
+        if (due) {
+            assert(!seq && session.goal_status == SNAG_GOAL_PAUSED);
+            assert(session.checkpoint_seq == verified.next_seq &&
+                session.next_seq == verified.next_seq + 1u);
+        } else {
+            assert(seq == verified.next_seq && session.goal_status == SNAG_GOAL_ACTIVE);
+            assert(session.checkpoint_seq == seq + 1u && session.next_seq == seq + 2u);
+        }
+        snag_session_close(&session);
+    }
+}
+
+static void
 test_inactive_goal_replacement(struct snag_store *store, const char *cwd)
 {
     const char *goal = "13131313131313131313131313131313";
@@ -3802,6 +3844,15 @@ void test_store_binary_replay(struct snag_store *store, const char *cwd);
 int
 main(int argc, char **argv)
 {
+    if (argc == 4 && !strcmp(argv[1], "--check-update-goal-resume")) {
+        struct snag_store store;
+        char error[256];
+        snag_store_init(&store);
+        assert(!snag_store_open(&store, argv[2], error, sizeof(error)));
+        test_update_goal_resume_checkpoint(&store, argv[3]);
+        snag_store_close(&store);
+        return 0;
+    }
     if (argc == 4 && !strcmp(argv[1], "--rebase-context")) {
         struct snag_store store;
         struct snag_session session;
@@ -3937,6 +3988,7 @@ main(int argc, char **argv)
     test_upload_staging_lifecycle(&store, cwd);
     test_retry_and_service_tier(&store, cwd);
     test_goal_wait_channel(&store, cwd);
+    test_update_goal_resume_checkpoint(&store, cwd);
     test_inactive_goal_replacement(&store, cwd);
     test_irc_conversation_checkpoint(&store, cwd);
     test_checkpoint_optional_download_queue(cwd);

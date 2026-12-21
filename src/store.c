@@ -7815,6 +7815,15 @@ snag_session_commit_input_at(struct snag_session *session, json_t *data,
         error_size);
 }
 
+int
+snag_session_commit_goal_resume_at(struct snag_session *session, json_t *data,
+    const struct snag_journal_cursor *expected, uint64_t *written_seq, char *error,
+    size_t error_size)
+{
+    return session_commit(session, "goal_resumed", data, expected, NULL, written_seq, error,
+        error_size);
+}
+
 struct goal_work_replay {
     struct snag_goal_work result;
     struct snag_work_totals turn;

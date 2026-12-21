@@ -2006,11 +2006,25 @@ operator_nick = operator_{name}
             self.assertEqual(journal.read_bytes(), before)
         self.assertEqual(len(self.server.calls), calls)
 
-    def check_cold_owner_enrollment(self, update, snapshot=False):
+    def test_update_goal_resume_rejects_later_room_event(self):
+        self.check_cold_owner_enrollment(update=True, goal_resume="stale")
+
+    def test_update_goal_resume_at_exact_verified_head(self):
+        self.check_cold_owner_enrollment(update=True, goal_resume="exact")
+
+    def test_ordinary_goal_resume_after_room_growth(self):
+        self.check_cold_owner_enrollment(update=True, goal_resume="ordinary")
+
+    def check_cold_owner_enrollment(self, update, snapshot=False, goal_resume=None):
         self.server.hosted_search = True
         lead, peer, initial, tail = self.start_fixed_primary(None)
         view, journal, *_ = lead
         peers = {"peer": peer}
+        if goal_resume:
+            paused_goal, _ = self.pause_update_fixture_goal(lead)
+            self.enable_goal_policy(view)
+            tail = view.until("state", lambda row:
+                row["state"]["managed_goal_policy_v1"]["enabled"])["state"]
         if update:
             file_path = "/fixture/retained-update-file"
             caption = "Read the attached synthetic file"
@@ -2151,6 +2165,9 @@ operator_nick = operator_{name}
                     self.assert_snapshot_ready(successor, "conflict", watermark=cut)
                     self.assert_snapshot_ready(successor, "conflict",
                                                instance=before_instances[path])
+        if goal_resume:
+            self.check_released_goal_resume(restored, restored_peers[0], paused_goal, goal_resume)
+            return
         received = new_view.result(new_view.submit("One new request after cold rejoin"))
         self.assertEqual(received["status"], "committed", received)
         self.completed(new_view, received["seq"])
@@ -2172,6 +2189,105 @@ operator_nick = operator_{name}
         if snapshot:
             self.assert_snapshot_ready(restored)
             self.assert_snapshot_coverage_and_room(restored, restored_peers)
+
+    def check_released_goal_resume(self, lead, peer, paused_goal, form):
+        controller, journal, *_ = lead
+        self.assertIn("update_goal_resume_v1", controller.capabilities["features"])
+        self.assertNotIn("update_goal_resume_v1", peer[0].capabilities["features"])
+        with closing(View(journal.parent)) as observe:
+            verified = read_boundary(journal)
+            state = observe.until("state", lambda row: row["state"]["seq"] >= verified["seq"])["state"]
+            self.assertEqual(self.watermark(state), verified)
+            self.assertEqual(state["update_resume_v1"]["status"], "released")
+            self.assert_snapshot_ready(lead, goal_set_revision=state["goal_set_revision"],
+                                       watermark=verified)
+            goal_scope = controller.goal_scope(state)
+            goal_id = paused_goal["id"]
+            self.assertEqual(observe.goal_page(goal_scope)["goals"], [paused_goal])
+            request = dict(type="goal_mutate", action="resume", goal_id=goal_id,
+                generation=controller.generation,
+                policy_generation=state["managed_goal_policy_v1"]["policy_generation"],
+                **goal_scope)
+
+            if form in ("stale", "ordinary"):
+                self.append_passive_room_event(peer, observe, journal, state)
+            else:
+                for bad, detail in (
+                        (dict(verified, seq=verified["seq"] + 1), "conflict"),
+                        (dict(verified, end=verified["end"] + 1), "conflict"),
+                        (dict(verified, sha256="0" * 64), "conflict"),
+                        (dict(verified, extra=True), "invalid update goal watermark"),
+                        (dict(verified, seq=0), "invalid update goal watermark"),
+                        (None, "invalid update goal watermark")):
+                    attempted = uuid.uuid4().hex
+                    controller.send(**request, id=attempted, update_watermark=bad)
+                    receipt = controller.until("error") if detail != "conflict" else controller.result(attempted)
+                    if detail == "conflict":
+                        self.assertEqual((receipt["status"], receipt["event"]), ("rejected", detail))
+                    else:
+                        self.assertEqual(receipt["message"], detail)
+                    self.assertEqual(read_boundary(journal), verified)
+                attempted = uuid.uuid4().hex
+                controller.send(**dict(request, action="pause"), id=attempted,
+                                update_watermark=verified)
+                self.assertEqual(controller.until("error")["message"], "invalid update goal watermark")
+
+            current = read_boundary(journal)
+            finish = threading.Event()
+            self.addCleanup(finish.set)
+            calls = len(self.server.calls)
+
+            def finish_goal(_):
+                finish.wait(6)
+                return response(text="Synthetic goal continuation")
+
+            self.server.runtime_response = finish_goal
+            attempted = uuid.uuid4().hex
+            try:
+                bound = {} if form == "ordinary" else {"update_watermark": verified}
+                controller.send(**request, id=attempted, **bound)
+                receipt = controller.result(attempted)
+                self.assertEqual(receipt["expected"], {
+                    key: value for key, value in (request | bound).items()
+                    if key not in ("type", "generation")
+                })
+                resumed = [item for item in read_events(journal)
+                           if item["seq"] > verified["seq"] and item["type"] == "goal_resumed"]
+                if form == "stale":
+                    self.assertEqual((receipt["status"], receipt["event"]), ("rejected", "conflict"))
+                    self.assertEqual(resumed, [])
+                    self.assertEqual(observe.goal_page(goal_scope)["goals"], [paused_goal])
+                    self.assertEqual(len(self.server.calls), calls)
+                else:
+                    self.assertEqual((receipt["status"], receipt["event"]), ("committed", "goal_resumed"))
+                    self.assertEqual(receipt["seq"], current["seq"] + 1)
+                    self.assertEqual([item["seq"] for item in resumed], [receipt["seq"]])
+                with closing(View(journal.parent)) as passive:
+                    self.assertEqual(passive.receipt(attempted), receipt)
+            finally:
+                finish.set()
+
+    def append_passive_room_event(self, peer, observer, journal, state):
+        body = "Synthetic passive Room delivery between readiness and Resume"
+        calls = sum(path == GATEWAY_PATH for path, _ in self.server.calls)
+
+        def reply(count):
+            if count == calls + 1:
+                return tool_response(count, name="irc_send", arguments={"text": body})
+            return response(text="Synthetic peer report completed")
+
+        self.server.runtime_response = reply
+        view = peer[0]
+        sent = view.result(view.submit("Write the synthetic Room report"))
+        self.assertEqual(sent["status"], "committed")
+        self.completed(view, sent["seq"])
+        advanced = observer.until("state", lambda row: row["state"]["seq"] > state["seq"])["state"]
+        self.assertFalse(advanced["active"])
+        self.assertEqual(advanced["goal_set_revision"], state["goal_set_revision"])
+        self.assertEqual(advanced["managed_goal_policy_v1"], state["managed_goal_policy_v1"])
+        suffix = [item for item in read_events(journal) if item["seq"] > state["seq"]]
+        self.assertEqual([(item["type"], item["data"]["text"]) for item in suffix],
+                         [("irc_event_v2", body)])
 
     def assert_snapshot_coverage_and_room(self, lead, peers):
         view, journal, *_ = lead
