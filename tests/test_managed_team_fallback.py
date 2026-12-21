@@ -2935,12 +2935,65 @@ operator_nick = operator_{name}
             not envelope["state"]["active"] and envelope["state"]["seq"] >= final["seq"])
         tip = read_boundary(journal)
         known = dict(plain, managed_plain=[seq])
-        verify_page(self.public_display(journal, known, managed_inputs, tip, timer_wakes=True),
-                    managed=[seq])
-        verify_page(self.public_display(journal, known, managed_inputs, tip, frozen=bound,
-                                        before=bound["seq"], timer_wakes=True))
+        head = self.public_display(journal, known, managed_inputs, tip, timer_wakes=True)
+        prior = self.public_display(journal, known, managed_inputs, tip, frozen=bound,
+                                    before=bound["seq"], timer_wakes=True)
+        verify_page(head, managed=[seq])
+        verify_page(prior)
         self.assertEqual(self.public_display(journal, known, managed_inputs, tip,
                                              future_timer=True)["due_ms"], 0)
+        scope = observer.goal_scope(observer.states[-1])
+        current_goal, = observer.goal_page(scope)["goals"]
+        selection = {key: current_goal[key] for key in
+                     ("id", "status", "revision", "parent", "replaced_by")}
+        selection["goal_set_revision"] = scope["goal_set_revision"]
+        field = self.public_display(journal, known, managed_inputs, tip,
+                                    timer_wakes=True, goal_objective=selection)
+        self.assertEqual(field["type"], "protected_goal_objective")
+        self.assertEqual(field["objective"], objective)
+        group_request = dict(field["request"])
+        del group_request["goal_objective"]
+        group_request["goal_fields"] = [{"goal_objective": selection, "goal_field": "objective"}]
+        group = dict(type="protected_goal_fields", session=journal.parent.name,
+                     request=group_request, page_watermark=tip, values=[objective])
+
+        opted = dict(setup, read_steps=1,
+                     managed_plain_window=dict(count=1, sha256=digest(f"{seq}\n")))
+        demands = []
+        active_request = None
+
+        def provide(frame):
+            self.assertEqual(frame, dict(type="display_inputs_needed", session=journal.parent.name,
+                request=active_request, kind="managed_plain", offset=0))
+            demands.append(frame["offset"])
+            return json.dumps(dict(type="display_inputs", kind="managed_plain",
+                                   offset=0, entries=[seq]))
+
+        with self.public_display_connection(journal, opted, provide) as (ready, read):
+            self.assertEqual(ready["read_steps"], 1)
+            for expected in (head, prior, field, group, head):
+                active_request = expected["request"]
+                self.assertEqual(read(active_request), expected)
+        self.assertEqual(demands, [0] * 5)
+
+        joined = dict(known, room=room["room"])
+        room_head = self.public_display(journal, joined, managed_inputs, tip, timer_wakes=True)
+        self.assertEqual(room_head["type"], "irc_read")
+        before = next(row["seq"] for row in room_head["rows"] if row["text"] == marker)
+        room_older = self.public_display(journal, joined, managed_inputs, tip, before=before,
+                                        timer_wakes=True)
+        self.assertEqual(room_older["type"], "irc_read")
+        room_request = dict(head["request"])
+        del room_request["timing"]
+        demands = []
+        opted_room = dict(opted, room=room["room"])
+        with self.public_display_connection(journal, opted_room, provide) as (ready, read):
+            self.assertEqual(ready["read_steps"], 1)
+            for boundary, expected in ((0, room_head), (before, room_older)):
+                active_request = dict(room_request, before=boundary)
+                self.assertEqual(read(active_request), expected)
+        self.assertEqual(demands, [0, 0])
+
         for checked, lines in ((known, inputs), (plain, managed_inputs),
                                (dict(plain, managed_plain=[seq + 1]), managed_inputs)):
             self.assertEqual(self.public_display(journal, checked, lines, tip,
@@ -3234,6 +3287,64 @@ operator_nick = operator_{name}
             for literal in (path, second, later, "[private fixture]", "private_inputs"):
                 self.assertNotIn(literal, wire)
 
+        manifest = "".join(f"{row['seq']}:{private_digest(row['private_input'])}\n"
+                           for row in private_inputs)
+        commitment = dict(count=len(private_inputs), sha256=digest(manifest))
+        windowed = dict(setup, read_steps=1, private_inputs_window=commitment)
+
+        for mode, expected in (("matching", newest), ("exact-fit", newest),
+                               ("crossed-digest", dict(type="coverage_hold", reason="contradiction",
+                                                       rows=[])),
+                               ("replayed-offset", dict(type="coverage_hold", reason="contradiction",
+                                                       rows=[])),
+                               ("over-limit", dict(type="coverage_hold", reason="contradiction",
+                                                   rows=[]))):
+            with self.subTest(window=mode):
+                offsets = []
+
+                def answer(frame):
+                    offset = frame["offset"]
+                    self.assertEqual(frame, dict(type="display_inputs_needed",
+                        session=journal.parent.name, request=newest["request"],
+                        kind="private_inputs", offset=len(offsets)))
+                    offsets.append(offset)
+                    repeated = mode == "replayed-offset" and offset
+                    reply = dict(type="display_inputs", kind="private_inputs",
+                                 offset=0 if repeated else offset,
+                                 entries=[private_inputs[offset]])
+                    wire = json.dumps(reply, separators=(",", ":"))
+                    if mode == "exact-fit" or mode == "over-limit":
+                        wire = wire.ljust(32767 + (mode == "over-limit"))
+                    return wire
+
+                offered = windowed
+                if mode == "crossed-digest":
+                    offered = dict(windowed, private_inputs_window=dict(commitment, sha256="0" * 64))
+                with self.public_display_connection(journal, offered, answer) as (ready, read):
+                    self.assertEqual(ready["read_steps"], 1)
+                    self.assertEqual(read(newest["request"]), expected)
+                self.assertEqual(offsets, [0] if mode == "over-limit" else [0, 1])
+
+        demands = []
+        wanted = None
+
+        def fresh_windows(frame):
+            self.assertEqual(frame["request"], wanted)
+            self.assertEqual(frame["offset"], 0)
+            demands.append(frame["kind"])
+            return json.dumps(dict(type="display_inputs", kind="private_inputs",
+                                   offset=0, entries=private_inputs))
+
+        with self.public_display_connection(journal, windowed, fresh_windows) as (_, read):
+            for expected in (newest, older, newest):
+                wanted = expected["request"]
+                self.assertEqual(read(wanted), expected)
+        self.assertEqual(demands, ["private_inputs"] * 3)
+
+        for bad in (dict(windowed, private_inputs=private_inputs), dict(windowed, read_steps=0)):
+            self.assertEqual(self.public_display_exchange(journal, bad, []),
+                             [dict(type="error", code="unavailable")])
+
         extra = dict(seq=latest["seq"] + 1, private_input=annotation)
         unconsumed = self.public_display(journal,
             dict(setup, private_inputs=[*private_inputs, extra]), inputs, latest)
@@ -3320,7 +3431,7 @@ operator_nick = operator_{name}
         return [json.loads(line) for line in helper.stdout.splitlines()]
 
     @contextmanager
-    def public_display_connection(self, journal, setup):
+    def public_display_connection(self, journal, setup, window_reply=None):
         root = journal.parents[3]
         with subprocess.Popen(
             [str(self.display_reader), "--internal-history-v1", str(root / "state"),
@@ -3328,11 +3439,16 @@ operator_nick = operator_{name}
             cwd=root, env={"HOME": str(root)}, text=True,
         ) as helper:
             def exchange(frame):
-                helper.stdin.write(json.dumps(frame) + "\n")
-                helper.stdin.flush()
-                line = helper.stdout.readline()
-                self.assert_masked(line)
-                return json.loads(line)
+                wire = json.dumps(frame)
+                while True:
+                    helper.stdin.write(wire + "\n")
+                    helper.stdin.flush()
+                    line = helper.stdout.readline()
+                    self.assert_masked(line)
+                    reply = json.loads(line)
+                    if reply["type"] != "display_inputs_needed" or window_reply is None:
+                        return reply
+                    wire = window_reply(reply)
 
             try:
                 yield exchange(setup), exchange

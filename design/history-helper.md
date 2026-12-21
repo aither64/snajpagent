@@ -586,6 +586,25 @@ rechecks authority at every exchange. The reader rechecks its named
 sources and frozen proof, including anchors when the files grow. Only
 terminal validation returns rows or a paging cursor.
 
+A stepped display setup can replace a nonempty inline `managed_plain` or
+`private_inputs` inventory with `managed_plain_window` or
+`private_inputs_window`. Each replacement commits to `count` and
+`sha256`. Keep an empty managed list inline and leave an absent list
+absent. Hash ascending decimal sequence lines ending in LF. Each private
+line includes a colon and the existing input annotation digest, which
+the reader verifies against the matching journal text.
+
+During input reduction, `display_inputs_needed` echoes `session` and the
+exact `request` and gives the inventory `kind` and next entry `offset`.
+The caller sends `display_inputs` with that `kind` and `offset` and a
+nonempty array of consecutive inline `entries`. Fit complete entries in
+32 KiB including LF. Each new read starts at offset zero for each kind,
+including an Older request on a reused child. Continuation of the same
+read keeps the accumulated offsets. Each exchange charges input frames
+to the read slice. Only accepted journal work earns progress. Before returning a page, the
+reader verifies full consumption, both applicable commitments and all
+ordinary input and mask checks.
+
 A display child can reuse one masked, closed lead Newest projection after
 restaging and matching the complete journal cut and index for the identical
 request. It checks the current sources and rebuilds the reply and timer

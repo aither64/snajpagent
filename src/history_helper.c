@@ -3890,6 +3890,11 @@ run_protected(struct snag_store *store, const char *id)
 }
 
 #ifdef __linux__
+struct display_window_scope {
+    uint64_t count;
+    const char *sha256;
+};
+
 struct display_source {
     struct snag_config config;
     struct snag_auth_tokens login;
@@ -3899,6 +3904,7 @@ struct display_source {
     char revision[SNAG_AUTH_REVISION_MAX + 1u];
     const char *auth_path, *config_path;
     const json_t *room, *startup, *private_inputs, *managed_plain;
+    struct display_window_scope private_window, managed_window;
     struct snag_journal_cursor witness;
     struct snag_irc_conversation_target room_target;
     uint64_t initial;
@@ -3959,41 +3965,45 @@ display_room_setup(struct display_source *source)
 }
 
 static bool
-display_private_inputs_valid(const struct display_source *source)
+display_position(const json_t *entry, bool private, uint64_t *seq)
 {
-    const json_t *inputs = source->private_inputs;
-    if (!inputs) return true;
-    if (source->room || source->startup || !json_array_size(inputs)) return false;
-    uint64_t previous = source->initial;
+    if (private) {
+        return snag_json_exact_keys(entry, "seq private_input") &&
+            snag_json_integer_u64(entry, "seq", seq) == 0 &&
+            snag_json_exact_keys(json_object_get(entry, "private_input"), "visible_bytes literals");
+    }
+    json_int_t pos = json_integer_value(entry);
+    if (pos <= 0) return false;
+    *seq = (uint64_t)pos;
+    return true;
+}
+
+static bool
+display_positions_valid(const json_t *entries, bool private, uint64_t initial)
+{
+    if (!entries) return true;
+    if (!json_is_array(entries) || (private && !json_array_size(entries))) return false;
+    uint64_t previous = initial;
     size_t i;
-    const json_t *input;
-    json_array_foreach((json_t *)inputs, i, input) {
+    const json_t *entry;
+    json_array_foreach((json_t *)entries, i, entry) {
         uint64_t seq;
-        if (!snag_json_exact_keys(input, "seq private_input") ||
-            snag_json_integer_u64(input, "seq", &seq) < 0 || seq <= previous ||
-            !snag_json_exact_keys(json_object_get(input, "private_input"),
-                "visible_bytes literals"))
-            return false;
+        if (!display_position(entry, private, &seq) || seq <= previous) return false;
         previous = seq;
     }
     return true;
 }
 
 static bool
-display_managed_plain_valid(const struct display_source *source)
+display_window_scope(struct display_window_scope *scope, const json_t *value,
+    const json_t *inline_entries, bool stepped)
 {
-    const json_t *positions = source->managed_plain;
-    if (!positions) return true;
-    if (!json_is_array(positions)) return false;
-    uint64_t previous = source->initial;
-    size_t i;
-    const json_t *item;
-    json_array_foreach((json_t *)positions, i, item) {
-        json_int_t seq = json_integer_value(item);
-        if (seq <= 0 || (uint64_t)seq <= previous) return false;
-        previous = (uint64_t)seq;
-    }
-    return true;
+    if (!value) return true;
+    scope->sha256 = snag_json_bounded_string(json_object_get(value, "sha256"), SNAG_SHA256_HEX_LEN);
+    return stepped && !inline_entries && snag_json_exact_keys(value, "count sha256") &&
+        snag_json_integer_u64(value, "count", &scope->count) == 0 &&
+        scope->count && scope->count <= SNAG_HISTORY_SAFE_INTEGER &&
+        scope->sha256 && snag_hex_is_lower(scope->sha256, SNAG_SHA256_HEX_LEN);
 }
 
 static bool
@@ -4016,7 +4026,8 @@ display_source_open(struct display_source *source, const json_t *setup, const ch
         "config config_sha256 auth_dir auth_directory auth_revision_sha256 initial_seq";
     if (!snag_json_arg_keys(setup, fields,
             source->startup ? "timer_due read_steps" :
-                "room private_inputs managed_plain timer_due read_steps",
+                "room private_inputs managed_plain timer_due read_steps "
+                "private_inputs_window managed_plain_window",
             NULL, 0u) ||
         (source->read_steps && !number_is(setup, "read_steps", 1u)) ||
         (source->timer_due && (source->room || !number_is(setup, "timer_due", 1u))) ||
@@ -4027,8 +4038,13 @@ display_source_open(struct display_source *source, const json_t *setup, const ch
             !startup_valid(source->startup, &source->witness) :
             snag_json_integer_u64(setup, "initial_seq", &source->initial) < 0 ||
             !source->initial) ||
-        !display_private_inputs_valid(source) ||
-        !display_managed_plain_valid(source) ||
+        !display_window_scope(&source->private_window, json_object_get(setup,
+            "private_inputs_window"), source->private_inputs, source->read_steps) ||
+        !display_window_scope(&source->managed_window, json_object_get(setup,
+            "managed_plain_window"), source->managed_plain, source->read_steps) ||
+        (source->room && (source->private_inputs || source->private_window.count)) ||
+        !display_positions_valid(source->private_inputs, true, source->initial) ||
+        !display_positions_valid(source->managed_plain, false, source->initial) ||
         !path || path[0] != '/' || !digest || !snag_hex_is_lower(digest, SNAG_SHA256_HEX_LEN) ||
         !login_witness || !snag_hex_is_lower(login_witness, SNAG_SHA256_HEX_LEN) ||
         !source->auth_path || !read_protected_file(json_object_get(setup, "auth_directory"),
@@ -4085,11 +4101,24 @@ struct display_failed_direct {
     bool admitted;
 };
 
+struct display_window {
+    struct snag_sha256 digest;
+    json_t *entries;
+    uint64_t supplied, last;
+    size_t next;
+    bool verified;
+};
+
 struct display_page {
     const struct display_source *source;
     struct forward_history response;
     struct snag_secret_set masks;
-    size_t next_private_input, next_managed_plain;
+    struct display_window private_window, managed_window;
+    const char *session;
+    const json_t *window_request;
+    uint64_t window_through;
+    uint64_t next_private_input, next_managed_plain;
+    size_t window_bytes;
     struct display_failed_direct failed_direct;
     struct history_turn_timing timing;
     struct history_turn_activity activity;
@@ -4370,6 +4399,103 @@ display_input_digest(struct display_page *page, uint64_t seq,
     return 0;
 }
 
+/* A window request is part of this exchange. Only an accepted journal record
+ * or complete batch can advance the outer progress counters. */
+static int
+display_window_read(struct display_page *page, struct display_window *window,
+    const struct display_window_scope *scope, bool private)
+{
+    const char *kind = private ? "private_inputs" : "managed_plain";
+    struct snag_buf demand = {.max = SNAG_HISTORY_SETUP_BYTES};
+    json_t *request = json_pack("{s:s,s:s,s:O,s:s,s:I}", "type", "display_inputs_needed",
+        "session", page->session, "request", page->window_request, "kind", kind,
+        "offset", (json_int_t)window->supplied);
+    int rc = request ? json_dump_callback(request, append_json, &demand, JSON_COMPACT) : -1;
+    json_decref(request);
+    if (!rc) rc = snag_buf_putc(&demand, '\n');
+    if (!rc) rc = write_reply(&demand);
+    page->window_bytes += demand.len;
+    snag_buf_free(&demand);
+    if (rc < 0) return -1;
+
+    char line[SNAG_HISTORY_SETUP_BYTES];
+    size_t length;
+    int framed = read_line(line, sizeof(line), &length);
+    json_t *reply = framed == 1 ? json_loadb(line, length, JSON_REJECT_DUPLICATES, NULL) : NULL;
+    snag_secret_clear(line, sizeof(line));
+    if (framed == 1) page->window_bytes += length + 1u;
+    json_t *entries = json_object_get(reply, "entries");
+    uint64_t offset;
+    size_t count = json_array_size(entries);
+    uint64_t last = window->last ? window->last : page->source->initial;
+    bool valid = snag_json_exact_keys(reply, "type kind offset entries") &&
+        string_is(reply, "type", "display_inputs") && string_is(reply, "kind", kind) &&
+        snag_json_integer_u64(reply, "offset", &offset) == 0 && offset == window->supplied &&
+        count && count <= scope->count - window->supplied;
+    for (size_t i = 0u; valid && i < count; ++i) {
+        uint64_t seq;
+        valid = display_position(json_array_get(entries, i), private, &seq) &&
+            seq > last && seq <= page->window_through;
+        if (valid) last = seq;
+    }
+    if (valid) {
+        window->entries = json_incref(entries);
+        window->supplied += count;
+        window->last = last;
+        window->next = 0u;
+    }
+    json_decref(reply);
+    if (forward_timed_out(&page->response)) return snag_errno(ETIMEDOUT);
+    return valid ? 0 : snag_errno(EBADMSG);
+}
+
+static int
+display_input_entry(struct display_page *page, struct display_window *window,
+    const struct display_window_scope *scope, const json_t *inline_entries, uint64_t next,
+    bool private, const json_t **entry)
+{
+    if (!scope->count) {
+        *entry = json_array_get(inline_entries, (size_t)next);
+        return 0;
+    }
+    if (!window->entries && window->supplied < scope->count &&
+        display_window_read(page, window, scope, private) < 0)
+        return -1;
+    *entry = json_array_get(window->entries, window->next);
+    return 0;
+}
+
+static int
+display_window_consume(struct display_window *window, const struct display_window_scope *scope,
+    uint64_t seq, const char *private_sha)
+{
+    if (!window->entries) return 0;
+    char line[32u + SNAG_SHA256_HEX_LEN];
+    int length = private_sha ?
+        snprintf(line, sizeof(line), "%" PRIu64 ":%s\n", seq, private_sha) :
+        snprintf(line, sizeof(line), "%" PRIu64 "\n", seq);
+    snag_sha256_update(&window->digest, line, (size_t)length);
+    (void)json_array_set_new(window->entries, window->next++, json_null());
+    if (window->next != json_array_size(window->entries)) return 0;
+    json_decref(window->entries);
+    window->entries = NULL;
+    if (window->supplied == scope->count) {
+        char sha[SNAG_SHA256_HEX_LEN + 1u];
+        snag_sha256_final_hex(&window->digest, sha);
+        window->verified = !strcmp(sha, scope->sha256);
+        if (!window->verified) return snag_errno(EBADMSG);
+    }
+    return 0;
+}
+
+static bool
+display_window_complete(const struct display_window *window,
+    const struct display_window_scope *scope, const json_t *inline_entries, uint64_t consumed)
+{
+    return scope->count ? window->verified && consumed == scope->count :
+        consumed == json_array_size(inline_entries);
+}
+
 static int
 display_input(struct display_page *page, uint64_t seq, const struct snag_binary_record *record,
     const struct snag_binary_anchor *before, const json_t *data)
@@ -4382,21 +4508,31 @@ display_input(struct display_page *page, uint64_t seq, const struct snag_binary_
         (!page->input_seen && seq != page->source->initial) ||
         (page->input_seen && before->next_seq != seq))
         return snag_errno(ENOTSUP);
-    const json_t *entry = json_array_get(page->source->private_inputs, page->next_private_input);
+    const struct display_source *source = page->source;
+    const json_t *entry = NULL;
+    if (page->input_seen && display_input_entry(page, &page->private_window,
+        &source->private_window, source->private_inputs, page->next_private_input, true,
+        &entry) < 0)
+        return -1;
     uint64_t private_seq = (uint64_t)json_integer_value(json_object_get(entry, "seq"));
     if (entry && private_seq < seq) return snag_errno(ENOTSUP);
     const json_t *annotation = entry && private_seq == seq ?
         json_object_get(entry, "private_input") : NULL;
     bool native_plain = false;
-    if (page->source->managed_plain && page->input_seen) {
-        const json_t *position = json_array_get(page->source->managed_plain,
-            page->next_managed_plain);
+    if ((source->managed_plain || source->managed_window.count) && page->input_seen) {
+        const json_t *position;
+        if (display_input_entry(page, &page->managed_window, &source->managed_window,
+            source->managed_plain, page->next_managed_plain, false, &position) < 0)
+            return -1;
         uint64_t managed = (uint64_t)json_integer_value(position);
         if ((position && managed < seq) ||
             (annotation && (managed == seq || page->timer_scheduled)))
             return snag_errno(ENOTSUP);
         if (managed == seq) {
             ++page->next_managed_plain;
+            if (display_window_consume(&page->managed_window, &source->managed_window,
+                seq, NULL) < 0)
+                return -1;
         } else if (!annotation) {
             /* The qualified original writer cannot stage private input after this event. */
             if (!page->timer_scheduled || record->kind != SNAG_BINARY_INPUT_RECEIVED)
@@ -4415,6 +4551,9 @@ display_input(struct display_page *page, uint64_t seq, const struct snag_binary_
             return snag_errno(ENOTSUP);
         caption = (size_t)json_integer_value(json_object_get(annotation, "visible_bytes"));
         ++page->next_private_input;
+        if (display_window_consume(&page->private_window, &source->private_window,
+            seq, private_sha) < 0)
+            return -1;
     }
 
     if (!native_plain &&
@@ -5408,6 +5547,8 @@ display_read_close(struct display_read *read)
     if (!read) return;
     struct display_page *page = &read->page;
     json_decref(page->snapshot_input);
+    json_decref(page->private_window.entries);
+    json_decref(page->managed_window.entries);
     forward_clear(&page->response, FORWARD_OK);
     snag_secret_set_free(&page->masks);
     snag_protected_turn_close(&page->irc);
@@ -5435,7 +5576,8 @@ static bool
 display_slice_due(void *opaque)
 {
     const struct display_read *read = opaque;
-    return snag_monotonic_ms() >= read->slice;
+    return read->page.window_bytes >= SNAG_HISTORY_STAGE_BYTES ||
+        snag_monotonic_ms() >= read->slice;
 }
 
 static int
@@ -5447,7 +5589,8 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
     if (resuming && !json_equal(read->request, request)) {
         display_read_close(read);
         *retained = NULL;
-        return protected_hold("contradiction");
+        int written = protected_hold("contradiction");
+        return written ? written : source->private_window.count || source->managed_window.count;
     }
     if (!read) {
         read = calloc(1u, sizeof(*read));
@@ -5465,6 +5608,7 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
     struct display_page *page = &read->page;
     uint64_t now = snag_monotonic_ms();
     page->response.deadline = now + SNAG_FORWARD_TIMEOUT_MS;
+    page->window_bytes = 0u;
     read->slice = now + SNAG_HISTORY_SLICE_MS;
     page->response.secrets = page->masks.values ? &page->masks.wire : &baseline.wire;
     struct snag_binary_identity binary;
@@ -5486,6 +5630,9 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
     uint64_t future_due = 0u;
     const snag_file_info *source_stamp = transfer || failure || future_timer ? &stamp : NULL;
     bool stepped = source->read_steps && !transfer && !failure && !future_timer;
+    bool windowed = source->private_window.count || source->managed_window.count;
+    bool private = source->private_inputs || source->private_window.count;
+    bool managed = source->managed_plain || source->managed_window.count;
     uint64_t old_staged = read->staged, old_checked = read->checked;
     int rc;
     if (resuming) {
@@ -5502,14 +5649,15 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
     snag_sha256_init(&page->inputs);
     read->view.history_cancel = forward_timed_out;
     read->view.history_cancel_opaque = &page->response;
-    if ((json_object_get(request, "goal_field") && (!goal_field || !objective || transfer)) ||
+    if ((windowed && !stepped) ||
+        (json_object_get(request, "goal_field") && (!goal_field || !objective || transfer)) ||
         (goal_fields && (!stepped || objective || !display_goal_fields_valid(goal_fields))))
         goto done;
-    if (source->managed_plain && (transfer || failure || (!timer_wakes && !future_timer)))
+    if (managed && (transfer || failure || (!timer_wakes && !future_timer)))
         goto done;
     if (transfer) {
         const json_t *startup = json_object_get(request, "startup");
-        if (failure || source->room || source->private_inputs ||
+        if (failure || source->room || private ||
             !snapshot_request(request, true, &read->identity, &read->watermark) ||
             (source->startup ?
                 !json_equal(startup, source->startup) ||
@@ -5547,7 +5695,7 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
         ((page->timed || page->sampled) && page->before) || page->before > page->through ||
         ((!page->before || source->room) && page->through + 1u != read->watermark.next_seq) ||
         (goal && (page->before || page->timed || page->sampled || source->room ||
-            source->startup || source->private_inputs)) ||
+            source->startup || private)) ||
         (objective && !display_goal_selection(objective)))
         goto done;
     if (failure && (goal ||
@@ -5567,6 +5715,18 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
                 SNAG_SHA256_HEX_LEN ||
             !snapshot_source_before(store, id, &read->identity, read->watermark.offset, &stamp)))))
         goto done;
+    if (windowed) {
+        read->request = json_incref(request);
+        page->window_request = read->request;
+        page->session = id;
+        page->window_through = read->watermark.next_seq - 1u;
+        uint64_t available = page->window_through - source->initial;
+        if (source->private_window.count > available ||
+            source->managed_window.count > available - source->private_window.count)
+            goto done;
+        snag_sha256_init(&page->private_window.digest);
+        snag_sha256_init(&page->managed_window.digest);
+    }
     page->timer_due_valid = source->timer_due && page->timed && (timer_wakes || source->startup);
     if (timer_wakes || future_timer || page->timer_due_valid) {
         page->timers = malloc(sizeof(*page->timers));
@@ -5575,7 +5735,7 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
         page->timers->strings = json_object();
         if (!page->timers->strings) goto done;
     }
-    if (source->private_inputs || timer_wakes || future_timer) {
+    if (private || timer_wakes || future_timer) {
         if (snag_secret_set_limit(&page->masks, SNAG_WIRE_BODY_MAX) < 0 ||
             snag_secret_set_merge_until(&page->masks, &baseline, page->response.deadline,
                 NULL, 0u) < 0)
@@ -5612,8 +5772,9 @@ advance:
         rc = snag_history_scan_stage(read->scan, &read->watermark, SNAG_HISTORY_STAGE_BYTES,
             &read->staged);
     } while (!stepped && rc > 0 && !forward_timed_out(&page->response));
-    bool proved_newest = !rc && !source->startup && !source->room && !transfer && !goal &&
-        !failure && !future_timer && !page->before && snag_history_scan_index_verified(read->scan);
+    bool proved_newest = !rc && !windowed && !source->startup && !source->room && !transfer &&
+        !goal && !failure && !future_timer && !page->before &&
+        snag_history_scan_index_verified(read->scan);
     if (!resuming && proved_newest && newest->request && json_equal(newest->request, request)) {
         result = display_newest_reply(newest, id, request);
         goto publish;
@@ -5640,13 +5801,16 @@ advance:
         progressed = true;
         goto publish;
     }
+    if (rc < 0 && windowed && errno == EBADMSG) goto done;
     char actual_inputs[SNAG_SHA256_HEX_LEN + 1u];
     snag_sha256_final_hex(&page->inputs, actual_inputs);
     if (rc || !page->gateway_proved ||
         !(source->startup ? page->witness_verified : page->input_seen) ||
         (source->room && (!page->room.endpoint_seen || !page->summary[0])) ||
-        page->next_private_input != json_array_size(source->private_inputs) ||
-        page->next_managed_plain != json_array_size(source->managed_plain) ||
+        !display_window_complete(&page->private_window, &source->private_window,
+            source->private_inputs, page->next_private_input) ||
+        !display_window_complete(&page->managed_window, &source->managed_window,
+            source->managed_plain, page->next_managed_plain) ||
         strcmp(input_sha, actual_inputs) || page->boundary.next_seq != page->through + 1u ||
         (page->timers && page->timers->pending_input)) {
         hold = forward_timed_out(&page->response) ? "limit" : "unsupported";
@@ -5719,7 +5883,7 @@ done:
     }
     int written = hold ? protected_hold(hold) : write_reply(&reply);
     snag_buf_free(&reply);
-    return written;
+    return written ? written : hold && windowed;
 }
 
 static int
