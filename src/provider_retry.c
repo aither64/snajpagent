@@ -94,6 +94,13 @@ snag_provider_refusal(const char *name)
     return lookup_error(name)->refusal;
 }
 
+enum snag_failure_kind
+snag_provider_temporary_failure_kind(const char *name)
+{
+    const struct error_alias *alias = lookup_error(name);
+    return alias->short_retry ? alias->kind : SNAG_FAILURE_OTHER;
+}
+
 bool
 snag_provider_http_status_retryable(long status)
 {
@@ -569,7 +576,8 @@ gateway_rejection_can_repeat(const struct app_state *app,
         app->protected_turn.checked_dispatches == cycle && !retry_count &&
         failure->complete_rejection && (failure->code[0] || failure->type[0]) &&
         classified.transport_retry &&
-        (classified.kind == SNAG_FAILURE_OVERLOADED || classified.kind == SNAG_FAILURE_TRANSIENT) &&
+        (failure->rejection_kind == SNAG_FAILURE_OVERLOADED ||
+            failure->rejection_kind == SNAG_FAILURE_TRANSIENT) &&
         !failure->new_input && !failure->retry_unsafe &&
         failure->output_correction == SNAG_OUTPUT_CORRECTION_NONE &&
         !app->stream_item_seen && !app->partial_count && !graph->count;
@@ -626,7 +634,7 @@ snag_app_recover_call(struct app_state *app, struct turn_retry *retry, const cha
     }
     bool gateway_rejection = !selected.provider && gateway_primary &&
         gateway_rejection_can_repeat(app, failure, graph, classified, cycle, retry_count) &&
-        reserve_retry(app, retry, kind, true);
+        reserve_retry(app, retry, failure->rejection_kind, true);
     enum snag_call_action action = selected.provider ? SNAG_CALL_FALLBACK :
         gateway_rejection ? SNAG_CALL_REPEAT :
         choose_action(app, retry, failure, kind, graph, can_refit);

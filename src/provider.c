@@ -958,7 +958,7 @@ classify_non2xx(struct provider_ctx *ctx, char *error, size_t error_size)
         ctx->error_body.data, ctx->error_body.len, SNAG_WIRE_BODY_MAX, NULL, 0u);
     if (snag_provider_failure_from_json(failure, &ctx->provider_failure) < 0)
         memset(&ctx->provider_failure, 0, sizeof(ctx->provider_failure));
-    else if (ctx->provider_failure.temporary_rejection &&
+    else if (ctx->provider_failure.rejection_kind != SNAG_FAILURE_OTHER &&
         snag_json_exact_keys(failure, "error") &&
         json_is_object(json_object_get(failure, "error"))) {
         ctx->provider_failure.complete_rejection = true;
@@ -1673,8 +1673,13 @@ provider_request_setup(struct provider_ctx *ctx, const struct snag_credential *c
     char request_line[SNAG_CONFIG_URL_MAX + 96u];
     const char *endpoint;
     bool has_body = request != NULL;
+    bool dispatch_guard = snag_provider_dispatch_guard_available();
     int written;
 
+    if (!dispatch_guard && has_body && ctx->transport && ctx->transport->subscription_current) {
+        return snag_fail(error, error_size, ENOTSUP,
+            "Protected subscription Direct requires libcurl 7.80 or later");
+    }
     ctx->accept = accept;
     ctx->has_body = has_body;
     if (ctx->protection_in && snag_secret_set_merge(&ctx->secrets, ctx->protection_in,
@@ -1706,7 +1711,7 @@ provider_request_setup(struct provider_ctx *ctx, const struct snag_credential *c
     if (!ctx->curl)
         return snag_fail(error, error_size, ENOMEM, "libcurl easy handle could not initialize");
 #if LIBCURL_VERSION_NUM >= 0x075000
-    if (snag_provider_dispatch_guard_available() &&
+    if (dispatch_guard &&
         (curl_easy_setopt(ctx->curl, CURLOPT_PREREQFUNCTION, request_prerequisite) != CURLE_OK ||
             curl_easy_setopt(ctx->curl, CURLOPT_PREREQDATA, ctx) != CURLE_OK ||
             curl_easy_setopt(ctx->curl, CURLOPT_SOCKOPTFUNCTION, request_socket_options) !=

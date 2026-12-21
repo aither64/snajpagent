@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "responses.h"
 #include "config.h"
-#include "provider_retry.h"
 
 #include <errno.h>
 #include <stdarg.h>
@@ -71,8 +70,8 @@ record_diagnostic(struct snag_responses_stream *stream, const struct snag_sse_re
 
 /* Keep ordinary diagnostics and retry classification separate from the
  * stronger evidence required to repeat a managed rejection. */
-static bool
-temporary_rejection_facts(const json_t *root, const json_t *response, const json_t *error,
+static enum snag_failure_kind
+temporary_rejection_kind(const json_t *root, const json_t *response, const json_t *error,
     struct snag_provider_failure *failure)
 {
     const json_t *type = json_object_get(error, "type");
@@ -85,8 +84,8 @@ temporary_rejection_facts(const json_t *root, const json_t *response, const json
         json_object_get(response, "code"), json_object_get(response, "reason"),
         json_object_get(root, "error_type"), json_object_get(response, "error_type")
     };
-    bool named = false;
-    bool temporary = true;
+    enum snag_failure_kind kind = SNAG_FAILURE_OTHER;
+    bool consistent = true;
     for (size_t i = 0u; i < sizeof(fields) / sizeof(fields[0]); ++i) {
         if (!fields[i] || json_is_null(fields[i])) continue;
         const char *name = snag_json_bounded_string(fields[i], 63u);
@@ -94,10 +93,13 @@ temporary_rejection_facts(const json_t *root, const json_t *response, const json
             !snag_provider_refusal(failure->type)) {
             (void)snag_strcpy(failure->type, sizeof(failure->type), name);
         }
-        if (!name || !snag_provider_failure_retryable(0, name, NULL)) temporary = false;
-        named = true;
+        enum snag_failure_kind fact = snag_provider_temporary_failure_kind(name);
+        if (fact == SNAG_FAILURE_OTHER || (kind != SNAG_FAILURE_OTHER && kind != fact)) {
+            consistent = false;
+        }
+        kind = fact;
     }
-    return named && temporary;
+    return consistent ? kind : SNAG_FAILURE_OTHER;
 }
 
 int
@@ -173,7 +175,7 @@ snag_provider_failure_from_json(const json_t *root, struct snag_provider_failure
         if (snag_json_merge_limit(object, failure_requested_keys[i], SNAG_CONFIG_TOKEN_LIMIT_MAX,
                 &failure->requested_input_tokens) < 0)
             return -1;
-    failure->temporary_rejection = temporary_rejection_facts(root, response, object, failure);
+    failure->rejection_kind = temporary_rejection_kind(root, response, object, failure);
     /* Capacity aliases must not erase an explicit policy rejection. */
     bool policy = snag_provider_failure_classify(failure).kind == SNAG_FAILURE_POLICY;
     if (!policy && ((typed && !strcmp(typed, "context_length_exceeded")) ||
@@ -1086,7 +1088,8 @@ handle_provider_failure(struct snag_responses_stream *stream, const json_t *root
         json_is_object(nested) && (!incomplete || json_is_null(incomplete)) &&
         snag_string_in(status, "failed") && response_id &&
         !strcmp(response_id, stream->response_id);
-    failure->complete_rejection = failure->temporary_rejection && !stream->item_count &&
+    failure->complete_rejection = failure->rejection_kind != SNAG_FAILURE_OTHER &&
+        !stream->item_count &&
         !stream->observed_auxiliary_output && !stream->retry_unsafe &&
         !json_object_get(root, "response_id") && !json_object_get(root, "output") &&
         (request_error || response_error);

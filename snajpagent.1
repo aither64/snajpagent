@@ -8482,8 +8482,10 @@ Transport retries can restart a request containing only private reasoning:
 the unfinished reasoning is discarded before the next attempt. Delivered text,
 tool activity, unknown events and incomplete SSE records prevent that replay.
 With automatic retry enabled, managed teams can reconnect to the primary
-gateway if the connection drops before output begins. Reconnecting and retrying
-a temporary gateway rejection require a build with libcurl 7.80 or later.
+gateway if the connection drops before output begins.
+Protected subscription Direct, managed gateway reconnects and retries after
+temporary gateway rejections require libcurl 7.80 or later. This minimum applies
+to both the build headers and the linked library.
 If the gateway reports a temporary rejection, Snajpagent can wait and retry the
 pending request on the same route. Completed tools keep their results and run
 only once. You can interrupt the wait.
