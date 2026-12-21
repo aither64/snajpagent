@@ -2020,6 +2020,7 @@ chat_send_chunk(struct snag_irc_core *irc, struct irc_conn *sender, struct irc_c
         sender->accepted_nick, clean, channel && channel->op, false, true);
     send->event.echo_expected = route->kind == SNAG_IRC_CHANNEL &&
         (irc->hosting || sender->cap_catchup);
+    send->event.receipt_expected = irc->hosting || send->await_receipt;
     send->event.routed = true;
     send->event.route = *route;
     send->event.route.direction = SNAG_IRC_OUTGOING;

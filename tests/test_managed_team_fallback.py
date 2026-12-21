@@ -30,7 +30,9 @@ from store_history import READER, journal_frames, read_boundary, read_events
 from test_history_helper import ProtectedHistoryTests, event_timestamp
 from test_history_snapshot import digest, private_digest
 from test_managed_irc import RELEASE, RELEASED
-from test_managed_team_irc import CLIENT, HOST, RUN, RUNNING, ManagedTeamIRCTests, command
+from test_managed_team_irc import (
+    ACTIVATE, ACTIVATED, CLIENT, HOST, RUN, RUNNING, ManagedTeamIRCTests, command, offer_pair,
+)
 from test_provider_https import event, response, tool_response
 from test_session_view import BINARY, View, connect, exact
 
@@ -1420,6 +1422,186 @@ operator_nick = operator_{name}
 
     def test_update_interrupt_closes_foreground_command(self):
         self.check_update_interrupt_command(yielded=False)
+
+    def test_update_interrupt_holds_room_send_until_exact_ack(self):
+        self.check_update_room_send_receipts("acknowledged")
+
+    def test_update_stays_held_on_uncertain_room_send(self):
+        self.check_update_room_send_receipts("uncertain")
+
+    def test_update_stays_held_on_stock_member_room_write(self):
+        self.check_update_room_send_receipts("written")
+
+    def test_update_accepts_hosted_room_send_receipt(self):
+        self.check_update_room_send_receipts("hosted")
+
+    def check_update_room_send_receipts(self, outcome):
+        hosted = outcome == "hosted"
+        labeled = outcome in ("acknowledged", "uncertain")
+        bodies = ("First synthetic Room delivery", "Second synthetic Room delivery")
+        written, wrong_ack_processed = threading.Event(), threading.Event()
+        frames = []
+        transport = []
+
+        def attach_with_receipt(lead, member, host_transfer, client_transfer):
+            host, server = self.pair()
+            client, peer = self.pair()
+            operator = self.pair()
+            stop = threading.Event()
+            transport.append(peer)
+
+            def bridge():
+                # The native fixture host supplies Room custody and true
+                # delivery. Only the fixture negotiates and withholds the
+                # otherwise standard labeled-response ACK on the agent link.
+                buffers = {server: bytearray(), peer: bytearray()}
+                while not stop.is_set():
+                    readable, _, _ = select.select([server, peer], [], [], .05)
+                    for source in readable:
+                        chunk = source.recv(65536)
+                        if not chunk:
+                            return
+                        pending = buffers[source]
+                        pending.extend(chunk)
+                        while (end := pending.find(b"\r\n")) >= 0:
+                            line = bytes(pending[:end])
+                            del pending[:end + 2]
+                            if source is server:
+                                if labeled and (b" CAP * LS :" in line or b" CAP * ACK :" in line):
+                                    line += b" labeled-response"
+                                peer.sendall(line + b"\r\n")
+                            else:
+                                if labeled and line.startswith(b"CAP REQ :"):
+                                    line = line.replace(b" labeled-response", b"")
+                                if line == b"PONG :update-receipt-fixture":
+                                    wrong_ack_processed.set()
+                                    continue
+                                if any(body.encode() in line for body in bodies):
+                                    frames.append(line)
+                                    if len(frames) == len(bodies):
+                                        written.set()
+                                server.sendall(line + b"\r\n")
+
+            relay = threading.Thread(target=bridge)
+            relay.start()
+
+            def close_relay():
+                stop.set()
+                relay.join(2)
+                self.assertFalse(relay.is_alive())
+
+            self.addCleanup(close_relay)
+            for owner, side, transfer, sockets in (
+                    (lead, HOST, host_transfer, (host, operator[0])),
+                    (member, CLIENT, client_transfer, (client, operator[1]))):
+                offer_pair(self, owner, side, transfer, sockets)
+                command(self, owner, ACTIVATE, side, transfer, ACTIVATED)
+            self.joined_room(member)
+
+        with patch.object(self, "attach", attach_with_receipt):
+            lead, member, _, _ = self.start_fixed_primary(None)
+        sender, recipient = (lead, member) if hosted else (member, lead)
+        view, journal, *_ = sender
+        with closing(View(journal.parent)) as observer:
+            joined = observer.until("state", lambda row: any(
+                channel["joined"] and channel["route"]["identity"] == "agent"
+                for channel in row["state"]["channels"]))["state"]
+        route = next(row["route"] for row in joined["channels"]
+                     if row["joined"] and row["route"]["identity"] == "agent")
+        allowed, provider_open = threading.Event(), threading.Event()
+        self.addCleanup(allowed.set)
+        calls = sum(path == GATEWAY_PATH for path, _ in self.server.calls)
+
+        def respond(count):
+            if count == calls + 1:
+                provider_open.set()
+                self.assertTrue(allowed.wait(8))
+                return tool_response(count, name="irc_send",
+                    arguments={"destination": "channel:" + route["conversation"], "text": "\n".join(bodies)})
+            return response(text="Synthetic Room follow-up")
+
+        self.server.runtime_response = respond
+        receipt = view.result(view.submit("Run one synthetic Room delivery"))
+        self.assertEqual(receipt["status"], "committed")
+        self.assertTrue(provider_open.wait(5))
+        active = view.until("state", lambda row: row["state"]["active"])["state"]
+        view.close()
+        drain, scope = self.reserve_update_interrupt(journal)
+        with closing(drain):
+            allowed.set()
+            labels = []
+            if not hosted:
+                self.assertTrue(written.wait(5))
+            if labeled:
+                for frame in frames:
+                    label = re.fullmatch(rb"@label=([a-f0-9]{32}) PRIVMSG #team :.+", frame)
+                    self.assertIsNotNone(label, frames)
+                    labels.append(label[1])
+                drain.send(type="interrupt_update", **scope, turn_id=active["active_turn_id"],
+                           goal_set_revision=active["goal_set_revision"])
+                self.assertEqual(drain.receive()["type"], "error")
+
+            with closing(View(journal.parent)) as observer:
+                self.idle_after_terminal(observer, journal, receipt)
+                self.assert_snapshot_ready(sender, "ok" if hosted else "busy")
+                for body in bodies:
+                    self.room_message(recipient, body)
+                if labeled:
+                    self.check_labeled_room_receipts(
+                        sender, observer, transport[0], labels, bodies, outcome, wrong_ack_processed)
+                records = [row for row in read_events(journal) if row["seq"] > receipt["seq"]]
+                self.assertEqual([row["data"]["result"]["status"] for row in records
+                                  if row["type"] == "tool_finished"], ["succeeded"])
+                self.assertFalse(any(row["type"] in ("goal_paused", "turn_cancel_requested")
+                                     for row in records))
+                pending = [row["data"]["text"] for row in records if row["type"] == "irc_event_v2" and
+                           row["data"]["routing"]["state"] == "pending"]
+                self.assertEqual(pending, list(bodies))
+                if hosted:
+                    acknowledged = [row["data"]["text"] for row in records if row["type"] == "irc_event_v2" and
+                                    row["data"]["routing"]["state"] == "acknowledged"]
+                    self.assertEqual(acknowledged, list(bodies))
+                else:
+                    unconfirmed = [row["data"]["text"] for row in records if row["type"] == "irc_event_v2" and
+                                   row["data"]["routing"]["state"] == "written"]
+                    self.assertEqual(unconfirmed, list(bodies))
+                    self.assertEqual(len(frames), len(bodies))
+        later, _ = self.reserve_update_interrupt(journal)
+        with closing(later):
+            self.assert_snapshot_ready(sender, "ok" if outcome in ("hosted", "acknowledged") else "busy")
+            self.assertEqual(sum(path == GATEWAY_PATH for path, _ in self.server.calls), calls + 2)
+
+    def check_labeled_room_receipts(
+            self, sender, observer, stream, labels, bodies, outcome, wrong_ack_processed):
+        def wait_receipt(label, status):
+            observer.until("state", lambda state: any(
+                node["type"] == "irc_event_v2" and node["seq"] <= state["state"]["seq"] and
+                node["data"]["routing"]["state"] == status and
+                node["data"]["routing"]["send_id"] == label.decode()
+                for node in read_events(sender[1])))
+
+        stream.sendall(b"@label=" + uuid.uuid4().hex.encode() + b" :fixture ACK\r\n"
+                       b"PING :update-receipt-fixture\r\n")
+        self.assertTrue(wrong_ack_processed.wait(5))
+        send_ids = {label.decode() for label in labels}
+        self.assertFalse(any(row["type"] == "irc_event_v2" and
+                             row["data"]["routing"]["send_id"] in send_ids and
+                             row["data"]["routing"]["state"] == "acknowledged"
+                             for row in read_events(sender[1])))
+        self.assert_snapshot_ready(sender, "busy")
+        stream.sendall(b"@label=" + labels[0] + b" :fixture ACK\r\n")
+        wait_receipt(labels[0], "acknowledged")
+        self.assert_snapshot_ready(sender, "busy")
+        if outcome == "uncertain":
+            # Two echoes in one labeled response do not identify
+            # a unique final server body.
+            echo = b"@batch=receipt :peer!u@fixture PRIVMSG #team :" + bodies[1].encode() + b"\r\n"
+            stream.sendall(b"@label=" + labels[1] + b" :fixture BATCH +receipt labeled-response\r\n"
+                           + echo + echo + b":fixture BATCH -receipt\r\n")
+        else:
+            stream.sendall(b"@label=" + labels[1] + b" :fixture ACK\r\n")
+        wait_receipt(labels[1], outcome)
+        self.assert_snapshot_ready(sender, "busy" if outcome == "uncertain" else "ok")
 
     def test_update_interrupt_pauses_idle_goals_after_natural_close(self):
         lead, _, _, _ = self.start_fixed_primary(None)
