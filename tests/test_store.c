@@ -1204,7 +1204,7 @@ test_native_history_observe(struct snag_store *store, const char *cwd)
 
 struct scan_record_count {
     uint64_t next;
-    bool cancel;
+    bool cancel, stop;
 };
 
 static bool
@@ -1226,7 +1226,16 @@ count_scan_record(void *opaque, const struct snag_binary_record *record, uint64_
         after->next_seq == seq + 1u);
     if (count->cancel) return snag_errno(ECANCELED);
     ++count->next;
-    return 0;
+    return count->stop ? SNAG_JOURNAL_STOP_AFTER : 0;
+}
+
+static int
+count_raw_scan_record(void *opaque, const struct snag_binary_record *record, uint64_t seq,
+    const struct snag_binary_cursor *before, const struct snag_binary_cursor *after,
+    const char *type, json_t *data)
+{
+    assert(!type && !data);
+    return count_scan_record(opaque, record, seq, before, after, type, data);
 }
 
 static void
@@ -1280,6 +1289,31 @@ test_sequential_history_scan(struct snag_store *store, const char *cwd)
     snag_history_scan_set_yield(scan, NULL, NULL);
     rc = snag_history_scan_records(scan, 4096u, count_scan_record, &count, &checked);
     assert(rc == 1 && checked > 0u && checked < staged);
+    struct snag_binary_cursor probe = {0};
+    struct scan_record_count raw = {.next = 1u};
+    size_t remaining = 1u;
+    assert(checked > 5u);
+    assert(snag_history_scan_prefix(scan, &probe, checked + 1u, 4096u, &remaining,
+        count_raw_scan_record, &raw) < 0 && errno == EINVAL);
+    assert(snag_history_scan_prefix(scan, &probe, 5u, 4096u, &remaining,
+        count_raw_scan_record, &raw) == 1 && probe.next_seq == 1u && raw.next == 1u);
+
+    remaining = 4096u;
+    raw.stop = true;
+    assert(snag_history_scan_prefix(scan, &probe, 5u, 4096u, &remaining,
+        count_raw_scan_record, &raw) == 1 && probe.next_seq == 2u && raw.next == 2u);
+    size_t reserved = remaining;
+    assert(reserved < 4096u);
+    raw.stop = false;
+    raw.cancel = true;
+    assert(snag_history_scan_prefix(scan, &probe, 5u, 4096u, &remaining,
+        count_raw_scan_record, &raw) < 0 && errno == ECANCELED);
+    assert(probe.next_seq == 2u && remaining == reserved);
+    raw.cancel = false;
+    assert(!snag_history_scan_prefix(scan, &probe, 5u, 4096u, &remaining,
+        count_raw_scan_record, &raw));
+    assert(probe.next_seq == 5u && raw.next == 5u && remaining < reserved);
+
     while (rc > 0) {
         rc = snag_history_scan_records(scan, 4096u, count_scan_record, &count, &checked);
     }

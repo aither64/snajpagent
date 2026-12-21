@@ -882,6 +882,17 @@ page. Newest can request both strict final proof and timing. Older and
 stopped reads keep their existing wire contract. Timing supplies no
 action authority.
 
+
+For a Room page the first eligible journal occurrence of a stream and
+sequence owns the row. The display reader remembers the current stream's
+verified high sequence and uses a separate verified prefix cursor when an
+older or switched-stream key could already have occurred. Older's exclusive
+event boundary excludes later rows from that lookup. A stepped Room child
+can also report `room_checked` in its empty `protected_progress`. It counts
+proved earlier records while the main cursor stays at the candidate. A
+probe can advance this counter below `checked` after staging reaches the
+request watermark. Rows stay private until the final proof.
+
 ### Selected conversation session timing
 
 An adapter paired with the exact supporting reader can request integer

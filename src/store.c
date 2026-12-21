@@ -5875,7 +5875,7 @@ struct snag_history_scan {
     struct snag_session *view;
     struct snag_binary_session *pending;
     struct snag_journal_cursor target, frozen;
-    struct snag_binary_cursor cursor;
+    struct snag_binary_cursor first, cursor;
     int index_fd;
     struct history_index_comparison comparison;
     struct history_scan_yield yield;
@@ -5936,8 +5936,9 @@ snag_history_scan_open(struct snag_store *store, struct snag_session *view, cons
         errno = saved;
         return NULL;
     }
-    scan->cursor = (struct snag_binary_cursor){.before = scan->pending->boundary,
+    scan->first = (struct snag_binary_cursor){.before = scan->pending->boundary,
         .next_seq = 1u, .record_offset = SNAG_BINARY_BATCH_HEADER_SIZE};
+    scan->cursor = scan->first;
     *identity = scan->pending->identity;
     return scan;
 }
@@ -6456,6 +6457,7 @@ struct native_history_cut {
     struct snag_binary_host_source **host;
     const struct history_scan_yield *yield;
     uint64_t first;
+    bool raw;
 };
 
 static bool
@@ -6483,7 +6485,7 @@ native_history_cut_visit(void *opaque, const struct snag_binary_record *record, 
     json_t *data = NULL;
     /* The projection receipt stays at its physical position.
      * Checkpoint markers and required records use the same projector. */
-    int projected = record->kind == SNAG_BINARY_PUBLIC_PROJECTION ? 1 :
+    int projected = cut->raw || record->kind == SNAG_BINARY_PUBLIC_PROJECTION ? 1 :
         native_history_project(history, record, sequence, cut->host, &type, &data);
     if (projected < 0) return -1;
     if (!projected) {
@@ -6503,44 +6505,69 @@ native_history_cut_visit(void *opaque, const struct snag_binary_record *record, 
     if (rc < 0) return -1;
     cut->accepted = *after;
     history->remaining -= bytes;
-    return history->remaining ? 0 : 1;
+    return rc == SNAG_JOURNAL_STOP_AFTER || !history->remaining ? 1 : 0;
 }
 
-int
-snag_history_scan_records(struct snag_history_scan *scan, size_t budget,
-    snag_history_record_fn visit, void *opaque, uint64_t *checked)
+static int
+history_scan_cut(struct snag_history_scan *scan, struct snag_binary_cursor *cursor,
+    uint64_t end, size_t limit, size_t *remaining, bool raw, snag_history_record_fn visit,
+    void *opaque)
 {
+    if (!*remaining && limit) return cursor->next_seq == end ? 0 : 1;
     /* Reuse exact host source tuples within this verified forward scan step. */
     struct snag_binary_host_source *host = NULL;
-    struct native_history_cut cut = {.history.remaining = budget, .accepted = scan->cursor,
-        .visit = visit, .opaque = opaque, .budget = budget,
+    struct native_history_cut cut = {.history.remaining = *remaining, .accepted = *cursor,
+        .visit = visit, .opaque = opaque, .budget = limit, .raw = raw,
         .host = scan->sequential ? &host : NULL, .yield = &scan->yield,
-        .first = scan->cursor.next_seq};
+        .first = cursor->next_seq};
     int rc = native_history_pin(scan->view, &cut.history);
     if (!rc) {
-        struct snag_binary_cursor work = scan->cursor;
+        struct snag_binary_cursor work = *cursor;
         if (scan->sequential) {
-            rc = snag_binary_cursor_read(cut.history.fd, &cut.history.through,
-                cut.history.through.next_seq, &work, native_history_cut_visit,
-                native_history_cut_cancelled, &cut);
+            rc = snag_binary_cursor_read(cut.history.fd, &cut.history.through, end, &work,
+                native_history_cut_visit, native_history_cut_cancelled, &cut);
         } else {
             rc = snag_binary_checkpoint_query_cursor_read(cut.history.fd, cut.history.index_fd,
-                &cut.history.through, &cut.history.available, &cut.history.frontier,
-                cut.history.through.next_seq, &work, native_history_cut_visit,
-                native_history_cut_cancelled, &cut);
+                &cut.history.through, &cut.history.available, &cut.history.frontier, end, &work,
+                native_history_cut_visit, native_history_cut_cancelled, &cut);
         }
-        if (rc > 0 && cut.accepted.next_seq == scan->cursor.next_seq)
+        if (rc > 0 && cut.accepted.next_seq == cursor->next_seq && *remaining == limit)
             rc = snag_errno(E2BIG);
     }
     int saved = errno;
     snag_binary_host_source_release(host);
     errno = saved;
     if (native_history_done(&cut.history, rc) < 0) return -1;
-    /* The low-level callback's 1 always consumes its record. If the record
-     * exceeded the remaining budget, resume at our previous accepted cut. */
-    scan->cursor = cut.accepted;
-    *checked = scan->cursor.next_seq - 1u;
-    return scan->cursor.next_seq == cut.history.through.next_seq ? 0 : 1;
+    /* A low-level stop consumes its record. Adopt only the accepted cut. */
+    *cursor = cut.accepted;
+    *remaining = cut.history.remaining;
+    return cursor->next_seq == end ? 0 : 1;
+}
+
+int
+snag_history_scan_records_budgeted(struct snag_history_scan *scan, size_t limit, size_t *remaining,
+    snag_history_record_fn visit, void *opaque, uint64_t *checked)
+{
+    int rc = history_scan_cut(
+        scan, &scan->cursor, scan->view->next_seq, limit, remaining, false, visit, opaque);
+    if (rc >= 0) *checked = scan->cursor.next_seq - 1u;
+    return rc;
+}
+
+int
+snag_history_scan_records(struct snag_history_scan *scan, size_t budget,
+    snag_history_record_fn visit, void *opaque, uint64_t *checked)
+{
+    return snag_history_scan_records_budgeted(scan, budget, &budget, visit, opaque, checked);
+}
+
+int
+snag_history_scan_prefix(struct snag_history_scan *scan, struct snag_binary_cursor *cursor,
+    uint64_t end, size_t limit, size_t *remaining, snag_history_record_fn visit, void *opaque)
+{
+    if (!end || end >= scan->cursor.next_seq) return snag_errno(EINVAL);
+    if (!cursor->next_seq) *cursor = scan->first;
+    return history_scan_cut(scan, cursor, end, limit, remaining, true, visit, opaque);
 }
 
 static int
