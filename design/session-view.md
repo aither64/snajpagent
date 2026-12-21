@@ -376,9 +376,17 @@ A policy-enabled managed Solo or fixed gateway Full lead can keep its live
 protection after a checked provider failure with no partial output. The durable
 close drops the failed turn's input and response state and retains accumulated
 masks. A new scoped Direct must prove its own input before automatic goal
-maintenance can use it. The failed turn has no projection receipt. The sealed
-prefix ends before that gap even when later turns earn their own receipts.
-Protected revisions and Resume still require complete coverage.
+maintenance can use it. A failure without a projection interrupts contiguous
+coverage even when later turns earn their own receipts.
+
+The strict reader recognizes a verified Full provider failure only with the
+existing v4 receipt at the next sequence. It checks the entire prefix and the
+receipt's origin, rows and bound. A later lead Submit uses its plain masked
+row and original request. A shared Room input uses the IRC admission
+sequence and may produce an empty group. A failed group has no final
+answer and cannot be transferred in a role snapshot. The separate passive
+failed-Direct lookup retains the original event sequence when the exact
+adjacent receipt is present.
 
 With the same capability, once the owner commits the cancellation and records
 the matching turn interruption, a controller can submit new input to that same

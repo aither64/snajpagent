@@ -308,6 +308,7 @@ start_response(struct snag_protected_turn *turn, uint64_t seq, const json_t *dat
     turn->final[0] = '\0';
     turn->final_row = 0u;
     turn->cycle = cycle;
+    turn->provider_failed = false;
     turn->sampled = turn->response_open = true;
     return 0;
 }
@@ -414,6 +415,7 @@ end_response(struct snag_protected_turn *turn, uint64_t seq, const char *type, c
         }
     }
     if (ordinal < json_array_size(turn->fragments)) return snag_errno(EBADMSG);
+    if (ordinal || partial) turn->failure_unsafe = true;
     json_decref(turn->fragments);
     turn->fragments = NULL;
     turn->response_open = false;
@@ -470,6 +472,8 @@ empty_failed_response(struct snag_protected_turn *turn, uint64_t seq, const char
         }
     }
     turn->response_open = false;
+    turn->provider_failed = !strcmp(type, "response_failed") &&
+        json_is_array(json_object_get(data, "partial_public"));
     return 0;
 }
 
@@ -479,6 +483,7 @@ fallback_reset(struct snag_protected_turn *turn)
     json_decref(turn->fallback);
     turn->fallback = NULL;
     turn->fallback_dispatched = false;
+    turn->provider_failed = false;
 }
 
 static int
@@ -496,6 +501,7 @@ fallback_started(struct snag_protected_turn *turn, uint64_t seq, const json_t *d
     }
     turn->fallback = json_incref((json_t *)data);
     turn->fallback_failure = 0u;
+    turn->provider_failed = false;
     return 0;
 }
 
@@ -602,12 +608,33 @@ close_turn(struct snag_protected_turn *turn, uint64_t seq, const char *type, con
 }
 
 int
+snag_protected_turn_fail(struct snag_protected_turn *turn, uint64_t seq, const json_t *data)
+{
+    if (turn->outcome || !same(data, "class", "provider") || !turn->provider_failed ||
+        turn->failure_unsafe || !snag_string_in(turn->kind, "direct") || turn->cancelled ||
+        turn->direct_subscription || same(turn->primary, "provider", "codex") ||
+        (!turn->primary_response && !turn->fallback_dispatched) ||
+        (turn->fallback && !turn->fallback_dispatched) || turn->unsettled_process ||
+        turn->final[0] || turn->response_open || turn->compact[0] ||
+        json_object_size(turn->calls) || json_object_size(turn->steers) ||
+        !same(data, "turn_id", turn->turn) ||
+        (!turn->input_irc && turn->last_irc_input >= turn->input_seq))
+        return snag_errno(ENOTSUP);
+    turn->outcome = "turn_failed";
+    turn->last_close = seq;
+    return 0;
+}
+
+int
 snag_protected_turn_event(struct snag_protected_turn *turn, uint64_t seq, const char *type,
     const json_t *data)
 {
     if (turn->outcome) return snag_errno(ENOTSUP);
-    if (snag_string_in(type, "compaction_started compaction_interrupted compaction_completed"))
+    if (snag_string_in(type, "compaction_started compaction_interrupted compaction_completed")) {
+        turn->provider_failed = false;
+        if (turn->start) turn->failure_unsafe = true;
         return compact_event(turn, seq, type, data);
+    }
     if (!strcmp(type, "session_forked")) {
         if (seq != 2u || turn->last_close) return snag_errno(EBADMSG);
         turn->last_close = seq;
@@ -655,6 +682,7 @@ snag_protected_turn_event(struct snag_protected_turn *turn, uint64_t seq, const 
          * open response and contributes no protected rows or local calls. */
         if (!turn->response_open || !same(data, "turn_id", turn->turn))
             return snag_errno(ENOTSUP);
+        turn->failure_unsafe = true;
         return 0;
     }
     if (snag_string_in(type, "response_completed response_interrupted"))
@@ -673,6 +701,7 @@ snag_protected_turn_event(struct snag_protected_turn *turn, uint64_t seq, const 
         turn->cancelled = true;
         return 0;
     }
+    if (!strcmp(type, "turn_recovery")) turn->provider_failed = false;
     if (snag_string_in(type, "turn_completed turn_completed_silent turn_interrupted"))
         return close_turn(turn, seq, type, data);
     if (snag_string_in(type,
