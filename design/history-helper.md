@@ -863,12 +863,13 @@ After a successful reply the helper discards that window and all fragment
 state. On the next request it revalidates the earlier boundary and
 replays the fragments, even for an identical preview cut.
 
-Timer-aware reads can save a prefix with settled typed one-shot timers.
-The helper saves only the ordered schedule positions, charged to the
-accumulator bound. It restores the timer literals from verified ranges
-under one read budget and deadline. Admission requires an empty timer
-map, no pending input, and native plain rows that need no further masking.
-Armed, recurring and legacy timers use the full walk. A first timer in
+Timer-aware reads can save a prefix with one settled typed one-shot
+schedule. The helper keeps its position and restores its literals from
+one verified range under the read budget and deadline. The single range
+bounds proof work independently of the selected record's byte charge.
+Admission requires an empty timer map, no pending input, and native plain
+rows that need no further masking. Multiple schedules and armed,
+recurring or legacy timers use the full walk. A first timer in
 the suffix or an exhausted range budget restarts at the verified header
 on the same scan and deadline with fresh baseline masks. A failed
 verification discards the accumulator. Private inputs use the full walk.

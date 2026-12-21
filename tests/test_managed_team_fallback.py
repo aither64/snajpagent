@@ -3257,6 +3257,68 @@ operator_nick = operator_{name}
     def test_public_display_continues_after_settled_wake(self):
         self.assert_public_display_continues_changed_page(preview=False)
 
+    def test_public_display_walks_many_settled_timers(self):
+        self.server.long_tools = True
+        self.server.long_tool_count = 1
+        self.server.gateway_release.clear()
+        literals = [f"private timer fixture {index:04}" for index in range(384)]
+        self.server.gateway_final_text = f"Final reply masks {literals[0]} and {literals[-1]}"
+        lead, _, initial, _ = self.start_team()
+        view, journal, *_ = lead
+        setup = dict(self.public_display_setup(journal, initial), managed_plain=[], timer_due=1)
+        inputs = [f"{initial}:{digest(lead[6])}\n"]
+        self.assertTrue(self.server.gateway_seen.wait(7))
+        original = read_boundary(journal)
+        copy = self.root / "settled-timers" / "state" / "sessions" / journal.parent.name
+        copy.mkdir(mode=0o700, parents=True)
+        for directory in copy.parents[:3]:
+            directory.chmod(0o700)
+        copied_journal = copy / journal.name
+        copied_index = copy / "history.idx"
+        shutil.copy2(journal, copied_journal)
+        shutil.copy2(journal.with_name("history.idx"), copied_index)
+
+        def append(batches):
+            result = subprocess.run([str(READER), "--append-pager-fixture", str(copied_journal),
+                                     str(copied_index)],
+                input="".join(json.dumps(batch) + "\n" for batch in batches),
+                text=True, capture_output=True, check=True, timeout=5)
+            return json.loads(result.stdout.splitlines()[-1])
+
+        # Each batch contains a native one-shot schedule and its cancellation.
+        # Both masks must survive the empty timer map at the active cut.
+        active_cut = append([
+            [dict(type="timer_scheduled", data=dict(timer_id=f"{index:032x}", due_ms=1, text=text)),
+             dict(type="timer_cancelled", data=dict(timer_id=f"{index:032x}"))]
+            for index, text in enumerate(literals, 1)
+        ])
+        self.assertEqual(active_cut["seq"] - original["seq"], 2 * len(literals))
+        active = self.public_display(copied_journal, setup, inputs, active_cut, timer_wakes=True)
+        self.assertEqual(active["type"], "protected_public_page")
+        self.assertNotIn("timer_due_ms", active)
+        warm_sizes, cold_sizes = [], []
+        with self.public_display_connection(copied_journal, setup, read_sizes=warm_sizes) as (_, read):
+            self.assertEqual(read(active["request"]), active)
+            self.server.gateway_release.set()
+            view.until("state", lambda envelope: not envelope["state"]["active"] and
+                       envelope["state"]["seq"] > original["seq"])
+            suffix = [record for record in read_events(journal) if record["seq"] > original["seq"]
+                      and record["type"] in ("response_output", "response_completed", "turn_completed")]
+            self.assertEqual(suffix[-1]["type"], "turn_completed")
+            closed_cut = append([[dict(type=row["type"], data=row["data"])] for row in suffix])
+            closed = self.public_display(copied_journal, setup, inputs, closed_cut, timer_wakes=True)
+            self.assertEqual(closed["type"], "protected_public_page")
+            self.assertEqual(closed["rows"][-1]["text"],
+                             "Final reply masks <redacted:secret> and <redacted:secret>")
+            self.assertEqual(read(closed["request"]), closed)
+            with self.public_display_connection(
+                    copied_journal, setup, read_sizes=cold_sizes) as (_, cold_read):
+                self.assertEqual(cold_read(closed["request"]), closed)
+            # A full pass after a staged warm cut never reads more than a
+            # fresh full pass. Per-timer range proofs add substantial reads.
+            self.assertLessEqual(warm_sizes[-1], cold_sizes[-1],
+                                 f"many timers rchar: {warm_sizes[-1]} vs {cold_sizes[-1]}")
+
     def assert_public_display_continues_changed_page(self, *, preview):
         self.server.long_tools = True
         self.server.gateway_release.clear()
@@ -4421,6 +4483,7 @@ if __name__ == "__main__":
         "test_public_display_continues_timer_free_page",
         "test_public_display_continues_from_before_preview",
         "test_public_display_continues_after_settled_wake",
+        "test_public_display_walks_many_settled_timers",
         "test_public_display_continues_through_provider_failure",
         "test_public_display_reads_first_timer_after_active_page",
         "test_public_display_keeps_timer_with_provider_failure",

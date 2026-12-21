@@ -4097,7 +4097,7 @@ struct display_page {
     const char *snapshot_initial_id;
     struct snag_session *goals;
     struct snag_session *timers;
-    struct snag_buf timer_positions;
+    uint64_t timer_schedule_seq;
     uint64_t goal_set_revision;
     struct display_rows visible;
     struct display_rows *preview;
@@ -4855,10 +4855,11 @@ display_timer_event(struct display_page *page, const struct snag_binary_record *
         if (display_timer_masks(page, data) < 0) return -1;
         if (record->kind == SNAG_BINARY_TIMER_SCHEDULED) {
             page->timer_scheduled = true;
-            if (page->prefix_mode && !page->timer_prefix_blocked &&
-                snag_buf_append(&page->timer_positions, &seq, sizeof(seq)) < 0) {
-                page->timer_prefix_blocked = true;
-                snag_buf_free(&page->timer_positions);
+            if (page->prefix_mode && !page->timer_prefix_blocked) {
+                /* A range proof reads whole batches in addition to the
+                 * charged record. Bound restoration to one timer seek. */
+                if (page->timer_schedule_seq) page->timer_prefix_blocked = true;
+                else page->timer_schedule_seq = seq;
             }
         }
     }
@@ -5259,7 +5260,6 @@ display_page_free(struct display_page *page)
     json_decref(page->snapshot_input);
     forward_clear(&page->response, FORWARD_OK);
     snag_secret_set_free(&page->masks);
-    snag_buf_free(&page->timer_positions);
     snag_protected_turn_close(&page->irc);
     history_activity_clear(&page->activity);
     json_decref(page->admitted);
@@ -5323,12 +5323,11 @@ display_prefix_bounded(const struct display_page *page)
             SNAG_HISTORY_PAGE_BYTES - sizeof(*page))
         return false;
     size_t remaining = SNAG_HISTORY_PAGE_BYTES - sizeof(*page) - page->irc.irc_sources.cap;
-    if (page->timer_positions.cap > remaining || (page->saw_timer &&
-        (page->timer_prefix_blocked || !page->timer_positions.len || !page->timers ||
+    if (page->saw_timer &&
+        (page->timer_prefix_blocked || !page->timer_schedule_seq || !page->timers ||
             page->timers->timer_id[0] || page->timers->timer_due_ms ||
-            page->timers->pending_input || json_object_size(page->timers->timers))))
+            page->timers->pending_input || json_object_size(page->timers->timers)))
         return false;
-    remaining -= page->timer_positions.cap;
     const json_t *metadata[] = {page->admitted, page->corrections, page->activity.assistant};
     for (size_t i = 0u; i < sizeof(metadata) / sizeof(metadata[0]); ++i) {
         if (metadata[i] && json_dump_callback(
@@ -5393,15 +5392,10 @@ display_prefix_restore(struct snag_history_scan *scan, struct display_page *page
     if (cwd && snag_history_scan_range(scan, cwd, cwd + 1u, &budget,
             display_prefix_cwd, &page->activity) < 0)
         return -1;
-    const struct snag_buf *positions = &page->timer_positions;
-    for (size_t i = 0u; i < positions->len; i += sizeof(uint64_t)) {
-        uint64_t seq;
-        memcpy(&seq, positions->data + i, sizeof(seq));
-        if (!budget) return snag_errno(E2BIG);
-        if (snag_history_scan_range(scan, seq, seq + 1u, &budget, display_prefix_timer, page) < 0)
-            return -1;
-    }
-    return 0;
+    uint64_t seq = page->timer_schedule_seq;
+    if (!seq) return 0;
+    if (!budget) return snag_errno(E2BIG);
+    return snag_history_scan_range(scan, seq, seq + 1u, &budget, display_prefix_timer, page);
 }
 
 static int
@@ -5715,7 +5709,6 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
         timer_wakes == (source->managed_plain != NULL) && !transfer && !objective &&
         !failure && !future_timer && !page->before;
     page->prefix_mode = prefix_mode;
-    page->timer_positions.max = SNAG_HISTORY_PAGE_BYTES;
     bool try_prefix = prefix_mode && newest->prefix && newest->prefix->through <= page->through &&
         newest->timer_wakes == timer_wakes &&
         newest->prefix->timed == page->timed && newest->prefix->sampled == page->sampled &&
@@ -5747,7 +5740,7 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
         page = prefix;
         view.history_cancel_opaque = &page->response;
         rc = display_prefix_restore(scan, page);
-        replay_budget = rc < 0 && errno == E2BIG && page->timer_positions.len;
+        replay_budget = rc < 0 && errno == E2BIG && page->timer_schedule_seq;
         if (rc < 0 && !replay_budget) goto done;
     }
     display_newest_clear(newest);
