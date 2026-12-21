@@ -1581,7 +1581,10 @@ operator_nick = operator_{name}
     def test_update_accepts_hosted_room_send_receipt(self):
         self.check_update_room_send_receipts("hosted")
 
-    def check_update_room_send_receipts(self, outcome):
+    def test_protected_provider_failure_holds_pending_room_ack(self):
+        self.check_update_room_send_receipts("acknowledged", provider_failure=True)
+
+    def check_update_room_send_receipts(self, outcome, *, provider_failure=False):
         hosted = outcome == "hosted"
         labeled = outcome in ("acknowledged", "uncertain")
         bodies = ("First synthetic Room delivery", "Second synthetic Room delivery")
@@ -1664,9 +1667,33 @@ operator_nick = operator_{name}
                 self.assertTrue(allowed.wait(8))
                 return tool_response(count, name="irc_send",
                     arguments={"destination": "channel:" + route["conversation"], "text": "\n".join(bodies)})
+            if provider_failure:
+                return event("response.failed", response={"error": {"code": "no_accounts"}})
             return response(text="Synthetic Room follow-up")
 
         self.server.runtime_response = respond
+        if provider_failure:
+            before = read_boundary(journal)
+            anchor = {"startup": view.states[-1]["startup"]}
+            self.send_room(lead, "@peer Run one synthetic Room delivery", self.joined_room(lead))
+            self.assertTrue(provider_open.wait(5))
+            allowed.set()
+            self.assertTrue(written.wait(5))
+            _, rows = self.gateway_closed(sender, before["seq"] + 1)
+            close, = (row for row in rows if row["type"] == "turn_failed")
+            self.assertEqual(close["data"]["class"], "provider")
+            self.assertEqual([row["data"]["result"]["status"] for row in rows
+                              if row["type"] == "tool_finished"], ["succeeded"])
+            self.assertEqual(len(frames), len(bodies))
+            self.assertFalse(any(row["type"] == "irc_event_v2" and
+                                 row["data"]["routing"]["state"] == "acknowledged" for row in rows))
+            self.assertEqual(list(self.turn_receipts(journal)), [])
+            self.assertEqual(self.protected(sender, read_boundary(journal), anchor)["type"],
+                             "coverage_hold")
+            self.assertEqual(sum(path == GATEWAY_PATH for path, _ in self.server.calls), calls + 2)
+            self.release_team(lead, member)
+            return
+
         receipt = view.result(view.submit("Run one synthetic Room delivery"))
         self.assertEqual(receipt["status"], "committed")
         self.assertTrue(provider_open.wait(5))
@@ -5722,7 +5749,7 @@ operator_nick = operator_{name}
             envelope["state"].get("last_completed_response", {}).get("seq", 0) > initial)["state"]
         return lead, peer, initial, state
 
-    def assert_protected_provider_failure(self, origin):
+    def assert_protected_provider_failure(self, origin, *, room_effect=None):
         self.server.gateway_handler = lambda handler, *_: handler.reply(
             response(text="Earlier fixture answer"))
         lead, peer, initial, _ = self.start_fixed_primary(None, recovery=True,
@@ -5739,7 +5766,15 @@ operator_nick = operator_{name}
 
         def reject(handler, _packet, count):
             if tool and count == prior_calls + 1:
-                return handler.reply(tool_response(count, arguments={"command": shell}))
+                if room_effect == "topic":
+                    reply = tool_response(count, name="irc_topic",
+                                          arguments={"topic": "Synthetic queued topic"})
+                elif room_effect == "message":
+                    reply = tool_response(count, name="irc_send",
+                                          arguments={"text": "Single fixture Room effect"})
+                else:
+                    reply = tool_response(count, arguments={"command": shell})
+                return handler.reply(reply)
             return handler.reply({"error": {"code": "rate_limit_exceeded"}}, 429, retry_after=1)
 
         self.server.gateway_handler = reject
@@ -5765,10 +5800,16 @@ operator_nick = operator_{name}
         requests = self.server.calls[prior_calls:]
         self.assertEqual([path for path, _ in requests], [GATEWAY_PATH] * (2 + tool))
         self.assertEqual(requests[-2][1]["input"], requests[-1][1]["input"])
-        if tool:
+        if room_effect:
+            finished, = (row["data"]["result"] for row in rows
+                         if row["type"] == "tool_finished")
+            self.assertEqual(finished["status"], "succeeded", finished)
+            if room_effect == "message":
+                self.room_message(peer, "Single fixture Room effect")
+        elif tool:
             self.assertEqual(counter.read_text(), "effect\n")
         failed_cut = read_boundary(journal)
-        if origin == "submit":
+        if origin == "submit" and not room_effect:
             seq = admission["seq"]
             self.assertEqual(seq, before["seq"] + 1)
             wire_sha = digest(prompt)
@@ -5792,6 +5833,12 @@ operator_nick = operator_{name}
         cut = read_boundary(journal)
         receipts = list(self.turn_receipts(journal))
         failed = [receipt for receipt in receipts if receipt["outcome"] == "turn_failed"]
+        if room_effect:
+            self.assertEqual(failed, [], "unproved Room effect earned a failed receipt")
+            self.assertEqual(self.protected(target, cut, anchor)["type"], "coverage_hold")
+            self.assertEqual(len(self.server.calls), prior_calls + 4)
+            self.release_team(lead, peer)
+            return
         self.assertEqual(len(failed), 1, "provider close lacks an adjacent protected receipt")
         receipt, = failed
         self.assertEqual((receipt["close"]["seq"], receipt["turn"], receipt["start"]),
@@ -5850,6 +5897,12 @@ operator_nick = operator_{name}
 
     def test_protected_provider_failure_after_startup_room_input(self):
         self.assert_protected_provider_failure("peer")
+
+    def test_protected_provider_failure_holds_raw_room_send(self):
+        self.assert_protected_provider_failure("submit", room_effect="message")
+
+    def test_protected_provider_failure_holds_untracked_room_topic(self):
+        self.assert_protected_provider_failure("submit", room_effect="topic")
 
     @staticmethod
     def send_primary_selection(view, target, model, effort, revision):
@@ -6537,6 +6590,9 @@ if __name__ == "__main__":
         "test_protected_provider_failure_after_lead_submit",
         "test_protected_provider_failure_after_lead_room_input",
         "test_protected_provider_failure_after_startup_room_input",
+        "test_protected_provider_failure_holds_raw_room_send",
+        "test_protected_provider_failure_holds_untracked_room_topic",
+        "test_protected_provider_failure_holds_pending_room_ack",
         "test_fresh_direct_preserves_future_timer_and_blocked_goal",
         "test_fresh_direct_preserves_recurring_timer_and_blocked_goal",
         "test_gateway_solo_v1_fresh_direct_after_settled_provider_failure",

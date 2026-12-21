@@ -383,9 +383,9 @@ also retain a proved provider failure in the protected prefix. This covers a
 later plain lead Submit or ordered, model-visible shared Room input on the
 lead or a Startup peer. The failed response must match the checked turn and
 cycle. All dispatches must be covered, tools and processes settled, and Room
-delivery tracked and resolved. A raw Room send without positive delivery
-proof precludes a failed projection for that turn. Existing owner, input and
-mask checks still apply.
+delivery tracked and resolved. A raw Room send or untracked topic command
+precludes a failed projection for that turn. Existing owner, input and mask
+checks still apply.
 
 The existing v4 turn receipt follows `turn_failed` at the next sequence.
 It uses `kind: "direct"` and `outcome: "turn_failed"`. The ordinary masked

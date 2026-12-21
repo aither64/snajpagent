@@ -1261,7 +1261,7 @@ protected_provider_failure(struct app_state *app, const json_t *data, bool durab
     if (durable) {
         /* Only the negotiated Full owner tracks raw sends and receipt delivery. */
         if (!app->managed_irc_v2 || !fixed_full || !app->ui.update_drain_access || session->fork ||
-            app->managed_startup_held || app->managed_startup_dispatch ||
+            app->managed_startup_held || app->managed_startup_dispatch || app->irc_summary ||
             !snapshot_ready_room(app) || update_room_delivery_pending(app) ||
             !strcmp(app->irc_tool_queued_turn, turn->turn) ||
             !turn->provider_failed || turn->failure_unsafe ||
