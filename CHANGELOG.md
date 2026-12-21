@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Managed leads now check for existing goals before proposing a new one. They
+  get a reminder to finish available work before blocking their current goal.
+
 - Let an idle selectable gateway session prepare to stop after same-account
   subscription renewal when its original protected history verifies.
 

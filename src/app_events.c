@@ -1433,6 +1433,32 @@ reply_context(const struct app_state *app, struct snag_buf *text)
     return text->len ? snag_buf_terminate(text) : 0;
 }
 
+static bool
+managed_goal_work(const struct app_state *app)
+{
+    const struct snag_session *session = &app->session;
+    if (!app->managed_owner || !app->managed_config_sha256 || app->ui.managed_peer_startup ||
+        !session->goal_work_enabled || !app->ui.goal_policy.enabled ||
+        !snag_app_scoped_goal_armed(app) || !session->active_turn || session->active_read_only ||
+        session->active_queued || session->pending_queue_count || session->cancel_requested ||
+        session->policy_stopped || app->goal_budget_wrapup)
+        return false;
+    if (session->active_goal_id[0]) {
+        const json_t *goal = snag_goal_find(session, session->active_goal_id);
+        return json_integer_value(json_object_get(goal, "status")) == SNAG_GOAL_ACTIVE;
+    }
+
+#if defined(__linux__) && SNAJPAGENT_VM
+    const struct snag_protected_turn *turn = &app->protected_turn.turn;
+    /* A committed goal call spends only the input of this protected Direct turn. */
+    return app->protected_turn.enabled && snag_string_in(turn->kind, "direct") &&
+        !turn->input_irc && !strcmp(turn->turn, session->active_turn_id) && turn->input_seq &&
+        turn->input_seq == app->managed_goal_intent_used && snag_ui_active_goal_count(session);
+#else
+    return false;
+#endif
+}
+
 int
 snag_app_request_build(struct app_state *app, const json_t *steering, unsigned int cycle,
     bool fallback_history_only, const struct snag_credential *credential,
@@ -1451,6 +1477,7 @@ snag_app_request_build(struct app_state *app, const json_t *steering, unsigned i
         .goal_recovery_rebase = fallback_history_only || app->history_recovery_rebase,
         .goal_budget_wrapup = app->goal_budget_wrapup,
         .managed_goal_maintenance = snag_app_managed_model_goal(app),
+        .managed_goal_work = managed_goal_work(app),
         .omit_service_tier = !snag_app_service_tier(app, app->turn_provider, app->turn_model)};
 
     if (!control.goal_budget_wrapup && snag_app_skills_refresh(app, error, error_size) < 0)
