@@ -20,7 +20,7 @@ struct snag_protected_turn {
     uint64_t fallback_failure;
     size_t final_row; /* One-based position of a completed assistant final answer. */
     bool input_irc, sampled, response_open, cancelled;
-    bool unsettled_process;
+    bool unsettled_process, unknown_process_outcome;
     bool mixed, direct_subscription, primary_response, fallback_dispatched;
 };
 

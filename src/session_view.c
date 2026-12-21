@@ -270,7 +270,7 @@ struct view_peer {
     size_t report_cursor;
     struct view_receipt *waiting;
     uint64_t irc_read, irc_reply_revision;
-    bool irc_read_retained;
+    bool irc_read_retained, update_interrupt_issued;
     char drain_operation[SNAG_ID_HEX_LEN + 1u];
     struct view_peer *next;
 };
@@ -1897,11 +1897,41 @@ drain_update(struct snag_view_server *server, struct view_peer *peer, const json
 }
 
 static int
+interrupt_update(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
+{
+    const char *session = snag_json_bounded_string(json_object_get(message, "session"),
+        SNAG_ID_HEX_LEN);
+    const char *instance = snag_json_bounded_string(json_object_get(message, "instance"),
+        SNAG_ID_HEX_LEN);
+    const char *operation = snag_json_bounded_string(json_object_get(message, "operation_id"),
+        SNAG_ID_HEX_LEN);
+    const json_t *turn_value = json_object_get(message, "turn_id");
+    const char *turn = json_string_value(turn_value);
+    uint64_t generation, revision;
+    if (server->drain_peer != peer || !server->relay || peer->bound ||
+        !server->relay->view_reserved || server->relay->view_attached ||
+        !request_id(session) || !request_id(instance) || !request_id(operation) ||
+        !turn || (json_string_length(turn_value) &&
+            (!request_id(turn) || json_string_length(turn_value) != SNAG_ID_HEX_LEN)) ||
+        snag_json_integer_u64(message, "generation", &generation) < 0 || !generation ||
+        generation != peer->generation || generation != server->relay->generation ||
+        snag_json_integer_u64(message, "goal_set_revision", &revision) < 0 ||
+        strcmp(session, server->session) || strcmp(instance, server->instance) ||
+        strcmp(operation, peer->drain_operation))
+        return refuse(peer, "invalid update interruption scope");
+    if (peer->update_interrupt_issued)
+        return refuse(peer, "update interruption already issued");
+    peer->update_interrupt_issued = true;
+    return request_view_read(server, peer, SNAG_TERM_UPDATE_INTERRUPT, message) ? 0 :
+        refuse(peer, "update interruption unavailable");
+}
+
+static int
 dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *message)
 {
     const char *type = snag_json_string(message, "type");
     if (!type) return snag_errno(EPROTO);
-    if (server->drain_peer == peer && strcmp(type, "drain_update"))
+    if (server->drain_peer == peer && !snag_string_in(type, "drain_update interrupt_update"))
         return refuse(peer, "update drain connection is reserved");
     if (peer->hello && !strcmp(type, "irc_read")) return read_irc(server, peer, message);
     const char *fields = !strcmp(type, "hello") ? "type version" :
@@ -1935,6 +1965,8 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             "action enabled" :
         !strcmp(type, "release_update") ? "type generation id session instance operation_id cut" :
         !strcmp(type, "drain_update") ? "type generation session instance operation_id" :
+        !strcmp(type, "interrupt_update") ?
+            "type generation session instance operation_id turn_id goal_set_revision" :
         !strcmp(type, "prepare_shutdown") ?
             "type generation id session instance watermark" :
         (!strcmp(type, "dictate_done") || !strcmp(type, "dictate_cancel")) ?
@@ -2068,7 +2100,8 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             return -1;
         }
         if (server->relay && server->callbacks.update_drain &&
-            json_array_append_new(features, json_string("update_drain_v1")) < 0) {
+            (json_array_append_new(features, json_string("update_drain_v1")) < 0 ||
+                json_array_append_new(features, json_string("update_interrupt_v1")) < 0)) {
             json_decref(capabilities);
             return -1;
         }
@@ -2122,6 +2155,7 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
     if (!strcmp(type, "prepare_shutdown")) return prepare_shutdown(server, peer, message);
     if (!strcmp(type, "release_update")) return release_update(server, peer, message);
     if (!strcmp(type, "drain_update")) return drain_update(server, peer, message);
+    if (!strcmp(type, "interrupt_update")) return interrupt_update(server, peer, message);
     if (!strcmp(type, "submit_direct")) return submit_direct(server, peer, message);
     if (!strcmp(type, "send")) return submit(server, peer, message);
     if (!strcmp(type, "reserve")) {
@@ -2306,12 +2340,17 @@ snag_view_server_read_result(struct snag_view_server *server, const json_t *resu
     const char *status = snag_json_string(result, "status");
     bool goal = server->read_pending == SNAG_TERM_GOAL_FIELD;
     bool queue = server->read_pending == SNAG_TERM_QUEUE_READ;
-    if (!type || strcmp(type, goal ? "goal_field" : queue ? "queue_page" : "snapshot_ready") ||
-        !status)
+    bool interrupt = server->read_pending == SNAG_TERM_UPDATE_INTERRUPT;
+    if (!type || (!interrupt && (!status ||
+            strcmp(type, goal ? "goal_field" : queue ? "queue_page" : "snapshot_ready"))))
         return snag_errno(EINVAL);
-    bool ok = !strcmp(status, "ok");
+    bool ok = status && !strcmp(status, "ok");
     bool valid;
-    if (goal)
+    if (interrupt)
+        valid = !strcmp(type, "update_interrupt_accepted") ? snag_json_exact_keys(result,
+            "type generation session instance operation_id turn_id goal_set_revision") :
+            !strcmp(type, "error") && snag_json_exact_keys(result, "type message");
+    else if (goal)
         valid = snag_json_exact_keys(result, ok
             ? "type status session instance goal_set_revision goal_id field value"
             : "type status session instance goal_set_revision");
