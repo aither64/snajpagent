@@ -768,7 +768,15 @@ its regular cancellation path. SnapshotReady for a closed interruption
 requires the same live drain generation, a settled exact cut, and a
 read-only protected prefix restore with current source and Room checks.
 Missing protection or an unknown tool or process outcome keeps the owner
-ineligible. A drain close releases the reservation and leaves any committed
+ineligible. The owner refuses Update interruption during a Full Room send
+tool's receipt wait. A later SnapshotReady still requires a terminal receipt
+for every tracked send, even after the tool returns. A correlated
+acknowledgement or definite failure settles that send. An uncertain result
+or an unconfirmed write without correlation keeps Update held for that
+owner. Update leaves the existing delivery path in place and never reissues
+the send.
+
+A drain close releases the reservation and leaves any committed
 goal pauses in place. Subsequent goal resumption uses ordinary operator Resume.
 
 ### Held Update resume

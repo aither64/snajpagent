@@ -11299,6 +11299,13 @@ snapshot_ready_room(const struct app_state *app)
 }
 
 static bool
+update_room_delivery_pending(const struct app_state *app)
+{
+    return app->managed_irc_v2 && (app->irc_tool_sends ||
+        json_object_size(app->irc_tool_unsettled) || app->irc_tool_delivery_unknown);
+}
+
+static bool
 update_interrupt_sources_current(struct app_state *app)
 {
     return snag_app_typed_subscription(app) ? managed_typed_subscription_current(app) :
@@ -11339,7 +11346,8 @@ update_interrupt_action(struct app_state *app, bool active_pump)
         session->last_turn_failed || session->pending_queue_count || session->timer_id[0] ||
         json_object_size(session->timers) || json_array_size(session->download_queue) ||
         app->irc_urgent.len || app->irc_background.len || app->irc_background_refs.len ||
-        snag_app_irc_private_busy(app) || snag_tools_pinned_busy() ||
+        snag_app_irc_private_busy(app) || update_room_delivery_pending(app) ||
+        snag_tools_pinned_busy() ||
         snag_app_goal_policy_pending(app) || !snapshot_ready_room(app) ||
         !app->protected_turn.enabled || app->managed_subscription_protection_failed ||
         proof->unknown_process_outcome ||
@@ -11453,7 +11461,8 @@ snapshot_ready_refusal(struct app_state *app)
         app->tool_active || app->provider_request_ready ||
         (snag_ui_update_draining(ui) &&
             (app->irc_background_refs.len || app->irc_summary ||
-                json_array_size(session->download_queue) || snag_tools_pinned_busy())))
+                update_room_delivery_pending(app) || json_array_size(session->download_queue) ||
+                snag_tools_pinned_busy())))
         return "busy";
     if (!snapshot_ready_room(app)) return "unavailable";
     if ((app->managed_irc_v2 || app->managed_resume || snag_ui_update_draining(ui)) &&
@@ -14818,6 +14827,7 @@ out:
     json_decref(app.irc_urgent_conversations);
     json_decref(app.irc_turn_conversations);
     json_decref(app.irc_request_conversations);
+    json_decref(app.irc_tool_unsettled);
     snag_buf_free(&app.output_cache.data);
     snag_app_clear_partial_public(&app);
     free(app.partial);
