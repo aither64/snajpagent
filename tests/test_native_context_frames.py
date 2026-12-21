@@ -216,6 +216,7 @@ def run(binary, history_records=0, debug=False, root=None, reject_attach=False,
         if tunnel:
             tunnel.thread.start()
         output = bytearray()
+        unavailable = b"Native voice is unavailable in this audio-disabled build"
 
         def collect(seconds, needle=None, stop_on_received=True):
             deadline = time.monotonic() + seconds
@@ -231,8 +232,9 @@ def run(binary, history_records=0, debug=False, root=None, reject_attach=False,
                     output.extend(data)
                     if needle and needle in output:
                         break
-                if stop_on_received and not needle and server.received.is_set():
-                    break
+                if stop_on_received and not needle:
+                    if server.received.is_set() or unavailable in output:
+                        break
 
         try:
             # Replay of 1,600 saved transcripts precedes the prompt. Give it
@@ -242,9 +244,9 @@ def run(binary, history_records=0, debug=False, root=None, reject_attach=False,
             os.write(terminal, b"/voice on\r")
             started = time.monotonic()
             collect(12)
-            if b"Native voice is unavailable in this audio-disabled build" in output:
+            if unavailable in output:
                 print("SKIP: native context owner requires the device/RTC-enabled build")
-                return
+                return False
             assert server.received.is_set(), (server.errors, output[-1200:])
             assert not server.errors, server.errors
             if reject_attach:
@@ -354,7 +356,8 @@ def run(binary, history_records=0, debug=False, root=None, reject_attach=False,
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv[1]).resolve())
-    run(binary)
+    if run(binary) is False:
+        sys.exit(0)
     with tempfile.TemporaryDirectory(prefix="snajpagent-debug-resume-") as directory:
         run(binary, debug=True, root=directory)
         run(binary, root=directory)

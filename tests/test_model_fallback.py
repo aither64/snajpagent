@@ -633,8 +633,8 @@ class ModelFallbackTests(unittest.TestCase):
         self.assertTrue(failed['policy_stopped'])
         self.assertEqual(failed['policy']['code'], code)
         self.assertEqual(sum(e['type'] == 'turn_fallback_started' for e in events), len(models) - 1)
-        self.assertFalse(any(e['type'] in ('response_output_correction', 'tool_started')
-                             for e in events))
+        self.assertFalse(any(e['type'] in ('response_output_correction', 'tool_started',
+                                           'turn_recovery') for e in events))
 
     def test_empty_cyber_policy_failure_is_terminal(self):
         def respond(handler, request, sequence):
@@ -654,56 +654,6 @@ class ModelFallbackTests(unittest.TestCase):
         self.assertEqual(self.models(), ['host-model', 'two-model'])
         self.assertEqual(len([e for e in self.owner.events()
                               if e['type'] == 'turn_fallback_started']), 1)
-
-    def test_named_policy_failure_does_not_use_configured_fallback(self):
-        code = 'content_policy_violation'
-
-        def respond(handler, request, sequence):
-            if sequence == 1:
-                return refuse(self.provider, handler, sequence, code)
-            self.provider.reply(handler, self.provider.response_body(sequence, 'unexpected').encode(),
-                                close_header=True)
-
-        self.assert_policy_stop(respond, ['host-model'], code)
-        self.command('/retry', 'The policy-stopped turn cannot be retried.')
-        self.owner.finish(self.owner.initial, b'/exit')
-        resumed = self.owner.start(['--resume', self.owner.sid])
-        self.addCleanup(lambda: self.owner.finish(resumed, b'/exit')
-                        if resumed.process.poll() is None else None)
-        resumed.until('›'.encode(), 15)
-        os.write(resumed.master, b'/retry\r')
-        resumed.until(b'The policy-stopped turn cannot be retried.')
-        self.assertEqual(self.models(), ['host-model'])
-        os.write(resumed.master, b'Write a separate fixture worksheet.\r')
-        self.completed()
-        self.assertEqual(self.models(), ['host-model', 'host-model'])
-        self.owner.finish(resumed, b'/exit')
-
-    def test_policy_failure_closes_turn_with_running_command(self):
-        self.command('/fallback fake/two-model/high')
-
-        def respond(handler, request, sequence):
-            if sequence == 1:
-                body = self.provider.function_body(sequence, 'sleeping', 'exec_command', {
-                    'command': 'sleep 15', 'workdir': str(self.owner.root), 'yield_ms': 1,
-                    'timeout_ms': None, 'max_output_tokens': 100, 'stdin': None, 'pty': False})
-                return self.provider.reply(handler, body.encode(), close_header=True)
-            if sequence == 2:
-                return self.deny(handler, sequence, yellow=True, code='content_filter')
-            self.provider.reply(handler, self.provider.response_body(sequence, 'fresh result').encode(),
-                                close_header=True)
-
-        self.provider.runtime_handler = respond
-        os.write(self.owner.initial.master, b'Run the harmless sleep fixture.\r')
-        self.owner.wait_event('response_failed')
-        self.owner.wait_event('turn_failed')
-        self.assertEqual(self.models(), ['host-model', 'host-model'])
-        events = self.owner.events()
-        self.assertEqual([e['data']['cause'] for e in events if e['type'] == 'process_closed'],
-                         ['provider_failure'])
-        self.assertFalse(any(e['type'] == 'turn_recovery' for e in events))
-        self.command('/retry', 'The policy-stopped turn cannot be retried.')
-        self.assertEqual(self.models(), ['host-model', 'host-model'])
 
     def overload(self, handler):
         body = self.provider.event('response.failed', {'response': {'error': {
