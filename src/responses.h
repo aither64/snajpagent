@@ -8,6 +8,16 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+enum snag_failure_kind {
+    SNAG_FAILURE_OTHER,
+    SNAG_FAILURE_POLICY,
+    SNAG_FAILURE_CONTEXT,
+    SNAG_FAILURE_OVERLIMIT,
+    SNAG_FAILURE_OVERLOADED,
+    SNAG_FAILURE_TRANSIENT,
+    SNAG_FAILURE_ACCESS
+};
+
 struct snag_provider_failure {
     /* HTTP rejection when supplied by the transport; zero is unavailable. */
     long http_status;
@@ -22,23 +32,13 @@ struct snag_provider_failure {
     enum snag_output_correction output_correction;
     char clarification_skipped[128];
     bool explicit_availability; /* Structured provider reason, independent of HTTP status. */
-    bool temporary_rejection; /* Structured facts with no conflicting nonretryable reason. */
+    enum snag_failure_kind rejection_kind; /* Agreed temporary class of the structured facts. */
     bool complete_rejection; /* Complete, unambiguous temporary rejection with no output. */
     bool new_input;
     /* The final attempt was safe to repeat, but used up the short transport budget. */
     bool transport_retries_exhausted;
     bool retry_unsafe;
     uint32_t retry_after_ms;
-};
-
-enum snag_failure_kind {
-    SNAG_FAILURE_OTHER,
-    SNAG_FAILURE_POLICY,
-    SNAG_FAILURE_CONTEXT,
-    SNAG_FAILURE_OVERLIMIT,
-    SNAG_FAILURE_OVERLOADED,
-    SNAG_FAILURE_TRANSIENT,
-    SNAG_FAILURE_ACCESS
 };
 
 struct snag_provider_failure_classification {
@@ -48,6 +48,7 @@ struct snag_provider_failure_classification {
 };
 
 const char *snag_provider_refusal(const char *name);
+enum snag_failure_kind snag_provider_temporary_failure_kind(const char *name);
 
 /* Text fragments are borrowed for the call. A NULL text with zero length closes
  * the message after its first validated completion snapshot; it adds no text. */

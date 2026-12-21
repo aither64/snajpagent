@@ -556,7 +556,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
 
     def owner(self, name, peer=False, *, direct=None, refused=False, irc_v2=True, goal_policy=False,
               fixed_primary=False, fork=None, recovery=False,
-              retry_limit=None, gateway_idle=None,
+              retry_limit=None, turn_retry_limit=1, gateway_idle=None,
               prompt=f"fixture Team input {GATEWAY_KEY} then {CODEX_KEY}", read_agents=False):
         root = self.root / name
         root.mkdir(mode=0o700)
@@ -571,7 +571,8 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         model = "gpt-6.2-sol" if direct is None else FALLBACK_MODEL
         effort = "high" if direct is None else "low"
         fallback = f"fallback_model = codex/{FALLBACK_MODEL}/low\n" if direct is None and irc_v2 else ""
-        retry = "retry_auto = true\nmax_turn_retries = 1" if recovery else "retry_auto = false"
+        retry = (f"retry_auto = true\nmax_turn_retries = {turn_retry_limit}" if recovery
+                 else "retry_auto = false")
         if retry_limit is not None:
             retry += f"\nmax_turn_retries_overloaded = {retry_limit}"
         idle = f"idle_timeout_ms = {gateway_idle}\n" if gateway_idle else ""
@@ -1497,10 +1498,11 @@ operator_nick = operator_{name}
         self.release_team(lead, peer)
 
     def assert_gateway_rejection_stops(self, status, error, *, requests=1, retry_limit=None,
-                                       recovery=True, during_wait=None):
+                                       turn_retry_limit=1, recovery=True, during_wait=None):
         self.server.gateway_handler = lambda handler, _packet, _count: handler.reply(
             {"error": error}, status, retry_after=2 if during_wait else None)
-        lead, peer, initial, _ = self.start_team(recovery=recovery, retry_limit=retry_limit)
+        lead, peer, initial, _ = self.start_team(recovery=recovery, retry_limit=retry_limit,
+                                                 turn_retry_limit=turn_retry_limit)
         view, journal, *_ = lead
         if during_wait:
             wait = ProtectedHistoryTests.wait_event(self, journal, "turn_recovery", after=initial)
@@ -1555,6 +1557,21 @@ operator_nick = operator_{name}
     def test_gateway_transient_rejection_respects_turn_budget(self):
         self.assert_gateway_rejection_stops(500, {"code": "internal_server_error"}, requests=2)
 
+    def test_gateway_conflicting_temporary_classes_do_not_repeat(self):
+        self.assert_gateway_failure_does_not_repeat(
+            {"error": {"code": "rate_limit_exceeded", "reason": "internal_server_error"}},
+            500, turn_retry_limit=0)
+
+    def test_gateway_http_status_does_not_change_structured_retry_budget(self):
+        self.assert_gateway_failure_does_not_repeat(
+            {"error": {"code": "internal_server_error", "reason": "server_error"}},
+            429, turn_retry_limit=0)
+
+    def test_gateway_aligned_overload_facts_use_overload_budget(self):
+        self.assert_gateway_rejection_stops(
+            429, {"code": "rate_limit_exceeded", "reason": "slow_down"},
+            requests=2, retry_limit=1, turn_retry_limit=0)
+
     def test_gateway_rejection_respects_retry_off(self):
         self.assert_gateway_rejection_stops(429, {"code": "rate_limit_exceeded"}, recovery=False)
 
@@ -1567,14 +1584,15 @@ operator_nick = operator_{name}
     def test_gateway_retries_clean_rejection_after_tool(self):
         self.assert_gateway_repeats_clean_rejection(stream=False)
 
-    def assert_gateway_failure_does_not_repeat(self, body, status=200, *, policy=False, partial=False):
+    def assert_gateway_failure_does_not_repeat(self, body, status=200, *, policy=False,
+                                              partial=False, turn_retry_limit=1):
         def gateway(handler, _packet, count):
             if count == 1:
                 return handler.reply(body, status)
             return handler.reply(response(text="Unexpected replay"))
 
         self.server.gateway_handler = gateway
-        lead, peer, initial, _ = self.start_team(recovery=True)
+        lead, peer, initial, _ = self.start_team(recovery=True, turn_retry_limit=turn_retry_limit)
         _, rows = self.gateway_closed(lead, initial)
         self.assertEqual([path for path, _ in self.server.calls], [GATEWAY_PATH])
         self.assertEqual([row["type"] for row in rows if row["type"].startswith("turn_")],
@@ -4848,6 +4866,40 @@ operator_nick = operator_{name}
         self.assertTrue(path.startswith(CODEX_PATH + "/models?"))
         self.assertIsNone(body)
 
+    def test_direct_requires_linked_dispatch_guard(self):
+        libraries = subprocess.run(["ldd", str(BINARY)], capture_output=True, text=True,
+                                   timeout=5)
+        if "libcurl.so" not in libraries.stdout:
+            self.skipTest("libcurl version interposition requires a dynamic libcurl fixture")
+        source = self.root / "curl_without_prereq.c"
+        source.write_text(r'''
+#include <curl/curl.h>
+#include <dlfcn.h>
+#include <stdlib.h>
+
+curl_version_info_data *curl_version_info(CURLversion age)
+{
+    curl_version_info_data *(*actual)(CURLversion) = dlsym(RTLD_NEXT, "curl_version_info");
+    if (!actual) abort();
+    curl_version_info_data *linked = actual(age);
+    if (!linked || linked->version_num < 0x075000) return linked;
+    static _Thread_local curl_version_info_data version;
+    version = *linked;
+    version.version_num = 0x074f00;
+    return &version;
+}
+''')
+        library = self.root / "curl_without_prereq.so"
+        headers = subprocess.check_output(["pkg-config", "--cflags", "libcurl"], text=True,
+                                          timeout=5)
+        subprocess.run([*shlex.split(os.environ.get("CC", "cc")), *shlex.split(headers),
+                        "-shared", "-fPIC", str(source), "-ldl", "-o", str(library)],
+                       check=True, timeout=15)
+        self.environment["LD_PRELOAD"] = str(library)
+        self.server.direct = True
+        self.owner("solo", direct=True, refused=True, irc_v2=False)
+        self.assertEqual(self.server.calls, [])
+
     def test_direct_rotation_during_catalog_holds_dispatch(self):
         self.assert_direct_unsent_recovery(rotate=True)
 
@@ -5141,8 +5193,11 @@ if __name__ == "__main__":
         "test_gateway_retries_clean_rejection_after_tool",
         "test_gateway_retries_complete_stream_rejection_after_tool",
         "test_gateway_overload_cannot_mask_policy_reason",
+        "test_gateway_stream_overload_cannot_mask_policy_reason",
         "test_gateway_generic_error_cannot_certify_nested_rejection",
-        "test_gateway_failed_snapshot_requires_current_terminal_identity",
+        "test_gateway_generic_error_with_response_id_is_not_request_rejection",
+        "test_gateway_failed_snapshot_requires_terminal_state",
+        "test_gateway_failed_snapshot_requires_matching_identity",
         "test_gateway_conflicting_nonpolicy_reason_is_not_a_clean_rejection",
         "test_gateway_rejection_after_partial_output_does_not_repeat",
         "test_gateway_transport_backoff_can_be_cancelled",
@@ -5160,6 +5215,9 @@ if __name__ == "__main__":
         "test_gateway_rejection_does_not_make_retry_a_fresh_fallback",
         "test_gateway_rejection_respects_overload_limit",
         "test_gateway_transient_rejection_respects_turn_budget",
+        "test_gateway_conflicting_temporary_classes_do_not_repeat",
+        "test_gateway_http_status_does_not_change_structured_retry_budget",
+        "test_gateway_aligned_overload_facts_use_overload_budget",
         "test_gateway_rejection_respects_retry_off",
         "test_gateway_rejection_requires_structured_classification",
         "test_gateway_credit_exhaustion_does_not_repeat",

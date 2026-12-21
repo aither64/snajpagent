@@ -13720,6 +13720,11 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         direct_primary = (app.irc_supervised || fork_rows) && !managed->allow_primary_selection &&
             (managed->irc_v2 || !managed->host_tool) && (!managed->fork || fork_rows) &&
             managed_direct_config(&config, managed->irc_v2);
+        if (direct_primary && !snag_provider_dispatch_guard_available()) {
+            (void)snag_errorf(error, sizeof(error),
+                "Protected subscription Direct requires libcurl 7.80 or later");
+            goto invalid;
+        }
         if (fork_rows && !managed->resume && app.irc_supervised && !managed->irc_v2 &&
             !direct_primary) {
             goto invalid;
