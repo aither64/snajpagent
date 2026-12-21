@@ -396,6 +396,12 @@ prefix and the adjacent close proof. The separate passive failed-Direct
 lookup may accept that same adjacent receipt and still returns the event's
 original failure sequence. Role snapshot transfer excludes failed groups.
 
+The private `failed_direct` query supplies both `request_id` and `instance`
+from the saved, committed Direct. Both are 32 lowercase hexadecimal
+characters and must match the adjacent receipt's input request and producing
+instance. The bound query requires that receipt. The original three-key
+query proves only a legacy failure without a receipt.
+
 Only the durable receipt can advance contiguous coverage. Earlier gaps stay
 uncovered. The last-turn-failed Prepare veto still applies until a later
 independently authorized turn succeeds.

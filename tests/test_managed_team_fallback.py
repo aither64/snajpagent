@@ -5781,7 +5781,13 @@ operator_nick = operator_{name}
         before = read_boundary(journal)
         prompt = f"Ordinary fixture input {GATEWAY_KEY}"
         if origin == "submit":
-            result = view.result(view.submit(prompt))
+            if room_effect:
+                request = view.submit(prompt)
+            else:
+                direct = view.direct_request(prompt, before)
+                view.send(**direct)
+                request = direct["id"]
+            result = view.result(request)
             self.assertEqual((result["status"], result["event"]), ("committed", "input_received"))
         else:
             self.send_room(sender, f"@{origin} {prompt}", self.joined_room(sender))
@@ -5815,11 +5821,56 @@ operator_nick = operator_{name}
             wire_sha = digest(prompt)
             inputs = [f"{initial}:{digest(lead[6])}\n",
                       f"{seq}:{before['end']}:{before['sha256']}:{wire_sha}\n"]
+            setup = self.public_display_setup(journal, initial)
             query = dict(seq=seq, predecessor=before, wire_sha256=wire_sha)
-            lookup = self.public_display(journal, self.public_display_setup(journal, initial),
-                                         inputs, failed_cut, failed_direct=query)
+            bound_query = dict(query, request_id=request, instance=view.capabilities["instance"])
+            lookup = self.public_display(journal, setup, inputs, failed_cut,
+                                         failed_direct=bound_query)
             self.assertEqual((lookup["type"], lookup["failed_seq"]),
                              ("protected_failed_direct", close["seq"]))
+            self.assertEqual(self.public_display(journal, setup, inputs, failed_cut,
+                                                 failed_direct=query)["type"], "coverage_hold")
+            for field in ("request_id", "instance"):
+                with self.subTest(field=field):
+                    wrong = "1" * 32 if bound_query[field] != "1" * 32 else "2" * 32
+                    for invalid in (wrong, None, "A" * 32):
+                        crossed = dict(bound_query, **{field: invalid})
+                        self.assertEqual(self.public_display(journal, setup, inputs, failed_cut,
+                                                             failed_direct=crossed)["type"],
+                                         "coverage_hold")
+                    missing = {key: value for key, value in bound_query.items() if key != field}
+                    self.assertEqual(self.public_display(journal, setup, inputs, failed_cut,
+                                                         failed_direct=missing)["type"],
+                                     "coverage_hold")
+            receipt, = (proof for proof in self.turn_receipts(journal)
+                        if proof["outcome"] == "turn_failed")
+            copy = self.root / "failed-lookup" / "state" / "sessions" / journal.parent.name
+            copy.mkdir(mode=0o700, parents=True)
+            for directory in (copy.parent, copy.parent.parent):
+                directory.chmod(0o700)
+            copied_journal = copy / journal.name
+            copied_index = copy / "history.idx"
+            with journal.open("rb") as source:
+                copied_journal.write_bytes(source.read(receipt["close"]["end"]))
+            copied_journal.chmod(0o600)
+            copied_index.touch(mode=0o600)
+            self.assertEqual(read_boundary(copied_journal), receipt["close"])
+            self.assertEqual(self.public_display(copied_journal, setup, inputs, receipt["close"],
+                                                 failed_direct=bound_query)["type"],
+                             "coverage_hold")
+            # Place the same receipt one sequence too late in a valid private copy.
+            records = ([dict(type="banner_updated", data=dict(text="Fixture intervening event"))],
+                       [dict(type="turn_projection", data=receipt)])
+            appended = subprocess.run(
+                [str(READER), "--append-pager-fixture", str(copied_journal), str(copied_index)],
+                input="".join(json.dumps(batch) + "\n" for batch in records), text=True,
+                capture_output=True, check=True, timeout=5)
+            delayed = json.loads(appended.stdout.splitlines()[-1])
+            self.assertEqual(delayed["seq"], close["seq"] + 2)
+            self.assertEqual(read_boundary(copied_journal), delayed)
+            self.assertEqual(self.public_display(copied_journal, setup, inputs, delayed,
+                                                 failed_direct=bound_query)["type"],
+                             "coverage_hold")
 
         self.server.gateway_handler = lambda handler, *_: handler.reply(
             response(text="Independent fixture answer"))
@@ -5831,6 +5882,13 @@ operator_nick = operator_{name}
                            self.joined_room(sender))
         self.gateway_closed(target, failed_cut["seq"] + 1)
         cut = read_boundary(journal)
+        if origin == "submit" and not room_effect:
+            next_sha = digest("Independent fixture input")
+            later_inputs = inputs + [
+                f"{result['seq']}:{failed_cut['end']}:{failed_cut['sha256']}:{next_sha}\n"]
+            self.assertEqual(self.public_display(journal, setup, later_inputs, cut,
+                                                 failed_direct=bound_query)["type"],
+                             "coverage_hold")
         receipts = list(self.turn_receipts(journal))
         failed = [receipt for receipt in receipts if receipt["outcome"] == "turn_failed"]
         if room_effect:
