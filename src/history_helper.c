@@ -29,7 +29,7 @@
 #define SNAG_HISTORY_REDACTIONS 32u
 #define SNAG_HISTORY_REQUEST_BYTES 512u
 #define SNAG_HISTORY_TIMING_REQUEST_BYTES 11u /* ,"timing":1 */
-#define SNAG_HISTORY_TIMING_REPLY_BYTES 160u
+#define SNAG_HISTORY_TIMING_REPLY_BYTES 160u /* timing and optional turn_failure */
 #define SNAG_HISTORY_ACTIVITY_REQUEST_BYTES 13u /* ,"activity":1 */
 #define SNAG_HISTORY_TIMER_WAKES_REQUEST_BYTES 16u /* ,"timer_wakes":1 */
 #define SNAG_HISTORY_OBJECTIVE_REQUEST_BYTES 320u
@@ -3898,7 +3898,7 @@ struct display_source {
     struct snag_journal_cursor witness;
     struct snag_irc_conversation_target room_target;
     uint64_t initial;
-    bool timer_due;
+    bool timer_due, turn_failure;
 };
 
 static bool
@@ -4006,13 +4006,16 @@ display_source_open(struct display_source *source, const json_t *setup, const ch
     source->private_inputs = json_object_get(setup, "private_inputs");
     source->managed_plain = json_object_get(setup, "managed_plain");
     source->timer_due = json_object_get(setup, "timer_due") != NULL;
+    source->turn_failure = json_object_get(setup, "turn_failure") != NULL;
     const char *fields = source->startup ?
         "config config_sha256 auth_dir auth_directory auth_revision_sha256 startup witness" :
         "config config_sha256 auth_dir auth_directory auth_revision_sha256 initial_seq";
     if (!snag_json_arg_keys(setup, fields,
-            source->startup ? "timer_due" : "room private_inputs managed_plain timer_due",
+            source->startup ? "timer_due turn_failure" :
+                "room private_inputs managed_plain timer_due turn_failure",
             NULL, 0u) ||
         (source->timer_due && (source->room || !number_is(setup, "timer_due", 1u))) ||
+        (source->turn_failure && (source->room || !number_is(setup, "turn_failure", 1u))) ||
         (source->room && !display_room_setup(source)) ||
         (source->startup ?
             !read_watermark(json_object_get(setup, "witness"), &source->witness) ||
@@ -4108,7 +4111,7 @@ struct display_page {
     char candidate_final[SNAG_ID_HEX_LEN + 24u], final_id[SNAG_ID_HEX_LEN + 24u];
     char peer_endpoint[sizeof("team/") + SNAG_ID_HEX_LEN];
     bool gateway_proved, input_seen, witness_verified, cancelled, timed, sampled, timer_scheduled;
-    bool timer_due_valid, saw_timer, continued;
+    bool timer_due_valid, saw_timer, continued, provider_failure;
 };
 
 static int
@@ -4944,6 +4947,7 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
             memcpy(failure->turn, turn, sizeof(failure->turn));
         }
         page->turn_started = seq;
+        page->provider_failure = false;
         if (peer_transfer) response->cycle = 0u;
         if (page->snapshot_input) {
             if (!json_equal(page->snapshot_input, json_object_get(data, "text")) ||
@@ -5002,10 +5006,13 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
     } else if (snag_string_in(type, "turn_interrupted turn_failed turn_recovery")) {
         if (!page->turn[0] || response->response_id[0] || !string_is(data, "turn_id", page->turn))
             return snag_errno(ENOTSUP);
-        if (record->kind == SNAG_BINARY_TURN_FAILED && failure->admitted &&
-            !strcmp(page->turn, failure->turn) && !page->cancelled &&
-            string_is(data, "class", "provider"))
-            failure->failed = seq;
+        bool report_failure = page->source->turn_failure && page->timed;
+        if ((report_failure || failure->admitted) && record->kind == SNAG_BINARY_TURN_FAILED &&
+            !page->cancelled && string_is(data, "class", "provider")) {
+            page->provider_failure = report_failure;
+            if (failure->admitted && !strcmp(page->turn, failure->turn))
+                failure->failed = seq;
+        }
         page->completed_response[0] = '\0';
         page->final_item[0] = '\0';
         if (strcmp(type, "turn_recovery")) page->turn[0] = '\0';
@@ -5161,7 +5168,11 @@ display_reply(struct display_page *page, const char *id, const json_t *request, 
         protection_bound(&page->boundary), "rows", rows, "next_before", next, "more", window->more,
         "final_id", final_id ? json_string(final_id) : json_null());
     uint64_t due = page->timer_due_valid ? page->timers->timer_due_ms : 0u;
+    bool provider_failure = page->provider_failure && page->timing.started &&
+        page->timing.completed && !page->turn[0];
     if (result && ((page->timed && history_set_timing(result, &page->timing) < 0) ||
+                   (provider_failure &&
+                       json_object_set_new(result, "turn_failure", json_string("provider")) < 0) ||
                    (page->sampled && history_set_activity(result, &page->activity) < 0) ||
                    display_timer_due(result, due) < 0)) {
         json_decref(result);
@@ -5741,8 +5752,9 @@ run_display(struct snag_store *store, const char *dotdir, const char *id)
     }
     const char *features = source.startup ? "" : ",\"timer_wakes\":1";
     int n = snprintf(line, sizeof(line),
-        "{\"type\":\"display_ready\",\"session\":\"%s\"%s%s}\n", id, features,
-        source.timer_due ? ",\"timer_due\":1" : "");
+        "{\"type\":\"display_ready\",\"session\":\"%s\"%s%s%s}\n", id, features,
+        source.timer_due ? ",\"timer_due\":1" : "",
+        source.turn_failure ? ",\"turn_failure\":1" : "");
     rc = n < 0 ? -1 : snag_write_full(STDOUT_FILENO, line, (size_t)n);
     while (!rc) {
         int framed = read_line(line, SNAG_HISTORY_FAILED_DIRECT_REQUEST_BYTES, &length);

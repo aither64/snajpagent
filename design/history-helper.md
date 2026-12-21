@@ -663,6 +663,18 @@ upkeep. The `protected_failed_direct` response contains the native
 checkpoint receipt. This path supplies no conversation rows or failure
 diagnostic. Admission remains a separate supervisor operation.
 
+#### Latest closed provider failure
+
+A qualified paired display reader accepts `turn_failure: 1` in the
+private setup and echoes it in `display_ready`. On the existing full-cut
+timed Newest request, a `protected_public_page` can include
+`turn_failure: "provider"` when the latest timed turn has a matching typed
+provider failure close and a valid closed interval. A new turn start resets
+the sample. The reader retains the field with the verified exact reply and
+continues the same reducer through an eligible timer-free append.
+The field carries only the fixed failure category for display. Previous
+readers use setup without this opt-in.
+
 #### Retained lead scheduled work
 
 For a qualified original managed gateway lead, the supervisor may request

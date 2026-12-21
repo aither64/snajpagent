@@ -2596,6 +2596,44 @@ operator_nick = operator_{name}
     def test_public_display_reads_earlier_page_after_provider_failure(self):
         self.assert_public_display_retains_history(failed=True)
 
+    def test_public_display_reports_startup_peer_provider_failure(self):
+        lead, peer, route, setup = self.start_compacting_startup_peer()
+        view, journal, *_ = peer
+        negotiated = dict(setup, turn_failure=1)
+        self.assertEqual(self.public_display(journal, negotiated, [],
+                                             read_boundary(journal))["type"], "coverage_hold")
+        # A completed gateway response supplies the existing private scope proof.
+        self.server.timer_steps = [None]
+        self.send_room(lead, "peer: Establish the fixture gateway history", route)
+        complete = ProtectedHistoryTests.wait_event(self, journal, "turn_completed")
+        idle = view.until("state", lambda row: not row["state"]["active"] and
+                          row["state"]["seq"] >= complete["seq"])["state"]
+        before = self.watermark(idle)
+        success = self.public_display(journal, negotiated, [], before)
+        self.assertEqual(success["type"], "protected_public_page")
+        self.assertNotIn("turn_failure", success)
+        self.server.display_compaction = False
+        self.server.long_tools = True
+        self.server.long_tool_start = 1 + sum(path == GATEWAY_PATH for path, _ in self.server.calls)
+        self.server.long_tool_count = 1
+        self.server.long_action = "fail"
+        self.send_room(lead, "peer: Check the fixture provider failure", route)
+        close = ProtectedHistoryTests.wait_event(self, journal, "turn_failed", after=before["seq"])
+        self.assertEqual(close["data"]["class"], "provider")
+        idle = view.until("state", lambda row: not row["state"]["active"] and
+                          row["state"]["seq"] >= close["seq"])["state"]
+        bound = self.watermark(idle)
+        legacy = self.public_display(journal, setup, [], bound)
+        self.assertEqual(legacy["type"], "protected_public_page")
+        self.assertNotIn("turn_failure", legacy)
+        page = self.public_display(journal, negotiated, [], bound)
+        self.assertEqual(page, dict(legacy, turn_failure="provider"))
+        self.assert_turn_timing(journal, page, "turn_failed")
+        self.assertTrue(any(row["type"] == "response_completed" and
+                            before["seq"] < row["seq"] < close["seq"] and
+                            row["data"]["turn_id"] == close["data"]["turn_id"]
+                            for row in read_events(journal)))
+
     def test_public_display_reports_startup_peer_timer_until_cancelled(self):
         lead, peer, route, setup = self.start_compacting_startup_peer()
         view, journal, *_ = peer
@@ -3216,7 +3254,120 @@ operator_nick = operator_{name}
     def test_public_display_continues_timer_free_page(self):
         self.assert_public_display_retains_history(failed=False, pages_only=True, continuation=True)
 
+    def test_public_display_continues_through_provider_failure(self):
+        wait_event = ProtectedHistoryTests.wait_event
+        self.server.long_tools = True
+        self.server.gateway_release.clear()
+        original_reply = Provider.reply
+        reject = True
+
+        def finish_response(provider, body, status=200):
+            if reject and body == response(text=self.server.gateway_final_text):
+                return original_reply(provider, {"error": {"code": "invalid_request_error",
+                    "message": f"private diagnostic {REFRESH_KEY}"}}, 400)
+            return original_reply(provider, body, status)
+
+        with patch.object(Provider, "reply", finish_response):
+            lead, _, initial, _ = self.start_team()
+            view, journal, *_ = lead
+            setup = dict(self.public_display_setup(journal, initial), turn_failure=1)
+            inputs = [f"{initial}:{digest(lead[6])}\n"]
+            self.assertTrue(self.server.gateway_seen.wait(7))
+            first = read_boundary(journal)
+            active = self.public_display(journal, setup, inputs, first)
+            self.assertEqual(active["type"], "protected_public_page")
+            self.assertIsNone(active["timing"]["completed_at_ms"])
+            self.assertNotIn("turn_failure", active)
+
+            # Keep the actual active prefix and re-encode only a synthetic
+            # alternative suffix for the typed non-provider control.
+            copy = self.root / "nonprovider" / "state" / "sessions" / journal.parent.name
+            copy.mkdir(mode=0o700, parents=True)
+            for directory in (copy.parent, copy.parent.parent):
+                directory.chmod(0o700)
+            copied_journal = copy / journal.name
+            copied_index = copy / "history.idx"
+            shutil.copy2(journal, copied_journal)
+            shutil.copy2(journal.with_name("history.idx"), copied_index)
+            self.assertEqual(read_boundary(copied_journal), first)
+
+            warm_sizes, cold_sizes = [], []
+            with self.public_display_connection(journal, setup, read_sizes=warm_sizes) as (ready, read):
+                self.assertEqual(ready["turn_failure"], 1)
+                self.assertEqual(read(active["request"]), active)
+                self.server.gateway_release.set()
+                close = wait_event(self, journal, "turn_failed", after=first["seq"])
+                self.assertEqual(close["data"]["class"], "provider")
+                idle = view.until("state", lambda row: not row["state"]["active"] and
+                                  row["state"]["seq"] >= close["seq"])["state"]
+                failed_cut = self.watermark(idle)
+                legacy = self.public_display(journal, self.public_display_setup(journal, initial),
+                                             inputs, failed_cut)
+                self.assertEqual(legacy["type"], "protected_public_page")
+                self.assertNotIn("turn_failure", legacy)
+                expected = dict(legacy, turn_failure="provider")
+                calls = len(self.server.calls)
+                self.assertEqual(read(legacy["request"]), expected)
+                with self.public_display_connection(journal, setup,
+                                                    read_sizes=cold_sizes) as (_, cold_read):
+                    self.assertEqual(cold_read(legacy["request"]), expected)
+                self.assertLess(warm_sizes[-1] * 4, cold_sizes[-1] * 3)
+                self.assertEqual(read(legacy["request"]), expected)
+                self.assertEqual(len(self.server.calls), calls)
+                self.assert_turn_timing(journal, expected, "turn_failed")
+
+                suffix = [row for row in read_events(journal)
+                          if first["seq"] < row["seq"] <= close["seq"]]
+                self.assertEqual(suffix[-1]["type"], "turn_failed")
+                suffix[-1]["data"]["class"] = "context"
+                frame = "".join(json.dumps([{"type": row["type"], "data": row["data"]}]) +
+                                "\n" for row in suffix)
+                appended = subprocess.run([str(READER), "--append-pager-fixture", str(copied_journal),
+                                           str(copied_index)], input=frame, text=True,
+                                          capture_output=True, check=True, timeout=5)
+                other_cut = json.loads(appended.stdout.splitlines()[-1])
+                other = self.public_display(copied_journal, setup, inputs, other_cut)
+                self.assertEqual(other["type"], "protected_public_page")
+                self.assertIsNotNone(other["timing"]["completed_at_ms"])
+                self.assertNotIn("turn_failure", other)
+
+                reject = False
+                self.server.gateway_seen.clear()
+                self.server.gateway_release.clear()
+                text = "Continue the fixture after the failed turn"
+                receipt = view.result(view.submit(text))
+                seq = receipt["seq"]
+                self.assertEqual((receipt["status"], receipt["event"], seq),
+                                 ("committed", "input_received", failed_cut["seq"] + 1))
+                inputs.append(f"{seq}:{failed_cut['end']}:{failed_cut['sha256']}:{digest(text)}\n")
+                try:
+                    self.assertTrue(self.server.gateway_seen.wait(7))
+                    idle = view.until("state", lambda row: row["state"]["active"] and
+                                      row["state"]["seq"] > seq)["state"]
+                    next_active = self.public_display(journal, setup, inputs, self.watermark(idle))
+                    self.assertEqual(next_active["type"], "protected_public_page")
+                    self.assertIsNone(next_active["timing"]["completed_at_ms"])
+                    self.assertNotIn("turn_failure", next_active)
+                    self.assertEqual(read(next_active["request"]), next_active)
+                finally:
+                    self.server.gateway_release.set()
+                complete = wait_event(self, journal, "turn_completed", after=seq)
+                idle = view.until("state", lambda row: not row["state"]["active"] and
+                                  row["state"]["seq"] >= complete["seq"])["state"]
+                closed = self.public_display(journal, setup, inputs, self.watermark(idle))
+                self.assertEqual(closed["type"], "protected_public_page")
+                self.assert_turn_timing(journal, closed, "turn_completed")
+                self.assertNotIn("turn_failure", closed)
+                self.assertEqual(read(closed["request"]), closed)
+                self.assertEqual(read(closed["request"]), closed)
+
     def test_public_display_reads_first_timer_after_active_page(self):
+        self.assert_public_display_first_timer_after_active_page(failed=False)
+
+    def test_public_display_keeps_timer_with_provider_failure(self):
+        self.assert_public_display_first_timer_after_active_page(failed=True)
+
+    def assert_public_display_first_timer_after_active_page(self, *, failed):
         wait_event = ProtectedHistoryTests.wait_event
         literal = "private schedule after the warm page"
         self.server.long_tools = True
@@ -3232,6 +3383,8 @@ operator_nick = operator_{name}
             if armed.is_set():
                 if not finish.wait(7):
                     return provider.send_error(500)
+                if failed:
+                    return original_reply(provider, {"error": {"code": "invalid_request_error"}}, 400)
                 return original_reply(provider, response(text=f"Timer detail {literal}"))
             armed.set()
             return original_reply(provider, tool_response(2, name="timer",
@@ -3241,7 +3394,7 @@ operator_nick = operator_{name}
             lead, _, initial, _ = self.start_team()
             journal = lead[1]
             setup = dict(self.public_display_setup(journal, initial),
-                         managed_plain=[], timer_due=1)
+                         managed_plain=[], timer_due=1, **({"turn_failure": 1} if failed else {}))
             inputs = [f"{initial}:{digest(lead[6])}\n"]
             self.assertTrue(self.server.gateway_seen.wait(7))
             first = read_boundary(journal)
@@ -3259,12 +3412,24 @@ operator_nick = operator_{name}
                                            activity=True, timer_wakes=True)
                 self.assertEqual(read(cold["request"]), cold)
                 self.assertEqual(cold["timer_due_ms"], timer["data"]["due_ms"])
+                self.assertNotIn("turn_failure", cold)
                 finish.set()
-                wait_event(self, journal, "turn_completed", after=timer["seq"])
+                close_type = "turn_failed" if failed else "turn_completed"
+                terminal = wait_event(self, journal, close_type, after=timer["seq"])
+                view = lead[0]
+                view.until("state", lambda row: not row["state"]["active"] and
+                           row["state"]["seq"] >= terminal["seq"])
                 closed = self.public_display(journal, setup, inputs, read_boundary(journal),
                                              activity=True, timer_wakes=True)
                 self.assertEqual(read(closed["request"]), closed)
-                self.assertEqual(closed["rows"][-1]["text"], "Timer detail <redacted:secret>")
+                if failed:
+                    self.assertEqual(closed["type"], "protected_public_page")
+                    self.assertEqual(closed["turn_failure"], "provider")
+                    self.assertEqual(closed["timer_due_ms"], timer["data"]["due_ms"])
+                    self.assert_turn_timing(journal, closed, close_type)
+                    self.assertEqual(read(closed["request"]), closed)
+                else:
+                    self.assertEqual(closed["rows"][-1]["text"], "Timer detail <redacted:secret>")
                 self.assertNotIn(literal, json.dumps(closed))
 
     @staticmethod
@@ -3317,6 +3482,8 @@ operator_nick = operator_{name}
             expected["timer_wakes"] = 1
         if setup.get("timer_due") == 1:
             expected["timer_due"] = 1
+        if setup.get("turn_failure") == 1:
+            expected["turn_failure"] = 1
         self.assertEqual(ready, expected)
         if page["type"] in ("protected_public_page", "protected_goal_objective", "protected_goal_field",
                             "protected_failed_direct", "protected_future_timer"):
@@ -3507,6 +3674,10 @@ operator_nick = operator_{name}
     def assert_public_display_retains_history(self, *, failed, preview_items=1, pages_only=False,
                                               continuation=False):
         self.server.long_tools = True
+        # Leave room for the third Direct and its terminal before the native
+        # checkpoint boundary. The continuation fixture still exercises 50 tools.
+        if not pages_only:
+            self.server.long_tool_count = 25
         self.server.held_prefix_items = preview_items
         self.server.gateway_release.clear()
         login = self.auth / "codex.chatgpt.json"
@@ -3581,7 +3752,7 @@ operator_nick = operator_{name}
         self.assertEqual(closed["final_id"], closed["rows"][-1]["id"])
         markers = [record for record in read_events(journal)
                    if record["type"] in ("tool_started", "tool_finished")]
-        self.assertEqual(len(markers), 100)
+        self.assertEqual(len(markers), 2 * self.server.long_tool_count)
         strict = self.protected(lead, bound, {"initial": {"seq": initial, "id": lead[5]}})
         if strict["type"] == "coverage_hold":
             self.assertEqual(strict, {"type": "coverage_hold", "reason": "unsupported", "rows": []})
@@ -3635,10 +3806,15 @@ operator_nick = operator_{name}
                                                         after=correction["seq"])
             self.assertIn(correction["data"]["correction_id"], continued["data"]["steering_ids"])
             prefix = ProtectedHistoryTests.wait_event(self, journal, "response_output", after=seq)
-            last = prefix if preview_items == 1 else ProtectedHistoryTests.wait_event(
-                self, journal, "response_output", after=prefix["seq"] + preview_items - 2)
-            self.assertEqual(last["data"]["index"], preview_items - 1)
-            self.assertEqual(last["data"]["response_id"], prefix["data"]["response_id"])
+            last = prefix
+            # Checkpoint receipts can appear between output records.
+            while last["data"]["index"] < preview_items - 1:
+                previous = last
+                last = ProtectedHistoryTests.wait_event(self, journal, "response_output",
+                    after=max(previous["seq"], prefix["seq"] + preview_items - 2))
+                self.assertGreater(last["data"]["index"], previous["data"]["index"])
+            self.assertEqual((last["data"]["index"], last["data"]["response_id"]),
+                             (preview_items - 1, prefix["data"]["response_id"]))
             active = view.until("state", lambda row: row["state"]["active"] and
                                 row["state"]["seq"] >= last["seq"])["state"]
             preview = display(self.watermark(active))
@@ -3666,6 +3842,28 @@ operator_nick = operator_{name}
         self.assertEqual((older["rows"], older["final_id"]), (closed["rows"], closed["final_id"]))
         newest = display(after_close)
         self.assertEqual(newest["type"], "protected_public_page", newest)
+        opted_in = self.public_display(journal, dict(setup, turn_failure=1), inputs, after_close)
+        self.assertEqual(opted_in, dict(newest, turn_failure="provider") if failed else newest)
+        opted_older = self.public_display(journal, dict(setup, turn_failure=1), inputs,
+                                         after_close, frozen=bound, before=bound["seq"])
+        self.assertEqual(opted_older, older)
+        if failed:
+            negotiated = dict(setup, turn_failure=1)
+            for invalid in (0, 2, True, None, "1"):
+                self.assertEqual(self.public_display(journal, dict(setup, turn_failure=invalid),
+                                                     inputs, after_close),
+                                 {"type": "error", "code": "unavailable"})
+            timed = opted_in["request"]
+            untimed = {key: value for key, value in timed.items() if key != "timing"}
+            calls = len(self.server.calls)
+            with self.public_display_connection(journal, negotiated) as (ready, read):
+                self.assertEqual(ready["turn_failure"], 1)
+                self.assertEqual(read(timed), opted_in)
+                self.assertEqual(read(timed), opted_in)
+                self.assertNotIn("turn_failure", read(untimed))
+                clipped = dict(timed, before=bound["seq"], through=bound["seq"])
+                self.assertEqual(read(clipped)["type"], "coverage_hold")
+            self.assertEqual(len(self.server.calls), calls)
         self.assertEqual(self.display_messages(newest)[:-1], latest_messages)
         self.assertEqual({key: value for key, value in newest["rows"][-1].items() if key != "timestamp"}, {
             "id": f"event/{seq}/input_received", "role": "user",
@@ -3674,6 +3872,35 @@ operator_nick = operator_{name}
         events = read_events(journal)
         for page in displayed:
             self.assert_row_timestamps(events, page)
+
+        if failed:
+            self.server.long_action = None
+            self.server.gateway_seen.clear()
+            self.server.gateway_release.clear()
+            text = "Ordinary fixture input after the failed turn"
+            receipt = view.result(view.submit(text))
+            self.assertEqual((receipt["status"], receipt["event"]), ("committed", "input_received"))
+            seq = receipt["seq"]
+            witness = f"{seq}:{after_close['end']}:{after_close['sha256']}:{digest(text)}\n"
+            try:
+                self.assertTrue(self.server.gateway_seen.wait(7))
+                state = view.until("state", lambda row: row["state"]["active"] and
+                                   row["state"]["seq"] > seq)["state"]
+                active = self.public_display(journal, negotiated, [*inputs, witness],
+                                             self.watermark(state))
+                self.assertEqual(active["type"], "protected_public_page")
+                self.assertIsNone(active["timing"]["completed_at_ms"])
+                self.assertNotIn("turn_failure", active)
+            finally:
+                self.server.gateway_release.set()
+            complete = ProtectedHistoryTests.wait_event(self, journal, "turn_completed", after=seq)
+            idle = view.until("state", lambda row: not row["state"]["active"] and
+                              row["state"]["seq"] >= complete["seq"])["state"]
+            follow = self.public_display(journal, negotiated, [*inputs, witness],
+                                         self.watermark(idle))
+            self.assertEqual(follow["type"], "protected_public_page")
+            self.assert_turn_timing(journal, follow, "turn_completed")
+            self.assertNotIn("turn_failure", follow)
 
         key = root / "key"
         key.write_text("changed-fixture-key\n")
@@ -4076,7 +4303,9 @@ if __name__ == "__main__":
         "test_public_display_reads_active_and_closed_long_turn",
         "test_public_display_reads_compacted_startup_peer",
         "test_public_display_continues_timer_free_page",
+        "test_public_display_continues_through_provider_failure",
         "test_public_display_reads_first_timer_after_active_page",
+        "test_public_display_keeps_timer_with_provider_failure",
         "test_public_display_keeps_verified_file_captions_and_masks",
         "test_retained_provider_failure_proof_and_ordinary_submit",
         "test_public_display_reads_first_turn_during_compaction_with_team_steering",
@@ -4085,6 +4314,7 @@ if __name__ == "__main__":
         "test_room_reads_after_compaction_of_prior_history",
         "test_public_display_checks_steering_after_a_compacted_turn",
         "test_public_display_reads_earlier_page_after_provider_failure",
+        "test_public_display_reports_startup_peer_provider_failure",
         "test_public_display_reports_startup_peer_timer_until_cancelled",
         "test_public_display_retains_send_after_native_timer_wake",
         "test_public_display_reports_rearmed_recurring_timer",
