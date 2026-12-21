@@ -568,6 +568,11 @@ matches its canonical index prefix on the private descriptor. An incomplete
 comparison uses the verified cursor. Both paths verify the full cut and
 access referenced records through the verified index. Staging derives the
 index entries from each batch before releasing its verified read buffer.
+During each verified sequential scan step, the reader can reuse exact
+host-context source tuples from the last projected response and project an
+already validated response graph directly. Referenced items still resolve
+against the verified cut before projection. The scan step discards its host
+context when it returns.
 A display child can reuse one masked, closed lead Newest projection after
 restaging and matching the complete journal cut and index for the identical
 request. It checks the current sources and rebuilds the reply and timer

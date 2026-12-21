@@ -5453,7 +5453,7 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
         page->goals->goal_work_enabled = true;
         page->goals->strings = json_object();
         if (!page->goals->strings) goto done;
-    } else if (!source->room && !transfer && !failure && !future_timer &&
+    } else if (!transfer && !failure && !future_timer &&
         (!page->sampled || page->timed)) {
         snag_history_scan_compare_index(scan);
     }
