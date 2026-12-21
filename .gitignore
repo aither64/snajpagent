@@ -6,6 +6,7 @@
 /src/*.d
 /src/*.o
 /tests/.fixture-obj/
+/tests/.transport-obj/
 /tests/*.dSYM/
 /tests/snajpagent-fixture
 /tests/snajpagent-transport

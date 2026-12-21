@@ -46,7 +46,8 @@ endif
 UPDATE_CHANNEL := $(if $(findstring -,$(BUILD_VERSION)),latest-dev,latest)
 override CPPFLAGS += -DSNAJPAGENT_UPDATE_BASE='"$(UPDATE_BASE_URL)"' -DSNAJPAGENT_UPDATE_TARGET='"$(UPDATE_TARGET)"' -DSNAJPAGENT_UPDATE_URL='"$(UPDATE_BASE_URL)/$(UPDATE_CHANNEL)/$(NAME)-$(UPDATE_TARGET)$(if $(findstring windows-,$(UPDATE_TARGET)),.exe)"'
 endif
-override CPPFLAGS += -DSNAJPAGENT_NAME='"$(NAME)"' -DSNAJPAGENT_VERSION='"$(BUILD_VERSION)"'
+VERSION_FLAG = -DSNAJPAGENT_VERSION='"$(BUILD_VERSION)"'
+override CPPFLAGS += -DSNAJPAGENT_NAME='"$(NAME)"' $(VERSION_FLAG)
 override CFLAGS += -pthread
 override LDFLAGS += -pthread
 
@@ -174,6 +175,13 @@ TEST_BIN += tests/test_audio_flac
 TEST_BIN += tests/test_audio_backend
 TEST_BIN += tests/test_miniaudio_resampling
 BUILD_INPUTS = build/.build-inputs
+VERSION_INPUT = build/.build-version
+# Only these translation units embed the Git version or display identity.
+VERSION_OBJS = config.o main.o mcp_http.o provider.o render.o update.o vm.o test_provider_transport.o
+COMMON_CPPFLAGS = $(subst $(VERSION_FLAG),,$(CPPFLAGS))
+OBJECT_CPPFLAGS = $(COMMON_CPPFLAGS) $(if $(filter $(notdir $@),$(VERSION_OBJS)),$(VERSION_FLAG))
+FIXTURE_OBJ = $(addprefix tests/.fixture-obj/,$(COMMON_SRC:.c=.o) src/main.o tests/fixture_provider.o)
+TRANSPORT_OBJ = $(addprefix tests/.transport-obj/,$(COMMON_SRC:.c=.o))
 TEST_BIN += tests/test_irc_address
 TEST_BIN += tests/test_irc_event
 ifeq ($(WITH_VM),1)
@@ -184,7 +192,7 @@ TEST_BIN += tests/test_irc_send
 all: $(BIN)
 
 .c.o:
-	$(CC) $(CPPFLAGS) $(JANSSON_CFLAGS) $(CURL_CFLAGS) $(CFLAGS) $(DEPFLAGS) -Isrc -c $< -o $@
+	$(CC) $(OBJECT_CPPFLAGS) $(JANSSON_CFLAGS) $(CURL_CFLAGS) $(CFLAGS) $(DEPFLAGS) -Isrc -c $< -o $@
 
 src/pdf.o: src/pdf.cpp src/pdf.h src/base.h src/fs.h $(BUILD_INPUTS)
 	$(CXX) $(CPPFLAGS) $(PDF_CFLAGS) $(CXXFLAGS) $(DEPFLAGS) -Isrc -c $< -o $@
@@ -208,18 +216,44 @@ $(BIN): $(COMMON_OBJ) src/main.o
 		fi; \
 		rm -rf '$(DEBUG_SYMBOLS)'; \
 		mv "$$stage/$(DEBUG_SYMBOLS)" '$(DEBUG_SYMBOLS)'; \
+	else \
+		rm -rf '$(DEBUG_SYMBOLS)'; \
 	fi; \
 	mv "$$stage/$(BIN)" '$@'
 
-$(COMMON_OBJ) src/main.o $(TEST_BIN): $(BUILD_INPUTS)
+ifeq ($(DEBUG),0)
+ifeq ($(wildcard $(DEBUG_SYMBOLS)),)
+$(BIN): FORCE
+endif
+endif
 
-src/app_voice.o build/voice-eval-app-voice.o $(FIXTURE_BIN) \
-		tests/snajpagent-transport tests/test_provider_transport: \
+$(COMMON_OBJ) src/main.o $(TEST_BIN) $(FIXTURE_OBJ) $(TRANSPORT_OBJ) \
+		tests/.transport-obj/src/main.o tests/.transport-obj/tests/test_provider_transport.o: $(BUILD_INPUTS)
+
+$(filter $(addprefix src/,$(VERSION_OBJS)),$(COMMON_OBJ) src/main.o) \
+		$(filter $(addprefix tests/.fixture-obj/src/,$(VERSION_OBJS)),$(FIXTURE_OBJ)) \
+		$(filter $(addprefix tests/.transport-obj/src/,$(VERSION_OBJS)),$(TRANSPORT_OBJ)) \
+		tests/.transport-obj/src/main.o tests/.transport-obj/tests/test_provider_transport.o: $(VERSION_INPUT)
+
+tests/test_render: $(VERSION_INPUT)
+ifneq ($(UPDATE_BASE_URL),)
+# Some standalone tests compile the updater-enabled config.c directly.
+$(filter-out $(FIXTURE_BIN) tests/snajpagent-transport tests/test_provider_transport,$(TEST_BIN)): $(VERSION_INPUT)
+endif
+
+src/app_voice.o build/voice-eval-app-voice.o tests/.fixture-obj/src/app_voice.o \
+		tests/.transport-obj/src/app_voice.o: \
 		src/speech_native.h src/app_voice_resident.inc
+
+# Older GNU make (including macOS 3.81) can compare whole seconds. A changed
+# stamp must be newer than objects from the previous invocation, even then.
+publish_build_stamp = if ! cmp -s "$$tmp" '$@'; then \
+	$(if $(filter 3.%,$(MAKE_VERSION)),sleep 1; touch "$$tmp";) \
+	mv -f "$$tmp" '$@'; fi
 
 $(BUILD_INPUTS): FORCE
 	@mkdir -p build
-	@tmp='$@.tmp'; \
+	@set -e; tmp=$$(mktemp '$@.XXXXXX'); \
 	trap 'rm -f "$$tmp"' 0 1 2 3 15; \
 	{ \
 		printf '%s\n' 'CC=$(CC)'; \
@@ -228,7 +262,7 @@ $(BUILD_INPUTS): FORCE
 		printf '%s\n' 'STRIP=$(STRIP)'; \
 		printf '%s\n' 'OBJCOPY=$(OBJCOPY)'; \
 		printf '%s\n' 'DSYMUTIL=$(DSYMUTIL)'; \
-		printf '%s\n' 'CPPFLAGS=$(CPPFLAGS)'; \
+		printf '%s\n' 'CPPFLAGS=$(COMMON_CPPFLAGS)'; \
 		printf '%s\n' 'JANSSON_CFLAGS=$(JANSSON_CFLAGS)'; \
 		printf '%s\n' 'CURL_CFLAGS=$(CURL_CFLAGS)'; \
 		printf '%s\n' 'CFLAGS=$(CFLAGS)'; \
@@ -239,28 +273,27 @@ $(BUILD_INPUTS): FORCE
 		printf '%s\n' 'CURL_LIBS=$(CURL_LIBS)'; \
 		cksum Makefile config.mk META; \
 	} >"$$tmp"; \
-	if test -r '$@' && cmp -s "$$tmp" '$@'; then \
-		if test '$(DEBUG)' = 0 && test ! -e '$(DEBUG_SYMBOLS)'; then \
-			rm -f $(BIN); \
-			touch '$@'; \
-		fi; \
-	else \
-		rm -f $(BIN) $(COMMON_OBJ) src/main.o $(TEST_BIN); \
-		rm -rf tests/.fixture-obj debug-$(BIN) $(BIN).debug $(BIN).dSYM; \
-		mv -f "$$tmp" '$@'; \
-	fi
+	$(publish_build_stamp)
 
-$(FIXTURE_BIN): $(COMMON_SRC) src/main.c tests/fixture_provider.c $(HEADERS) $(PDF_OBJ) $(AUDIO_DEVICE_OBJ)
-	rm -rf tests/.fixture-obj
-	mkdir -p tests/.fixture-obj/src tests/.fixture-obj/tests
-	for f in $(COMMON_SRC) src/main.c tests/fixture_provider.c; do \
-		o=tests/.fixture-obj/$${f%.c}.o; \
-		echo "  CC $$f"; $(CC) $(CPPFLAGS) -DSNAJPAGENT_TEST_FIXTURE=1 $(JANSSON_CFLAGS) $(CURL_CFLAGS) $(CFLAGS) -O0 -Isrc -c $$f -o $$o || exit 1; \
-	done
-	objs=; for f in $(COMMON_SRC) src/main.c tests/fixture_provider.c; do \
-		objs="$$objs tests/.fixture-obj/$${f%.c}.o"; \
-	done; \
-	$(CC) $(LDFLAGS) -o $@ $$objs $(PDF_OBJ) $(AUDIO_DEVICE_OBJ) $(LDLIBS) $(CURL_LIBS)
+$(VERSION_INPUT): FORCE
+	@mkdir -p build
+	@set -e; tmp=$$(mktemp '$@.XXXXXX'); \
+	trap 'rm -f "$$tmp"' 0 1 2 3 15; \
+	printf '%s\n' '$(BUILD_VERSION)' >"$$tmp"; \
+	$(publish_build_stamp)
+
+$(FIXTURE_BIN): $(FIXTURE_OBJ) $(PDF_OBJ) $(AUDIO_DEVICE_OBJ)
+	$(CC) $(LDFLAGS) -o $@ $(filter %.o,$^) $(LDLIBS) $(CURL_LIBS)
+
+tests/.fixture-obj/%.o: %.c
+	@mkdir -p $(@D)
+	$(CC) $(OBJECT_CPPFLAGS) -DSNAJPAGENT_TEST_FIXTURE=1 $(JANSSON_CFLAGS) $(CURL_CFLAGS) \
+		$(CFLAGS) -O0 $(DEPFLAGS) -Isrc -c $< -o $@
+
+tests/.transport-obj/%.o: %.c
+	@mkdir -p $(@D)
+	$(CC) $(OBJECT_CPPFLAGS) -DSNAJPAGENT_TEST_TRANSPORT_ENDPOINTS=1 $(JANSSON_CFLAGS) $(CURL_CFLAGS) \
+		$(CFLAGS) $(DEPFLAGS) -Isrc -c $< -o $@
 
 tests/test_base: src/pcm.c src/pcm.h $(PLATFORM_SRC) src/convert.c src/office_confine.c src/office.h src/session_host.h src/session_relay.h tests/test_base.c src/base.h src/fs.h src/term_host.h src/wake.h src/net.h src/process_host.h
 
@@ -335,9 +368,9 @@ tests/test_miniaudio_resampling: tests/test_miniaudio_resampling.c src/miniaudio
 		-Isrc -o $@ tests/test_miniaudio_resampling.c \
 		src/base.c src/base64.c src/platform.c $(LDLIBS)
 
-tests/snajpagent-transport: $(COMMON_SRC) src/main.c $(HEADERS) $(PDF_OBJ) $(AUDIO_DEVICE_OBJ)
+tests/snajpagent-transport: $(TRANSPORT_OBJ) tests/.transport-obj/src/main.o $(PDF_OBJ) $(AUDIO_DEVICE_OBJ)
 
-tests/test_provider_transport: $(COMMON_SRC) tests/test_provider_transport.c tests/test_echo_path.inc $(HEADERS) $(PDF_OBJ) $(AUDIO_DEVICE_OBJ)
+tests/test_provider_transport: $(TRANSPORT_OBJ) tests/.transport-obj/tests/test_provider_transport.o $(PDF_OBJ) $(AUDIO_DEVICE_OBJ)
 
 tests/test_context: CPPFLAGS += $(PDF_CFLAGS)
 
@@ -458,8 +491,7 @@ tests/test_irc tests/test_credential tests/test_instructions tests/test_skills t
 		-o $@ $(filter %.c %.o,$^) $(LDLIBS)
 
 tests/test_provider_transport tests/snajpagent-transport:
-	$(CC) $(CPPFLAGS) -DSNAJPAGENT_TEST_TRANSPORT_ENDPOINTS=1 $(JANSSON_CFLAGS) $(CURL_CFLAGS) $(CFLAGS) $(LDFLAGS) -Isrc \
-		-o $@ $(filter %.c %.o,$^) $(LDLIBS) $(CURL_LIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter %.o,$^) $(LDLIBS) $(CURL_LIBS)
 
 tests/test_ui_input: $(filter-out src/ui.o,$(COMMON_OBJ)) tests/test_ui_input.c src/ui.c $(HEADERS)
 
@@ -740,7 +772,7 @@ build/voice-eval-audio.o: tools/voice_eval_audio.c src/audio_device.c $(HEADERS)
 	$(CC) $(CPPFLAGS) $(JANSSON_CFLAGS) $(CURL_CFLAGS) $(CFLAGS) \
 		-DSNAJPAGENT_TEST_TRANSPORT_ENDPOINTS -Isrc -c -o $@ $<
 
-build/voice-eval-main.o: src/main.c $(HEADERS) $(BUILD_INPUTS)
+build/voice-eval-main.o: src/main.c $(HEADERS) $(BUILD_INPUTS) $(VERSION_INPUT)
 	@mkdir -p build
 	$(CC) $(CPPFLAGS) $(JANSSON_CFLAGS) $(CURL_CFLAGS) $(CFLAGS) \
 		-Dmain=snag_voice_eval_cli -Isrc -c -o $@ $<
@@ -750,7 +782,7 @@ build/voice-eval-app-voice.o: src/app_voice.c $(HEADERS) $(BUILD_INPUTS)
 	$(CC) $(CPPFLAGS) $(JANSSON_CFLAGS) $(CURL_CFLAGS) $(CFLAGS) \
 		-DSNAJPAGENT_TEST_TRANSPORT_ENDPOINTS -Isrc -c -o $@ src/app_voice.c
 
-build/voice-eval-driver: $(VOICE_EVAL_OBJ) tools/voice_eval_driver.c $(HEADERS) $(BUILD_INPUTS)
+build/voice-eval-driver: $(VOICE_EVAL_OBJ) tools/voice_eval_driver.c $(HEADERS) $(BUILD_INPUTS) $(VERSION_INPUT)
 	$(CC) $(CPPFLAGS) $(JANSSON_CFLAGS) $(CURL_CFLAGS) $(CFLAGS) $(LDFLAGS) \
 		-DSNAJPAGENT_TEST_TRANSPORT_ENDPOINTS -Isrc -o $@ $(VOICE_EVAL_OBJ) \
 		tools/voice_eval_driver.c $(LDLIBS) $(CURL_LIBS)
@@ -993,7 +1025,7 @@ sizecheck:
 clean:
 	rm -f tests/test_irc_send_core.o
 	rm -f $(BIN) src/*.o src/*.d $(TEST_BIN) tests/update-old tests/update-new tests/update-local tests/update-stable tests/update-aside
-	rm -rf tests/.fixture-obj build debug-$(BIN) $(BIN).debug $(BIN).dSYM
+	rm -rf tests/.fixture-obj tests/.transport-obj build debug-$(BIN) $(BIN).debug $(BIN).dSYM
 
 help:
 	@printf '%s\n' \
@@ -1108,7 +1140,8 @@ FORCE:
 
 .PHONY: all check stylecheck rulescheck toolscheck depscheck configurecheck leancheck officecheck nixcheck portabilitycheck depclosurecheck evidencetoolcheck evidencematrixcheck sanitizercheck releasecheck livecheck tmuxcheck terminallivecheck evidencebundle evidencecheck releaseevidence sizecheck clean install help prod-matrix $(PROD_TARGETS) $(DEFERRED_TARGETS) prod-linux-ppc32 FORCE
 
--include $(COMMON_OBJ:.o=.d) src/main.d
+-include $(COMMON_OBJ:.o=.d) src/main.d $(FIXTURE_OBJ:.o=.d) $(TRANSPORT_OBJ:.o=.d)
+-include tests/.transport-obj/src/main.d tests/.transport-obj/tests/test_provider_transport.d
 
 # Focused loopback tests build real executable variants from the same source.
 UPDATE_TEST_SRC = $(PLATFORM_SRC) src/config.c src/secret_source.c src/json.c src/rules.c src/http.c src/update.c tests/test_update.c

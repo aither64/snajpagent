@@ -69,6 +69,25 @@ compile_state 'commanded Office, others off' \
 	[ "$(./snajpagent -V)" = 'snajpagent 0.0.0-minimal-fixture' ]
 	if ./snajpagent vm > vm.log 2>&1; then exit 1; fi
 	grep -Fq 'Vim mode is unavailable in this build (WITH_VM=0)' vm.log
+	# A version change must reach the executable without rebuilding unrelated C objects.
+	"$make_cmd" -j2 BUILD_VERSION=0.0.0-next-fixture all > version.log 2>&1 || {
+		cat version.log
+		exit 1
+	}
+	actual=$(./snajpagent -V)
+	if [ "$actual" != 'snajpagent 0.0.0-next-fixture' ]; then
+		printf 'test_lean_build: stale version: %s\n' "$actual"
+		exit 1
+	fi
+	if grep -F ' -c src/base.c ' version.log; then
+		printf '%s\n' 'test_lean_build: a version-only change recompiled src/base.c'
+		exit 1
+	fi
+	"$make_cmd" -j2 BUILD_VERSION=0.0.0-next-fixture all > noop.log 2>&1
+	if grep -F ' -c src/' noop.log; then
+		printf '%s\n' 'test_lean_build: no-op make recompiled objects'
+		exit 1
+	fi
 ) >"$tmp/minimal.log" 2>&1
 if [ "$?" -ne 0 ]; then
 	tail -n 16 "$tmp/minimal.log"

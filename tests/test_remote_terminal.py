@@ -215,6 +215,10 @@ class RemoteStartupTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('mosh') and shutil.which('mosh-server'),
                          'stock Mosh client and server unavailable')
     def test_mosh_workspace_detach_retains_resume_hint(self):
+        vm = subprocess.run([str(PRODUCT), 'vm', '--help'], capture_output=True, timeout=5)
+        if vm.returncode == 2 and b'Vim mode is unavailable in this build (WITH_VM=0)' in vm.stderr:
+            self.skipTest('fixture built without Vim mode')
+        self.assertEqual(vm.returncode, 0, vm.stderr)
         with tempfile.TemporaryDirectory(prefix='snag-mosh-detach-') as tmp:
             root = Path(tmp).resolve()
             state = root / 'state'
