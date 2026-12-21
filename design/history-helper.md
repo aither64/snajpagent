@@ -856,12 +856,23 @@ start at the saved batch boundary only if the fresh stage proves that
 exact boundary. The original source checks and complete input inventory
 still govern publication. A changed setup starts a new helper.
 
-Timer-aware reads can continue only from a prefix with no timer
-events. A first timer in the suffix abandons the accumulator and starts
-the semantic walk at the verified header on the same scan and deadline.
-The helper rebinds request-local masks and keeps rendering changes out of
-the saved rows. Pending fragments and private inputs require the full
-walk. Closed exact repeats keep the existing masked result path.
+An open response may keep the verified boundary before its first typed
+output fragment when that fragment starts a batch and only validated,
+unclipped fragments follow. The preview uses a temporary row window.
+After a successful reply the helper discards that window and all fragment
+state. On the next request it revalidates the earlier boundary and
+replays the fragments, even for an identical preview cut.
+
+Timer-aware reads can save a prefix with settled typed one-shot timers.
+The helper saves only the ordered schedule positions, charged to the
+accumulator bound. It restores the timer literals from verified ranges
+under one read budget and deadline. Admission requires an empty timer
+map, no pending input, and native plain rows that need no further masking.
+Armed, recurring and legacy timers use the full walk. A first timer in
+the suffix or an exhausted range budget restarts at the verified header
+on the same scan and deadline with fresh baseline masks. A failed
+verification discards the accumulator. Private inputs use the full walk.
+Closed exact repeats keep the existing masked result path.
 
 ### Fixed mixed coding turns
 

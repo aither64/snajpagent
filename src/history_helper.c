@@ -4097,10 +4097,12 @@ struct display_page {
     const char *snapshot_initial_id;
     struct snag_session *goals;
     struct snag_session *timers;
+    struct snag_buf timer_positions;
     uint64_t goal_set_revision;
     struct display_rows visible;
+    struct display_rows *preview;
     struct display_room room;
-    struct snag_binary_anchor boundary;
+    struct snag_binary_anchor boundary, before_preview;
     struct snag_sha256 inputs;
     uint64_t through, before, input, turn_started;
     char turn[SNAG_ID_HEX_LEN + 1u], final_item[SNAG_ID_HEX_LEN + 1u];
@@ -4111,7 +4113,8 @@ struct display_page {
     char candidate_final[SNAG_ID_HEX_LEN + 24u], final_id[SNAG_ID_HEX_LEN + 24u];
     char peer_endpoint[sizeof("team/") + SNAG_ID_HEX_LEN];
     bool gateway_proved, input_seen, witness_verified, cancelled, timed, sampled, timer_scheduled;
-    bool timer_due_valid, saw_timer, continued, provider_failure;
+    bool timer_due_valid, saw_timer, continued, provider_failure, prefix_mode;
+    bool timer_prefix_blocked, rewind_timer;
 };
 
 static int
@@ -4464,6 +4467,7 @@ display_preview(struct display_page *page, uint64_t seq)
         struct snag_buf text = {.max = SNAG_VM_PREVIEW_BYTES};
         bool clipped;
         rc = snag_vm_preview_snapshot(&response->rows[i].preview, &text, &clipped);
+        if (!rc && clipped) page->before_preview.next_seq = 0u;
         if (!rc) rc = snag_vm_preview_rescan(&text, response->secrets, response->deadline);
         char id[SNAG_ID_HEX_LEN + 24u];
         (void)snprintf(id, sizeof(id), "%s/%zu", response->response_id, i);
@@ -4472,7 +4476,20 @@ display_preview(struct display_page *page, uint64_t seq)
         snag_buf_free(&text);
         rc = row ? json_array_append_new(rows, row) : -1;
     }
-    if (!rc) rc = display_add(&page->visible, seq, rows, page->timed || page->sampled);
+    if (!rc && page->before_preview.next_seq) {
+        page->preview = malloc(sizeof(*page->preview));
+        if (page->preview) {
+            *page->preview = page->visible;
+            for (size_t i = 0u; i < page->preview->count; ++i)
+                json_incref(page->preview->groups[i].rows);
+        } else {
+            page->before_preview.next_seq = 0u;
+        }
+    }
+    if (!rc) {
+        struct display_rows *window = page->preview ? page->preview : &page->visible;
+        rc = display_add(window, seq, rows, page->timed || page->sampled);
+    }
     json_decref(rows);
     return rc;
 }
@@ -4810,6 +4827,17 @@ display_peer_event(const char *type)
 }
 
 static int
+display_timer_masks(struct display_page *page, const json_t *data)
+{
+    json_t *literals = json_pack("[O,O]", json_object_get(data, "timer_id"),
+        json_object_get(data, "text"));
+    int rc = literals ? snag_secret_set_retain_literals(&page->masks, literals,
+        page->response.deadline) : -1;
+    json_decref(literals);
+    return rc;
+}
+
+static int
 display_timer_event(struct display_page *page, const struct snag_binary_record *record,
     uint64_t seq, const char *type, const json_t *data)
 {
@@ -4824,13 +4852,15 @@ display_timer_event(struct display_page *page, const struct snag_binary_record *
         return snag_errno(ENOTSUP);
     if (snag_store_reduce_event(timers, type, data, seq, NULL, 0u) < 0) return -1;
     if (!strcmp(type, "timer_scheduled")) {
-        json_t *literals = json_pack("[O,O]", json_object_get(data, "timer_id"),
-            json_object_get(data, "text"));
-        int rc = literals ? snag_secret_set_retain_literals(&page->masks, literals,
-            page->response.deadline) : -1;
-        json_decref(literals);
-        if (rc < 0) return -1;
-        if (record->kind == SNAG_BINARY_TIMER_SCHEDULED) page->timer_scheduled = true;
+        if (display_timer_masks(page, data) < 0) return -1;
+        if (record->kind == SNAG_BINARY_TIMER_SCHEDULED) {
+            page->timer_scheduled = true;
+            if (page->prefix_mode && !page->timer_prefix_blocked &&
+                snag_buf_append(&page->timer_positions, &seq, sizeof(seq)) < 0) {
+                page->timer_prefix_blocked = true;
+                snag_buf_free(&page->timer_positions);
+            }
+        }
     }
     return 0;
 }
@@ -4870,6 +4900,7 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
     if (page->source->startup && !page->witness_verified &&
         !display_peer_startup(page, record, seq, &after->before, type))
         return snag_errno(ENOTSUP);
+    if (record->kind != SNAG_BINARY_RESPONSE_OUTPUT) page->before_preview.next_seq = 0u;
     if (!type) return 0;
     bool peer_transfer = page->snapshot && page->source->startup;
     if (page->snapshot && !snapshot_event_allowed(record, type, data, peer_transfer))
@@ -4881,8 +4912,15 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
     bool timer_event = record->kind == SNAG_BINARY_INPUT_TIMER_RECEIVED ||
         snag_string_in(type, "timer_scheduled timer_cancelled timer_fired");
     if (timer_event || record->kind == SNAG_BINARY_TIMER_RECURRING) {
+        if (page->continued) {
+            page->rewind_timer = true;
+            return snag_errno(EAGAIN);
+        }
         page->saw_timer = true;
-        if (page->continued) return snag_errno(EAGAIN);
+        if (!page->timers || (record->kind != SNAG_BINARY_INPUT_TIMER_RECEIVED &&
+                record->kind != SNAG_BINARY_TIMER_SCHEDULED &&
+                record->kind != SNAG_BINARY_TIMER_CANCELLED))
+            page->timer_prefix_blocked = true;
     }
     bool timer_input = page->timers && record->kind == SNAG_BINARY_INPUT_TIMER_RECEIVED;
     if (page->timers && timer_event) {
@@ -4987,7 +5025,15 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
             return -1;
         page->final_item[0] = '\0';
     } else if (!strcmp(type, "response_output")) {
+        if (page->prefix_mode && record->kind == SNAG_BINARY_RESPONSE_OUTPUT &&
+            before->before.next_seq == seq && !response->count &&
+            response->status == FORWARD_OK && !response->private_response) {
+            page->before_preview = before->before;
+        }
         if (forward_fragment(response, data, !page->goals) < 0) return -1;
+        if (response->status != FORWARD_OK ||
+            (response->count && response->rows[response->count - 1u].preview.clipped))
+            page->before_preview.next_seq = 0u;
     } else if (!strcmp(type, "response_completed")) {
         if (display_terminal(page, seq, record->timestamp_ms, data) < 0) return -1;
         memcpy(page->completed_response, response->response_id, sizeof(page->completed_response));
@@ -5115,7 +5161,7 @@ display_reply(struct display_page *page, const char *id, const json_t *request, 
 {
     const json_t *room = page->source->room;
     if (room && !page->turn[0] && display_room_promote(page) < 0) return NULL;
-    const struct display_rows *window = &page->visible;
+    const struct display_rows *window = page->preview ? page->preview : &page->visible;
     json_t *rows = json_array();
     if (!rows) return NULL;
     for (size_t i = 0u; i < window->count; ++i) {
@@ -5198,18 +5244,29 @@ display_timer_clear(struct display_page *page)
 }
 
 static void
+display_preview_clear(struct display_page *page)
+{
+    if (!page->preview) return;
+    display_clear(page->preview);
+    free(page->preview);
+    page->preview = NULL;
+}
+
+static void
 display_page_free(struct display_page *page)
 {
     if (!page) return;
     json_decref(page->snapshot_input);
     forward_clear(&page->response, FORWARD_OK);
     snag_secret_set_free(&page->masks);
+    snag_buf_free(&page->timer_positions);
     snag_protected_turn_close(&page->irc);
     history_activity_clear(&page->activity);
     json_decref(page->admitted);
     json_decref(page->corrections);
     json_decref(page->room.seen);
     display_clear(&page->room.pending);
+    display_preview_clear(page);
     display_clear(&page->visible);
     if (page->goals) {
         snag_session_close(page->goals);
@@ -5239,17 +5296,39 @@ display_prefix_charge(const char *text, size_t size, void *opaque)
 }
 
 static bool
+display_prefix_plain_masked(const struct display_page *page, json_t *rows)
+{
+    size_t i;
+    json_t *row;
+    json_array_foreach(rows, i, row) {
+        if (!string_is(row, "source", "native_plain")) continue;
+        const json_t *text = json_object_get(row, "text");
+        struct snag_buf value = {.data = (unsigned char *)json_string_value(text),
+            .len = json_string_length(text)};
+        if (!value.data || snag_vm_preview_rescan(&value, page->response.secrets,
+                page->response.deadline) < 0)
+            return false;
+    }
+    return true;
+}
+
+static bool
 display_prefix_bounded(const struct display_page *page)
 {
-    /* A pending response with no output has no private fragment carry.
-     * Leave unfinished inputs, steering, and tool proposals on the full path. */
-    if (!page->turn[0] || page->saw_timer || page->response.count ||
+    /* A preview can be discarded only when its whole suffix can be replayed. */
+    if (!page->turn[0] || (page->response.count && !page->preview) ||
         page->response.status != FORWARD_OK ||
         page->input || page->compact[0] || page->irc.input || json_object_size(page->irc.steers) ||
         json_object_size(page->activity.calls) || page->irc.irc_sources.cap >
             SNAG_HISTORY_PAGE_BYTES - sizeof(*page))
         return false;
     size_t remaining = SNAG_HISTORY_PAGE_BYTES - sizeof(*page) - page->irc.irc_sources.cap;
+    if (page->timer_positions.cap > remaining || (page->saw_timer &&
+        (page->timer_prefix_blocked || !page->timer_positions.len || !page->timers ||
+            page->timers->timer_id[0] || page->timers->timer_due_ms ||
+            page->timers->pending_input || json_object_size(page->timers->timers))))
+        return false;
+    remaining -= page->timer_positions.cap;
     const json_t *metadata[] = {page->admitted, page->corrections, page->activity.assistant};
     for (size_t i = 0u; i < sizeof(metadata) / sizeof(metadata[0]); ++i) {
         if (metadata[i] && json_dump_callback(
@@ -5257,8 +5336,9 @@ display_prefix_bounded(const struct display_page *page)
             return false;
     }
     for (size_t i = 0u; i < page->visible.count; ++i) {
-        if (json_dump_callback(
-                page->visible.groups[i].rows, display_prefix_charge, &remaining, JSON_COMPACT) < 0)
+        json_t *rows = page->visible.groups[i].rows;
+        if ((page->saw_timer && !display_prefix_plain_masked(page, rows)) ||
+            json_dump_callback(rows, display_prefix_charge, &remaining, JSON_COMPACT) < 0)
             return false;
     }
     return true;
@@ -5290,6 +5370,48 @@ display_newest_reply(const struct display_newest *newest, const char *id, const 
         return NULL;
     }
     return result;
+}
+
+static int
+display_prefix_timer(void *opaque, const struct snag_binary_record *record, uint64_t seq,
+    const struct snag_binary_cursor *before, const struct snag_binary_cursor *after,
+    const char *type, json_t *data)
+{
+    (void)seq;
+    (void)before;
+    (void)after;
+    return record->kind == SNAG_BINARY_TIMER_SCHEDULED &&
+            snag_string_in(type, "timer_scheduled") ?
+        display_timer_masks(opaque, data) : snag_errno(EBADMSG);
+}
+
+static int
+display_prefix_restore(struct snag_history_scan *scan, struct display_page *page)
+{
+    size_t budget = SNAG_HISTORY_STAGE_BYTES;
+    uint64_t cwd = page->activity.cwd_source;
+    if (cwd && snag_history_scan_range(scan, cwd, cwd + 1u, &budget,
+            display_prefix_cwd, &page->activity) < 0)
+        return -1;
+    const struct snag_buf *positions = &page->timer_positions;
+    for (size_t i = 0u; i < positions->len; i += sizeof(uint64_t)) {
+        uint64_t seq;
+        memcpy(&seq, positions->data + i, sizeof(seq));
+        if (!budget) return snag_errno(E2BIG);
+        if (snag_history_scan_range(scan, seq, seq + 1u, &budget, display_prefix_timer, page) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int
+display_seed_masks(struct display_page *page, const struct snag_secret_set *baseline)
+{
+    if (snag_secret_set_limit(&page->masks, SNAG_WIRE_BODY_MAX) < 0 ||
+        snag_secret_set_merge_until(&page->masks, baseline, page->response.deadline, NULL, 0u) < 0)
+        return -1;
+    page->response.secrets = &page->masks.wire;
+    return 0;
 }
 
 static void
@@ -5566,13 +5688,9 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
         page->timers->strings = json_object();
         if (!page->timers->strings) goto done;
     }
-    if (source->private_inputs || timer_wakes || future_timer) {
-        if (snag_secret_set_limit(&page->masks, SNAG_WIRE_BODY_MAX) < 0 ||
-            snag_secret_set_merge_until(&page->masks, &baseline, page->response.deadline,
-                NULL, 0u) < 0)
-            goto done;
-        page->response.secrets = &page->masks.wire;
-    }
+    if ((source->private_inputs || timer_wakes || future_timer) &&
+        display_seed_masks(page, &baseline) < 0)
+        goto done;
     scan = snag_history_scan_open(store, &view, id, &binary);
     if (!scan || !protected_source_matches(&view, &identity, source_stamp) ||
         (transfer && (binary.required_read & SNAG_BINARY_FEATURE_FORK))) goto done;
@@ -5596,6 +5714,8 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
     bool prefix_mode = !source->startup && !source->room && !source->private_inputs &&
         timer_wakes == (source->managed_plain != NULL) && !transfer && !objective &&
         !failure && !future_timer && !page->before;
+    page->prefix_mode = prefix_mode;
+    page->timer_positions.max = SNAG_HISTORY_PAGE_BYTES;
     bool try_prefix = prefix_mode && newest->prefix && newest->prefix->through <= page->through &&
         newest->timer_wakes == timer_wakes &&
         newest->prefix->timed == page->timed && newest->prefix->sampled == page->sampled &&
@@ -5615,6 +5735,7 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
         result = display_newest_reply(newest, id, request);
         goto publish;
     }
+    bool replay_budget = false;
     if (proved_newest && try_prefix && snag_history_scan_continue_prefix(scan)) {
         struct display_page *prefix = newest->prefix;
         newest->prefix = NULL;
@@ -5625,19 +5746,22 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
         fallback = page;
         page = prefix;
         view.history_cancel_opaque = &page->response;
-        uint64_t cwd = page->activity.cwd_source;
-        size_t budget = SNAG_HISTORY_STAGE_BYTES;
-        if (cwd && snag_history_scan_range(
-                scan, cwd, cwd + 1u, &budget, display_prefix_cwd, &page->activity) < 0)
-            goto done;
+        rc = display_prefix_restore(scan, page);
+        replay_budget = rc < 0 && errno == E2BIG && page->timer_positions.len;
+        if (rc < 0 && !replay_budget) goto done;
     }
     display_newest_clear(newest);
     if (!rc) rc = display_scan_records(scan, page);
-    if (rc < 0 && fallback && page->saw_timer && !forward_timed_out(&page->response) &&
-        snag_history_scan_rewind_prefix(scan)) {
-        /* No timer record has been applied. Fresh timer state and baseline
-         * masks are still intact, even if earlier suffix chunks committed. */
+    if (rc < 0 && fallback && (page->rewind_timer || replay_budget) &&
+        !forward_timed_out(&page->response) && snag_history_scan_rewind_prefix(scan)) {
+        /* Suffix timers abort before mutation. Recreate the baseline if
+         * restoring the saved prefix admitted any historical timer masks. */
         display_prefix_move_bindings(fallback, page, &baseline.wire);
+        fallback->timer_prefix_blocked = replay_budget;
+        if (page->saw_timer) {
+            snag_secret_set_free(&fallback->masks);
+            if (display_seed_masks(fallback, &baseline) < 0) goto done;
+        }
         view.history_cancel_opaque = &fallback->response;
         display_page_free(page);
         page = fallback;
@@ -5696,6 +5820,15 @@ publish:
         !forward_timed_out(&page->response) && (!future_due || future_due > snag_time_ms())) {
         hold = NULL;
         if (remember_prefix) {
+            if (page->preview) {
+                size_t fragments = page->response.count;
+                forward_clear_preview(&page->response, FORWARD_OK);
+                memset(page->response.rows, 0, fragments * sizeof(*page->response.rows));
+                page->boundary = page->before_preview;
+                page->through = page->boundary.next_seq - 1u;
+                page->before_preview.next_seq = 0u;
+                display_preview_clear(page);
+            }
             display_timer_clear(page);
             snag_secret_set_free(&page->masks);
             json_decref(page->activity.cwd);

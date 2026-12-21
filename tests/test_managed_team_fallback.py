@@ -3251,6 +3251,122 @@ operator_nick = operator_{name}
     def test_public_display_preserves_row_times_across_pages(self):
         self.assert_public_display_retains_history(failed=False, pages_only=True)
 
+    def test_public_display_continues_from_before_preview(self):
+        self.assert_public_display_continues_changed_page(preview=True)
+
+    def test_public_display_continues_after_settled_wake(self):
+        self.assert_public_display_continues_changed_page(preview=False)
+
+    def assert_public_display_continues_changed_page(self, *, preview):
+        self.server.long_tools = True
+        self.server.gateway_release.clear()
+        timer_text = "private one-shot continuation fixture"
+        if not preview:
+            self.server.timer_steps = [{"delay_ms": 1500, "text": timer_text}, None]
+            self.server.long_tool_start = 3
+            self.server.gateway_final_text = f"Final reply echoes {timer_text}"
+        self.addCleanup(self.server.gateway_release.set)
+        prefix_seen = threading.Event()
+        split_release = threading.Event()
+        self.addCleanup(split_release.set)
+        reply = Provider.reply
+        text_prefix = "Final reply echoes "
+        text = text_prefix + CODEX_KEY
+        body = response(text=text)
+        position = {"item_id": "message", "output_index": 0, "content_index": 0}
+        opening, terminal = body.split(event("response.output_text.delta", **position, delta=text))
+        first = event("response.output_text.delta", **position, delta=text_prefix + CODEX_KEY[:7])
+        rest = event("response.output_text.delta", **position, delta=CODEX_KEY[7:]) + terminal
+
+        def split_preview(handler, payload, status=200):
+            if payload != body:
+                return reply(handler, payload, status)
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Content-Length", str(len(opening) + len(first) + len(rest)))
+            handler.end_headers()
+            handler.wfile.write(opening + first)
+            handler.wfile.flush()
+            prefix_seen.set()
+            if split_release.wait(8):
+                handler.wfile.write(rest)
+
+        if preview:
+            self.server.gateway_final_text = text
+        with patch.object(Provider, "reply", split_preview) if preview else nullcontext():
+            lead, _, initial, _ = self.start_team()
+            view, journal, *_ = lead
+            setup = dict(self.public_display_setup(journal, initial), managed_plain=[],
+                         timer_due=1, turn_failure=1)
+            inputs = [f"{initial}:{digest(lead[6])}\n"]
+            self.assertTrue(self.server.gateway_seen.wait(7))
+            if preview:
+                self.server.gateway_release.set()
+                self.assertTrue(prefix_seen.wait(7))
+                wait = ProtectedHistoryTests.wait_event
+                started = [row for row in read_events(journal) if row["type"] == "response_started"]
+                cut = wait(self, journal, "response_output", started[-1]["seq"])
+                self.assertEqual(cut["data"]["item"]["text"], text_prefix + CODEX_KEY[:7])
+            else:
+                wake, = [row["data"] for row in read_events(journal)
+                         if row["type"] == "input_received" and row["data"].get("origin") == "timer"]
+                self.assertEqual(wake["next_due_ms"], 0)
+
+            def cold(bound, **kwargs):
+                page = self.public_display(journal, setup, inputs, bound, timer_wakes=True, **kwargs)
+                self.assertEqual(page["type"], "protected_public_page")
+                return page
+
+            warm_sizes, cold_sizes = [], []
+            with self.public_display_connection(journal, setup, read_sizes=warm_sizes) as (_, read):
+                active_cut = read_boundary(journal)
+                active = cold(active_cut, activity=True)
+                self.assertEqual(read(active["request"]), active)
+                if preview:
+                    self.assertEqual(active["rows"][-1]["text"], "Final reply echoes <redacted:secret>")
+                    with self.public_display_connection(
+                            journal, setup, read_sizes=cold_sizes) as (_, cold_read):
+                        self.assertEqual(cold_read(active["request"]), active)
+                    self.assertEqual(read(active["request"]), active)
+                    with self.subTest(phase="repeat preview"):
+                        self.assertLess(warm_sizes[-1] * 4, cold_sizes[-1] * 3,
+                                        f"repeat preview rchar: {warm_sizes[-1]} vs {cold_sizes[-1]}")
+                else:
+                    self.assertNotIn("timer_due_ms", active)
+                split_release.set()
+                self.server.gateway_release.set()
+                view.until("state", lambda envelope: not envelope["state"]["active"] and
+                           envelope["state"]["seq"] > active_cut["seq"])
+                turn_id = active["timing"]["turn_id"]
+                terminal_row = ProtectedHistoryTests.wait_event(self, journal, "turn_completed",
+                                                               active_cut["seq"])
+                self.assertEqual(terminal_row["data"]["turn_id"], turn_id)
+                closed = cold(read_boundary(journal), activity=True)
+                self.assertEqual(read(closed["request"]), closed)
+                with self.public_display_connection(
+                        journal, setup, read_sizes=cold_sizes) as (_, cold_read):
+                    self.assertEqual(cold_read(closed["request"]), closed)
+                self.assertLess(warm_sizes[-1] * 4, cold_sizes[-1] * 3,
+                                f"changed close rchar: {warm_sizes[-1]} vs {cold_sizes[-1]}")
+                self.assertEqual(read(closed["request"]), closed)
+                self.assertEqual(closed["rows"][-1]["text"], "Final reply echoes <redacted:secret>")
+                self.assertEqual(closed["final_id"], closed["rows"][-1]["id"])
+                if not preview:
+                    self.assertNotIn(timer_text, json.dumps(closed))
+                    self.assertNotIn(wake["timer_id"], json.dumps(closed))
+                latest = closed["request"]["watermark"]
+                older = cold(latest, frozen=active_cut, before=active_cut["seq"])
+                self.assertEqual(read(older["request"]), older)
+
+            with self.public_display_connection(journal, setup) as (_, read):
+                self.assertEqual(read(active["request"]), active)
+                invalid = dict(closed["request"], input_sha256=digest("wrong receipt inventory"))
+                _, held = self.public_display_exchange(journal, setup, [invalid])
+                self.assertEqual(held, {"type": "coverage_hold", "reason": "unsupported",
+                                        "rows": []})
+                self.assertEqual(read(invalid), held)
+                self.assertEqual(read(closed["request"]), closed)
+
     def test_public_display_continues_timer_free_page(self):
         self.assert_public_display_retains_history(failed=False, pages_only=True, continuation=True)
 
@@ -4303,6 +4419,8 @@ if __name__ == "__main__":
         "test_public_display_reads_active_and_closed_long_turn",
         "test_public_display_reads_compacted_startup_peer",
         "test_public_display_continues_timer_free_page",
+        "test_public_display_continues_from_before_preview",
+        "test_public_display_continues_after_settled_wake",
         "test_public_display_continues_through_provider_failure",
         "test_public_display_reads_first_timer_after_active_page",
         "test_public_display_keeps_timer_with_provider_failure",
