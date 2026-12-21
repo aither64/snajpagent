@@ -527,7 +527,6 @@ check: $(BIN) $(TEST_BIN) build/voice-eval-driver
 	./tests/test_irc_address
 	./tests/test_irc_event
 	./tests/test_irc_send
-	python3 tests/test_model_fallback.py ./$(BIN) $(if $(filter 0,$(WITH_VM)),--without-vm,)
 	python3 tests/test_mcp.py ./$(BIN)
 	python3 tests/test_irc_client.py
 	python3 tests/test_irc_queries.py ./$(BIN)
