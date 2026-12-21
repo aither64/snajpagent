@@ -785,6 +785,26 @@ readiness checks. Later turns use their own send evidence.
 A drain close releases the reservation and leaves any committed
 goal pauses in place. Subsequent goal resumption uses ordinary operator Resume.
 
+An outgoing managed lead with goal pause support advertises
+`update_goal_pause_v1`. Its drain may add `goal_pause_proof: true` to the
+same one-issue interruption request with an empty `turn_id`. An accepted
+reply adds `goal_pause_proof` to the usual fields. The value is null when
+the pause completes without continuation proof. A positive value has
+exactly `goal_id`, the prior wording `revision`, the prior
+`policy_generation`, the committed pause `seq`, and `watermark` with
+`seq`, `end`, and `sha256`. The pause sequence names the event and the
+watermark binds the final journal head. The echoed goal-set revision is
+the one observed before the pause.
+
+A positive receipt requires a protected natural close with settled
+effects, one runnable scoped goal with eligible accounting, and current
+detached drain and goal policy. A queue-only Room send or unknown process
+outcome in the closed turn leaves the receipt null. The supervisor still
+needs the ordinary SnapshotReady and sealed cut proofs. Only the original
+confirmed job can use a received receipt to consider ordinary Goal Resume
+after verifying full release and successor authority. Losing the receipt
+leaves the goal paused.
+
 ### Held Update resume
 
 A qualified Linux managed successor takes `--update-resume OP` immediately

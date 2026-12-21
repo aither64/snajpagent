@@ -286,6 +286,7 @@ struct snag_view_server {
     uint64_t revision, goal_revision, direct_tail_revision;
     bool stopping, exiting, direct_quit, goal_directory, goal_access, direct_tail_access;
     enum snag_term_action read_pending;
+    bool read_goal_pause_proof;
     pthread_mutex_t *direct_tail_mutex;
     const bool *direct_tail_closed;
     unsigned int exit_status;
@@ -1906,6 +1907,7 @@ interrupt_update(struct snag_view_server *server, struct view_peer *peer, const 
     const char *operation = snag_json_bounded_string(json_object_get(message, "operation_id"),
         SNAG_ID_HEX_LEN);
     const json_t *turn_value = json_object_get(message, "turn_id");
+    const json_t *goal_pause = json_object_get(message, "goal_pause_proof");
     const char *turn = json_string_value(turn_value);
     uint64_t generation, revision;
     if (server->drain_peer != peer || !server->relay || peer->bound ||
@@ -1916,14 +1918,18 @@ interrupt_update(struct snag_view_server *server, struct view_peer *peer, const 
         snag_json_integer_u64(message, "generation", &generation) < 0 || !generation ||
         generation != peer->generation || generation != server->relay->generation ||
         snag_json_integer_u64(message, "goal_set_revision", &revision) < 0 ||
+        (goal_pause && (!server->callbacks.update_goal_pause || !json_is_true(goal_pause) ||
+            json_string_length(turn_value))) ||
         strcmp(session, server->session) || strcmp(instance, server->instance) ||
         strcmp(operation, peer->drain_operation))
         return refuse(peer, "invalid update interruption scope");
     if (peer->update_interrupt_issued)
         return refuse(peer, "update interruption already issued");
     peer->update_interrupt_issued = true;
-    return request_view_read(server, peer, SNAG_TERM_UPDATE_INTERRUPT, message) ? 0 :
-        refuse(peer, "update interruption unavailable");
+    if (!request_view_read(server, peer, SNAG_TERM_UPDATE_INTERRUPT, message))
+        return refuse(peer, "update interruption unavailable");
+    server->read_goal_pause_proof = goal_pause != NULL;
+    return 0;
 }
 
 static int
@@ -1994,6 +2000,8 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         !strcmp(type, "goal_read") ? snag_json_arg_keys(message, fields, "accounting", NULL, 0u) :
         !strcmp(type, "snapshot_ready") ?
         snag_json_arg_keys(message, fields, "goal_set_revision", NULL, 0u) :
+        !strcmp(type, "interrupt_update") ?
+        snag_json_arg_keys(message, fields, "goal_pause_proof", NULL, 0u) :
         !strcmp(type, "queue_mutate") ?
         snag_json_arg_keys(message, fields, "text", NULL, 0u) :
         !strcmp(type, "queue") ?
@@ -2101,7 +2109,9 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         }
         if (server->relay && server->callbacks.update_drain &&
             (json_array_append_new(features, json_string("update_drain_v1")) < 0 ||
-                json_array_append_new(features, json_string("update_interrupt_v1")) < 0)) {
+                json_array_append_new(features, json_string("update_interrupt_v1")) < 0 ||
+                (server->callbacks.update_goal_pause &&
+                    json_array_append_new(features, json_string("update_goal_pause_v1")) < 0))) {
             json_decref(capabilities);
             return -1;
         }
@@ -2331,6 +2341,38 @@ step_peer(struct snag_view_server *server, struct view_peer *peer)
     return 0;
 }
 
+static bool
+update_interrupt_result_valid(const struct snag_view_server *server, const json_t *result)
+{
+    const char *type = snag_json_string(result, "type");
+    if (strcmp(type, "update_interrupt_accepted"))
+        return !strcmp(type, "error") && snag_json_exact_keys(result, "type message");
+    if (!server->read_goal_pause_proof)
+        return snag_json_exact_keys(result,
+            "type generation session instance operation_id turn_id goal_set_revision");
+
+    const json_t *proof = json_object_get(result, "goal_pause_proof");
+    const json_t *watermark = json_object_get(proof, "watermark");
+    const char *id = snag_json_bounded_string(json_object_get(proof, "goal_id"), SNAG_ID_HEX_LEN);
+    const char *hash = snag_json_bounded_string(
+        json_object_get(watermark, "sha256"), SNAG_SHA256_HEX_LEN);
+    uint64_t prior, revision, policy, pause, seq, end;
+    return snag_json_exact_keys(result,
+            "type generation session instance operation_id turn_id goal_set_revision "
+            "goal_pause_proof") &&
+        (json_is_null(proof) ||
+            (snag_json_exact_keys(proof, "goal_id revision policy_generation seq watermark") &&
+                request_id(id) && snag_json_integer_u64(proof, "revision", &revision) == 0 &&
+                revision && snag_json_integer_u64(proof, "policy_generation", &policy) == 0 &&
+                snag_json_integer_u64(proof, "seq", &pause) == 0 &&
+                snag_json_integer_u64(result, "goal_set_revision", &prior) == 0 && prior < pause &&
+                snag_json_exact_keys(watermark, "seq end sha256") &&
+                snag_json_integer_u64(watermark, "seq", &seq) == 0 && pause <= seq &&
+                snag_json_integer_u64(watermark, "end", &end) == 0 && end && hash &&
+                strlen(hash) == SNAG_SHA256_HEX_LEN &&
+                snag_hex_is_lower(hash, SNAG_SHA256_HEX_LEN)));
+}
+
 int
 snag_view_server_read_result(struct snag_view_server *server, const json_t *result)
 {
@@ -2347,9 +2389,7 @@ snag_view_server_read_result(struct snag_view_server *server, const json_t *resu
     bool ok = status && !strcmp(status, "ok");
     bool valid;
     if (interrupt)
-        valid = !strcmp(type, "update_interrupt_accepted") ? snag_json_exact_keys(result,
-            "type generation session instance operation_id turn_id goal_set_revision") :
-            !strcmp(type, "error") && snag_json_exact_keys(result, "type message");
+        valid = update_interrupt_result_valid(server, result);
     else if (goal)
         valid = snag_json_exact_keys(result, ok
             ? "type status session instance goal_set_revision goal_id field value"
