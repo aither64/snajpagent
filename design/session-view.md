@@ -388,6 +388,10 @@ answer and cannot be transferred in a role snapshot. The separate passive
 failed-Direct lookup retains the original event sequence when the exact
 adjacent receipt is present.
 
+The failed group requires settled effects. A Room topic command can queue
+without a delivery receipt, so the reader holds the failed group when it
+finds such a command in the turn.
+
 With the same capability, once the owner commits the cancellation and records
 the matching turn interruption, a controller can submit new input to that same
 live owner. Use a new request ID and the current idle watermark. Cancellation

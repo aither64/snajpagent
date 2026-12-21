@@ -392,6 +392,8 @@ end_response(struct snag_protected_turn *turn, uint64_t seq, const char *type, c
             if (!id || !*id || !turn->calls || json_object_get(turn->calls, id) ||
                 json_object_set_new(turn->calls, id, json_false()) < 0)
                 return snag_errno(EBADMSG);
+            /* A topic command can queue without a delivery receipt. */
+            if (same(item, "name", "irc_topic")) turn->failure_unsafe = true;
             continue;
         }
         if (!snag_string_in(kind, "assistant refusal")) return snag_errno(ENOTSUP);
@@ -618,7 +620,7 @@ snag_protected_turn_fail(struct snag_protected_turn *turn, uint64_t seq, const j
         turn->final[0] || turn->response_open || turn->compact[0] ||
         json_object_size(turn->calls) || json_object_size(turn->steers) ||
         !same(data, "turn_id", turn->turn) ||
-        (!turn->input_irc && turn->last_irc_input >= turn->input_seq))
+        turn->last_irc_input >= turn->input_seq)
         return snag_errno(ENOTSUP);
     turn->outcome = "turn_failed";
     turn->last_close = seq;
