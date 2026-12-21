@@ -232,6 +232,7 @@ struct app_state {
     json_t *irc_tool_sends; /* Borrowed, current tool's receipt batch; engine-owned. */
     json_t *irc_tool_unsettled; /* Send IDs awaiting terminal receipts after tool return. */
     bool irc_tool_delivery_unknown;
+    char irc_tool_queued_turn[SNAG_ID_HEX_LEN + 1u];
     bool irc_destinations_ready;
     uint64_t irc_destinations_generation;
     struct snag_buf irc_urgent;
