@@ -2521,6 +2521,88 @@ operator_nick = operator_{name}
     def test_gateway_transport_rechecks_authorization_before_reconnect(self):
         self.assert_gateway_transport_backoff_stops(cancel=False)
 
+    def test_gateway_reconnects_admitted_call_under_update_drain(self):
+        self.check_gateway_reconnect_under_update(interrupt=False)
+
+    def test_update_interrupt_stops_pending_gateway_reconnect(self):
+        self.check_gateway_reconnect_under_update(interrupt=True)
+
+    def check_gateway_reconnect_under_update(self, *, interrupt):
+        self.server.gateway_handler = lambda handler, *_: handler.reply(
+            response(text="Synthetic initial response"))
+        lead, peer, initial, _ = self.start_fixed_primary(None, recovery=True)
+        view, journal, *_ = lead
+        counter = journal.parents[3] / "gateway-update-counter"
+        shell = f"printf 'effect\\n' >> {shlex.quote(str(counter))}"
+        pending, drop, dropped = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(drop.set)
+        calls = len(self.server.calls)
+        gateway_calls = sum(path == GATEWAY_PATH for path, _ in self.server.calls)
+
+        def gateway(handler, _packet, count):
+            if count == gateway_calls + 1:
+                return handler.reply(tool_response(count, arguments={"command": shell}))
+            if count == gateway_calls + 2:
+                body = event("response.created", response={
+                    "id": "update-backoff", "status": "in_progress", "output": [],
+                })
+                handler.send_response(200)
+                handler.send_header("Content-Type", "text/event-stream")
+                handler.send_header("Content-Length", str(len(body) + 1))
+                handler.send_header("Retry-After", "3")
+                handler.end_headers()
+                handler.wfile.write(body)
+                handler.wfile.flush()
+                pending.set()
+                if drop.wait(7):
+                    handler.connection.shutdown(socket.SHUT_WR)
+                    dropped.set()
+                return
+            return handler.reply(response(text="Synthetic reconnected response"))
+
+        self.server.gateway_handler = gateway
+        receipt = view.result(view.submit("Run one fixture command"))
+        self.assertEqual(receipt["status"], "committed")
+        self.assertTrue(pending.wait(5))
+        self.assertEqual(counter.read_text(), "effect\n")
+        active = view.until("state", lambda row: row["state"]["active"] and
+                            row["state"]["seq"] > receipt["seq"])["state"]
+        view.close()
+        drain, scope = self.reserve_update_interrupt(journal)
+        with closing(drain), closing(View(journal.parent)) as observer:
+            drop.set()
+            self.assertTrue(dropped.wait(5))
+            if interrupt:
+                target = dict(turn_id=active["active_turn_id"],
+                              goal_set_revision=active["goal_set_revision"])
+                drain.send(type="interrupt_update", **scope, **target)
+                self.assertEqual(drain.until("update_interrupt_accepted"),
+                                 dict(type="update_interrupt_accepted", **scope, **target))
+            _, rows = self.gateway_closed((observer, journal), receipt["seq"])
+            kinds = [row["type"] for row in rows]
+            for kind in ("input_received", "turn_started", "tool_started", "tool_finished"):
+                self.assertEqual(kinds.count(kind), 1, (kind, kinds))
+            self.assertEqual(kinds.count("response_started"), 2)
+            self.assertNotIn("turn_failed", kinds)
+            self.assertNotIn("turn_recovery", kinds)
+            requests = self.server.calls[calls:]
+            self.assertEqual([path for path, _ in requests], [GATEWAY_PATH] * (2 if interrupt else 3))
+            if interrupt:
+                self.assertEqual(kinds.count("turn_cancel_requested"), 1)
+                self.assertNotIn("turn_completed", kinds)
+                close, = (row for row in rows if row["type"] == "turn_interrupted")
+                observer.until("state", lambda row: row["state"]["seq"] > close["seq"])
+                self.assert_update_interrupt_proof(lead, active, close,
+                    {"initial": {"seq": initial, "id": lead[5]}})
+            else:
+                self.assertEqual(kinds.count("turn_completed"), 1)
+                self.assertNotIn("turn_interrupted", kinds)
+                self.assertEqual(requests[1][1], requests[2][1])
+            self.assertEqual(counter.read_text(), "effect\n")
+            self.assert_snapshot_ready(lead)
+            self.assert_snapshot_ready(peer)
+        self.release_team(lead, peer)
+
     def test_gateway_transport_retry_off(self):
         self.assert_gateway_transport("drop", completes=False, requests=2, recovery=False)
 
@@ -5614,10 +5696,11 @@ operator_nick = operator_{name}
         self.assert_turn_timing(journal, newest, close["type"])
         self.assertNotIn("timing", older)
 
-    def start_fixed_primary(self, direct):
+    def start_fixed_primary(self, direct, *, recovery=False):
         self.server.direct = bool(direct)
         self.server.fixed_primary = True
-        lead = self.owner("lead", direct=direct, fixed_primary=True, goal_policy=True)
+        lead = self.owner("lead", direct=direct, fixed_primary=True, goal_policy=True,
+                          recovery=recovery)
         peer = self.owner("peer", peer=True, direct=direct)
         view = lead[0]
         receipt = view.result(view.submit(lead[6], request=lead[5]))
@@ -6286,6 +6369,8 @@ if __name__ == "__main__":
         "test_gateway_rejection_after_partial_output_does_not_repeat",
         "test_gateway_transport_backoff_can_be_cancelled",
         "test_gateway_transport_rechecks_authorization_before_reconnect",
+        "test_gateway_reconnects_admitted_call_under_update_drain",
+        "test_update_interrupt_stops_pending_gateway_reconnect",
         "test_gateway_reconnects_after_clean_idle_timeout",
         "test_gateway_does_not_reconnect_after_hosted_activity",
         "test_gateway_exhausts_retry_before_any_connection",
