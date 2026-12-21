@@ -764,9 +764,13 @@ observe the durable outcome separately. A disconnect after admission can
 lose the acknowledgement while leaving the pauses and cancellation in effect.
 
 The original owner finishes interruption and collects tool results through
-its regular cancellation path. SnapshotReady for a closed interruption
-requires the same live drain generation, a settled exact cut, and a
-read-only protected prefix restore with current source and Room checks.
+its regular cancellation path. A drain can let the current admitted managed
+gateway call reconnect at its existing retry boundary with settled tool
+results. An interruption admitted by the same input pump ends the pending
+call through cancellation and prevents another dispatch. SnapshotReady
+for a closed interruption requires the same live drain generation, a settled
+exact cut, and a read-only protected prefix restore with current source and
+Room checks.
 Missing protection or an unknown tool or process outcome keeps the owner
 ineligible. The owner refuses Update interruption during a Full Room send
 tool's receipt wait. A later SnapshotReady still requires a terminal receipt
