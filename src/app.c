@@ -11347,6 +11347,7 @@ update_interrupt_action(struct app_state *app, bool active_pump)
         proof->unknown_process_outcome ||
         (session->active_turn
             ? !active_pump || !proof->sampled || strcmp(proof->turn, current) ||
+                (*current && !strcmp(app->irc_tool_queued_turn, current)) ||
                 (!app->provider_active && !app->protected_turn.checked_dispatches) ||
                 app->protected_turn.covered_turns + 1u != session->turn_count
             : app->provider_active || app->provider_request_ready || app->tool_waiting ||
