@@ -629,6 +629,28 @@ protect_irc_message(struct app_state *app, struct snag_irc_event *event)
     return 0;
 }
 
+static void
+track_update_room_delivery(struct app_state *app, const struct snag_irc_event *event)
+{
+    const struct snag_irc_event_route *route = &event->route;
+    if (!app->ui.update_drain_access || !app->managed_irc_v2 ||
+        route->kind != SNAG_IRC_CHANNEL)
+        return;
+    if (route->delivery == SNAG_IRC_PENDING && app->irc_tool_sends) {
+        if (!app->irc_tool_unsettled) app->irc_tool_unsettled = json_object();
+        if (!app->irc_tool_unsettled ||
+            json_object_set_new(app->irc_tool_unsettled, route->send, json_true()) < 0)
+            app->irc_tool_delivery_unknown = true;
+    } else if (json_object_get(app->irc_tool_unsettled, route->send)) {
+        bool unknown = route->delivery == SNAG_IRC_UNCERTAIN ||
+            (route->delivery == SNAG_IRC_WRITTEN && !event->receipt_expected);
+        if (unknown) app->irc_tool_delivery_unknown = true;
+        if (unknown || route->delivery == SNAG_IRC_ACKNOWLEDGED ||
+            route->delivery == SNAG_IRC_FAILED)
+            (void)json_object_del(app->irc_tool_unsettled, route->send);
+    }
+}
+
 int
 snag_app_irc_event(void *opaque, const struct snag_irc_event *event)
 {
@@ -720,6 +742,8 @@ snag_app_irc_event(void *opaque, const struct snag_irc_event *event)
     /* Commit may insert a checkpoint before the IRC event. The reducer keeps
      * the actual durable sequence, including any checkpoint on either side. */
     uint64_t accepted_seq = app->session.irc_received_seq;
+    if (outgoing && event->route.identity == SNAG_IRC_AGENT)
+        track_update_room_delivery(app, event);
     if (app->irc_tool_sends && outgoing && event->route.identity == SNAG_IRC_AGENT) {
         json_t *send = json_object_get(app->irc_tool_sends, event->route.send);
         if (!send && event->route.delivery == SNAG_IRC_PENDING) {
