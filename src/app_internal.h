@@ -295,6 +295,7 @@ struct app_state {
     enum snag_app_interrupt interrupt_requested;
 #if SNAJPAGENT_VM
     uint64_t update_interrupt_generation;
+    bool update_goal_natural_close;
     struct snag_journal_cursor update_interrupt_verified;
     snag_file_info update_interrupt_journal;
 #endif

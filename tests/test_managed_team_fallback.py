@@ -1339,12 +1339,12 @@ operator_nick = operator_{name}
             self.assertEqual(journal.read_bytes(), before)
             self.assertEqual(len(self.server.calls), calls)
 
-    def reserve_update_interrupt(self, journal):
+    def reserve_update_interrupt(self, journal, operation=None):
         drain = View(journal.parent)
         self.addCleanup(drain.close)
         self.assertIn("update_interrupt_v1", drain.capabilities["features"])
         drain.reserve()
-        scope = dict(generation=drain.generation, operation_id=uuid.uuid4().hex,
+        scope = dict(generation=drain.generation, operation_id=operation or uuid.uuid4().hex,
                      session=drain.capabilities["session"], instance=drain.capabilities["instance"])
         drain.send(type="drain_update", **scope)
         self.assertEqual(drain.until("update_draining"), dict(type="update_draining", **scope))
@@ -1744,42 +1744,153 @@ operator_nick = operator_{name}
         self.assert_snapshot_ready(sender, "busy" if outcome == "uncertain" else "ok")
 
     def test_update_interrupt_pauses_idle_goals_after_natural_close(self):
-        lead, _, _, _ = self.start_fixed_primary(None)
+        self.check_update_goal_pause("old")
+
+    def test_update_goal_pause_proves_scoped_natural_close(self):
+        self.check_update_goal_pause("proof")
+
+    def test_update_goal_pause_with_disabled_policy_has_no_proof(self):
+        self.check_update_goal_pause("null")
+
+    def test_update_goal_pause_after_unconfirmed_room_send_has_no_proof(self):
+        self.check_update_goal_pause("raw")
+
+    def test_update_goal_pause_does_not_repeat_after_lost_reply(self):
+        self.check_update_goal_pause("lost")
+
+    def check_update_goal_pause(self, form):
+        lead, peer, _, initial_state = self.start_fixed_primary(None)
         view, journal, *_ = lead
-        self.enable_goal_policy(view)
+        if form != "old":
+            self.assertIn("update_goal_pause_v1", view.capabilities["features"])
+            self.assertNotIn("update_goal_pause_v1", peer[0].capabilities["features"])
+        sibling = self.pause_update_fixture_goal(lead)[0] if form == "proof" else None
+        policy = int(form != "null")
+        if policy:
+            self.enable_goal_policy(view)
         entered, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
+        report = "Synthetic queue-only goal report"
         calls = sum(path == GATEWAY_PATH for path, _ in self.server.calls)
 
         def finish(count):
-            if count == calls + 1:
+            if policy and count == calls + 1:
                 return tool_response(count, name="create_goal", arguments={"source": "current_request"})
+            if form == "raw" and count == calls + 2:
+                return tool_response(count, name="irc_send", arguments={"text": report})
             entered.set()
             release.wait(8)
             return response(text="Synthetic naturally finished turn")
 
         self.server.runtime_response = finish
-        receipt = view.result(view.submit("Set the fixture goal"))
+        if policy:
+            request = view.submit("Set the fixture goal")
+        else:
+            request = uuid.uuid4().hex
+            view.send(type="goal_mutate", id=request, action="create", objective="Synthetic fixture goal",
+                      generation=view.generation, policy_generation=0, **view.goal_scope(initial_state))
+        receipt = view.result(request)
         self.assertEqual(receipt["status"], "committed")
         self.assertTrue(entered.wait(5))
+        active = view.until("state", lambda row: row["state"]["active"])["state"]
         view.close()
         drain, scope = self.reserve_update_interrupt(journal)
         with closing(drain), closing(View(journal.parent)) as observer:
+            if form == "proof":
+                drain.send(type="interrupt_update", **scope, goal_pause_proof=True,
+                           turn_id=active["active_turn_id"], goal_set_revision=active["goal_set_revision"])
+                drain.until("error")
             release.set()
             close = ProtectedHistoryTests.wait_event(self, journal, "turn_completed", after=receipt["seq"])
             idle = observer.until("state", lambda row: not row["state"]["active"] and
                                   row["state"]["seq"] > close["seq"])["state"]
             self.assertEqual(idle["active_goal_count"], 1)
+            if form == "raw":
+                self.room_message(peer, report)
+            if form == "proof":
+                idle = self.checkpoint_before_goal_pause(peer, journal, observer, idle)
+            goal, = [row for row in observer.goal_page(observer.goal_scope(idle))["goals"]
+                     if row["status"] == "active"]
             target = dict(turn_id="", goal_set_revision=idle["goal_set_revision"])
-            drain.send(type="interrupt_update", **scope, **target)
-            self.assertEqual(drain.receive(),
-                             dict(type="update_interrupt_accepted", **scope, **target))
+            before = journal.read_bytes()
+            if form == "proof":
+                for extras in (dict(goal_pause_proof=False),
+                               dict(goal_pause_proof=None),
+                               dict(goal_pause_proof=True, extra=True)):
+                    drain.send(type="interrupt_update", **scope, **target, **extras)
+                    self.assertEqual(drain.receive()["type"], "error")
+                for crossed in (dict(scope, operation_id=uuid.uuid4().hex),
+                                dict(scope, session=peer[0].capabilities["session"]),
+                                dict(scope, instance=uuid.uuid4().hex),
+                                dict(scope, generation=scope["generation"] + 1)):
+                    drain.send(type="interrupt_update", **crossed, **target, goal_pause_proof=True)
+                    self.assertEqual(drain.receive()["type"], "error")
+                self.assertEqual(journal.read_bytes(), before)
+            opt_in = {} if form == "old" else {"goal_pause_proof": True}
+            drain.send(type="interrupt_update", **scope, **target, **opt_in)
+            if form == "lost":
+                self.assertTrue(select.select([drain.peer], [], [], 5)[0])
+                drain.close()
+            else:
+                reply = drain.receive()
             paused = observer.until("state", lambda row: row["state"]["active_goal_count"] == 0)["state"]
             self.assert_snapshot_ready(lead, goal_set_revision=paused["goal_set_revision"])
-            records = [row for row in read_events(journal) if row["seq"] > close["seq"]]
-            self.assertIn("goal_paused", [row["type"] for row in records])
+            records = [row for row in read_events(journal) if row["seq"] > idle["seq"]]
+            pause, = [row for row in records if row["type"] == "goal_paused"]
+            self.assertEqual(pause["data"], dict(goal_id=goal["id"], reason="turn_stopped"))
             self.assertNotIn("turn_cancel_requested", [row["type"] for row in records])
-            self.assertEqual(sum(path == GATEWAY_PATH for path, _ in self.server.calls), calls + 2)
+            self.assertEqual(paused["goal_set_revision"], pause["seq"])
+            if sibling:
+                goals = observer.goal_page(observer.goal_scope(paused))["goals"]
+                self.assertIn(sibling, goals)
+            self.assertEqual(sum(path == GATEWAY_PATH for path, _ in self.server.calls),
+                             calls + 1 + policy + (form == "raw"))
+            if form != "lost":
+                expected = dict(type="update_interrupt_accepted", **scope, **target)
+                if form == "proof":
+                    watermark = read_boundary(journal)
+                    self.assertLess(target["goal_set_revision"], self.latest_checkpoint_sequence(journal))
+                    self.assertLessEqual(pause["seq"], watermark["seq"])
+                    expected["goal_pause_proof"] = dict(goal_id=goal["id"], revision=goal["revision"],
+                        policy_generation=policy, seq=pause["seq"], watermark=watermark)
+                elif form in ("null", "raw"):
+                    expected["goal_pause_proof"] = None
+                self.assertEqual(reply, expected)
+                drain.send(type="interrupt_update", **scope, **target, **opt_in)
+                self.assertEqual(drain.until("error")["message"], "update interruption already issued")
+
+        if form == "lost":
+            before = journal.read_bytes()
+            fresh, fresh_scope = self.reserve_update_interrupt(journal, operation=scope["operation_id"])
+            with closing(fresh):
+                fresh.send(type="interrupt_update", **fresh_scope, turn_id="",
+                           goal_set_revision=paused["goal_set_revision"], goal_pause_proof=True)
+                self.assertEqual(fresh.until("error")["message"], "update interruption target changed")
+            self.assertEqual(journal.read_bytes(), before)
+
+    @staticmethod
+    def latest_checkpoint_sequence(journal):
+        # Native checkpoint receipts are absent from semantic history.
+        sequence = 0
+        for _, _, batch in journal_frames(journal):
+            first = int.from_bytes(batch[20:24], "little")
+            if batch[first + 24:first + 28] == b"\x01\x80\x02\x00":
+                sequence = int.from_bytes(batch[24:32], "little")
+        return sequence
+
+    def checkpoint_before_goal_pause(self, peer, journal, observer, idle):
+        # Trigger regular checkpoint upkeep with passive Room events. The
+        # goal pause is a closure event and does not trigger upkeep itself.
+        prior = self.latest_checkpoint_sequence(journal)
+        self.assertGreater(prior, 0)
+        route = self.joined_room(peer)
+        for seq in range(idle["seq"] + 1, prior + 129):
+            self.send_room(peer, f"Synthetic checkpoint filler {seq}", route)
+            idle = observer.until("state", lambda row: row["state"]["seq"] >= seq)["state"]
+        checkpoint = self.latest_checkpoint_sequence(journal)
+        self.assertGreater(checkpoint, prior)
+        self.assertEqual(idle["seq"], checkpoint)
+        return idle
 
     def test_update_interrupt_collects_yielded_command_after_lost_ack(self):
         self.check_update_interrupt_command(yielded=True)

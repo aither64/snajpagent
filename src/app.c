@@ -1222,11 +1222,14 @@ protected_turn_stage(struct app_state *app, const char *type, const json_t *data
 static void
 protected_turn_next(struct app_state *app)
 {
+    struct snag_protected_turn *turn = &app->protected_turn.turn;
     /* A later receipt cannot close a gap in the sealed prefix. */
-    if (app->protected_turn.turn.outcome &&
-        app->protected_turn.covered_turns + 1u == app->session.turn_count)
+    if (turn->outcome && app->protected_turn.covered_turns + 1u == app->session.turn_count)
         app->protected_turn.covered_turns = app->session.turn_count;
-    snag_protected_turn_advance(&app->protected_turn.turn);
+    app->update_goal_natural_close =
+        snag_string_in(turn->outcome, "turn_completed turn_completed_silent") &&
+        !turn->unknown_process_outcome && strcmp(app->irc_tool_queued_turn, turn->turn);
+    snag_protected_turn_advance(turn);
     json_decref(app->protected_turn.input);
     app->protected_turn.input = NULL;
     app->protected_turn.checked_dispatches = 0u;
@@ -11381,6 +11384,28 @@ update_interrupt_sources_current(struct app_state *app)
         managed_gateway_key_current(snag_config_provider(app->config, app->config->provider));
 }
 
+static const char *
+update_goal_pause_target(const struct app_state *app, uint64_t *revision)
+{
+    const struct snag_ui *ui = &app->ui;
+    const struct snag_session *session = &app->session;
+    if (!ui->update_goal_pause_access || !app->update_goal_natural_close || session->active_turn ||
+        !ui->goal_policy.enabled || !app->goal_armed || !snag_app_scoped_goal_armed(app) ||
+        snag_ui_session_attachment(ui) || snag_ui_session_pending(ui) ||
+        snag_ui_session_releasing(ui) || snag_ui_active_goal_count(session) != 1u)
+        return NULL;
+
+    const char *id;
+    const json_t *goal;
+    json_object_foreach(session->goals, id, goal) {
+        if (json_integer_value(json_object_get(goal, "status")) != SNAG_GOAL_ACTIVE) continue;
+        const json_t *account = snag_goal_account(session, id);
+        return json_is_object(account) && !snag_goal_limit(account) &&
+            snag_json_integer_u64(goal, "revision", revision) == 0 && *revision ? id : NULL;
+    }
+    return NULL;
+}
+
 static int
 update_interrupt_action(struct app_state *app, bool active_pump)
 {
@@ -11390,6 +11415,7 @@ update_interrupt_action(struct app_state *app, bool active_pump)
     json_t *request = ui->frontend_message;
     const char *turn = snag_json_string(request, "turn_id");
     const char *current = session->active_turn ? session->active_turn_id : "";
+    bool goal_pause_proof = json_is_true(json_object_get(request, "goal_pause_proof"));
     uint64_t generation, revision;
     const char *refusal = NULL;
     bool cancel = false;
@@ -11433,7 +11459,9 @@ update_interrupt_action(struct app_state *app, bool active_pump)
     } else {
         result = json_copy(request);
         if (!result ||
-            json_object_set_new(result, "type", json_string("update_interrupt_accepted")) < 0) {
+            json_object_set_new(result, "type", json_string("update_interrupt_accepted")) < 0 ||
+            (goal_pause_proof &&
+                json_object_set_new(result, "goal_pause_proof", json_null()) < 0)) {
             refusal = "update interruption unavailable";
         } else if (atomic_load(&pending_shutdown_signal) || snag_ui_leaving(ui) ||
             snag_ui_interrupt_pending(ui) || snag_ui_yield_pending(ui) ||
@@ -11445,6 +11473,12 @@ update_interrupt_action(struct app_state *app, bool active_pump)
             char error[256] = {0};
             app->update_interrupt_generation = generation;
             app->update_interrupt_verified.next_seq = 0u;
+            char goal_id[SNAG_ID_HEX_LEN + 1u] = {0};
+            uint64_t goal_revision = 0u, policy = ui->goal_policy.generation;
+            if (goal_pause_proof) {
+                const char *id = update_goal_pause_target(app, &goal_revision);
+                if (id) (void)snag_strcpy(goal_id, sizeof(goal_id), id);
+            }
             if (snag_app_goal_pause(app, "turn_stopped", error, sizeof(error)) < 0 ||
                 snag_ui_active_goal_count(session)) {
                 refusal = "update goal pause did not complete";
@@ -11455,6 +11489,18 @@ update_interrupt_action(struct app_state *app, bool active_pump)
                     error, sizeof(error));
                 cancel = admission.committed;
                 if (!cancel) refusal = "update cancellation did not commit";
+            } else if (goal_id[0] && revision < ui->goal_set_revision &&
+                ui->goal_set_revision < session->next_seq && !session->append_rollback_pending &&
+                generation == snag_ui_update_drain_generation(ui) && snapshot_ready_covered(app)) {
+                /* The goal directory revision tracks the pause event, while
+                 * checkpoint upkeep may have advanced the journal watermark. */
+                json_t *paused = json_pack("{s:s,s:I,s:I,s:I,s:{s:I,s:I,s:s}}",
+                    "goal_id", goal_id, "revision", (json_int_t)goal_revision,
+                    "policy_generation", (json_int_t)policy,
+                    "seq", (json_int_t)ui->goal_set_revision,
+                    "watermark", "seq", (json_int_t)(session->next_seq - 1u),
+                    "end", (json_int_t)session->log_end, "sha256", session->prev_sha256);
+                if (paused) (void)json_object_set_new(result, "goal_pause_proof", paused);
             }
             if (cancel) app->interrupt_requested = SNAG_INTERRUPT_CANCEL_PENDING;
         }
@@ -14741,6 +14787,8 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
 #if defined(__linux__)
     app.ui.update_drain_access = app.ui.snapshot_ready_access &&
         managed_typed_resume_lane(&app) && snapshot_ready_covered(&app);
+    app.ui.update_goal_pause_access = app.ui.update_drain_access && managed->goal_policy &&
+        !app.ui.managed_peer_startup;
 #endif
     app.ui.queue_access = app.ui.native && managed && app.session.binary;
     app.peer_direct_tail = app.managed_irc_v2 && app.ui.managed_peer_startup &&
