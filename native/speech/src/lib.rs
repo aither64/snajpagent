@@ -139,23 +139,3 @@ pub unsafe extern "C" fn snag_speech_cancel(request: *mut SpeechRequest) {
 pub unsafe extern "C" fn snag_speech_close(handle: *mut Speech) {
     if !handle.is_null() { drop(unsafe { Box::from_raw(handle) }); }
 }
-
-// Test-only observation of the conditioned voice prefix, not a product operation.
-#[cfg(feature = "test-hooks")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn snag_speech_test_voice_state(handle: *mut Speech, path: *const c_char) -> c_int {
-    let result = catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<()> {
-        let speech = unsafe { handle.as_ref() }.ok_or_else(|| anyhow::anyhow!("Missing handle"))?;
-        anyhow::ensure!(!speech.busy.load(Ordering::Acquire), "Handle busy");
-        let path = std::path::Path::new(unsafe { string(path)? });
-        anyhow::ensure!(!path.exists(), "Snapshot already exists");
-        speech.voice.export(path)
-    }));
-    if matches!(result, Ok(Ok(()))) { 0 } else { -1 }
-}
-
-#[cfg(feature = "test-hooks")]
-#[unsafe(no_mangle)]
-pub extern "C" fn snag_speech_test_generated_steps() -> usize {
-    model::GENERATED_STEPS.load(Ordering::SeqCst)
-}

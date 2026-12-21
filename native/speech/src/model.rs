@@ -3,9 +3,6 @@
 //! xn-ptts: loading a config's weights, conditioning on a voice, and generating audio chunk by
 //! chunk while a second thread decodes it.
 
-#[cfg(feature = "test-hooks")]
-pub static GENERATED_STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
 use crate::rng::NoiseRng;
 use crate::text::{TextOptions, prepare_text_prompt, split_into_best_sentences};
 use crate::tokenizer::{SharedTokenizer, Tokenizer};
@@ -52,51 +49,6 @@ impl<Q: CpuBackend> VoiceState<Q> {
             Some(LayerAttentionState::FlowLm(state)) => state.current_end,
             _ => 0,
         }
-    }
-
-    /// Writes the state as the Python package's `export_model_state` does: per attention layer,
-    /// `{module}/cache` of shape `[2, batch, time, kv_heads, dim]` and `{module}/offset`.
-    #[cfg(feature = "test-hooks")]
-    pub fn export(&self, path: &Path) -> Result<()> {
-        let mut tensors: Vec<(String, safetensors::Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
-        for (i, layer) in self.transformer_state.layer_states.iter().enumerate() {
-            let LayerAttentionState::FlowLm(state) = layer else {
-                bail!("layer {i} has no flow LM attention state")
-            };
-            let (b, _, h, d) = state.k_cache.dims4()?;
-            let t = state.current_end;
-            let mut bytes = Vec::with_capacity(2 * b * t * h * d * 4);
-            for cache in [&state.k_cache, &state.v_cache] {
-                let values = cache.narrow(1, 0..t)?.contiguous()?.to_vec()?;
-                bytes.extend(values.iter().flat_map(|v| v.to_f32().to_le_bytes()));
-            }
-            let module = format!("transformer.layers.{i}.self_attn");
-            tensors.push((
-                format!("{module}/cache"),
-                safetensors::Dtype::F32,
-                vec![2, b, t, h, d],
-                bytes,
-            ));
-            let offset: Vec<u8> = (0..b).flat_map(|_| (t as i64).to_le_bytes()).collect();
-            tensors.push((
-                format!("{module}/offset"),
-                safetensors::Dtype::I64,
-                vec![b],
-                offset,
-            ));
-        }
-        let views = tensors
-            .iter()
-            .map(|(name, dtype, shape, bytes)| {
-                Ok((
-                    name.clone(),
-                    safetensors::tensor::TensorView::new(*dtype, shape.clone(), bytes)?,
-                ))
-            })
-            .collect::<Result<Vec<_>, safetensors::SafeTensorError>>()?;
-        safetensors::tensor::serialize_to_file(views, None, path)
-            .with_context(|| format!("cannot write {}", path.display()))?;
-        Ok(())
     }
 }
 
@@ -231,8 +183,6 @@ impl<Q: CpuBackend> TtsModel<Q> {
         stop: &AtomicBool,
         on_chunk: &mut (dyn FnMut(&[f32]) -> Result<()> + Send),
     ) -> Result<()> {
-        #[cfg(feature = "test-hooks")]
-        GENERATED_STEPS.store(0, Ordering::SeqCst);
         let tokens = self.tokenizer.encode(text)?;
         let max_gen_len = self.estimate_max_gen_len(tokens.len());
         let seq_budget = voice.len() + tokens.len() + max_gen_len;
@@ -306,8 +256,6 @@ impl<Q: CpuBackend> TtsModel<Q> {
                 let mut rng = self.rng.lock().unwrap_or_else(|e| e.into_inner());
                 self.model.generate_step(state, input, &mut *rng)?
             };
-            #[cfg(feature = "test-hooks")]
-            GENERATED_STEPS.fetch_add(1, Ordering::SeqCst);
             if is_eos && eos_step.is_none() && generation_step >= MIN_FRAMES_BEFORE_EOS {
                 eos_step = Some(generation_step);
             }

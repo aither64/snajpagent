@@ -10,7 +10,6 @@ license = "GPL-2.0-only"
 crate-type = ["staticlib"]
 
 [features]
-test-hooks = []
 default = []
 accelerate = ["ptts/accelerate"]
 
