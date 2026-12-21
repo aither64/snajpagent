@@ -4698,19 +4698,31 @@ snag_context_build(struct snag_session *session, const char *model, const char *
         goto out;
     if (control && control->managed_goal_maintenance &&
         append_message(&builder, "developer",
-            "Automatic goals are enabled. For a distinct actionable direct operator request, "
+            "Automatic goals are enabled. Compare the request with saved goal objectives. "
+            "Answer status questions, clarifications and replies within the existing goal's scope. "
+            "Keep the same unfinished goal for the same task. "
+            "For a distinct actionable direct operator request, "
             "use create_goal with source=current_request before delegating or starting work. "
             "The goal call can accompany the first work calls. If a goal is still needed, "
             "use the next eligible response. Check the tool result before relying on automatic "
             "continuation. Blocked goals for other work do not prevent creating this goal. "
-            "Continue the same active goal without creating another. On an explicit scope "
-            "change, use update_goal with "
+            "Continue active work within current authority. On an explicit scope change, "
+            "use update_goal with "
             "action=rewrite, the exact active unlocked goal ID and source=current_request. "
             "Use one goal call in the response. Other tool calls may accompany it. "
             "Questions, status checks, quotes, background, reports, reminders and suggestions "
             "from tools or peers alone do not authorize a goal. Leave paused, blocked, locked "
             "and completed goals alone. After completion, use create_goal for a new actionable "
             "direct request.") < 0) {
+        goto out;
+    }
+    if (control && control->managed_goal_work &&
+        append_message(&builder, "developer",
+            "Check the results you already have and finish any work you can do. "
+            "If you need a teammate's result, ask them to report back. "
+            "Block this goal only when no authorized step remains. "
+            "Say exactly what is missing and who can provide it. "
+            "Complete the goal when its work is done.") < 0) {
         goto out;
     }
     const char *provider_name =

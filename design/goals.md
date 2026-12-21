@@ -115,6 +115,11 @@ tools in a completed response, including in a later cycle of that input.
 An exact match to an active, paused or blocked objective prevents automatic
 creation. A distinct authorized task can start while another goal is blocked.
 
+A lead can keep working while a teammate handles an assignment. When progress
+requires a decision or a result, the lead should identify what it needs and who
+can provide it. A reply can start a turn. A blocked goal stays blocked until the
+operator resumes it.
+
 ## Continuation and recovery
 
 Every request projects all goals and states, including after compaction, minimal

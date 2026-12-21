@@ -51,6 +51,7 @@ struct snag_context_control {
     bool goal_recovery_rebase;
     bool goal_budget_wrapup;
     bool managed_goal_maintenance;
+    bool managed_goal_work;
     bool irc_supervised;
     bool irc_compaction_disabled;
     const char *irc_replies;
