@@ -601,8 +601,13 @@ struct snag_history_scan *snag_history_scan_open(
     struct snag_store *, struct snag_session *, const char *id, struct snag_binary_identity *);
 void snag_history_scan_close(struct snag_history_scan *);
 int snag_history_scan_check(struct snag_history_scan *, int64_t end);
+/* For a stepped frozen scan, check named custody and reprove the anchors on append. */
+int snag_history_scan_recheck(struct snag_history_scan *, const struct snag_journal_cursor *);
 /* Opt in before staging. An incomplete index proof keeps the verified cursor. */
 void snag_history_scan_compare_index(struct snag_history_scan *);
+/* Check a cooperative yield only after accepting the first unit in a step.
+ * The session's separate hard cancellation still fails the whole step. */
+void snag_history_scan_set_yield(struct snag_history_scan *, bool (*ready)(void *), void *);
 /* True only after staging completed with an exact canonical index comparison. */
 bool snag_history_scan_index_verified(const struct snag_history_scan *);
 /* 0 installed, 1 made a whole-batch cut, -1 failed. Drop the scan on failure. */

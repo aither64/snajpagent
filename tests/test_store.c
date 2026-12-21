@@ -1207,6 +1207,13 @@ struct scan_record_count {
     bool cancel;
 };
 
+static bool
+yield_history_scan(void *opaque)
+{
+    (void)opaque;
+    return true;
+}
+
 static int
 count_scan_record(void *opaque, const struct snag_binary_record *record, uint64_t seq,
     const struct snag_binary_cursor *before, const struct snag_binary_cursor *after,
@@ -1242,24 +1249,45 @@ test_sequential_history_scan(struct snag_store *store, const char *cwd)
     struct snag_history_scan *scan = snag_history_scan_open(store, &view, writer.id, &identity);
     assert(scan);
     snag_history_scan_compare_index(scan);
+    struct snag_journal_cursor wrong = bound;
+    wrong.prev_sha256[0] = wrong.prev_sha256[0] == '0' ? '1' : '0';
+    assert(snag_history_scan_recheck(scan, &wrong) < 0 && errno == ESTALE);
+    assert(!snag_history_scan_recheck(scan, &bound));
+    assert(snag_history_scan_recheck(scan, &wrong) < 0 && errno == ESTALE);
     uint64_t staged;
+    snag_history_scan_set_yield(scan, yield_history_scan, NULL);
     int rc = snag_history_scan_stage(scan, &bound, 4096u, &staged);
-    assert(rc == 1 && staged < bound.next_seq - 1u);
+    uint64_t first = staged;
+    assert(rc == 1 && first > 0u && first < bound.next_seq - 1u);
+    commit_event(&writer, "retry_auto_changed", json_pack("{s:s}", "value", "off"));
+    assert(writer.next_seq > bound.next_seq && !snag_history_scan_recheck(scan, &bound));
+    rc = snag_history_scan_stage(scan, &bound, 4096u, &staged);
+    assert(rc == 1 && staged > first);
+    snag_history_scan_set_yield(scan, NULL, NULL);
     while (rc > 0) rc = snag_history_scan_stage(scan, &bound, 4096u, &staged);
     assert(!rc && staged == bound.next_seq - 1u);
 
     struct scan_record_count count = {.next = 1u, .cancel = true};
     uint64_t checked = 0u;
+    snag_history_scan_set_yield(scan, yield_history_scan, NULL);
     assert(snag_history_scan_records(scan, 4096u, count_scan_record, &count, &checked) < 0);
     assert(errno == ECANCELED && checked == 0u && count.next == 1u);
     count.cancel = false;
+    assert(snag_history_scan_records(scan, 4096u, count_scan_record, &count, &checked) == 1);
+    assert(checked == 1u && count.next == 2u);
+    commit_event(&writer, "retry_auto_changed", json_pack("{s:s}", "value", "on"));
+    assert(!snag_history_scan_recheck(scan, &bound));
+    snag_history_scan_set_yield(scan, NULL, NULL);
     rc = snag_history_scan_records(scan, 4096u, count_scan_record, &count, &checked);
     assert(rc == 1 && checked > 0u && checked < staged);
     while (rc > 0) {
         rc = snag_history_scan_records(scan, 4096u, count_scan_record, &count, &checked);
     }
     assert(!rc && checked == staged && count.next == bound.next_seq);
-    assert(!snag_history_scan_check(scan, bound.offset));
+    assert(!snag_history_scan_recheck(scan, &bound));
+    assert(!snag_rename_at(writer.dir_fd, "history.idx", writer.dir_fd, "history.saved"));
+    assert(snag_history_scan_recheck(scan, &bound) < 0 && errno == ESTALE);
+    assert(!snag_rename_at(writer.dir_fd, "history.saved", writer.dir_fd, "history.idx"));
     snag_history_scan_close(scan);
     snag_session_close(&view);
     snag_session_close(&writer);

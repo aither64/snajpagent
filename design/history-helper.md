@@ -573,6 +573,19 @@ host-context source tuples from the last projected response and project an
 already validated response graph directly. Referenced items still resolve
 against the verified cut before projection. The scan step discards its host
 context when it returns.
+
+A qualified caller can send `"read_steps":1` in display setup. The helper
+echoes it in `display_ready`. For an eligible read, the helper can return
+`protected_progress` with `session`, the exact `request`, `staged`,
+`checked` and an empty `rows` array. The same child accepts the same request
+to continue the frozen cut. Both counters are nondecreasing. At least one
+advances and `checked <= staged <= watermark.seq`. Each exchange admits a
+bounded quantum of complete batches or accepted records. The reducer,
+masks and unfinished groups remain private to the helper. The caller
+rechecks authority at every exchange. The reader rechecks its named
+sources and frozen proof, including anchors when the files grow. Only
+terminal validation returns rows or a paging cursor.
+
 A display child can reuse one masked, closed lead Newest projection after
 restaging and matching the complete journal cut and index for the identical
 request. It checks the current sources and rebuilds the reply and timer
@@ -641,6 +654,16 @@ source and returns `protected_goal_field` with `session`, the exact
 blocker without waiting information returns `value: null` for `wait_for`.
 Present values must fit the preview bound unchanged under the masks.
 Older readers continue to accept the original objective request.
+
+On a child with `read_steps`, a request can replace the individual
+selection with `goal_fields`. Send one to six unique pairs of the full
+`goal_objective` selector and `goal_field` (`objective`, `blocker` or
+`wait_for`) in the required order. One reduction validates all selections
+against the same cut. A match returns `protected_goal_fields` with
+`session`, the exact `request`, `page_watermark` and the matching ordered
+`values`. Each value uses the individual field's validation and mask.
+Only `wait_for` may be null. If any selection fails, the whole request
+has no result.
 
 These requests check response and input continuity without constructing
 chat rows. The reader can walk that full journal cut sequentially once

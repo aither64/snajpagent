@@ -1597,6 +1597,35 @@ operator_nick = operator_{name}
         self.assertEqual(self.public_display(journal, setup, inputs, blocked_cut,
                                              goal_field="blocker")["type"], "coverage_hold")
 
+        selectors = [dict(goal_objective=blocked_selection, goal_field=field)
+                     for field in ("wait_for", "objective", "blocker")]
+        identify = ProtectedHistoryTests.file_identity
+        grouped = dict(watermark=blocked_cut, directory=identify(journal.parent),
+                       journal=identify(journal), through=blocked_cut["seq"], before=0,
+                       input_sha256=hashlib.sha256("".join(inputs).encode()).hexdigest(),
+                       goal_fields=selectors)
+        stepped = dict(setup, read_steps=1)
+        ready, fields = self.public_display_exchange(journal, stepped, [grouped])
+        self.assertEqual(ready, dict(type="display_ready", session=journal.parent.name,
+                                     timer_wakes=1, read_steps=1))
+        self.assertEqual(fields, dict(type="protected_goal_fields", session=journal.parent.name,
+                                      request=grouped, page_watermark=blocked_cut,
+                                      values=[blocked["data"]["wait_for"], objective,
+                                              blocked["data"]["reason"]]))
+        wrong = dict(goal_objective=dict(blocked_selection, revision=blocked_goal["revision"] + 1),
+                     goal_field="blocker")
+        for bad in ([selectors[0], wrong], [selectors[0], selectors[0]], [],
+                    [dict(selectors[0], goal_field="unknown")]):
+            _, denied = self.public_display_exchange(journal, stepped,
+                                                      [dict(grouped, goal_fields=bad)])
+            self.assertEqual(denied, dict(type="coverage_hold", reason="contradiction", rows=[]))
+        _, denied = self.public_display_exchange(journal, setup, [grouped])
+        self.assertEqual(denied, dict(type="error", code="invalid"))
+        for invalid in (True, "1", 0):
+            self.assertEqual(self.public_display_exchange(journal, dict(setup, read_steps=invalid),
+                                                          []),
+                             [dict(type="error", code="unavailable")])
+
         copied = self.root / "goal-index" / "state" / "sessions" / journal.parent.name
         copied.mkdir(mode=0o700, parents=True)
         for parent in (copied.parent, copied.parent.parent, copied.parent.parent.parent):
@@ -1822,6 +1851,8 @@ operator_nick = operator_{name}
         original = journal.read_bytes()
         page = self.public_display(journal, setup, inputs, cut)
         self.assertEqual(page["type"], "irc_read")
+        self.assertEqual(self.public_display(journal, dict(setup, read_steps=1), inputs, cut),
+                         page)
         self.assertEqual(set(page), {"type", "status", "session", "instance", "watermark",
                                      "route", "rows", "next_before", "more"})
         self.assertEqual((page["status"], page["session"], page["instance"], page["watermark"],
@@ -1838,6 +1869,8 @@ operator_nick = operator_{name}
         self.assertNotIn("sender-private query marker", json.dumps(page))
         older = self.public_display(journal, setup, inputs, cut, before=second)
         self.assertEqual(older["watermark"], cut)
+        self.assertEqual(self.public_display(journal, dict(setup, read_steps=1), inputs, cut,
+                                             before=second), older)
         self.assertEqual([row for row in older["rows"] if row["kind"] == "message"], rows[:1])
         self.assertEqual(self.public_display(journal, setup, inputs, uncompacted)["type"],
                          "coverage_hold")
@@ -2765,6 +2798,8 @@ operator_nick = operator_{name}
                                            row["state"]["seq"] >= closed["seq"])["state"])
         page = self.public_display(journal, setup, inputs, newest, timer_wakes=True)
         self.assertEqual(page["timer_due_ms"], next_due)
+        self.assertEqual(self.public_display(journal, dict(setup, read_steps=1), inputs, newest,
+                                             timer_wakes=True), page)
         self.assert_turn_timing(journal, page, "turn_completed")
 
     def test_public_display_reads_blocked_goal_after_native_timer_wake(self):
@@ -3181,6 +3216,8 @@ operator_nick = operator_{name}
         plain = send(second_cut, f"Plain follow-up quoting {later}")
         latest = idle_after(plain)
         newest = page(latest)
+        self.assertEqual(self.public_display(journal,
+            dict(setup, private_inputs=private_inputs, read_steps=1), inputs, latest), newest)
         rows = self.display_messages(newest)
         self.assertEqual(rows[:-4], closed_rows)
         self.assertEqual([(row["role"], row["text"]) for row in rows[-4:]], [
@@ -3263,6 +3300,8 @@ operator_nick = operator_{name}
             expected["timer_wakes"] = 1
         if setup.get("timer_due") == 1:
             expected["timer_due"] = 1
+        if setup.get("read_steps") == 1:
+            expected["read_steps"] = 1
         self.assertEqual(ready, expected)
         if page["type"] in ("protected_public_page", "protected_goal_objective", "protected_goal_field",
                             "protected_failed_direct", "protected_future_timer"):
