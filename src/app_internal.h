@@ -290,6 +290,11 @@ struct app_state {
     bool tool_waiting, transfer_waiting, yield_requested;
     uint64_t input_generation;
     enum snag_app_interrupt interrupt_requested;
+#if SNAJPAGENT_VM
+    uint64_t update_interrupt_generation;
+    struct snag_journal_cursor update_interrupt_verified;
+    snag_file_info update_interrupt_journal;
+#endif
     bool goal_armed;
     /* Process-local delivery latch. Compaction/resume/capacity recovery only
      * adds orientation to the next real provider request; it never starts one. */

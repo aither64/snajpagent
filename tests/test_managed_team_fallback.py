@@ -1266,8 +1266,7 @@ operator_nick = operator_{name}
             fresh.send(type="commit", generation=fresh.generation)
             fresh.until("bound")
 
-    def test_update_drain_abort_preserves_paused_goal_and_queue(self):
-        lead, _, _, _ = self.start_fixed_primary(None)
+    def pause_update_fixture_goal(self, lead):
         view, journal, *_ = lead
         entered, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
@@ -1301,6 +1300,12 @@ operator_nick = operator_{name}
                            row["state"]["seq"] >= paused["watermark"]["seq"])["state"]
         goal, = view.goal_page(view.goal_scope(state))["goals"]
         self.assertEqual(goal["status"], "paused")
+        return goal, state
+
+    def test_update_drain_abort_preserves_paused_goal_and_queue(self):
+        lead, _, _, _ = self.start_fixed_primary(None)
+        view, journal, *_ = lead
+        goal, state = self.pause_update_fixture_goal(lead)
         queued = uuid.uuid4().hex
         view.send(type="queue", generation=view.generation, id=queued, text="Keep this queued")
         self.assertEqual(view.result(queued)["status"], "committed")
@@ -1319,6 +1324,218 @@ operator_nick = operator_{name}
             self.assertEqual(observer.goal_page(observer.goal_scope(state))["goals"], [goal])
             self.assertEqual(journal.read_bytes(), before)
             self.assertEqual(len(self.server.calls), calls)
+
+    def reserve_update_interrupt(self, journal):
+        drain = View(journal.parent)
+        self.addCleanup(drain.close)
+        self.assertIn("update_interrupt_v1", drain.capabilities["features"])
+        drain.reserve()
+        scope = dict(generation=drain.generation, operation_id=uuid.uuid4().hex,
+                     session=drain.capabilities["session"], instance=drain.capabilities["instance"])
+        drain.send(type="drain_update", **scope)
+        self.assertEqual(drain.until("update_draining"), dict(type="update_draining", **scope))
+        return drain, scope
+
+    def test_update_interrupt_pauses_only_the_current_active_goal_set(self):
+        lead, _, initial, _ = self.start_fixed_primary(None)
+        view, journal, *_ = lead
+        sibling, state = self.pause_update_fixture_goal(lead)
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def finish(_):
+            entered.set()
+            release.wait(8)
+            return response(text="Synthetic goal response")
+
+        self.server.runtime_response = finish
+        request = uuid.uuid4().hex
+        view.send(type="goal_mutate", action="create", id=request, objective="Synthetic active goal",
+                  generation=view.generation, policy_generation=0, **view.goal_scope(state))
+        self.assertEqual(view.result(request)["status"], "committed")
+        self.assertTrue(entered.wait(5))
+        opened = ProtectedHistoryTests.wait_event(self, journal, "response_started", after=state["seq"])
+        active = view.until("state", lambda row: row["state"]["goal_set_revision"] == opened["seq"])["state"]
+        target = dict(turn_id=active["active_turn_id"], goal_set_revision=active["goal_set_revision"])
+        view.close()
+        before = journal.read_bytes()
+        for crossed in (dict(target, turn_id=uuid.uuid4().hex),
+                        dict(target, goal_set_revision=state["goal_set_revision"])):
+            drain, scope = self.reserve_update_interrupt(journal)
+            with closing(drain):
+                drain.send(type="interrupt_update", **scope, **crossed)
+                self.assertEqual(drain.until("error")["message"], "update interruption target changed")
+            self.assertEqual(journal.read_bytes(), before)
+
+        drain, scope = self.reserve_update_interrupt(journal)
+        with closing(drain), closing(View(journal.parent)) as observer:
+            observer.send(type="interrupt_update", **scope, **target)
+            observer.until("error")
+            drain.send(type="interrupt_update", **dict(scope, operation_id=uuid.uuid4().hex), **target)
+            drain.until("error")
+            drain.send(type="interrupt_update", **scope, **target)
+            self.assertEqual(drain.receive(),
+                             dict(type="update_interrupt_accepted", **scope, **target))
+            drain.send(type="interrupt_update", **scope, **target)
+            self.assertEqual(drain.until("error")["message"], "update interruption already issued")
+            close = ProtectedHistoryTests.wait_event(self, journal, "turn_interrupted", after=opened["seq"])
+            settled = observer.until("state", lambda row: not row["state"]["active"] and
+                                     row["state"]["seq"] > close["seq"])["state"]
+            revision = settled["goal_set_revision"]
+            self.assert_snapshot_ready(lead, goal_set_revision=revision)
+            self.assert_snapshot_ready(lead, goal_set_revision=revision)
+            gateway = journal.parents[3] / "key"
+            gateway.write_text("changed-fixture-gateway-key\n")
+            try:
+                self.assert_snapshot_ready(lead, "unavailable", goal_set_revision=revision)
+            finally:
+                gateway.write_text(GATEWAY_KEY + "\n")
+            goals = {goal["id"]: goal for goal in observer.goal_page(observer.goal_scope(settled))["goals"]}
+            self.assertEqual(goals.pop(sibling["id"]), sibling)
+            goal, = goals.values()
+            self.assertEqual(goal["status"], "paused")
+            new = [row for row in read_events(journal) if row["seq"] > opened["seq"]]
+            pauses = [row["data"] for row in new if row["type"] == "goal_paused"]
+            self.assertEqual(pauses, [dict(goal_id=goal["id"], reason="turn_stopped")])
+            self.assertEqual(sum(row["type"] == "turn_cancel_requested" for row in new), 1)
+            self.assert_update_interrupt_proof(lead, active, close,
+                {"initial": {"seq": initial, "id": lead[5]}})
+
+        release.set()
+        with closing(View(journal.parent)) as fresh:
+            fresh.reserve()
+            self.assert_snapshot_ready(lead, "busy", goal_set_revision=revision)
+
+    def test_update_interrupt_closes_foreground_command(self):
+        self.check_update_interrupt_command(yielded=False)
+
+    def test_update_interrupt_pauses_idle_goals_after_natural_close(self):
+        lead, _, _, _ = self.start_fixed_primary(None)
+        view, journal, *_ = lead
+        self.enable_goal_policy(view)
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        calls = sum(path == GATEWAY_PATH for path, _ in self.server.calls)
+
+        def finish(count):
+            if count == calls + 1:
+                return tool_response(count, name="create_goal", arguments={"source": "current_request"})
+            entered.set()
+            release.wait(8)
+            return response(text="Synthetic naturally finished turn")
+
+        self.server.runtime_response = finish
+        receipt = view.result(view.submit("Set the fixture goal"))
+        self.assertEqual(receipt["status"], "committed")
+        self.assertTrue(entered.wait(5))
+        view.close()
+        drain, scope = self.reserve_update_interrupt(journal)
+        with closing(drain), closing(View(journal.parent)) as observer:
+            release.set()
+            close = ProtectedHistoryTests.wait_event(self, journal, "turn_completed", after=receipt["seq"])
+            idle = observer.until("state", lambda row: not row["state"]["active"] and
+                                  row["state"]["seq"] > close["seq"])["state"]
+            self.assertEqual(idle["active_goal_count"], 1)
+            target = dict(turn_id="", goal_set_revision=idle["goal_set_revision"])
+            drain.send(type="interrupt_update", **scope, **target)
+            self.assertEqual(drain.receive(),
+                             dict(type="update_interrupt_accepted", **scope, **target))
+            paused = observer.until("state", lambda row: row["state"]["active_goal_count"] == 0)["state"]
+            self.assert_snapshot_ready(lead, goal_set_revision=paused["goal_set_revision"])
+            records = [row for row in read_events(journal) if row["seq"] > close["seq"]]
+            self.assertIn("goal_paused", [row["type"] for row in records])
+            self.assertNotIn("turn_cancel_requested", [row["type"] for row in records])
+            self.assertEqual(sum(path == GATEWAY_PATH for path, _ in self.server.calls), calls + 2)
+
+    def test_update_interrupt_collects_yielded_command_after_lost_ack(self):
+        self.check_update_interrupt_command(yielded=True)
+
+    def test_user_stop_keeps_its_ordinary_snapshot_deferral(self):
+        self.check_update_interrupt_command(yielded=False, user_stop=True)
+
+    def check_update_interrupt_command(self, yielded, *, user_stop=False):
+        _, peer, _, _ = self.start_fixed_primary(None)
+        view, journal, *_ = peer
+        workspace = journal.parents[3]
+        counter = workspace / "update-command-counter"
+        script = ("from pathlib import Path; import sys, time; "
+                  "with_counter = Path(sys.argv[1]).open('a'); with_counter.write('effect\\n'); "
+                  "with_counter.close(); time.sleep(15)")
+        shell = f"exec {shlex.join([sys.executable, '-c', script, str(counter)])}"
+        seen, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        calls = sum(path == GATEWAY_PATH for path, _ in self.server.calls)
+
+        def respond(count):
+            if count == calls + 1:
+                return tool_response(count, arguments={"command": shell, "yield_ms": 0 if yielded else 15000})
+            seen.set()
+            release.wait(8)
+            return response(text="Synthetic response after yield")
+
+        self.server.runtime_response = respond
+        receipt = view.result(view.submit("Run the synthetic command once"))
+        self.assertEqual(receipt["status"], "committed")
+        started = ProtectedHistoryTests.wait_event(self, journal, "tool_started", after=receipt["seq"])
+        deadline = time.monotonic() + 4
+        while not counter.exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertEqual(counter.read_text(), "effect\n")
+        if yielded:
+            self.assertTrue(seen.wait(5))
+            result = ProtectedHistoryTests.wait_event(self, journal, "tool_finished", after=started["seq"])
+            self.assertEqual(result["data"]["result"]["status"], "running")
+        active = view.until("state", lambda row: row["state"]["active"] and
+                            row["state"]["seq"] >= started["seq"])["state"]
+        if user_stop:
+            request = uuid.uuid4().hex
+            view.send(type="cancel_turn", generation=view.generation, id=request,
+                      turn_id=active["active_turn_id"])
+            result = view.result(request)
+            self.assertEqual((result["status"], result["event"]), ("committed", "turn_cancel_requested"))
+            drain = None
+        else:
+            view.close()
+            drain, scope = self.reserve_update_interrupt(journal)
+            target = dict(turn_id=active["active_turn_id"], goal_set_revision=active["goal_set_revision"])
+            drain.send(type="interrupt_update", **scope, **target)
+            if not yielded:
+                self.assertEqual(drain.until("update_interrupt_accepted"),
+                                 dict(type="update_interrupt_accepted", **scope, **target))
+        with closing(View(journal.parent)) as observer:
+            close = ProtectedHistoryTests.wait_event(self, journal, "turn_interrupted", after=started["seq"])
+            observer.until("state", lambda row: not row["state"]["active"] and
+                           row["state"]["seq"] > close["seq"])
+            records = [row for row in read_events(journal) if started["seq"] < row["seq"] < close["seq"]]
+            terminal = "process_closed" if yielded else "tool_finished"
+            outcomes = [row["data"]["result"]["status"] for row in records if row["type"] == terminal]
+            self.assertEqual(outcomes, ["cancelled"])
+            self.assert_update_interrupt_proof(peer, active, close, {"startup": active["startup"]})
+            self.assert_snapshot_ready(peer, "busy" if user_stop else "ok")
+            if yielded:
+                # The dedicated drain socket has no unsolicited frames.
+                self.assertTrue(select.select([drain.peer], [], [], 5)[0])
+            if drain:
+                drain.close()
+            else:
+                view.close()
+
+        release.set()
+        with closing(View(journal.parent)) as fresh:
+            fresh.reserve()
+            self.assert_snapshot_ready(peer, "busy")
+            self.assertEqual(counter.read_text(), "effect\n")
+            self.assertEqual(sum(path == GATEWAY_PATH for path, _ in self.server.calls),
+                             calls + 1 + yielded)
+
+    def assert_update_interrupt_proof(self, owner, active, close, anchor):
+        self.assertEqual(close["data"], dict(turn_id=active["active_turn_id"],
+                                             origin="user", reason="cancelled"))
+        page = self.protected(owner, read_boundary(owner[1]), anchor)
+        self.assertEqual(page["type"], "protected_turns_page", page)
+        proof, = (item for item in page["proofs"] if item.get("turn") == active["active_turn_id"])
+        self.assertEqual((proof["v"], proof["turn"], proof["outcome"], proof["close"]["seq"]),
+                         (4, active["active_turn_id"], "turn_interrupted", close["seq"]))
 
     def assert_snapshot_ready(self, owner, status="ok", *, joining=False, **overrides):
         _, journal, *_ = owner

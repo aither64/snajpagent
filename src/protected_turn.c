@@ -665,7 +665,7 @@ snag_protected_turn_event(struct snag_protected_turn *turn, uint64_t seq, const 
         return tool_event(turn, seq, type, data);
     if (!strcmp(type, "process_closed")) {
         if (same(json_object_get(data, "result"), "status", "outcome_unknown"))
-            turn->unsettled_process = true;
+            turn->unsettled_process = turn->unknown_process_outcome = true;
         return 0;
     }
     if (!strcmp(type, "turn_cancel_requested") && turn->start && !turn->cancelled &&

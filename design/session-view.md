@@ -139,6 +139,7 @@ response lifecycle and wire digest without storing this observation.
 | `prepare_shutdown` with `generation`, `id`, `session`, `instance`, and `watermark` | With the optional `prepare_shutdown` capability, seal a fully idle managed owner at the exact durable journal boundary. The owner retains passive state and receipt lookup until its supervisor stops it. |
 | `snapshot_ready` with `session`, `instance` and `watermark` | With the optional `snapshot_ready` capability, passively confirm that the managed owner is fully idle at the exact source boundary. |
 | `drain_update` with `generation`, `session`, `instance` and `operation_id` | With `update_drain_v1`, hold new turn admission on an unbound reservation while admitted work finishes. |
+| `interrupt_update` with the drain scope, `turn_id` and `goal_set_revision` | With `update_interrupt_v1`, pause the exact active goal set and, if specified, interrupt the current protected turn on the same live drain reservation. |
 | `send` with `id` and `text` | Uses the same rollout input admission and receipts as `submit`, independently of the controlling attachment. Requires hello and the advertised capability; accepts no generation, route, command or draft revision. The existing controller and draft remain unchanged. |
 | `queue` with the same fields as `submit` | Retains the draft as a future rollout turn through ordinary queue admission. Only the rollout route is accepted. The capability is required; older owners retain `/queue TEXT`. Receipt identity includes queued versus immediate intent. |
 | `command` with `generation`, `id`, `text`, `route`, and optional `draft_revision` | `pending`, then `completed` with an immutable report or `terminal` before executing any effect. Uses the same mailbox, receipt and draft-revision rules as submission. |
@@ -739,7 +740,7 @@ ordinary exclusive attachment slot and send `drain_update` in place of
 instance, and the 32-character lowercase hexadecimal Update operation ID.
 `update_draining` echoes those four fields. The same request on the same
 connection confirms the live fence. The connection remains unbound after
-acknowledgment and carries only drain replies. Use separate passive
+acknowledgment and carries only Update control replies. Use separate passive
 connections for readiness and receipt reads.
 
 The fence prevents new turn admission. The current turn can complete its
@@ -749,6 +750,26 @@ queue state on its own. Closing the connection releases that generation
 and wakes the original scheduler to recheck ordinary work eligibility.
 The supervisor still needs a fresh exact `snapshot_ready` and independent
 protected history, Queue, owner and Room checks before Stop.
+
+With `update_interrupt_v1`, the supervisor can send one `interrupt_update`
+on the same unbound reservation. Use the same four scope fields, the exact
+current `turn_id` (an empty string while idle), and `goal_set_revision`
+from the current state. The original owner checks the live reservation and
+exact target at its input pump, pauses only the active goals with reason
+`turn_stopped`, and commits `turn_cancel_requested` for the specified turn.
+An idle request requires active goals and ends after the pause. The owner
+returns `update_interrupt_accepted` with the six request fields after
+admission, or the ordinary typed error on refusal. The supervisor must
+observe the durable outcome separately. A disconnect after admission can
+lose the acknowledgement while leaving the pauses and cancellation in effect.
+
+The original owner finishes interruption and collects tool results through
+its regular cancellation path. SnapshotReady for a closed interruption
+requires the same live drain generation, a settled exact cut, and a
+read-only protected prefix restore with current source and Room checks.
+Missing protection or an unknown tool or process outcome keeps the owner
+ineligible. A drain close releases the reservation and leaves any committed
+goal pauses in place. Subsequent goal resumption uses ordinary operator Resume.
 
 ### Held Update resume
 

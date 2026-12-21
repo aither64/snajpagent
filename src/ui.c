@@ -1761,7 +1761,7 @@ view_turn_input(void *opaque, enum snag_term_action action, uint64_t generation,
     struct snag_ui_display *display = opaque;
     struct snag_ui_runtime *runtime = display->runtime;
     bool passive = action == SNAG_TERM_SNAPSHOT_READY || action == SNAG_TERM_GOAL_FIELD ||
-        action == SNAG_TERM_QUEUE_READ;
+        action == SNAG_TERM_QUEUE_READ || action == SNAG_TERM_UPDATE_INTERRUPT;
     if ((!passive && (!generation || atomic_load(&runtime->session_attachment) != generation)) ||
         display->suspended || display->input_closed)
         return snag_errno(ESTALE);
@@ -4296,12 +4296,18 @@ snag_ui_view_admission_release(struct snag_ui *ui)
     (void)pthread_mutex_unlock(&ui->runtime->view_admission);
 }
 
+uint64_t
+snag_ui_update_drain_generation(const struct snag_ui *ui)
+{
+    if (!ui->update_drain_access) return 0u;
+    uint64_t state = atomic_load(&ui->runtime->update_drain);
+    return state == UINT64_MAX ? 0u : state;
+}
+
 bool
 snag_ui_update_draining(const struct snag_ui *ui)
 {
-    if (!ui->update_drain_access) return false;
-    uint64_t state = atomic_load(&ui->runtime->update_drain);
-    return state && state != UINT64_MAX;
+    return snag_ui_update_drain_generation(ui) != 0u;
 }
 
 bool
@@ -4877,6 +4883,12 @@ snag_ui_interrupt_pending(const struct snag_ui *ui)
     return pending && (pending == ui->turn_generation || pending == UINT64_MAX);
 }
 
+bool
+snag_ui_yield_pending(const struct snag_ui *ui)
+{
+    return ui && ui->runtime && atomic_load(&ui->runtime->yield_requested);
+}
+
 static int
 poll_action(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, char **text,
     bool owner_loop)
@@ -5005,6 +5017,7 @@ poll_action(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, c
     /* Independent semantic send has a receipt ID and no controller generation. */
     if (item->interface_input && item->action != SNAG_TERM_SNAPSHOT_READY &&
         item->action != SNAG_TERM_GOAL_FIELD && item->action != SNAG_TERM_QUEUE_READ &&
+        item->action != SNAG_TERM_UPDATE_INTERRUPT &&
         (item->attachment || !item->view_request[0]) &&
         (item->attachment != atomic_load(&runtime->session_attachment) ||
             (ui->native && !item->attachment))) {
