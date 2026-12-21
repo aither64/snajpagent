@@ -2878,6 +2878,7 @@ operator_nick = operator_{name}
         wait_event = ProtectedHistoryTests.wait_event
         objective = "Keep the synthetic goal while scheduled work runs"
         timer_text = "private scheduled fixture canary"
+        late_literal = "fixture literal declared by a later timer"
         self.server.timer_goal = objective
         self.server.timer_text = timer_text
         self.server.display_compaction = True
@@ -2918,7 +2919,7 @@ operator_nick = operator_{name}
         terminal = ProtectedHistoryTests.managed_attach(self, journal.parents[3] / "frozen.ini",
                                                         journal)
         terminal.until("›".encode(), 8)
-        text = f"Continue with {timer_text}"
+        text = f"Continue with {timer_text} and {late_literal}"
         os.write(terminal.master, (text + "\r").encode())
         self.assertTrue(self.server.after_timer_seen.wait(7))
         submitted = wait_event(self, journal, "input_received", before_attach["seq"])
@@ -2940,7 +2941,7 @@ operator_nick = operator_{name}
                 f"event/{seq}/input_received" for seq in (initial, submitted["seq"], *managed)])
             self.assertEqual([row.get("source") for row in rows],
                              [None, "native_plain", *([None] * len(managed))])
-            self.assertEqual(rows[1]["text"], "Continue with <redacted:secret>")
+            self.assertEqual(rows[1]["text"], f"Continue with <redacted:secret> and {late_literal}")
             self.assertNotIn(timer_text, json.dumps(page))
             self.assertNotIn(wake["data"]["timer_id"], json.dumps(page))
 
@@ -3071,6 +3072,70 @@ operator_nick = operator_{name}
             bad = dict(plain, managed_plain=malformed)
             self.assertEqual(self.public_display(journal, bad, managed_inputs, tip,
                                                  timer_wakes=True)["type"], "error")
+
+        # Extend only a disposable copy. The late schedule adds a mask after
+        # the native input has been reduced, even on an earlier Older cut.
+        copied = self.root / "late-literal" / "state" / "sessions" / journal.parent.name
+        copied.mkdir(mode=0o700, parents=True)
+        for directory in copied.parents[:3]:
+            directory.chmod(0o700)
+        copied_journal = copied / "journal.bin"
+        copied_index = copied / "history.idx"
+        with journal.open("rb") as stream:
+            copied_journal.write_bytes(stream.read(tip["end"]))
+        copied_journal.chmod(0o600)
+        copied_index.touch(mode=0o600)
+        # Escaped banner records charge more than one 32 MiB reducer budget
+        # without displacing either selected input from the visible window.
+        banner = {"type": "banner_updated", "data": {"text": '"' * 4096}}
+        schedule = {"type": "timer_scheduled", "data": {
+            "timer_id": "bc" * 16, "due_ms": final["time_ms"] + 60000, "text": late_literal,
+        }}
+        with tempfile.TemporaryFile(dir=self.root) as commands:
+            batch = (json.dumps([banner] * 8) + "\n").encode()
+            for _ in range(520):
+                commands.write(batch)
+            commands.write((json.dumps([schedule]) + "\n").encode())
+            commands.seek(0)
+            append = subprocess.run(
+                [str(READER), "--append-pager-fixture", str(copied_journal), str(copied_index)],
+                stdin=commands, capture_output=True, check=True, timeout=15)
+        later = json.loads(append.stdout.splitlines()[-1])
+        identify = ProtectedHistoryTests.file_identity
+        newest_request = dict(head["request"], watermark=later, through=later["seq"],
+                              directory=identify(copied), journal=identify(copied_journal))
+        older_request = dict(newest_request, through=tip["seq"], before=seq)
+        del older_request["timing"]
+        target = f"event/{submitted['seq']}/input_received"
+
+        for query in (newest_request, older_request):
+            with self.subTest(older=bool(query["before"])):
+                active_request = query
+                references = []
+                for window in (False, True):
+                    offered = opted if window else dict(known, read_steps=1)
+                    with self.public_display_connection(
+                            copied_journal, offered, provide if window else None) as (_, read):
+                        buffered = False
+                        while True:
+                            result = read(query)
+                            if result["type"] != "protected_progress":
+                                break
+                            self.assertEqual(result["request"], query)
+                            self.assertEqual(result["rows"], [])
+                            buffered |= submitted["seq"] <= result["checked"] < later["seq"]
+                        self.assertTrue(buffered, "fixture did not yield between input and schedule")
+                    self.assertEqual(result["type"], "protected_public_page")
+                    row, = (row for row in result["rows"] if row["id"] == target)
+                    self.assertEqual(row["source"], "native_plain")
+                    self.assertFalse(late_literal in json.dumps(result),
+                                     "late timer literal escaped final masking")
+                    self.assertTrue(row["text"] ==
+                                    "Continue with <redacted:secret> and <redacted:secret>",
+                                    "final native plain mask differs")
+                    references.append(result)
+                self.assertTrue(references[0] == references[1], "windowed page differs from inline")
+
 
     def test_public_display_holds_goal_matching_a_private_timer_prompt(self):
         self.assert_objective_after_timer(masked=True)

@@ -5405,7 +5405,8 @@ display_reply(struct display_page *page, const char *id, const json_t *request)
         SNAG_HISTORY_TIMING_REPLY_BYTES - SNAG_HISTORY_ACTIVITY_REPLY_BYTES;
     size_t spare = window->bytes < budget ? budget - window->bytes : 0u;
     json_array_foreach(rows, i, row) {
-        if (page->source->managed_plain && string_is(row, "source", "native_plain") &&
+        /* A later schedule can add masks after a native plain row was buffered. */
+        if (string_is(row, "source", "native_plain") &&
             display_mask_field(row, "text", &page->response) < 0) {
             json_decref(rows);
             return NULL;
