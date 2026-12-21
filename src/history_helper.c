@@ -1586,6 +1586,123 @@ history_set_timing(json_t *reply, const struct history_turn_timing *timing)
     return json_object_set_new(reply, "timing", sample);
 }
 
+struct history_session_totals {
+    struct history_turn_timing turn;
+    uint64_t start, floor, idle_from, work, idle, unclassified;
+    bool partial, recovered, invalid;
+};
+
+static void
+history_totals_gap(struct history_session_totals *totals)
+{
+    totals->partial = true;
+    totals->idle_from = 0u;
+    totals->turn = (struct history_turn_timing){0};
+    totals->recovered = false;
+}
+
+static void
+history_totals_record(struct history_session_totals *totals,
+    const struct snag_binary_record *record, uint64_t sequence, const json_t *data, bool fork)
+{
+    uint64_t time = record->timestamp_ms;
+    if (totals->invalid || (fork && sequence == 1u)) return;
+    if (sequence == 1u || (fork && sequence == 2u)) {
+        if ((!fork && record->kind != SNAG_BINARY_SESSION_CREATED) ||
+            (fork && record->kind != SNAG_BINARY_SESSION_FORKED &&
+                record->kind != SNAG_BINARY_SESSION_FORKED_GOALS &&
+                record->kind != SNAG_BINARY_SESSION_FORKED_ROWS)) {
+            totals->invalid = true;
+        } else if (time && time <= SNAG_HISTORY_SAFE_INTEGER) {
+            totals->start = totals->floor = totals->idle_from = time;
+        } else {
+            totals->partial = true;
+        }
+        return;
+    }
+    switch (record->kind) {
+    case SNAG_BINARY_TURN_STARTED:
+    case SNAG_BINARY_TURN_RECOVERY:
+    case SNAG_BINARY_TURN_COMPLETED:
+    case SNAG_BINARY_TURN_COMPLETED_SILENT:
+    case SNAG_BINARY_TURN_INTERRUPTED:
+    case SNAG_BINARY_TURN_FAILED:
+        break;
+    default:
+        return;
+    }
+    const char *turn = protected_id(data, "turn_id");
+    if (time && (time < totals->floor || time > SNAG_HISTORY_SAFE_INTEGER)) {
+        totals->invalid = true;
+        return;
+    }
+    if (!time || !turn) {
+        history_totals_gap(totals);
+        return;
+    }
+    totals->floor = time;
+    if (record->kind == SNAG_BINARY_TURN_STARTED) {
+        if (totals->turn.started) history_totals_gap(totals);
+        if (!totals->start) {
+            totals->start = time;
+            totals->partial = true;
+        }
+        if (totals->idle_from) totals->idle += time - totals->idle_from;
+        totals->idle_from = 0u;
+        memcpy(totals->turn.turn, turn, sizeof(totals->turn.turn));
+        totals->turn.started = time;
+    } else if (!totals->turn.started || strcmp(totals->turn.turn, turn)) {
+        history_totals_gap(totals);
+    } else if (record->kind == SNAG_BINARY_TURN_RECOVERY) {
+        /* Recovery has no measured close or restart. Keep the whole turn bounded. */
+        totals->recovered = totals->partial = true;
+    } else {
+        /* All accepted spans are ordered under the browser-safe time bound. */
+        uint64_t span = time - totals->turn.started;
+        if (totals->recovered)
+            totals->unclassified += span;
+        else
+            totals->work += span;
+        totals->turn = (struct history_turn_timing){0};
+        totals->recovered = false;
+        totals->idle_from = time;
+    }
+}
+
+static void
+history_set_totals(json_t *reply, const struct history_session_totals *totals)
+{
+    uint64_t tail_at = totals->turn.started ? totals->turn.started : totals->idle_from;
+    if (totals->invalid || !totals->start ||
+        (!tail_at && !totals->work && !totals->idle && !totals->unclassified))
+        return;
+    const char *tail = totals->turn.started ? (totals->recovered ? "unclassified" : "working") :
+        totals->idle_from ? "idle" : "none";
+    json_t *sample = json_pack("{s:I,s:b,s:I,s:I,s:I,s:s,s:I}",
+        "coverage_start_ms", (json_int_t)totals->start, "complete", !totals->partial,
+        "working_ms", (json_int_t)totals->work, "idle_ms", (json_int_t)totals->idle,
+        "unclassified_ms", (json_int_t)totals->unclassified,
+        "tail", tail, "tail_at_ms", (json_int_t)(tail_at ? tail_at : totals->floor));
+    if (sample) (void)json_object_set_new(reply, "totals", sample);
+}
+
+static int
+history_page_json(json_t *page, struct snag_buf *reply)
+{
+    if (json_dump_callback(page, append_json, reply, JSON_COMPACT) == 0 &&
+        snag_buf_putc(reply, '\n') == 0)
+        return 0;
+    if (!json_object_get(page, "totals")) return -1;
+
+    /* Lifetime timing must never displace already admitted rows. */
+    json_object_del(page, "totals");
+    snag_buf_reset(reply);
+    if (json_dump_callback(page, append_json, reply, JSON_COMPACT) < 0 ||
+        snag_buf_putc(reply, '\n') < 0)
+        return -1;
+    return 0;
+}
+
 static int
 set_row_timestamp(json_t *row, uint64_t milliseconds)
 {
@@ -2094,10 +2211,11 @@ struct protected_pager {
     size_t count, capacity;
     struct snag_protected_turn turn;
     struct history_turn_timing timing;
+    struct history_session_totals totals;
     struct history_turn_activity activity;
     uint64_t turn_close;
     bool fork_seen, negotiated_turns, clean_possible, turn_possible;
-    bool startup_verified, startup_passive, collect_activity;
+    bool startup_verified, startup_passive, collect_activity, collect_totals;
 };
 
 static void
@@ -2647,6 +2765,8 @@ protected_pair_record(void *opaque, const struct snag_binary_record *record, uin
     if (type && (pager->clean_possible || pager->turn_possible) &&
         (!pager->read.has_sealed || sequence >= pager->read.sealed.next_seq))
         history_timing_record(&pager->timing, record, data);
+    if (type && pager->collect_totals && (pager->clean_possible || pager->turn_possible))
+        history_totals_record(&pager->totals, record, sequence, data, pager->fork != NULL);
     if (pager->count > groups) {
         if (sequence == 2u && number_is(pager->fork, "version", 3u)) {
             pager->clean_possible = false;
@@ -3216,11 +3336,11 @@ protected_pairs_json(struct protected_pager *pager, const json_t *request,
     }
     if (json_object_set_new(result, "next_before",
             json_integer(next_seed ? 2 : first ? (json_int_t)pager->pairs[first].input : 0)) < 0 ||
-        json_object_set_new(result, "more", json_boolean(next_seed || first)) < 0 ||
-        json_dump_callback(result, append_json, reply, JSON_COMPACT) < 0 ||
-        snag_buf_putc(reply, '\n') < 0)
+        json_object_set_new(result, "more", json_boolean(next_seed || first)) < 0)
         goto done;
-    rc = 0;
+    if (pager->collect_totals && number_is(request, "timing", 2u))
+        history_set_totals(result, &pager->totals);
+    rc = history_page_json(result, reply);
 
 done:
     json_decref(result);
@@ -3424,6 +3544,7 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
     bool final = json_object_get(request, "final") != NULL;
     bool live = json_object_get(request, "live") != NULL;
     bool timing = json_object_get(request, "timing") != NULL;
+    bool totals = number_is(request, "timing", 2u);
     bool activity = json_object_get(request, "activity") != NULL;
     bool fork_goals = protected_fork_goals(fork);
     bool fork_rows = number_is(fork, "version", 3u);
@@ -3432,14 +3553,14 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
     const char *fields = has_fork ? "watermark instance fork directory journal through before" :
         startup ? "watermark instance startup directory journal through before" :
                   "watermark instance initial directory journal through before";
-    const char *optional = fork_rows ? "sealed turns final seed_before" : has_sealed ?
+    const char *optional = fork_rows ? "sealed turns final seed_before timing" : has_sealed ?
         "sealed turns final live timing activity" : "turns final live timing activity";
     if (startup) initial.seq = 1u;
     if (!snag_json_arg_keys(request, fields, optional, NULL, 0u) ||
         ((fork_rows || turns) && !number_is(request, "turns", 1u)) ||
         (final && (!turns || !number_is(request, "final", 1u))) ||
         (live && (!turns || final || !number_is(request, "live", 1u))) ||
-        (timing && (!turns || !number_is(request, "timing", 1u))) ||
+        (timing && (!turns || (!totals && (fork_rows || !number_is(request, "timing", 1u))))) ||
         (activity && (!turns || !number_is(request, "activity", 1u))) ||
         !instance || !read_watermark(bound, &watermark) ||
         (has_sealed && !read_watermark(sealed_bound, &sealed)) ||
@@ -3469,7 +3590,9 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
         (json_object_get(request, "seed_before") &&
             (snag_json_integer_u64(request, "seed_before", &seed_before) < 0 ||
                 seed_before < 2u || before != 2u)) ||
-        ((final || timing || activity) && before) || watermark.offset < SNAG_BINARY_HEADER_SIZE ||
+        ((final || timing || activity) && before) ||
+        (totals && through + 1u != watermark.next_seq) ||
+        watermark.offset < SNAG_BINARY_HEADER_SIZE ||
         through < (has_fork ? 2u : initial.seq) ||
         through >= watermark.next_seq ||
         (has_sealed && (sealed.offset < (int64_t)SNAG_BINARY_HEADER_SIZE ||
@@ -3512,6 +3635,7 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
                 watermark.next_seq <= pager->watermark.next_seq)))
         goto done;
     pager->collect_activity = turns;
+    if (!pager->checked && totals) pager->collect_totals = true;
     pager->watermark = watermark;
     pager->read.deadline = deadline;
     pager->read.last = watermark.next_seq - 1u;
@@ -3869,7 +3993,8 @@ run_protected(struct snag_store *store, const char *id)
             (sealed ? SNAG_HISTORY_SEALED_REQUEST_BYTES : SNAG_HISTORY_REQUEST_BYTES);
         bool transfer = number_is(request, "snapshot", 3u);
         if (transfer) maximum = SNAG_HISTORY_FORK_REQUEST_BYTES;
-        if (number_is(request, "timing", 1u)) maximum += SNAG_HISTORY_TIMING_REQUEST_BYTES;
+        if (number_is(request, "timing", 1u) || number_is(request, "timing", 2u))
+            maximum += SNAG_HISTORY_TIMING_REQUEST_BYTES;
         if (number_is(request, "activity", 1u)) maximum += SNAG_HISTORY_ACTIVITY_REQUEST_BYTES;
         if (!request || length >= maximum) {
             rc = send_error("invalid");
@@ -4121,6 +4246,7 @@ struct display_page {
     size_t window_bytes;
     struct display_failed_direct failed_direct;
     struct history_turn_timing timing;
+    struct history_session_totals totals;
     struct history_turn_activity activity;
     struct snag_protected_turn irc;
     struct snag_history_scan *peer_scan;
@@ -4144,7 +4270,7 @@ struct display_page {
     char candidate_final[SNAG_ID_HEX_LEN + 24u], final_id[SNAG_ID_HEX_LEN + 24u];
     char peer_endpoint[sizeof("team/") + SNAG_ID_HEX_LEN];
     bool gateway_proved, input_seen, witness_verified, cancelled, timed, sampled, timer_scheduled;
-    bool timer_due_valid;
+    bool timer_due_valid, collect_totals;
 };
 
 static int
@@ -5200,6 +5326,7 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
         }
     }
     if (page->timed) history_timing_record(&page->timing, record, data);
+    if (page->collect_totals) history_totals_record(&page->totals, record, seq, data, false);
     return seq == page->through ? display_preview(page, seq) : 0;
 }
 
@@ -5316,6 +5443,26 @@ display_newest_clear(struct display_newest *newest)
     json_decref(newest->request);
     json_decref(newest->projection);
     *newest = (struct display_newest){0};
+}
+
+static bool
+display_newest_matches(const struct display_newest *newest, const json_t *request)
+{
+    if (!newest->request) return false;
+    if (json_equal(newest->request, request)) return true;
+
+    /* An exact v1 page already has the latest-turn timing. Keep that page
+     * when optional session totals are the only new request. */
+    if (!number_is(newest->request, "timing", 1u) || !number_is(request, "timing", 2u) ||
+        json_object_size(newest->request) != json_object_size(request))
+        return false;
+    const char *key;
+    const json_t *value;
+    json_object_foreach((json_t *)request, key, value) {
+        if (strcmp(key, "timing") && !json_equal(value, json_object_get(newest->request, key)))
+            return false;
+    }
+    return true;
 }
 
 static json_t *
@@ -5589,6 +5736,7 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
     if (resuming && !json_equal(read->request, request)) {
         display_read_close(read);
         *retained = NULL;
+        display_newest_clear(newest);
         int written = protected_hold("contradiction");
         return written ? written : source->private_window.count || source->managed_window.count;
     }
@@ -5644,12 +5792,14 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
     }
     page->source = source;
     page->timed = json_object_get(request, "timing") != NULL;
+    page->collect_totals = number_is(request, "timing", 2u);
     page->sampled = json_object_get(request, "activity") != NULL;
     if (source->room) page->room.seen = json_object();
     snag_sha256_init(&page->inputs);
     read->view.history_cancel = forward_timed_out;
     read->view.history_cancel_opaque = &page->response;
     if ((windowed && !stepped) ||
+        (page->collect_totals && (transfer || failure || future_timer || goal)) ||
         (json_object_get(request, "goal_field") && (!goal_field || !objective || transfer)) ||
         (goal_fields && (!stepped || objective || !display_goal_fields_valid(goal_fields))))
         goto done;
@@ -5678,7 +5828,7 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
             "timing activity goal_objective goal_field goal_fields failed_direct "
             "future_timer timer_wakes",
             NULL, 0u) ||
-        (page->timed && !number_is(request, "timing", 1u)) ||
+        (page->timed && !page->collect_totals && !number_is(request, "timing", 1u)) ||
         (page->sampled && !number_is(request, "activity", 1u)) ||
         (source->room && (!page->room.seen || page->timed || page->sampled)) ||
         !input_sha || !snag_hex_is_lower(input_sha, SNAG_SHA256_HEX_LEN) ||
@@ -5772,14 +5922,17 @@ advance:
         rc = snag_history_scan_stage(read->scan, &read->watermark, SNAG_HISTORY_STAGE_BYTES,
             &read->staged);
     } while (!stepped && rc > 0 && !forward_timed_out(&page->response));
-    bool proved_newest = !rc && !windowed && !source->startup && !source->room && !transfer &&
-        !goal && !failure && !future_timer && !page->before &&
-        snag_history_scan_index_verified(read->scan);
-    if (!resuming && proved_newest && newest->request && json_equal(newest->request, request)) {
+    bool can_remember = !windowed && !source->startup && !source->room && !transfer &&
+        !goal && !failure && !future_timer && !page->before;
+    bool proved_newest = !rc && can_remember && snag_history_scan_index_verified(read->scan);
+    bool matching = can_remember && display_newest_matches(newest, request);
+    if (proved_newest && matching) {
         result = display_newest_reply(newest, id, request);
         goto publish;
     }
-    display_newest_clear(newest);
+    /* A matching page can wait for staging to prove the whole cut. Once we
+     * need to reduce records, only the new walk can supply the projection. */
+    if (rc <= 0 || !matching) display_newest_clear(newest);
     if (!rc && stepped && read->staged > old_staged && display_slice_due(read)) {
         rc = 1;
     } else if (!rc) do {
@@ -5844,11 +5997,11 @@ advance:
         failure ? display_failed_direct_reply(page, id, request) :
         goal ? display_goal_reply(page, id, request, goal_field) :
         display_reply(page, id, request);
+    if (result && page->collect_totals) history_set_totals(result, &page->totals);
     remember = proved_newest && page->turn_started && !page->turn[0] &&
         !page->response.response_id[0] && !page->input && !page->compact[0] && !page->irc.input;
 publish:
-    if (result && json_dump_callback(result, append_json, &reply, JSON_COMPACT) == 0 &&
-        snag_buf_putc(&reply, '\n') == 0 &&
+    if (result && history_page_json(result, &reply) == 0 &&
         protected_source_matches(&read->view, &read->identity, source_stamp) &&
         (stepped ? snag_history_scan_recheck(read->scan, &read->watermark) :
             snag_history_scan_check(read->scan, read->watermark.offset)) == 0 &&
@@ -5920,7 +6073,8 @@ run_display(struct snag_store *store, const char *dotdir, const char *id)
             SNAG_HISTORY_FAILED_DIRECT_REQUEST_BYTES :
             number_is(request, "snapshot", 3u) ?
             SNAG_HISTORY_FORK_REQUEST_BYTES : SNAG_HISTORY_REQUEST_BYTES;
-        if (number_is(request, "timing", 1u)) maximum += SNAG_HISTORY_TIMING_REQUEST_BYTES;
+        if (number_is(request, "timing", 1u) || number_is(request, "timing", 2u))
+            maximum += SNAG_HISTORY_TIMING_REQUEST_BYTES;
         if (number_is(request, "activity", 1u)) maximum += SNAG_HISTORY_ACTIVITY_REQUEST_BYTES;
         if (number_is(request, "timer_wakes", 1u))
             maximum += SNAG_HISTORY_TIMER_WAKES_REQUEST_BYTES;

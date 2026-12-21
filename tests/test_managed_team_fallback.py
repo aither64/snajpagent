@@ -543,7 +543,9 @@ operator_nick = operator_{name}
         if prior_bound is not None:
             requests.append(dict(request, watermark=prior_bound, through=prior_bound["seq"], live=1))
         if timing:
-            request["timing"] = 1
+            request["timing"] = int(timing)
+            if timing == 2 and requests:
+                requests[0]["timing"] = 2
         if final:
             request["final"] = 1
         if activity:
@@ -563,7 +565,10 @@ operator_nick = operator_{name}
         if prior_bound is not None:
             self.assertEqual(pages[0]["type"], "protected_turns_page")
             self.assertEqual(pages[0]["page_watermark"], prior_bound)
-            self.assertNotIn("timing", pages[0])
+            if timing == 2:
+                self.assertEqual(pages[0]["request"]["timing"], 2)
+            else:
+                self.assertNotIn("timing", pages[0])
         return pages[-1]
 
     def assert_turn_timing(self, journal, page, terminal=None):
@@ -1229,6 +1234,22 @@ operator_nick = operator_{name}
         self.assertNotIn("private-patch-body", json.dumps(display))
         self.assertNotIn("activity", self.protected(lead, bound, anchor, live=True))
 
+        measured = self.protected(lead, bound, anchor, live=True, timing=2, activity=True)
+        measured_display = self.public_display(journal, setup, inputs, bound, activity=True,
+                                               session_timing=True)
+        created = read_events(journal)[0]["time_ms"]
+        started = strict["timing"]["started_at_ms"]
+        opened = dict(coverage_start_ms=created, complete=True, working_ms=0,
+                      idle_ms=started - created, unclassified_ms=0,
+                      tail="working", tail_at_ms=started)
+        self.assertEqual(measured["totals"], opened)
+        self.assertEqual(measured_display["totals"], opened)
+        self.assertEqual(measured["rows"], strict["rows"])
+        self.assertEqual(measured_display["rows"], display["rows"])
+        self.assertEqual(measured["timing"], strict["timing"])
+        self.assertNotIn("totals", strict)
+        self.assertNotIn("totals", display)
+
         self.server.gateway_release.set()
         idle = view.until("state", lambda row: not row["state"]["active"] and
                           row["state"]["seq"] > bound["seq"])["state"]
@@ -1244,11 +1265,47 @@ operator_nick = operator_{name}
         self.assertEqual(self.protected(lead, newest, anchor, before=bound["seq"], activity=True),
                          {"type": "error", "code": "invalid"})
 
+        measured_idle = self.protected(lead, newest, anchor, timing=2, activity=True,
+                                       prior_bound=bound)
+        measured_public = self.public_display(journal, setup, inputs, newest, activity=True,
+                                              session_timing=True)
+        ended = closed["timing"]["completed_at_ms"]
+        idle_totals = dict(opened, working_ms=ended - started, tail="idle", tail_at_ms=ended)
+        self.assertEqual(measured_idle["totals"], idle_totals)
+        self.assertEqual(measured_public["totals"], idle_totals)
+        stepped = dict(setup, read_steps=1)
+        with self.public_display_connection(journal, stepped) as (ready, read):
+            self.assertEqual(ready["read_steps"], 1)
+            self.assertEqual(read(public["request"]), public)
+            # A request for optional totals alone keeps the proved v1 page.
+            self.assertEqual(read(measured_public["request"]),
+                             dict(public, request=measured_public["request"]))
+            self.assertEqual(read(public["request"]), public)
+        self.assertEqual(self.public_display(journal, stepped, inputs, newest, activity=True,
+                                             session_timing=True), measured_public)
+        older_timing = dict(measured_public["request"], before=bound["seq"])
+        _, denied = self.public_display_exchange(journal, stepped, [older_timing])
+        self.assertEqual(denied, dict(type="coverage_hold", reason="contradiction", rows=[]))
+        self.assertEqual(measured_idle["rows"], closed["rows"])
+        self.assertEqual(measured_idle["next_before"], closed["next_before"])
+        self.assertEqual(self.protected(lead, newest, anchor, before=bound["seq"], timing=2),
+                         {"type": "error", "code": "invalid"})
+        measured_final = self.protected(lead, newest, anchor, timing=2, final=True)
+        legacy_final = self.protected(lead, newest, anchor, timing=True, final=True)
+        self.assertEqual(measured_final["totals"], idle_totals)
+        self.assertEqual(measured_final["final"], legacy_final["final"])
+
         peer_view, peer_journal, *_ = peer
         startup = {"startup": peer_view.states[-1]["startup"]}
         empty = self.protected(peer, read_boundary(peer_journal), startup, live=True, activity=True)
         self.assertIsNone(empty["activity"])
         self.assertEqual(empty["rows"], [])
+        peer_bound = read_boundary(peer_journal)
+        peer_created = read_events(peer_journal)[0]["time_ms"]
+        peer_timing = self.protected(peer, peer_bound, startup, live=True, timing=2)
+        self.assertEqual(peer_timing["totals"], dict(coverage_start_ms=peer_created,
+            complete=True, working_ms=0, idle_ms=0, unclassified_ms=0,
+            tail="idle", tail_at_ms=peer_created))
 
         # The role's existing IRC operations remain marker-only.
         self.server.detail_tools = None
@@ -2664,6 +2721,18 @@ operator_nick = operator_{name}
         self.assertEqual(newest["activity"]["tool_calls"], 2)
         self.assertEqual({key: value for key, value in newest.items() if key != "timer_due_ms"},
                          legacy)
+        measured = self.public_display(journal, setup, [], previous, activity=True,
+                                       session_timing=True)
+        self.assertEqual(measured["type"], "protected_public_page")
+        self.assertEqual(measured["timer_due_ms"], newest["timer_due_ms"])
+        self.assertEqual(measured["activity"], newest["activity"])
+        self.assertEqual(measured["rows"], newest["rows"])
+        created = read_events(journal)[0]["time_ms"]
+        started = newest["timing"]["started_at_ms"]
+        ended = newest["timing"]["completed_at_ms"]
+        self.assertEqual(measured["totals"], dict(coverage_start_ms=created,
+            complete=True, working_ms=ended - started, idle_ms=started - created,
+            unclassified_ms=0, tail="idle", tail_at_ms=ended))
 
         scheduled = previous
         previous = finish("Cancel the first wake", [
@@ -3382,7 +3451,7 @@ operator_nick = operator_{name}
 
     def public_display(self, journal, setup, inputs, bound, *, frozen=None, before=0, activity=False,
                        goal_objective=None, failed_direct=None, timer_wakes=False,
-                       future_timer=False, goal_field=None):
+                       future_timer=False, goal_field=None, session_timing=False):
         identify = ProtectedHistoryTests.file_identity
         frozen = frozen or bound
         request = dict(watermark=bound, directory=identify(journal.parent),
@@ -3395,7 +3464,7 @@ operator_nick = operator_{name}
         elif goal_objective is not None:
             request["goal_objective"] = goal_objective
         elif not future_timer and not before and "room" not in setup:
-            request["timing"] = 1
+            request["timing"] = 2 if session_timing else 1
         if goal_field is not None:
             request["goal_field"] = goal_field
         if activity:

@@ -882,6 +882,35 @@ page. Newest can request both strict final proof and timing. Older and
 stopped reads keep their existing wire contract. Timing supplies no
 action authority.
 
+### Selected conversation session timing
+
+An adapter paired with the exact supporting reader can request integer
+`timing: 2` on full-source Newest. The echo changes to `2` and `timing`
+retains its version 1 shape. Startup, strict final proof, Activity and
+supported public timer options can share the request. Older and role
+snapshot transfers retain their existing contract.
+
+A successful page may also include `totals`. Its exact keys are
+`coverage_start_ms`, `complete`, `working_ms`, `idle_ms`,
+`unclassified_ms`, `tail` and `tail_at_ms`. The first five fields describe
+the measured local coverage and its closed spans. A verified child starts
+at its fork, excluding seed turns. A recovery-affected turn contributes
+unclassified time once its start and close are paired. Missing anchors
+leave gaps and set `complete` to false. The open tail is `working`, `idle`,
+`unclassified` or `none`. Its anchor is a journal timestamp in UTC Unix
+milliseconds. For `none`, it bounds the last measured span without
+authorizing an extension. Observation and any tail extension belong to
+the adapter after it verifies the matching STATE cut.
+
+The reducer keeps fixed counters in the existing History walk. The reader
+omits totals with insufficient evidence or when the added fields would
+exceed the page budget. Progress carries the exact request and empty rows.
+The same retained walk keeps its timing counters until the terminal page.
+A warm strict walk begun with version 1 can continue with totals omitted.
+An otherwise identical version 2 request can reuse a proved version 1
+public Newest page with the version 2 request echo and totals omitted.
+Readers paired for version 1 keep the earlier timing shape.
+
 ### Fixed mixed coding turns
 
 A fixed mixed managed writer uses coding-turn receipts throughout. A fallback
