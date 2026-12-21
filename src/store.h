@@ -605,6 +605,13 @@ int snag_history_scan_check(struct snag_history_scan *, int64_t end);
 void snag_history_scan_compare_index(struct snag_history_scan *);
 /* True only after staging completed with an exact canonical index comparison. */
 bool snag_history_scan_index_verified(const struct snag_history_scan *);
+/* Compare an earlier batch boundary during fresh stage and use it at most once
+ * after the entire requested bound has a canonical index comparison. */
+void snag_history_scan_compare_prefix(
+    struct snag_history_scan *, const struct snag_binary_anchor *);
+bool snag_history_scan_continue_prefix(struct snag_history_scan *);
+/* Discard a continued semantic traversal, retaining the staged target and index proof. */
+bool snag_history_scan_rewind_prefix(struct snag_history_scan *);
 /* 0 installed, 1 made a whole-batch cut, -1 failed. Drop the scan on failure. */
 int snag_history_scan_stage(struct snag_history_scan *, const struct snag_journal_cursor *,
     size_t budget, uint64_t *staged);

@@ -5743,6 +5743,8 @@ history_index_compare(int fd, int64_t offset, const unsigned char *expected, siz
 struct history_index_comparison {
     int fd;
     bool matched;
+    struct snag_binary_anchor prefix;
+    bool prefix_matched;
 };
 
 static int
@@ -5779,6 +5781,9 @@ native_history_stage_batches(struct snag_session *session, struct snag_binary_se
             comparison->matched = snag_binary_index_end(next->tree.count, &finish) == 0 &&
                 (uint64_t)(finish - start) == index.len &&
                 history_index_compare(comparison->fd, start, index.data, index.len) == 0;
+            if (comparison->matched && next->boundary.end == comparison->prefix.end)
+                comparison->prefix_matched =
+                    binary_anchor_equal(&next->boundary, &comparison->prefix);
         }
     }
     snag_buf_free(&scratch);
@@ -5862,10 +5867,10 @@ struct snag_history_scan {
     struct snag_session *view;
     struct snag_binary_session *pending;
     struct snag_journal_cursor target;
-    struct snag_binary_cursor cursor;
+    struct snag_binary_cursor cursor, header;
     int index_fd;
     struct history_index_comparison comparison;
-    bool sequential;
+    bool sequential, continuing_prefix;
 };
 
 void
@@ -5923,6 +5928,7 @@ snag_history_scan_open(struct snag_store *store, struct snag_session *view, cons
     }
     scan->cursor = (struct snag_binary_cursor){.before = scan->pending->boundary,
         .next_seq = 1u, .record_offset = SNAG_BINARY_BATCH_HEADER_SIZE};
+    scan->header = scan->cursor;
     *identity = scan->pending->identity;
     return scan;
 }
@@ -5940,6 +5946,36 @@ bool
 snag_history_scan_index_verified(const struct snag_history_scan *scan)
 {
     return scan->sequential && !scan->pending;
+}
+
+void
+snag_history_scan_compare_prefix(
+    struct snag_history_scan *scan, const struct snag_binary_anchor *prefix)
+{
+    if (!scan->target.next_seq && scan->pending) scan->comparison.prefix = *prefix;
+}
+
+bool
+snag_history_scan_continue_prefix(struct snag_history_scan *scan)
+{
+    if (!snag_history_scan_index_verified(scan) || !scan->comparison.prefix_matched ||
+        scan->cursor.next_seq != 1u)
+        return false;
+    const struct snag_binary_anchor *prefix = &scan->comparison.prefix;
+    scan->cursor = (struct snag_binary_cursor){.before = *prefix,
+        .next_seq = prefix->next_seq, .record_offset = SNAG_BINARY_BATCH_HEADER_SIZE};
+    scan->comparison.prefix_matched = false;
+    scan->continuing_prefix = true;
+    return true;
+}
+
+bool
+snag_history_scan_rewind_prefix(struct snag_history_scan *scan)
+{
+    if (!snag_history_scan_index_verified(scan) || !scan->continuing_prefix) return false;
+    scan->cursor = scan->header;
+    scan->continuing_prefix = false;
+    return true;
 }
 
 static bool

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Qualify managed Teams with the production binary and disposable providers."""
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 import errno
 import fcntl
 import hashlib
@@ -3213,6 +3213,60 @@ operator_nick = operator_{name}
     def test_public_display_preserves_row_times_across_pages(self):
         self.assert_public_display_retains_history(failed=False, pages_only=True)
 
+    def test_public_display_continues_timer_free_page(self):
+        self.assert_public_display_retains_history(failed=False, pages_only=True, continuation=True)
+
+    def test_public_display_reads_first_timer_after_active_page(self):
+        wait_event = ProtectedHistoryTests.wait_event
+        literal = "private schedule after the warm page"
+        self.server.long_tools = True
+        self.server.gateway_release.clear()
+        armed = threading.Event()
+        finish = threading.Event()
+        self.addCleanup(finish.set)
+        original_reply = Provider.reply
+
+        def schedule_after_tools(provider, body, status=200):
+            if body != response(text=self.server.gateway_final_text):
+                return original_reply(provider, body, status)
+            if armed.is_set():
+                if not finish.wait(7):
+                    return provider.send_error(500)
+                return original_reply(provider, response(text=f"Timer detail {literal}"))
+            armed.set()
+            return original_reply(provider, tool_response(2, name="timer",
+                arguments={"delay_ms": 120000, "text": literal}))
+
+        with patch.object(Provider, "reply", schedule_after_tools):
+            lead, _, initial, _ = self.start_team()
+            journal = lead[1]
+            setup = dict(self.public_display_setup(journal, initial),
+                         managed_plain=[], timer_due=1)
+            inputs = [f"{initial}:{digest(lead[6])}\n"]
+            self.assertTrue(self.server.gateway_seen.wait(7))
+            first = read_boundary(journal)
+            active = self.public_display(journal, setup, inputs, first,
+                                         activity=True, timer_wakes=True)
+            self.assertEqual(active["type"], "protected_public_page")
+            self.assertIsNone(active["final_id"])
+            self.assertNotIn("timer_due_ms", active)
+            with self.public_display_connection(journal, setup) as (_, read):
+                self.assertEqual(read(active["request"]), active)
+                self.server.gateway_release.set()
+                timer = wait_event(self, journal, "timer_scheduled", after=first["seq"])
+                bound = read_boundary(journal)
+                cold = self.public_display(journal, setup, inputs, bound,
+                                           activity=True, timer_wakes=True)
+                self.assertEqual(read(cold["request"]), cold)
+                self.assertEqual(cold["timer_due_ms"], timer["data"]["due_ms"])
+                finish.set()
+                wait_event(self, journal, "turn_completed", after=timer["seq"])
+                closed = self.public_display(journal, setup, inputs, read_boundary(journal),
+                                             activity=True, timer_wakes=True)
+                self.assertEqual(read(closed["request"]), closed)
+                self.assertEqual(closed["rows"][-1]["text"], "Timer detail <redacted:secret>")
+                self.assertNotIn(literal, json.dumps(closed))
+
     @staticmethod
     def display_messages(page):
         return [row for row in page["rows"] if row["role"] != "tool"]
@@ -3281,17 +3335,24 @@ operator_nick = operator_{name}
         return [json.loads(line) for line in helper.stdout.splitlines()]
 
     @contextmanager
-    def public_display_connection(self, journal, setup):
+    def public_display_connection(self, journal, setup, *, read_sizes=None):
         root = journal.parents[3]
         with subprocess.Popen(
             [str(self.display_reader), "--internal-history-v1", str(root / "state"),
              journal.parent.name, "display"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             cwd=root, env={"HOME": str(root)}, text=True,
         ) as helper:
+            def read_bytes():
+                counters = Path(f"/proc/{helper.pid}/io").read_text().splitlines()
+                return int(next(row.split()[1] for row in counters if row.startswith("rchar:")))
+
             def exchange(frame):
+                start = read_bytes() if read_sizes is not None else 0
                 helper.stdin.write(json.dumps(frame) + "\n")
                 helper.stdin.flush()
                 line = helper.stdout.readline()
+                if read_sizes is not None:
+                    read_sizes.append(read_bytes() - start)
                 self.assert_masked(line)
                 return json.loads(line)
 
@@ -3443,7 +3504,8 @@ operator_nick = operator_{name}
             replacement.replace(copied_journal)
             self.assertEqual(read(request)["type"], "coverage_hold")
 
-    def assert_public_display_retains_history(self, *, failed, preview_items=1, pages_only=False):
+    def assert_public_display_retains_history(self, *, failed, preview_items=1, pages_only=False,
+                                              continuation=False):
         self.server.long_tools = True
         self.server.held_prefix_items = preview_items
         self.server.gateway_release.clear()
@@ -3452,6 +3514,8 @@ operator_nick = operator_{name}
         view, journal, *_ = lead
         root = journal.parents[3]
         setup = self.public_display_setup(journal, initial)
+        if continuation:
+            setup = dict(setup, managed_plain=[], timer_due=1)
         login_witness = setup["auth_revision_sha256"]
 
         text_sha = hashlib.sha256(lead[6].encode()).hexdigest()
@@ -3460,7 +3524,8 @@ operator_nick = operator_{name}
 
         def display(bound, *, frozen=None, before=0, valid_inputs=True):
             witnessed = inputs if valid_inputs else []
-            page = self.public_display(journal, setup, witnessed, bound, frozen=frozen, before=before)
+            page = self.public_display(journal, setup, witnessed, bound, frozen=frozen,
+                                       before=before, timer_wakes=continuation)
             if page["type"] == "protected_public_page":
                 displayed.append(page)
             return page
@@ -3486,11 +3551,27 @@ operator_nick = operator_{name}
         self.assertIsNone(working["final_id"])
         self.assertEqual([row["text"] for row in self.display_messages(working)[1:]],
                          ["Public commentary <redacted:secret> then <redacted:secret>"])
-        self.server.gateway_release.set()
-        idle = view.until("state", lambda row:
-            not row["state"]["active"] and row["state"]["seq"] > active["state"]["seq"])["state"]
-        bound = self.watermark(idle)
-        closed = display(bound)
+        warm_sizes = []
+        connection = (self.public_display_connection(journal, setup, read_sizes=warm_sizes)
+                      if continuation else nullcontext((None, None)))
+        with connection as (_, read):
+            if read:
+                self.assertEqual(read(working["request"]), working)
+            self.server.gateway_release.set()
+            idle = view.until("state", lambda row:
+                not row["state"]["active"] and row["state"]["seq"] > active["state"]["seq"])["state"]
+            bound = self.watermark(idle)
+            closed = display(bound)
+            if read:
+                self.assertEqual(read(closed["request"]), closed)
+                # The child has seen only the active cut. Compare this changed
+                # read with a fresh child at the same closed bound.
+                cold_sizes = []
+                with self.public_display_connection(journal, setup,
+                                                    read_sizes=cold_sizes) as (_, cold_read):
+                    self.assertEqual(cold_read(closed["request"]), closed)
+                self.assertLess(warm_sizes[-1] * 4, cold_sizes[-1] * 3)
+                self.assertEqual(read(closed["request"]), closed)
         self.assertEqual(closed["type"], "protected_public_page", closed)
         self.assert_turn_timing(journal, closed, "turn_completed")
         self.assertEqual(working["timing"]["started_at_ms"], closed["timing"]["started_at_ms"])
@@ -3515,6 +3596,9 @@ operator_nick = operator_{name}
         followed = self.watermark(idle)
         self.assertEqual(display(followed)["type"], "coverage_hold")
         inputs.append(witness)
+        if continuation:
+            self.assertEqual(display(followed)["type"], "coverage_hold")
+            setup = dict(setup, managed_plain=[seq])
         latest = display(followed)
         self.assertEqual(latest["type"], "protected_public_page", latest)
         latest_messages = self.display_messages(latest)
@@ -3991,6 +4075,8 @@ if __name__ == "__main__":
         "test_strict_history_keeps_hosted_search_out_of_the_projection",
         "test_public_display_reads_active_and_closed_long_turn",
         "test_public_display_reads_compacted_startup_peer",
+        "test_public_display_continues_timer_free_page",
+        "test_public_display_reads_first_timer_after_active_page",
         "test_public_display_keeps_verified_file_captions_and_masks",
         "test_retained_provider_failure_proof_and_ordinary_submit",
         "test_public_display_reads_first_turn_during_compaction_with_team_steering",

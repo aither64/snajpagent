@@ -835,6 +835,22 @@ page. Newest can request both strict final proof and timing. Older and
 stopped reads keep their existing wire contract. Timing supplies no
 action authority.
 
+### Continuing a verified public lead page
+
+The public lead Newest helper can keep one bounded accumulator for an
+active page. A new read opens the source again and stages the complete
+requested prefix against the canonical index. The semantic walk can
+start at the saved batch boundary only if the fresh stage proves that
+exact boundary. The original source checks and complete input inventory
+still govern publication. A changed setup starts a new helper.
+
+Timer-aware reads can continue only from a prefix with no timer
+events. A first timer in the suffix abandons the accumulator and starts
+the semantic walk at the verified header on the same scan and deadline.
+The helper rebinds request-local masks and keeps rendering changes out of
+the saved rows. Pending fragments and private inputs require the full
+walk. Closed exact repeats keep the existing masked result path.
+
 ### Fixed mixed coding turns
 
 A fixed mixed managed writer uses coding-turn receipts throughout. A fallback

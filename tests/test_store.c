@@ -1204,6 +1204,8 @@ test_native_history_observe(struct snag_store *store, const char *cwd)
 
 struct scan_record_count {
     uint64_t next;
+    struct snag_binary_anchor prefix;
+    uint64_t capture;
     bool cancel;
 };
 
@@ -1218,6 +1220,7 @@ count_scan_record(void *opaque, const struct snag_binary_record *record, uint64_
     assert(record && seq == count->next && before->next_seq == seq &&
         after->next_seq == seq + 1u);
     if (count->cancel) return snag_errno(ECANCELED);
+    if (seq == count->capture) count->prefix = after->before;
     ++count->next;
     return 0;
 }
@@ -1248,7 +1251,7 @@ test_sequential_history_scan(struct snag_store *store, const char *cwd)
     while (rc > 0) rc = snag_history_scan_stage(scan, &bound, 4096u, &staged);
     assert(!rc && staged == bound.next_seq - 1u);
 
-    struct scan_record_count count = {.next = 1u, .cancel = true};
+    struct scan_record_count count = {.next = 1u, .capture = 24u, .cancel = true};
     uint64_t checked = 0u;
     assert(snag_history_scan_records(scan, 4096u, count_scan_record, &count, &checked) < 0);
     assert(errno == ECANCELED && checked == 0u && count.next == 1u);
@@ -1262,6 +1265,45 @@ test_sequential_history_scan(struct snag_store *store, const char *cwd)
     assert(!snag_history_scan_check(scan, bound.offset));
     snag_history_scan_close(scan);
     snag_session_close(&view);
+
+    /* A fresh full stage can locate the earlier cut even across chunked reads.
+     * Rewinding an abandoned suffix never repeats that stage. */
+    assert(count.prefix.next_seq == count.capture + 1u);
+    for (unsigned int pass = 0u; pass < 3u; ++pass) {
+        struct snag_binary_anchor prefix = count.prefix;
+        if (pass == 1u) prefix.digest[0] ^= 1u;
+        snag_session_init(&view);
+        scan = snag_history_scan_open(store, &view, writer.id, &identity);
+        assert(scan);
+        if (pass != 2u) snag_history_scan_compare_index(scan);
+        snag_history_scan_compare_prefix(scan, &prefix);
+        assert(!snag_history_scan_continue_prefix(scan));
+        do {
+            rc = snag_history_scan_stage(scan, &bound, 4096u, &staged);
+        } while (rc > 0);
+        assert(!rc);
+        if (pass == 0u) {
+            assert(snag_history_scan_continue_prefix(scan));
+            assert(!snag_history_scan_continue_prefix(scan));
+            struct scan_record_count suffix = {.next = prefix.next_seq};
+            assert(snag_history_scan_records(scan, 4096u, count_scan_record, &suffix, &checked)
+                == 1);
+            assert(checked >= prefix.next_seq && checked < staged);
+            assert(snag_history_scan_rewind_prefix(scan));
+        } else {
+            assert(!snag_history_scan_continue_prefix(scan));
+        }
+        assert(!snag_history_scan_rewind_prefix(scan));
+        struct scan_record_count full = {.next = 1u};
+        do {
+            rc = snag_history_scan_records(scan, 4096u, count_scan_record, &full, &checked);
+        } while (rc > 0);
+        assert(!rc && checked == staged && full.next == bound.next_seq);
+        assert(!snag_history_scan_check(scan, bound.offset));
+        snag_history_scan_close(scan);
+        snag_session_close(&view);
+    }
+
     snag_session_close(&writer);
 }
 

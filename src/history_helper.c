@@ -4108,7 +4108,7 @@ struct display_page {
     char candidate_final[SNAG_ID_HEX_LEN + 24u], final_id[SNAG_ID_HEX_LEN + 24u];
     char peer_endpoint[sizeof("team/") + SNAG_ID_HEX_LEN];
     bool gateway_proved, input_seen, witness_verified, cancelled, timed, sampled, timer_scheduled;
-    bool timer_due_valid;
+    bool timer_due_valid, saw_timer, continued;
 };
 
 static int
@@ -4875,9 +4875,14 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
         return snag_errno(ENOTSUP);
     if (page->source->startup && !display_peer_event(type)) return snag_errno(ENOTSUP);
     if (page->goals && display_goal_record(page, record, seq, type, data) < 0) return -1;
+    bool timer_event = record->kind == SNAG_BINARY_INPUT_TIMER_RECEIVED ||
+        snag_string_in(type, "timer_scheduled timer_cancelled timer_fired");
+    if (timer_event || record->kind == SNAG_BINARY_TIMER_RECURRING) {
+        page->saw_timer = true;
+        if (page->continued) return snag_errno(EAGAIN);
+    }
     bool timer_input = page->timers && record->kind == SNAG_BINARY_INPUT_TIMER_RECEIVED;
-    if (page->timers && (timer_input ||
-            snag_string_in(type, "timer_scheduled timer_cancelled timer_fired"))) {
+    if (page->timers && timer_event) {
         bool typed = timer_input || record->kind == SNAG_BINARY_TIMER_SCHEDULED ||
             record->kind == SNAG_BINARY_TIMER_RECURRING ||
             record->kind == SNAG_BINARY_TIMER_CANCELLED;
@@ -5099,7 +5104,7 @@ display_timer_due(json_t *reply, uint64_t due)
 }
 
 static json_t *
-display_reply(struct display_page *page, const char *id, const json_t *request)
+display_reply(struct display_page *page, const char *id, const json_t *request, bool preserve)
 {
     const json_t *room = page->source->room;
     if (room && !page->turn[0] && display_room_promote(page) < 0) return NULL;
@@ -5111,6 +5116,12 @@ display_reply(struct display_page *page, const char *id, const json_t *request)
             json_decref(rows);
             return NULL;
         }
+    }
+    if (preserve) {
+        json_t *render = json_deep_copy(rows);
+        json_decref(rows);
+        if (!render) return NULL;
+        rows = render;
     }
     json_int_t next = (json_int_t)(window->more ? window->groups[0].seq : 0u);
     if (room) {
@@ -5161,15 +5172,100 @@ display_reply(struct display_page *page, const char *id, const json_t *request)
 
 struct display_newest {
     json_t *request, *projection;
+    struct display_page *prefix;
     uint64_t due;
+    bool timer_wakes;
 };
+
+static void
+display_timer_clear(struct display_page *page)
+{
+    if (!page->timers) return;
+    snag_session_close(page->timers);
+    free(page->timers);
+    page->timers = NULL;
+}
+
+static void
+display_page_free(struct display_page *page)
+{
+    if (!page) return;
+    json_decref(page->snapshot_input);
+    forward_clear(&page->response, FORWARD_OK);
+    snag_secret_set_free(&page->masks);
+    snag_protected_turn_close(&page->irc);
+    history_activity_clear(&page->activity);
+    json_decref(page->admitted);
+    json_decref(page->corrections);
+    json_decref(page->room.seen);
+    display_clear(&page->room.pending);
+    display_clear(&page->visible);
+    if (page->goals) {
+        snag_session_close(page->goals);
+        free(page->goals);
+    }
+    display_timer_clear(page);
+    free(page);
+}
 
 static void
 display_newest_clear(struct display_newest *newest)
 {
     json_decref(newest->request);
     json_decref(newest->projection);
+    display_page_free(newest->prefix);
     *newest = (struct display_newest){0};
+}
+
+static int
+display_prefix_charge(const char *text, size_t size, void *opaque)
+{
+    (void)text;
+    size_t *remaining = opaque;
+    if (size > *remaining) return -1;
+    *remaining -= size;
+    return 0;
+}
+
+static bool
+display_prefix_bounded(const struct display_page *page)
+{
+    /* A pending response with no output has no private fragment carry.
+     * Leave unfinished inputs, steering, and tool proposals on the full path. */
+    if (!page->turn[0] || page->saw_timer || page->response.count ||
+        page->response.status != FORWARD_OK ||
+        page->input || page->compact[0] || page->irc.input || json_object_size(page->irc.steers) ||
+        json_object_size(page->activity.calls) || page->irc.irc_sources.cap >
+            SNAG_HISTORY_PAGE_BYTES - sizeof(*page))
+        return false;
+    size_t remaining = SNAG_HISTORY_PAGE_BYTES - sizeof(*page) - page->irc.irc_sources.cap;
+    const json_t *metadata[] = {page->admitted, page->corrections, page->activity.assistant};
+    for (size_t i = 0u; i < sizeof(metadata) / sizeof(metadata[0]); ++i) {
+        if (metadata[i] && json_dump_callback(
+                metadata[i], display_prefix_charge, &remaining, JSON_COMPACT) < 0)
+            return false;
+    }
+    for (size_t i = 0u; i < page->visible.count; ++i) {
+        if (json_dump_callback(
+                page->visible.groups[i].rows, display_prefix_charge, &remaining, JSON_COMPACT) < 0)
+            return false;
+    }
+    return true;
+}
+
+static int
+display_prefix_cwd(void *opaque, const struct snag_binary_record *record, uint64_t seq,
+    const struct snag_binary_cursor *before, const struct snag_binary_cursor *after,
+    const char *type, json_t *data)
+{
+    (void)record;
+    (void)before;
+    (void)after;
+    struct history_turn_activity *activity = opaque;
+    if (!type || !snag_string_in(type, "session_created cwd_changed work_context_changed"))
+        return snag_errno(EBADMSG);
+    history_tool_cwd(activity, seq, type, data);
+    return activity->cwd && activity->cwd_source == seq ? 0 : snag_errno(EBADMSG);
 }
 
 static json_t *
@@ -5183,6 +5279,31 @@ display_newest_reply(const struct display_newest *newest, const char *id, const 
         return NULL;
     }
     return result;
+}
+
+static void
+display_prefix_move_bindings(struct display_page *to, struct display_page *from,
+    const struct snag_wire_secrets *baseline)
+{
+    to->timers = from->timers;
+    from->timers = NULL;
+    to->masks = from->masks;
+    from->masks = (struct snag_secret_set){0};
+    to->timer_due_valid = from->timer_due_valid;
+    to->response.secrets = to->timers ? &to->masks.wire : baseline;
+    to->response.deadline = from->response.deadline;
+}
+
+static int
+display_scan_records(struct snag_history_scan *scan, struct display_page *page)
+{
+    int rc;
+    uint64_t checked;
+    do {
+        rc = snag_history_scan_records(
+            scan, SNAG_HISTORY_STAGE_BYTES, display_record, page, &checked);
+    } while (rc > 0 && !forward_timed_out(&page->response));
+    return rc;
 }
 
 static const char *
@@ -5336,6 +5457,7 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
         return -1;
     }
     page->source = source;
+    struct display_page *fallback = NULL;
     if (source->room) page->room.seen = json_object();
     page->response.deadline = snag_monotonic_ms() + SNAG_FORWARD_TIMEOUT_MS;
     page->response.secrets = &baseline.wire;
@@ -5348,7 +5470,7 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
     struct snag_binary_identity binary;
     struct snag_buf reply = {.max = SNAG_HISTORY_PAGE_BYTES};
     json_t *result = NULL;
-    bool remember = false;
+    bool remember = false, remember_prefix = false;
     const char *hold = "contradiction";
     bool transfer = number_is(request, "snapshot", 3u);
     struct role_snapshot snapshot = {0};
@@ -5460,24 +5582,60 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
     if (source->startup && !source->room && !transfer && !objective && !failure) {
         page->peer_scan = scan;
     }
-    uint64_t staged, checked;
+    bool prefix_mode = !source->startup && !source->room && !source->private_inputs &&
+        timer_wakes == (source->managed_plain != NULL) && !transfer && !objective &&
+        !failure && !future_timer && !page->before;
+    bool try_prefix = prefix_mode && newest->prefix && newest->prefix->through <= page->through &&
+        newest->timer_wakes == timer_wakes &&
+        newest->prefix->timed == page->timed && newest->prefix->sampled == page->sampled &&
+        json_equal(json_object_get(newest->request, "directory"),
+            json_object_get(request, "directory")) &&
+        json_equal(json_object_get(newest->request, "journal"),
+            json_object_get(request, "journal"));
+    if (try_prefix) snag_history_scan_compare_prefix(scan, &newest->prefix->boundary);
+    uint64_t staged;
     int rc;
     do {
         rc = snag_history_scan_stage(scan, &watermark, SNAG_HISTORY_STAGE_BYTES, &staged);
     } while (rc > 0 && !forward_timed_out(&page->response));
     bool proved_newest = !rc && !source->startup && !source->room && !transfer && !objective &&
         !failure && !future_timer && !page->before && snag_history_scan_index_verified(scan);
-    if (proved_newest && newest->request && json_equal(newest->request, request)) {
+    if (proved_newest && newest->projection && json_equal(newest->request, request)) {
         result = display_newest_reply(newest, id, request);
         goto publish;
     }
+    if (proved_newest && try_prefix && snag_history_scan_continue_prefix(scan)) {
+        struct display_page *prefix = newest->prefix;
+        newest->prefix = NULL;
+        prefix->source = source;
+        prefix->through = page->through;
+        prefix->continued = true;
+        display_prefix_move_bindings(prefix, page, &baseline.wire);
+        fallback = page;
+        page = prefix;
+        view.history_cancel_opaque = &page->response;
+        uint64_t cwd = page->activity.cwd_source;
+        size_t budget = SNAG_HISTORY_STAGE_BYTES;
+        if (cwd && snag_history_scan_range(
+                scan, cwd, cwd + 1u, &budget, display_prefix_cwd, &page->activity) < 0)
+            goto done;
+    }
     display_newest_clear(newest);
-    if (!rc) do {
-        rc = snag_history_scan_records(scan, SNAG_HISTORY_STAGE_BYTES, display_record, page,
-            &checked);
-    } while (rc > 0 && !forward_timed_out(&page->response));
+    if (!rc) rc = display_scan_records(scan, page);
+    if (rc < 0 && fallback && page->saw_timer && !forward_timed_out(&page->response) &&
+        snag_history_scan_rewind_prefix(scan)) {
+        /* No timer record has been applied. Fresh timer state and baseline
+         * masks are still intact, even if earlier suffix chunks committed. */
+        display_prefix_move_bindings(fallback, page, &baseline.wire);
+        view.history_cancel_opaque = &fallback->response;
+        display_page_free(page);
+        page = fallback;
+        fallback = NULL;
+        rc = display_scan_records(scan, page);
+    }
     char actual_inputs[SNAG_SHA256_HEX_LEN + 1u];
-    snag_sha256_final_hex(&page->inputs, actual_inputs);
+    struct snag_sha256 inputs = page->inputs;
+    snag_sha256_final_hex(&inputs, actual_inputs);
     if (rc || !page->gateway_proved ||
         !(source->startup ? page->witness_verified : page->input_seen) ||
         (source->room && (!page->room.endpoint_seen || !page->summary[0])) ||
@@ -5509,14 +5667,15 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
         hold = forward_timed_out(&page->response) ? "limit" : "contradiction";
         goto done;
     }
+    remember_prefix = proved_newest && prefix_mode && display_prefix_bounded(page);
     result = future_timer ?
         json_pack("{s:s,s:s,s:O,s:o,s:I}", "type", "protected_future_timer",
             "session", id, "request", request, "page_watermark", protection_bound(&page->boundary),
             "due_ms", (json_int_t)future_due) :
         failure ? display_failed_direct_reply(page, id, request) :
         objective ? display_goal_reply(page, id, request, goal_field) :
-        display_reply(page, id, request);
-    remember = proved_newest && page->turn_started && !page->turn[0] &&
+        display_reply(page, id, request, remember_prefix);
+    remember = !remember_prefix && proved_newest && page->turn_started && !page->turn[0] &&
         !page->response.response_id[0] && !page->input && !page->compact[0] && !page->irc.input;
 publish:
     if (result && json_dump_callback(result, append_json, &reply, JSON_COMPACT) == 0 &&
@@ -5525,7 +5684,19 @@ publish:
         snag_history_scan_check(scan, watermark.offset) == 0 && display_sources_current(source) &&
         !forward_timed_out(&page->response) && (!future_due || future_due > snag_time_ms())) {
         hold = NULL;
-        if (remember) {
+        if (remember_prefix) {
+            display_timer_clear(page);
+            snag_secret_set_free(&page->masks);
+            json_decref(page->activity.cwd);
+            page->activity.cwd = NULL;
+            page->source = NULL;
+            page->response.secrets = NULL;
+            page->continued = false;
+            newest->request = json_incref(request);
+            newest->prefix = page;
+            newest->timer_wakes = timer_wakes;
+            page = NULL;
+        } else if (remember) {
             /* Keep only bounded, already masked page fields. Rebuild the envelope
              * and decide whether the verified timer is still due on every reply. */
             (void)json_object_del(result, "type");
@@ -5543,25 +5714,8 @@ done:
     if (transfer && hold && (forward_timed_out(&page->response) || errno == E2BIG))
         hold = "limit";
     json_decref(snapshot.rows);
-    json_decref(page->snapshot_input);
-    forward_clear(&page->response, FORWARD_OK);
-    snag_secret_set_free(&page->masks);
-    snag_protected_turn_close(&page->irc);
-    history_activity_clear(&page->activity);
-    json_decref(page->admitted);
-    json_decref(page->corrections);
-    json_decref(page->room.seen);
-    display_clear(&page->room.pending);
-    display_clear(&page->visible);
-    if (page->goals) {
-        snag_session_close(page->goals);
-        free(page->goals);
-    }
-    if (page->timers) {
-        snag_session_close(page->timers);
-        free(page->timers);
-    }
-    free(page);
+    display_page_free(page);
+    display_page_free(fallback);
     snag_history_scan_close(scan);
     snag_session_close(&view);
     int written = hold ? protected_hold(hold) : write_reply(&reply);
