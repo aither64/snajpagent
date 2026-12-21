@@ -1055,7 +1055,6 @@ if __name__ == "__main__":
         check_compact_timeout(binary, prior_status=status)
     check_smaller_model_rate_limit(binary)
     check_smaller_model_rate_limit(binary, code="insufficient_quota")
-    check_smaller_model_rate_limit(binary, code="cyber_policy")
     check_local_compact_bounds(binary)
     check(binary)
     check_context_limits(binary)

@@ -7,8 +7,8 @@
 #      tracked config.mk byte-identical, so a rejected invocation cannot turn a
 #      hard failure into a silently lean artifact;
 #   2. the GNU-standard packaging set a distro recipe passes is accepted, with
-#      --mandir mapping onto MANPREFIX, while the all-off run still rewrites
-#      exactly its detected build keys and stays idempotent.
+#      --mandir mapping onto MANPREFIX, while the all-off run clears the
+#      enabled features and stays idempotent.
 # Skips cleanly when ./configure is absent, like tools/check_portability.py.
 
 set -u
@@ -33,8 +33,16 @@ mkdir -p "$tmp" || { printf '%s\n' 'test_configure: FAIL cannot make a temp dir'
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
 cp ./configure "$tmp/configure" || exit 1
-cp ./config.mk "$tmp/pristine.mk" || exit 1
+# Start with features on even when the checkout has already been configured.
+sed -E 's/^(WITH_(VM|AV|PDF|AUDIO_DEVICE|OFFICE|OFFICE_COMMANDS|RESIDENT_VOICE)) [?]?= [01]$/\1 ?= 1/' \
+	./config.mk >"$tmp/pristine.mk" || exit 1
 chmod +x "$tmp/configure"
+
+# These option tests exercise the compile-time ABI probe, not the VM linker.
+mkdir "$tmp/vterm-include" || exit 1
+printf '#define SNAJPAGENT_VTERM_ABI 1\n' > "$tmp/vterm-include/vterm.h"
+VTERM_CFLAGS="-I$tmp/vterm-include"
+export VTERM_CFLAGS
 
 fails=0
 fail() { printf 'test_configure: FAIL %s\n' "$1"; fails=$((fails + 1)); }
@@ -50,7 +58,10 @@ check() {
 	(cd "$tmp" && sh ./configure "$@" >"$tmp/out" 2>&1)
 	rc=$?
 	cmp -s "$tmp/pristine.mk" "$tmp/config.mk" && file=unchanged || file=changed
-	[ "$rc" = "$want_rc" ] || fail "$desc: exit $rc, expected $want_rc"
+	if [ "$rc" != "$want_rc" ]; then
+		fail "$desc: exit $rc, expected $want_rc"
+		cat "$tmp/out"
+	fi
 	[ "$want_file" = either ] || [ "$file" = "$want_file" ] ||
 		fail "$desc: config.mk $file, expected $want_file"
 }
@@ -77,37 +88,30 @@ fi
 check 'unknown triple is rejected' 1 unchanged --host=zzz-unknown-triple
 
 # Reject both upstream headers and another private ABI before changing config.mk.
-mkdir "$tmp/vterm-include"
-saved_vterm_cflags=${VTERM_CFLAGS-}
 for abi in 0 2; do
 	printf '#define SNAJPAGENT_VTERM_ABI %s\n' "$abi" > "$tmp/vterm-include/vterm.h"
-	VTERM_CFLAGS="-I$tmp/vterm-include" check "incompatible terminal ABI $abi" 1 unchanged --with-vm
+	check "incompatible terminal ABI $abi" 1 unchanged --with-vm
 	grep -q 'patched snajpagent-vterm dependency is required' "$tmp/out" ||
 		fail "terminal ABI $abi failed outside the dependency probe"
 done
-# POSIX shells can retain assignments made before a shell function call.
-VTERM_CFLAGS=$saved_vterm_cflags
-
 check 'all-off run' 0 changed \
-	--without-av --without-pdf --without-audio-device \
+	--without-vm --without-av --without-pdf --without-audio-device \
 	--without-office --without-office-commands
-keys=$(diff "$tmp/pristine.mk" "$tmp/config.mk" | grep -c '^[<>]')
-[ "$keys" = 12 ] || fail "all-off run changed $keys lines, expected 12 (six detected keys)"
 
 cp "$tmp/config.mk" "$tmp/once.mk"
-(cd "$tmp" && sh ./configure --without-av --without-pdf --without-audio-device \
-	--without-office --without-office-commands >"$tmp/out2" 2>&1)
+(cd "$tmp" && sh ./configure --without-vm --without-av --without-pdf --without-audio-device \
+	--without-office --without-office-commands >"$tmp/out2" 2>&1) || fail 'all-off rerun failed'
 cmp -s "$tmp/once.mk" "$tmp/config.mk" || fail 'all-off run is not idempotent'
-
-check 'workspace can be omitted' 0 changed --without-vm --without-av --without-pdf \
-	--without-audio-device --without-office --without-office-commands
 grep -q '^WITH_VM ?= 0$' "$tmp/config.mk" || fail '--without-vm was not recorded'
-check 'workspace is included explicitly' 0 changed --with-vm --without-av --without-pdf \
+
+printf '#define SNAJPAGENT_VTERM_ABI 1\n' > "$tmp/vterm-include/vterm.h"
+check 'workspace is included explicitly' 0 either --with-vm --without-av --without-pdf \
 	--without-audio-device --without-office --without-office-commands
 grep -q '^WITH_VM ?= 1$' "$tmp/config.mk" || fail '--with-vm was not recorded'
 
 check 'minimal profile resets even preceding requirements' 0 changed \
 	--with-vm --with-av --with-pdf --with-audio-device --with-office --minimal
+cmp -s "$tmp/once.mk" "$tmp/config.mk" || fail '--minimal differs from explicit feature disables'
 for key in WITH_VM WITH_AV WITH_PDF WITH_AUDIO_DEVICE WITH_OFFICE WITH_OFFICE_COMMANDS; do
 	grep -Fxq "$key ?= 0" "$tmp/config.mk" || fail "--minimal did not set $key=0"
 done

@@ -6230,196 +6230,6 @@ def run_provider_retry_input_cases(binary, root, provider, environment):
             provider.runtime_handler = None
 
 
-def run_policy_partial_goal_cases(binary, root, provider, environment,
-                                  modes=("partial", "scaffold", "type", "snapshot", "snapshot-empty", "snapshot-prefix",
-                                         "refusal", "tool", "tool-args", "tool-done", "tool-snapshot",
-                                         "hosted", "unknown")):
-    """A failed stream retains public output and holds its assigned goal."""
-    for mode in modes:
-        case = root / ("policy-partial-" + mode)
-        case.mkdir(parents=True)
-        config, state = case / "config.ini", case / "state"
-        write_irc_config(config, provider.port, "host-model")
-        original = "Inspect the local fixture file without changing it."
-        attempts = []
-
-        def respond(handler, request, sequence):
-            attempts.append(request)
-            text = "Inspecting local fixture."
-            body = provider.response_body(sequence, text).replace('"final_answer"', '"commentary"')
-            boundary = "event: response.output_text.done"
-            if mode in ("scaffold", "snapshot", "snapshot-empty"):
-                boundary = "event: response.output_text.delta"
-            body = body[:body.index(boundary)]
-            if mode == "snapshot-prefix":
-                # The final failed snapshot can extend an already emitted prefix.
-                body = body.replace(json.dumps(text), json.dumps(text[:12]))
-            if mode == "refusal":
-                body += provider.event("response.output_item.added", {"output_index": 1,
-                    "item": {"type": "message", "id": "refusal", "role": "assistant",
-                             "phase": "final_answer", "status": "in_progress", "content": []}})
-                body += provider.event("response.content_part.added", {"output_index": 1,
-                    "content_index": 0, "item_id": "refusal",
-                    "part": {"type": "refusal", "refusal": ""}})
-                body += provider.event("response.refusal.delta", {"output_index": 1,
-                    "content_index": 0, "item_id": "refusal",
-                    "delta": "The requested action is not permitted."})
-            elif mode.startswith("tool"):
-                args = json.dumps({"command": "printf unsafe > must-not-run",
-                    "workdir": str(case), "yield_ms": 1, "timeout_ms": None,
-                    "max_output_tokens": 1000, "pty": False, "stdin": None})
-                pending = {"type": "function_call", "id": "pending", "call_id": "pending",
-                    "name": "exec_command", "arguments": "", "status": "in_progress"}
-                body += provider.event("response.output_item.added", {"output_index": 1,
-                    "item": pending})
-                if mode in ("tool-args", "tool-done", "tool-snapshot"):
-                    body += provider.event("response.function_call_arguments.delta", {
-                        "output_index": 1, "item_id": "pending", "delta": args})
-                if mode in ("tool-done", "tool-snapshot"):
-                    body += provider.event("response.function_call_arguments.done", {
-                        "output_index": 1, "item_id": "pending", "arguments": args})
-                    pending = dict(pending, arguments=args, status="completed")
-                    body += provider.event("response.output_item.done", {
-                        "output_index": 1, "item": pending})
-            elif mode == "hosted":
-                body += provider.event("response.output_item.added", {"output_index": 1,
-                    "item": {"type": "web_search_call", "id": "hosted", "status": "in_progress"}})
-            elif mode == "unknown":
-                body += provider.event("response.unknown_activity", {})
-            response = {"error": {
-                "type" if mode == "type" else "code": "cyber_policy",
-                "message": "This content was flagged for possible cybersecurity risk."}}
-            if mode.startswith("snapshot") or mode == "tool-snapshot":
-                response["output"] = [{"type": "message", "id": f"msg_{sequence}",
-                    "role": "assistant", "phase": "commentary", "status": "in_progress",
-                    "content": [] if mode == "snapshot-empty" else [{"type": "output_text", "text": text}]}]
-                # Match the actual streamed identity rather than inventing one.
-                for line in body.splitlines():
-                    if line.startswith("data: "):
-                        event = json.loads(line[6:])
-                        if event.get("type") == "response.output_item.added":
-                            response["output"][0]["id"] = event["item"]["id"]
-                            break
-                if mode == "tool-snapshot":
-                    response["output"].append(pending)
-            body += provider.event("response.failed", {"response": response})
-            encoded = body.encode()
-            handler.send_response(200)
-            handler.send_header("Content-Type", "text/event-stream")
-            handler.send_header("Content-Length", str(len(encoded)))
-            handler.send_header("Connection", "close")
-            handler.end_headers()
-            handler.wfile.write(encoded)
-            handler.close_connection = True
-
-        provider.runtime_handler = respond
-        terminal = TmuxTerminal(case / "term", binary, case, state, config, 140, 28,
-                                environment=environment)
-        try:
-            terminal.wait("host-model/medium")
-            terminal.submit("/goal " + original)
-            events = wait_event_count(state, "turn_failed", 1)
-            held, = event_list(events, "goal_blocked")
-            stop, = event_list(events, "response_failed")
-            failed = stop["data"]
-            assert held["data"]["wait_for"] == "external: provider policy stop", mode
-            assert held["seq"] < event_list(events, "turn_failed")[0]["seq"], mode
-            assert failed["policy_stopped"] and "cyber_policy" in failed["policy"].values(), failed
-            assert len(attempts) == 1, (mode, len(attempts))
-            assert not (case / "must-not-run").exists(), mode
-            assert not event_list(events, "tool_started"), mode
-            for kind in ("response_output_correction", "turn_fallback_started", "goal_paused"):
-                assert not event_list(events, kind), (mode, kind)
-            if mode not in ("scaffold", "snapshot-empty"):
-                assert any(item.get("text") == "Inspecting local fixture." and
-                           item.get("phase") == "commentary"
-                           for item in failed["partial_public"]), failed
-            terminal.exit()
-            replay = subprocess.run([binary, "--dotdir", str(state), "-l"], capture_output=True,
-                                    text=True, env={**os.environ, **environment})
-            assert replay.returncode == 0, replay.stderr
-            print("policy partial goal", mode, "PASS", flush=True)
-        finally:
-            terminal.close()
-            provider.runtime_handler = None
-
-
-def run_policy_stop_cases(binary, root, provider, environment):
-    for running in (True, False):
-        mode = "running" if running else "content-filter"
-        case = root / ("policy-stop-" + mode)
-        case.mkdir(parents=True)
-        config, state = case / "config.ini", case / "state"
-        write_irc_config(config, provider.port, "host-model")
-        with config.open("a") as out:
-            out.write('prompt = {activity_spinner}{chat:C>}{rollout-idle:host-model/medium I>}{rollout-active:host-model/medium A>}\n'
-                      'prompt_spinner_provider = "\\0P"\nprompt_spinner_tool = "\\0T"\n'
-                      'prompt_tool_spinner_off_delay_ms = 0\n')
-        requests = []
-        arrived, release = threading.Event(), threading.Event()
-
-        def respond(handler, request, sequence):
-            requests.append(request)
-            if len(requests) == 1:
-                created = provider.event("response.created", {"response": {
-                    "id": f"resp_irc_ui_{sequence}", "status": "in_progress", "output": []}})
-                handler.send_response(200)
-                handler.send_header("Content-Type", "text/event-stream")
-                handler.send_header("Connection", "close")
-                handler.end_headers()
-                handler.wfile.write(created.encode())
-                handler.wfile.flush()
-                arrived.set()
-                assert release.wait(10), "provider activity observation timed out"
-            if running and len(requests) == 1:
-                body = provider.function_body(sequence, "start", "exec_command", {
-                    "command": "printf x >> once; sleep 15", "workdir": str(case), "yield_ms": 1,
-                    "timeout_ms": None, "max_output_tokens": 1000, "stdin": None, "pty": False})
-            else:
-                code = "cyber_policy" if running else "content_filter"
-                body = provider.event("response.failed", {"type": "response.failed",
-                    "response": {"error": {"code": code, "message": "fixture policy stop"}}})
-            if len(requests) == 1:
-                if body.startswith(created): body = body[len(created):]
-                try:
-                    handler.wfile.write(body.encode())
-                    handler.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError): pass
-                handler.close_connection = True
-            else:
-                provider.reply(handler, body.encode())
-
-        provider.runtime_handler = respond
-        terminal = TmuxTerminal(case / "term", binary, case, state, config, 140, 28,
-                                environment=environment)
-        try:
-            terminal.wait("host-model/medium")
-            terminal.submit("Inspect the local fixture file.")
-            assert arrived.wait(10), "provider request did not start"
-            terminal.wait_until(lambda screen: screen.rstrip().splitlines()[-1] == "Phost-model/medium A>",
-                                "provider activity while request is in flight")
-            release.set()
-            terminal.wait("Provider policy stopped this turn")
-            events = wait_event_count(state, "turn_failed", 1)
-            terminal.wait_until(lambda screen: screen.rstrip().splitlines()[-1] == "host-model/medium I>",
-                                "fresh composer after a closed turn")
-            terminal.submit_wait("/retry", "The policy-stopped turn cannot be retried.")
-            time.sleep(1.2)
-            assert len(requests) == (2 if running else 1), mode
-            assert not event_list(events, "response_output_correction"), mode
-            assert not event_list(events, "turn_recovery"), mode
-            assert [e["data"]["cause"] for e in event_list(events, "process_closed")] == (
-                ["provider_failure"] if running else []), mode
-            if running:
-                assert (case / "once").read_text() == "x", mode
-            terminal.exit()
-            print("policy stop", mode, "PASS", flush=True)
-        finally:
-            release.set()
-            terminal.close()
-            provider.runtime_handler = None
-
-
 def run_assistant_phase_case(binary, root):
     """Preserve public phases on the wire across tools, goal turns and reopen."""
     case = root / "assistant-phase"
@@ -6990,7 +6800,8 @@ def run_nested_command_cases(binary, root, modes=("nested", "nested-resume", "po
                 terminal.exit()
             elif mode == "policy":
                 terminal.submit("inspect local file")
-                terminal.wait("Provider policy stopped this turn")
+                terminal.wait("The provider's content filter blocked this request.",
+                              join_wrapped=True)
                 wait_event_count(state, "turn_failed", 1)
                 terminal.wait("host-model/medium   ?% ›")
                 before = len(seen)
@@ -9563,8 +9374,6 @@ def run_irc_case(binary, root, group="all"):
         elif group == "provider":
             run_manual_retry_cases(binary, root, provider, environment)
             run_provider_retry_input_cases(binary, root, provider, environment)
-            run_policy_partial_goal_cases(binary, root, provider, environment)
-            run_policy_stop_cases(binary, root, provider, environment)
         elif group == "network":
             run_runtime_networking_cases(binary, root, provider, environment)
             run_runtime_routing_cases(binary, root, provider, environment)

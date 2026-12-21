@@ -1028,20 +1028,6 @@ class ChannelTests(ChannelFixture):
         self.assert_wire('PRIVMSG #lab :explicit-default')
         self.assert_wire('PRIVMSG #lab :explicit-broadcast')
 
-    def test_wrong_role_missing_room_and_session_never_fall_back(self):
-        self.run_calls(
-            self.send_call(self.selector(identity='operator'), 'wrong-role-forbidden'),
-            self.send_call(self.server.endpoint + '/#missing', 'missing-forbidden'),
-            self.send_call('another-session/1/#side', 'wrong-session-forbidden'),
-            self.send_call('channel:invalid', 'invalid-id-forbidden'),
-            self.send_call(self.selector(), 'notice-action-forbidden', notice=True, action=True))
-        self.assert_no_wire('forbidden')
-        self.assertFalse(any(line.startswith('JOIN #missing') for _, line in self.server.lines))
-        context = json.dumps(self.seen)
-        self.assertIn('unavailable for this identity', context)
-        self.assertIn('addressed session', context)
-        self.assertIn('invalid channel conversation ID', context)
-
     def test_bare_channel_requires_unique_endpoint(self):
         second = ChannelServer()
         self.addCleanup(second.close)

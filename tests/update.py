@@ -7,6 +7,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import subprocess
 import sys
@@ -36,6 +37,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             data = server.data
             server.binary_requested.set()
         try:
+            if not server.response_ready.wait(15):
+                return
             time.sleep(server.delay)
             self.send_response(200)
             self.send_header("Content-Length", str(len(data)))
@@ -54,6 +57,8 @@ server.daemon_threads = True
 server.guard = threading.Lock()
 server.requested = threading.Event()
 server.binary_requested = threading.Event()
+server.response_ready = threading.Event()
+server.response_ready.set()
 server.paths = []
 url = f"http://127.0.0.1:{server.server_port}/latest-dev/snajpagent-linux-x86_64"
 thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -93,12 +98,16 @@ with tempfile.TemporaryDirectory(prefix="update-", dir=os.environ.get("TMPDIR"))
         subprocess.run(["/usr/bin/xattr", "-w", attribute, "old-file-metadata", exe], check=True)
     else:
         os.setxattr(exe, attribute, b"old-file-metadata")
-    server.delay = 0.4
-    p = subprocess.Popen([exe, url, "10000"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    before = time.monotonic()
-    assert p.stdout.readline().strip() == "running 0.99.2-aaaaaaa"
-    assert time.monotonic() - before < 0.3
-    out, err = p.communicate(timeout=15)
+    # Startup must be visible while the updater is still waiting for its reply.
+    server.response_ready.clear()
+    with subprocess.Popen([exe, url, "10000"], stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as p:
+        try:
+            assert select.select([p.stdout], [], [], 5)[0], "startup blocked on update reply"
+            assert p.stdout.readline().strip() == "running 0.99.2-aaaaaaa"
+        finally:
+            server.response_ready.set()
+        out, err = p.communicate(timeout=15)
     assert p.returncode == 0 and "old process still running 0.99.2-aaaaaaa" in out
     assert err.count("=== snajpagent updated ===") == 1 and "#changelog" in err
     assert exe.read_bytes() == new.read_bytes() and exe.stat().st_mode & 0o777 == 0o750

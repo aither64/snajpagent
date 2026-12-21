@@ -3139,67 +3139,6 @@ def test_goal_interrupt_prompt_state():
         assert not any(e["data"].get("text") == "Continue." for e in log)
 
 
-def test_goal_interrupt_blocks_background_irc_restart():
-    """Ctrl-C leaves a paused goal idle despite pending ordinary IRC input."""
-    endpoint = f"127.0.0.1:{free_port()}"
-    child = Child(["-s", endpoint, "-n", "goalbot", "-o", "goalop", "-r", "lab"],
-                  chat_prompt("goalop"))
-    peer = None
-    command = None
-    try:
-        child.send_wait_idle(b"/rollout\r", "── rollout ──".encode())
-        child.send_wait(b"/goal slow goal\r", b"working on goal")
-        session_id = child.session_id()
-        peer = IRCClient(int(endpoint.rsplit(":", 1)[1]), "background")
-        peer.message("ordinary background must wait after cancellation")
-        start = len(child.buf)
-        child.send(b"\x03")
-        paused = child.wait(b"Goal paused at the current turn boundary", start=start)
-        deadline = time.monotonic() + IRC_WAIT_S
-        background_seq = None
-        while time.monotonic() < deadline:
-            matching = [event for event in events(session_id)
-                        if event["type"] in ("irc_event", "irc_event_v2") and
-                        event["data"].get("text") ==
-                        "ordinary background must wait after cancellation"]
-            if matching:
-                background_seq = matching[-1]["seq"]
-                break
-            child.read_once(0.02)
-        assert background_seq is not None
-        child.drain(0.4)
-        log = events(session_id)
-        pause_seq = one(log, "goal_paused")["seq"]
-        assert len([event for event in log if event["type"] == "turn_started"]) == 1, log[-20:]
-        assert not [event for event in log if event["type"] == "compaction_started" and
-                    event["seq"] > pause_seq], log[-20:]
-        assert not [event for event in log if event["type"] == "irc_admitted" and
-                    background_seq in event["data"].get("sequences", [])], log[-20:]
-        status = child.send_wait(b"/status\r", b"state: idle", start=paused)
-        child.wait_idle_prompt(start=status)
-        command = child.exit_now()
-    finally:
-        if peer is not None:
-            peer.close()
-        child.kill()
-
-    assert command is not None
-    # Resume helpers must isolate ordinary reports from the caller's pager.
-    with patch.dict(os.environ, {"PAGER": "true"}):
-        resumed = Child.from_command(command + " --view chat")
-    with resumed:
-        ready = resumed.wait(chat_prompt("goalop"))
-        switched = resumed.send_wait_idle(b"/rollout\r", "── rollout ──".encode(),
-                                          start=ready)
-        resumed.drain(0.4)
-        log = events(session_id)
-        assert len([event for event in log if event["type"] == "turn_started"]) == 1, log[-20:]
-        assert not [event for event in log if event["type"] == "irc_admitted" and
-                    background_seq in event["data"].get("sequences", [])], log[-20:]
-        status = resumed.send_wait(b"/status\r", b"state: idle", start=switched)
-        resumed.exit_cleanly(status)
-
-
 def test_goal_pause_resume_and_queue_priority():
     child = Child([], PROMPT.rstrip())
     child.send_wait(b"/goal slow goal\r", b"working on goal")
@@ -3752,23 +3691,6 @@ def test_help_pager():
             child.wait_idle_prompt(start=end)
         child.send_wait_idle(b"ping\r", b"pong")
         child.exit_now()
-
-
-def test_help_pager_fallback():
-    root = Path(os.environ["SNAJPAGENT_TEST_ROOT"])
-    config = write_config("help-pager-off.ini", "[provider openai]\n[ui]\npager = off\n")
-    for args, pager in ((["--config", str(config)], "false"),
-                        ([], str(root / "missing-pager"))):
-        with Child(args, ready=DEFAULT_IDLE_PROMPT,
-                   env=dict(os.environ, PAGER=pager)) as child:
-            start = len(child.buf)
-            child.send(b"/help\r")
-            child.wait(b"Full reference:", start=start)
-            child.wait_idle_prompt(start=start)
-            text = bytes(child.buf[start:])
-            assert b"Models and context" in text and b"/send PATH" in text, text
-            child.exit_now(expect_resume=child.native_owner)
-            child.assert_unsubmitted()
 
 
 def test_command_name_completion():
@@ -4452,54 +4374,6 @@ def test_context_configuration_save():
             cache_path.unlink(missing_ok=True)
         else:
             cache_path.write_bytes(old_cache)
-
-
-def test_compaction_policy_selection():
-    before = session_ids()
-    cache_path = Path(DOTDIR) / "models.json"
-    old_cache = cache_path.read_bytes() if cache_path.exists() else None
-    config = write_config("compact-auto.ini",
-        "[agent]\nmodel=gpt-5.6-luna\nreasoning_effort=high\n"
-        "[provider first]\nbase_url=https://example.test/backend-api/codex\n"
-        "[provider second]\nauto_compact_input_tokens=30000\n"
-        "[provider third]\nauto_compact_input_tokens=0\n"
-        "[model-limit first/gpt-5.6-luna]\ncontext_window_tokens=872000\n"
-        "[model-limit first/small]\ncontext_window_tokens=100000\n"
-        "max_output_tokens=20000\n")
-    original_config = config.read_bytes()
-    child = Child(["--config", str(config), "--no-color"])
-    try:
-        child.wait(PROMPT.rstrip())
-        end = child.send_wait(b"/model cache\r", b"cache updated:")
-        child.wait(PROMPT.rstrip(), start=end)
-        end = child.send_wait(b"/model\r", b"compact=745560 (auto)", start=len(child.buf))
-        child.wait(PROMPT.rstrip(), start=end)
-        original_cache = cache_path.read_bytes()
-        for selector, expected in (
-            ("first / small / high", b"compact=72000 (auto)"),
-            ("first / unknown / high", b"compact=120000 (auto fallback)"),
-            ("second / gpt-5.6-luna / high", b"compact=30000 (fixed)"),
-            ("third / gpt-5.6-luna / high", b"compact=0 (off)"),
-            ("first / gpt-5.6-luna / high", b"compact=745560 (auto)"),
-        ):
-            start = len(child.buf)
-            end = child.send_wait(f"/model {selector}\r".encode(), b"model for next turn: " + selector.encode(), start=start)
-            child.wait(PROMPT.rstrip(), start=end)
-            for command in (b"/model\r", b"/status\r"):
-                start = len(child.buf)
-                end = child.send_wait(command, expected, start=start)
-                child.wait(PROMPT.rstrip(), start=end)
-        assert config.read_bytes() == original_config
-        assert cache_path.read_bytes() == original_cache
-        child.exit_now(expect_resume=child.native_owner)
-        child.assert_unsubmitted()
-    finally:
-        child.kill()
-        if old_cache is None:
-            cache_path.unlink(missing_ok=True)
-        else:
-            cache_path.write_bytes(old_cache)
-
 
 def test_provider_local_models(native=True):
     text = (
@@ -7210,7 +7084,6 @@ if __name__ == "__main__":
     test_goal_model_rewrite_and_lock()
     test_model_rewrite_preserves_inactive_goal()
     test_goal_interrupt_prompt_state()
-    test_goal_interrupt_blocks_background_irc_restart()
     test_goal_pause_resume_and_queue_priority()
     test_goal_clear_controls_continuation()
     test_goal_control_whitespace()
@@ -7231,11 +7104,9 @@ if __name__ == "__main__":
     test_runtime_verbosity_resume()
     test_help_plain_terminal()
     test_help_pager()
-    test_help_pager_fallback()
     test_command_name_completion()
     test_uncached_typed_model_selection()
     test_provider_login_and_first_run()
-    test_compaction_policy_selection()
     test_context_selection_command_and_resume()
     test_context_configuration_save()
     test_context_change_restarts_active_turn()

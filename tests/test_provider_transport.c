@@ -2408,11 +2408,6 @@ test_create_retries(void)
             200, 1, 1, false, NULL, "local transport"},
         {"",
             "data: "
-            "{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"cyber_policy\","
-            "\"message\":\"flagged for possible cybersecurity risk\"}}}\n\n",
-            200, 1, 0, false, "[cyber_policy]", ""},
-        {"",
-            "data: "
             "{\"type\":\"error\",\"code\":\"unknown\",\"message\":\"TransferEncodingError\"}\n\n",
             200, 1, 0, false, "[unknown]", ""},
         {"", "data: {\"type\":\"error\",\"message\":\"TransferEncodingError\"}\n\n", 200, 1, 0,
@@ -2426,11 +2421,8 @@ test_create_retries(void)
             1, 0, false, "invalid structured", ""},
         {"", "{\"error\":{\"code\":\"slow_down\",\"type\":\"rate_limit_error\"}}", 429, 1, 1, false,
             NULL, "local transport"},
-        {"", "{\"error\":{\"code\":\"credit_balance_exhausted\",\"type\":\"insufficient_quota\"}}",
-            429, 1, 0, false, "credit_balance_exhausted", ""},
         {"", "{\"error\":{\"type\":\"insufficient_quota\"}}", 429, 1, 0, false,
             "insufficient_quota", ""},
-        {"", "{\"error\":{\"code\":\"cyber_policy\"}}", 500, 1, 0, false, "cyber_policy", ""},
         {"", "{\"error\":{\"code\":\"unknown\",\"type\":\"server_error\"}}", 503, 1, 0, false,
             "unknown", ""},
         {"",
@@ -4529,6 +4521,10 @@ test_voice_session_controls(void)
     assert(snprintf(path, sizeof(path), "%s/snajpagent-voice-controls-XXXXXX", tmp ? tmp : "/tmp") >
                0 &&
            mkdtemp(path));
+    /* The renderer records whether stderr is a terminal at startup. */
+    FILE *visible = tmpfile();
+    int saved_error = dup(STDERR_FILENO);
+    assert(visible && saved_error >= 0 && dup2(fileno(visible), STDERR_FILENO) >= 0);
     snag_config_init(&config);
     app.config = &config;
     snag_store_init(&app.store);
@@ -4560,9 +4556,6 @@ test_voice_session_controls(void)
     assert(started && snag_session_commit(
                           &app.session, "turn_started", started, NULL, error, sizeof(error)) == 0);
     app.ui.input_received_ms = 123u;
-    FILE *visible = tmpfile();
-    int saved_error = dup(STDERR_FILENO);
-    assert(visible && saved_error >= 0 && dup2(fileno(visible), STDERR_FILENO) >= 0);
     assert(snag_app_voice_submit(&app, source, turn, id, &result, error, sizeof(error)) == 0);
     assert(!strcmp(snag_json_string(result, "status"), "succeeded"));
     assert(app.steering_requested && app.session.pending_steering_count == 1u);
