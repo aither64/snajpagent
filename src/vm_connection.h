@@ -51,7 +51,7 @@ struct snag_vm_connection {
     uint64_t feedback_deadline;
     char message[256];
     uint64_t generation, deadline, revision, state_revision, draft_edit, draft_deadline;
-    bool control, bound, hello, quitting, exited, direct, detached, dictation_control;
+    bool control, bound, hello, quitting, exited, direct, dictation_control;
     bool frontend_audio;
     bool commands, queue, drafts, terminal_commands, irc_queries, irc_channels, irc_connections;
     bool reports_supported, reports_subscribed, reports_changed, detaching, detach_sent;

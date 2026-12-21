@@ -306,33 +306,20 @@ snag_metrics_read(int root_fd, const char *session_id, struct snag_metrics_view 
         if ((parsed = parse_u64_metric(line, "snajpagent_session_turns_total",
                 &value)) < 0) goto out;
         if (parsed) view->turns = value;
-        if ((parsed = parse_u64_metric(line, "snajpagent_session_process_responses_total",
-                &value)) < 0) goto out;
-        if (parsed) view->process_responses = value;
-        if ((parsed = parse_u64_metric(line, "snajpagent_session_process_input_tokens_total",
-                &value)) < 0) goto out;
-        if (parsed) view->process_input_tokens = value;
-        if ((parsed = parse_u64_metric(line, "snajpagent_session_process_output_tokens_total",
-                &value)) < 0) goto out;
-        if (parsed) view->process_output_tokens = value;
-        if ((parsed = parse_u64_metric(line, "snajpagent_session_process_reasoning_tokens_total",
-                &value)) < 0) goto out;
-        if (parsed) view->process_reasoning_tokens = value;
+        /* Validate the published breakdown even though the view keeps only totals. */
+        if (parse_u64_metric(line, "snajpagent_session_process_responses_total", &value) < 0 ||
+            parse_u64_metric(line, "snajpagent_session_process_input_tokens_total", &value) < 0 ||
+            parse_u64_metric(line, "snajpagent_session_process_output_tokens_total", &value) < 0 ||
+            parse_u64_metric(line, "snajpagent_session_process_reasoning_tokens_total", &value) < 0)
+            goto out;
         if ((parsed = parse_u64_metric(line, "snajpagent_session_process_total_tokens_total",
                 &value)) < 0) goto out;
         if (parsed) view->process_total_tokens = value;
-        if ((parsed = parse_u64_metric(line, "snajpagent_session_responses_total",
-                &value)) < 0) goto out;
-        if (parsed) view->session_responses = value;
-        if ((parsed = parse_u64_metric(line, "snajpagent_session_input_tokens_total",
-                &value)) < 0) goto out;
-        if (parsed) view->session_input_tokens = value;
-        if ((parsed = parse_u64_metric(line, "snajpagent_session_output_tokens_total",
-                &value)) < 0) goto out;
-        if (parsed) view->session_output_tokens = value;
-        if ((parsed = parse_u64_metric(line, "snajpagent_session_reasoning_tokens_total",
-                &value)) < 0) goto out;
-        if (parsed) view->session_reasoning_tokens = value;
+        if (parse_u64_metric(line, "snajpagent_session_responses_total", &value) < 0 ||
+            parse_u64_metric(line, "snajpagent_session_input_tokens_total", &value) < 0 ||
+            parse_u64_metric(line, "snajpagent_session_output_tokens_total", &value) < 0 ||
+            parse_u64_metric(line, "snajpagent_session_reasoning_tokens_total", &value) < 0)
+            goto out;
         if ((parsed = parse_u64_metric(line, "snajpagent_session_total_tokens_total",
                 &value)) < 0) goto out;
         if (parsed) view->session_total_tokens = value;

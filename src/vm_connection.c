@@ -260,7 +260,6 @@ snag_vm_connection_close(struct snag_vm_connection *connection)
 {
     snag_view_channel_close(&connection->channel);
     connection->bound = connection->hello = connection->direct = false;
-    connection->detached = false;
     connection->generation = connection->deadline = connection->draft_deadline = 0u;
     connection->queue = false;
     connection->commands = connection->terminal_commands = connection->irc_queries = false;
@@ -1344,7 +1343,6 @@ receive(struct snag_vm_connection *connection, const json_t *value)
         for (struct snag_vm_buffer *b = connection->buffers; b; b = b->next)
             conflict |= b->draft_conflict || b->reconcile_pending;
         snag_vm_connection_close(connection);
-        connection->detached = true;
         char text[sizeof(connection->message)];
         (void)snprintf(text, sizeof(text), "%s; :attach %s",
             conflict ? "Detached; unresolved draft retained in workspace"

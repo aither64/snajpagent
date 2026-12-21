@@ -35,15 +35,7 @@ struct snag_metrics_view {
     uint64_t process_pid;
     uint64_t observed_ms;
     uint64_t turns;
-    uint64_t process_responses;
-    uint64_t process_input_tokens;
-    uint64_t process_output_tokens;
-    uint64_t process_reasoning_tokens;
     uint64_t process_total_tokens;
-    uint64_t session_responses;
-    uint64_t session_input_tokens;
-    uint64_t session_output_tokens;
-    uint64_t session_reasoning_tokens;
     uint64_t session_total_tokens;
     uint64_t decode_microtokens_per_second;
     uint64_t last_response_ms;

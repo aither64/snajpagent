@@ -265,8 +265,7 @@ drain_ready(struct snag_irc *runtime, snag_socket fd, char *wire, size_t size)
 }
 
 static void
-register_peer(struct snag_irc *server, snag_socket fd, const char *nick, bool agent, char *wire,
-    size_t wire_size)
+send_registration(snag_socket fd, const char *nick, bool agent)
 {
     char input[1024u];
     int n = snprintf(input, sizeof(input),
@@ -276,9 +275,22 @@ register_peer(struct snag_irc *server, snag_socket fd, const char *nick, bool ag
         agent ? SNAJPAGENT_NAME " agent" : "human");
     assert(n > 0 && (size_t)n < sizeof(input));
     send_text(fd, input);
+}
+
+static void
+wait_registration(struct snag_irc *server, snag_socket fd, char *wire, size_t wire_size)
+{
     /* Registration must broadcast the join and mode and send every name
      * before ending the history batch, even in a full room. */
     wait_wire_until(server, fd, wire, wire_size, " BATCH -", snag_monotonic_ms() + 10000u);
+}
+
+static void
+register_peer(struct snag_irc *server, snag_socket fd, const char *nick, bool agent, char *wire,
+    size_t wire_size)
+{
+    send_registration(fd, nick, agent);
+    wait_registration(server, fd, wire, wire_size);
 }
 
 static void
@@ -885,26 +897,37 @@ test_server(void)
 static void
 test_capacity(void)
 {
+    enum { peer_count = 1024, batch_size = 16 };
+    _Static_assert(peer_count % batch_size == 0, "capacity test uses whole batches");
     struct snag_config config;
     struct capture capture = {0};
     unsigned short port = free_port();
     char wire[128u * 1024u];
+    char error[256] = {0};
+    struct snag_irc *server = NULL;
     init_server_config(&config, port);
-    struct snag_irc *server = open_server(&config, &capture);
+    /* test_server checks wire tracing; room capacity does not need it. */
+    assert(snag_irc_open(&server, &config, "/workspace", capture_event, NULL, &capture,
+               error, sizeof(error)) == 0);
     /* Local identities must not consume any of the 1024 remote peer slots. */
-    snag_socket capacity[1024u];
-    for (size_t i = 0; i < 1024u; ++i) {
-        char nick[32u];
-        snprintf(nick, sizeof(nick), "capacity%04zu", i);
-        capacity[i] = connect_local(port, false);
-        register_peer(server, capacity[i], nick, false, wire, sizeof(wire));
-        assert(strstr(wire, " 366 "));
-        /* Consume broadcasts while retaining all registered connections. */
-        for (size_t j = 0; j < i; ++j)
-            (void)drain(capacity[j], wire, sizeof(wire));
+    snag_socket capacity[peer_count];
+    for (size_t start = 0; start < peer_count; start += batch_size) {
+        /* Bound the pending accepts and broadcasts before draining the room. */
+        size_t end = start + batch_size;
+        for (size_t i = start; i < end; ++i) {
+            char nick[32u];
+            snprintf(nick, sizeof(nick), "capacity%04zu", i);
+            capacity[i] = connect_local(port, false);
+            send_registration(capacity[i], nick, false);
+        }
+        for (size_t i = start; i < end; ++i) {
+            wait_registration(server, capacity[i], wire, sizeof(wire));
+            assert(strstr(wire, " 366 "));
+        }
+        for (size_t i = 0; i < end; ++i) (void)drain(capacity[i], wire, sizeof(wire));
     }
-    send_text(capacity[1023u], "NAMES #lab\r\n");
-    wait_wire(server, capacity[1023u], wire, sizeof(wire), " 366 capacity1023 #lab ");
+    send_text(capacity[peer_count - 1u], "NAMES #lab\r\n");
+    wait_wire(server, capacity[peer_count - 1u], wire, sizeof(wire), " 366 capacity1023 #lab ");
     size_t members = 0u;
     const char *line = wire;
     while ((line = strstr(line, " 353 "))) {
@@ -923,9 +946,14 @@ test_capacity(void)
     assert(snag_socket_close(overflow) == 0);
     /* Check every connection while the room is still full. Closing peers
      * here would queue a growing backlog of QUIT broadcasts before each PONG. */
-    for (size_t i = 0; i < 1024u; ++i) {
-        drain_ready(server, capacity[i], wire, sizeof(wire));
-        assert(strstr(wire, "PONG"));
+    for (size_t start = 0; start < peer_count; start += batch_size) {
+        size_t end = start + batch_size;
+        for (size_t i = start; i < end; ++i)
+            send_text(capacity[i], "PING :capacity-liveness\r\n");
+        for (size_t i = start; i < end; ++i) {
+            wait_wire(server, capacity[i], wire, sizeof(wire), " :capacity-liveness\r\n");
+            assert(strstr(wire, "PONG"));
+        }
     }
     assert(snag_socket_close(capacity[0]) == 0);
     wait_wire(server, capacity[1], wire, sizeof(wire), " QUIT ");
@@ -935,7 +963,7 @@ test_capacity(void)
     wait_wire(server, overflow, wire, sizeof(wire), " :reused-slot\r\n");
     assert(snag_socket_close(overflow) == 0);
     snag_irc_close(server);
-    for (size_t i = 1u; i < 1024u; ++i) assert(snag_socket_close(capacity[i]) == 0);
+    for (size_t i = 1u; i < peer_count; ++i) assert(snag_socket_close(capacity[i]) == 0);
     snag_config_free(&config);
 }
 

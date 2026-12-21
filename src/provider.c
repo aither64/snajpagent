@@ -2426,7 +2426,7 @@ struct snag_voice_socket {
     CURL *curl;
     CURLM *multi;
     struct curl_slist *headers;
-    bool global, added, closed, native, connected, sending, finalized, closing;
+    bool added, closed, native, connected, sending, finalized, closing;
     curl_off_t receive_offset;
     unsigned char close_payload[125]; /* RFC 6455 control-frame payload bound. */
     size_t close_bytes;
@@ -2525,7 +2525,6 @@ voice_connect(const struct snag_provider_config *provider, const struct snag_cre
     if (!voice) goto failed;
     voice->native = call != NULL;
     if (snag_http_init() != CURLE_OK) goto failed;
-    voice->global = true;
     const curl_version_info_data *version = curl_version_info(CURLVERSION_NOW);
     bool supported = false;
     for (const char *const *p = version ? version->protocols : NULL; p && *p; ++p)
