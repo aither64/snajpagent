@@ -529,6 +529,9 @@ int snag_session_commit_timed(struct snag_session *, const char *, json_t *,
 int snag_session_commit_input_at(struct snag_session *session, json_t *data,
     const struct snag_journal_cursor *expected, uint64_t *written_seq, char *error,
     size_t error_size);
+/* The same exact-cursor admission for an Update goal resume. Consumes data. */
+int snag_session_commit_goal_resume_at(struct snag_session *, json_t *,
+    const struct snag_journal_cursor *, uint64_t *, char *, size_t);
 /* Adjacent metadata only. The caller owns the exact completed terminal and its
  * private projection. Returns 1 when that slot is unavailable or over budget. */
 int snag_session_append_public_projection(struct snag_session *, uint64_t terminal_seq,

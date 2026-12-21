@@ -12458,6 +12458,7 @@ view_goal_mutate(struct app_state *app)
     const char *action = snag_json_string(request, "action");
     const char *wording = snag_json_string(request, "objective");
     const json_t *budget = json_object_get(request, "token_budget");
+    const json_t *update_watermark = json_object_get(request, "update_watermark");
     const char *requested_id = snag_json_string(request, "goal_id");
     char id[SNAG_ID_HEX_LEN + 1u];
     const char *event = "";
@@ -12477,7 +12478,9 @@ view_goal_mutate(struct app_state *app)
     const json_t *account = create ? NULL : snag_goal_account(session, requested_id);
     enum snag_goal_status state = (enum snag_goal_status)json_integer_value(
         json_object_get(goal, "status"));
-    if (!goal_request_scope(app, request)) {
+    if (!goal_request_scope(app, request) ||
+        (update_watermark && (!resume || !ui->update_goal_pause_access ||
+            !ui->update_resume.released || state != SNAG_GOAL_PAUSED))) {
         reason = "conflict";
     } else if (ui->goal_policy.phase == SNAG_GOAL_POLICY_ABSENT ||
         app->managed_initial_sha256 || (!pause &&
@@ -12528,7 +12531,21 @@ view_goal_mutate(struct app_state *app)
 #if SNAJPAGENT_VM
             json_t *retained = json_incref(data);
 #endif
-            if (snag_session_commit(session, event, data, &seq, error, sizeof(error)) == 0) {
+            int committed;
+            if (update_watermark) {
+                struct snag_journal_cursor expected = {
+                    .next_seq = (uint64_t)json_integer_value(
+                        json_object_get(update_watermark, "seq")) + 1u,
+                    .offset = json_integer_value(json_object_get(update_watermark, "end")),
+                };
+                memcpy(expected.prev_sha256, snag_json_string(update_watermark, "sha256"),
+                    sizeof(expected.prev_sha256));
+                committed = snag_session_commit_goal_resume_at(
+                    session, data, &expected, &seq, error, sizeof(error));
+            } else {
+                committed = snag_session_commit(session, event, data, &seq, error, sizeof(error));
+            }
+            if (!committed) {
                 status = "committed";
                 ui->goal_set_revision = seq;
 #if SNAJPAGENT_VM
@@ -12543,6 +12560,8 @@ view_goal_mutate(struct app_state *app)
                     app->managed_scoped_goal_arm = false;
                     app->goal_armed = false;
                 }
+            } else if (committed > 0) {
+                reason = "conflict";
             } else if (session->write_failures != failures || errno == ESTALE) {
                 status = reason = "unknown";
                 seq = 0u;

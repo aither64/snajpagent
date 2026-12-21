@@ -1364,6 +1364,9 @@ goal_mutate(struct snag_view_server *server, struct view_peer *peer, const json_
     const json_t *goal = json_object_get(message, "goal_id");
     const json_t *text = json_object_get(message, "objective");
     const json_t *budget = json_object_get(message, "token_budget");
+    const json_t *watermark = json_object_get(message, "update_watermark");
+    const char *hash = snag_json_bounded_string(
+        json_object_get(watermark, "sha256"), SNAG_SHA256_HEX_LEN);
     const char *objective = snag_json_bounded_string(text, SNAG_MAX_GOAL_PROMPT);
     bool create = snag_string_in(action, "create");
     bool edit = snag_string_in(action, "edit");
@@ -1379,6 +1382,13 @@ goal_mutate(struct snag_view_server *server, struct view_peer *peer, const json_
         snag_json_integer_u64(message, "goal_set_revision", &revision) < 0 ||
         snag_json_integer_u64(message, "policy_generation", &revision) < 0)
         return refuse_request(peer, message, "invalid managed goal mutation");
+    uint64_t seq, end;
+    if (watermark && (!server->callbacks.update_goal_resume || strcmp(action, "resume") ||
+            !snag_json_exact_keys(watermark, "seq end sha256") ||
+            snag_json_integer_u64(watermark, "seq", &seq) < 0 || !seq ||
+            snag_json_integer_u64(watermark, "end", &end) < 0 || !end || !hash ||
+            strlen(hash) != SNAG_SHA256_HEX_LEN || !snag_hex_is_lower(hash, SNAG_SHA256_HEX_LEN)))
+        return refuse_request(peer, message, "invalid update goal watermark");
     json_t *expected = json_copy((json_t *)message);
     if (!expected) return -1;
     json_object_del(expected, "type");
@@ -1996,7 +2006,8 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
         !strcmp(type, "submit_direct") ?
         snag_json_arg_keys(message, fields, "private_input", NULL, 0u) :
         !strcmp(type, "goal_mutate") ?
-        snag_json_arg_keys(message, fields, "goal_id objective token_budget", NULL, 0u) :
+        snag_json_arg_keys(message, fields, "goal_id objective token_budget update_watermark",
+            NULL, 0u) :
         !strcmp(type, "goal_read") ? snag_json_arg_keys(message, fields, "accounting", NULL, 0u) :
         !strcmp(type, "snapshot_ready") ?
         snag_json_arg_keys(message, fields, "goal_set_revision", NULL, 0u) :
@@ -2112,6 +2123,11 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
                 json_array_append_new(features, json_string("update_interrupt_v1")) < 0 ||
                 (server->callbacks.update_goal_pause &&
                     json_array_append_new(features, json_string("update_goal_pause_v1")) < 0))) {
+            json_decref(capabilities);
+            return -1;
+        }
+        if (server->relay && server->callbacks.update_goal_resume &&
+            json_array_append_new(features, json_string("update_goal_resume_v1")) < 0) {
             json_decref(capabilities);
             return -1;
         }

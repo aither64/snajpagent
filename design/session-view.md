@@ -801,9 +801,23 @@ effects, one runnable scoped goal with eligible accounting, and current
 detached drain and goal policy. A queue-only Room send or unknown process
 outcome in the closed turn leaves the receipt null. The supervisor still
 needs the ordinary SnapshotReady and sealed cut proofs. Only the original
-confirmed job can use a received receipt to consider ordinary Goal Resume
-after verifying full release and successor authority. Losing the receipt
-leaves the goal paused.
+confirmed job can use the outgoing pause receipt to consider Update Goal
+Resume after verifying full release and successor authority. Without that
+receipt, the Update leaves the goal paused.
+
+A capable Update successor lead advertises `update_goal_resume_v1`.
+The original release controller can add `update_watermark` to its
+`goal_mutate` Resume request. The closed watermark contains `seq`,
+`end`, and `sha256` from the exact successful successor SnapshotReady,
+including verified membership records. The scoped result and receipt
+lookup echo this request field inside `expected`. The resulting watermark
+still names the committed head.
+
+The owner checks the frozen cursor under controller admission at the
+resume commit. A passive Room append or checkpoint advancement returns a
+conflict before the goal event and leaves the goal paused. On success
+the event is at the verified sequence plus one. Ordinary Resume keeps
+its original request shape.
 
 ### Held Update resume
 
