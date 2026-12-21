@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- Preserve the protected conversation across a verified provider failure in
+  a fixed-gateway managed Team. A later successful turn can carry that
+  history through ordinary Prepare and Restore.
+
 - Let managed teams recover from an early disconnect or a temporary rejection
   on their primary gateway without repeating completed tools.
 

@@ -3266,6 +3266,12 @@ In a managed Team, protected History shows the conversation before and after
 a hosted search and across verified compaction between responses in a turn.
 It omits search actions, search sources and compaction summaries.
 .PP
+For a fixed-gateway managed Team, protected History preserves a verified
+provider failure after a lead Submit or shared Room input. Other parts of
+the conversation remain available. A later successful turn allows ordinary
+restart checks to use that history. Restart preparation still refuses when
+the latest turn failed.
+.PP
 A supervisor can start a separate managed session from one verified
 prompt and final answer. Check
 .B snapshot_ready

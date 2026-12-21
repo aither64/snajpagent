@@ -620,7 +620,7 @@ operator_nick = operator_{name}
         return {key: state[key] for key in WATERMARK}
 
     def protected(self, owner, bound, anchor, *, sealed=None, live=False, through=None, before=0,
-                  timing=False, final=False, prior_bound=None, activity=False):
+                  timing=False, final=False, prior_bound=None, activity=False, reader=None):
         view, journal, *_ = owner
         identify = ProtectedHistoryTests.file_identity
         # A sealed-only reader is distinct from the original journal producer.
@@ -644,7 +644,7 @@ operator_nick = operator_{name}
         requests.append(request)
         root = journal.parents[3]
         helper = subprocess.run(
-            [str(BINARY), "--internal-history-v1", str(root / "state"), journal.parent.name,
+            [str(reader or BINARY), "--internal-history-v1", str(root / "state"), journal.parent.name,
              "protected"], input="".join(json.dumps(item) + "\n" for item in requests).encode(),
             capture_output=True,
             timeout=10, cwd=root, env={"HOME": str(root)})
@@ -937,7 +937,10 @@ operator_nick = operator_{name}
                          ["response_failed", "turn_failed"])
         self.assertEqual(failed["active_goal_count"], 0)
         self.assertEqual(len(self.server.calls), 2)
-        self.assertEqual([row["start"] for row in self.turn_receipts(journal)], [initial["seq"]])
+        first_turn, failed_turn = self.turn_receipts(journal)
+        self.assertEqual(first_turn["start"], initial["seq"])
+        self.assertEqual((failed_turn["start"], failed_turn["outcome"]),
+                         (failed_input["seq"], "turn_failed"))
 
         fresh = submit(goal_prompt, failed)
         goal_state = view.until("state", lambda message:
@@ -953,8 +956,8 @@ operator_nick = operator_{name}
                    if tool.get("name") == "create_goal"]
         self.assertEqual(create["parameters"]["required"], ["source"])
         self.assertEqual(self.protected(lead, self.watermark(goal_state), anchor)["type"],
-                         "coverage_hold")
-        initial_turn, fresh_turn, goal_turn = self.turn_receipts(journal)
+                         "protected_turns_page")
+        initial_turn, _, fresh_turn, goal_turn = self.turn_receipts(journal)
         self.assertEqual(initial_turn["start"], initial["seq"])
         self.assertEqual(fresh_turn["input"], dict(source="submit", request=fresh["id"], seq=fresh["seq"]))
         self.assertEqual(goal_turn["kind"], "goal")
@@ -974,6 +977,9 @@ operator_nick = operator_{name}
         self.assertTrue(any(event["type"] == "response_failed" and
                             goal_state["seq"] < event["seq"] <= lost["seq"] and
                             event["data"]["partial_public"] for event in events))
+        self.assertEqual(len(list(self.turn_receipts(journal))), 4)
+        self.assertEqual(self.protected(lead, self.watermark(denied), anchor)["type"],
+                         "coverage_hold")
         self.release_team(lead, peer)
         view.close()
         with closing(View(journal.parent)) as owner:
@@ -5696,12 +5702,14 @@ operator_nick = operator_{name}
         self.assert_turn_timing(journal, newest, close["type"])
         self.assertNotIn("timing", older)
 
-    def start_fixed_primary(self, direct, *, recovery=False):
+    def start_fixed_primary(self, direct, *, recovery=False, peer_recovery=False,
+                            retry_limit=None):
         self.server.direct = bool(direct)
         self.server.fixed_primary = True
         lead = self.owner("lead", direct=direct, fixed_primary=True, goal_policy=True,
-                          recovery=recovery)
-        peer = self.owner("peer", peer=True, direct=direct)
+                          recovery=recovery, retry_limit=retry_limit)
+        peer = self.owner("peer", peer=True, direct=direct, recovery=peer_recovery,
+                          retry_limit=retry_limit)
         view = lead[0]
         receipt = view.result(view.submit(lead[6], request=lead[5]))
         initial = receipt["seq"]
@@ -5713,6 +5721,135 @@ operator_nick = operator_{name}
             not envelope["state"]["active"] and
             envelope["state"].get("last_completed_response", {}).get("seq", 0) > initial)["state"]
         return lead, peer, initial, state
+
+    def assert_protected_provider_failure(self, origin):
+        self.server.gateway_handler = lambda handler, *_: handler.reply(
+            response(text="Earlier fixture answer"))
+        lead, peer, initial, _ = self.start_fixed_primary(None, recovery=True,
+                                                         peer_recovery=True, retry_limit=1)
+        target = peer if origin == "peer" else lead
+        sender = lead if target is peer else peer
+        view, journal, *_ = target
+        anchor = ({"startup": view.states[-1]["startup"]} if target is peer else
+                  {"initial": {"seq": initial, "id": lead[5]}})
+        counter = journal.parents[3] / "provider-failure-counter"
+        shell = f"printf 'effect\\n' >> {shlex.quote(str(counter))}"
+        tool = origin != "peer"
+        prior_calls = len(self.server.calls)
+
+        def reject(handler, _packet, count):
+            if tool and count == prior_calls + 1:
+                return handler.reply(tool_response(count, arguments={"command": shell}))
+            return handler.reply({"error": {"code": "rate_limit_exceeded"}}, 429, retry_after=1)
+
+        self.server.gateway_handler = reject
+        before = read_boundary(journal)
+        prompt = f"Ordinary fixture input {GATEWAY_KEY}"
+        if origin == "submit":
+            result = view.result(view.submit(prompt))
+            self.assertEqual((result["status"], result["event"]), ("committed", "input_received"))
+        else:
+            self.send_room(sender, f"@{origin} {prompt}", self.joined_room(sender))
+        _, rows = self.gateway_closed(target, before["seq"] + 1)
+        kind = "input_received" if origin == "submit" else "irc_admitted"
+        admission, = (row for row in rows if row["type"] == kind and
+                      (kind == "input_received" or row["data"].get("input")))
+        close, = (row for row in rows if row["type"] == "turn_failed")
+        self.assertEqual(close["data"]["class"], "provider")
+        if origin != "submit":
+            source, = admission["data"]["sequences"]
+            original, = (row for row in rows if row["type"] == "irc_event_v2" and
+                         row["seq"] == source)
+            self.assertTrue(original["data"]["input"])
+            self.assertIn("Ordinary fixture input <redacted:secret>", original["data"]["text"])
+        requests = self.server.calls[prior_calls:]
+        self.assertEqual([path for path, _ in requests], [GATEWAY_PATH] * (2 + tool))
+        self.assertEqual(requests[-2][1]["input"], requests[-1][1]["input"])
+        if tool:
+            self.assertEqual(counter.read_text(), "effect\n")
+        failed_cut = read_boundary(journal)
+        if origin == "submit":
+            seq = admission["seq"]
+            self.assertEqual(seq, before["seq"] + 1)
+            wire_sha = digest(prompt)
+            inputs = [f"{initial}:{digest(lead[6])}\n",
+                      f"{seq}:{before['end']}:{before['sha256']}:{wire_sha}\n"]
+            query = dict(seq=seq, predecessor=before, wire_sha256=wire_sha)
+            lookup = self.public_display(journal, self.public_display_setup(journal, initial),
+                                         inputs, failed_cut, failed_direct=query)
+            self.assertEqual((lookup["type"], lookup["failed_seq"]),
+                             ("protected_failed_direct", close["seq"]))
+
+        self.server.gateway_handler = lambda handler, *_: handler.reply(
+            response(text="Independent fixture answer"))
+        if origin == "submit":
+            result = view.result(view.submit("Independent fixture input"))
+            self.assertEqual(result["status"], "committed")
+        else:
+            self.send_room(sender, f"@{origin} Independent fixture input",
+                           self.joined_room(sender))
+        self.gateway_closed(target, failed_cut["seq"] + 1)
+        cut = read_boundary(journal)
+        receipts = list(self.turn_receipts(journal))
+        failed = [receipt for receipt in receipts if receipt["outcome"] == "turn_failed"]
+        self.assertEqual(len(failed), 1, "provider close lacks an adjacent protected receipt")
+        receipt, = failed
+        self.assertEqual((receipt["close"]["seq"], receipt["turn"], receipt["start"]),
+                         (close["seq"], close["data"]["turn_id"], admission["seq"]))
+        self.assertEqual(receipt["input"]["seq"], admission["seq"])
+        self.assertEqual(receipt["input"]["source"], "submit" if origin == "submit" else "irc")
+        self.assertEqual("request" in receipt["input"], origin == "submit")
+        self.assertEqual(self.protected(target, receipt["close"], anchor,
+                                        reader=self.display_reader)["type"], "coverage_hold")
+        page = self.protected(target, failed_cut, anchor, final=True, reader=self.display_reader)
+        self.assertEqual(page["type"], "protected_turns_page", page)
+        self.assertIsNone(page["final"])
+        proof, = (proof for proof in page["proofs"] if proof.get("outcome") == "turn_failed")
+        self.assertEqual(proof["receipt"]["seq"], close["seq"] + 1)
+        self.assertEqual(proof["input"], receipt["input"])
+        expected = ["Tool started", "Tool finished"] if tool else []
+        if origin == "submit":
+            expected.insert(0, "Ordinary fixture input <redacted:secret>")
+        item_ids = {item["id"] for item in proof["items"]}
+        self.assertEqual([row["text"] for row in page["rows"] if row["id"] in item_ids], expected)
+        newest = self.protected(target, cut, anchor, final=True, reader=self.display_reader)
+        self.assertEqual(newest["type"], "protected_turns_page", newest)
+        self.assertEqual(newest["rows"][-1]["text"], "Independent fixture answer")
+        older = self.protected(target, cut, anchor, before=newest["proofs"][-1]["start"],
+                               reader=self.display_reader)
+        self.assertEqual(older["type"], "protected_turns_page", older)
+        self.assertEqual(older["proofs"], page["proofs"])
+        self.assertEqual([(row["id"], row["text"]) for row in older["rows"]],
+                         [(row["id"], row["text"]) for row in page["rows"]])
+        self.assertEqual(self.role_snapshot(target, cut, anchor)["type"], "coverage_hold")
+        self.release_team(lead, peer)
+        if origin == "submit":
+            stopped, sealed, prepared, _ = self.seal(lead)
+            self.assertTrue(prepared["direct_covered"])
+            stopped_page = self.protected(stopped, sealed, anchor, sealed=sealed,
+                                          final=True, reader=self.display_reader)
+            self.assertEqual(stopped_page["type"], "protected_turns_page", stopped_page)
+            self.assertEqual(stopped_page["proofs"], newest["proofs"])
+            paths = (journal.parent, journal.with_name("lock"), journal)
+            identities = ":".join(str(value) for path in paths
+                                  for value in (path.stat().st_dev, path.stat().st_ino))
+            resume = (identities + ":{seq}:{end}:{sha256}".format(**sealed) +
+                      f":{initial}:{lead[5]}:{prepared['auth_revision']}")
+            restored, *_ = self.launch("lead", root=journal.parents[3],
+                                       resume=(journal.parent.name, resume),
+                                       auth_dir=self.auth, environment=self.environment,
+                                       goal_policy=True, fixed_primary=True)
+            self.assertEqual(self.watermark(restored.states[-1]), sealed)
+            self.assertEqual(len(self.server.calls), prior_calls + 3 + tool)
+
+    def test_protected_provider_failure_after_lead_submit(self):
+        self.assert_protected_provider_failure("submit")
+
+    def test_protected_provider_failure_after_lead_room_input(self):
+        self.assert_protected_provider_failure("lead")
+
+    def test_protected_provider_failure_after_startup_room_input(self):
+        self.assert_protected_provider_failure("peer")
 
     @staticmethod
     def send_primary_selection(view, target, model, effort, revision):
@@ -6397,6 +6534,9 @@ if __name__ == "__main__":
         "test_gateway_does_not_reconnect_after_split_frame",
         "test_exact_fallback_then_gateway_and_covered_peer_cut",
         "test_fresh_direct_goal_after_settled_provider_failure",
+        "test_protected_provider_failure_after_lead_submit",
+        "test_protected_provider_failure_after_lead_room_input",
+        "test_protected_provider_failure_after_startup_room_input",
         "test_fresh_direct_preserves_future_timer_and_blocked_goal",
         "test_fresh_direct_preserves_recurring_timer_and_blocked_goal",
         "test_gateway_solo_v1_fresh_direct_after_settled_provider_failure",
