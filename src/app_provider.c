@@ -1134,6 +1134,11 @@ snag_app_tool_run(struct app_state *app, const struct snag_response_item *call,
         struct snag_buf report = {.max = 8192u};
         app->irc_tool_sends = topic || nick ? NULL : json_object();
         if (!topic && !nick && !app->irc_tool_sends) return -1;
+        /* Even a failed raw send may have queued an earlier chunk. */
+        if (app->managed_irc_v2 && app->ui.update_drain_access && app->irc_tool_sends &&
+            app->session.active_turn)
+            memcpy(app->irc_tool_queued_turn, app->session.active_turn_id,
+                sizeof(app->irc_tool_queued_turn));
         rc = snag_irc_send_route(app->irc, &route, true,
             topic    ? SNAG_IRC_TOPIC
             : nick   ? SNAG_IRC_NICK

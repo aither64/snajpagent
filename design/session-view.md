@@ -776,6 +776,12 @@ or an unconfirmed write without correlation keeps Update held for that
 owner. Update leaves the existing delivery path in place and never reissues
 the send.
 
+A Full Room tool send to the default Room, a numbered destination, or
+`all` can queue frames without a correlated receipt. The owner refuses
+`interrupt_update` for the rest of that active turn, including after a
+socket flush or Room echo. A natural close follows the regular settled
+readiness checks. Later turns use their own send evidence.
+
 A drain close releases the reservation and leaves any committed
 goal pauses in place. Subsequent goal resumption uses ordinary operator Resume.
 
