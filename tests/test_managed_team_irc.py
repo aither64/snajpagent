@@ -613,6 +613,63 @@ class ManagedTeamIRCTests(ManagedStartupTests):
                      if item.get("role") == "developer"]
         self.assertEqual(developer.count(GOAL_WORK_REMINDER), int(expected))
 
+    def test_managed_goal_work_reminder_stays_with_its_turn(self):
+        objective = "Verify the build configuration."
+        question = "What is the packaging status?"
+        solo = self.launch("solo", goal_policy=True, irc_v2=False, prompt=objective)
+        view, journal, _, _, _, request, _, provider = solo
+        self.enable_goal_policy(view)
+        asking, close_question = threading.Event(), threading.Event()
+        self.addCleanup(close_question.set)
+
+        def respond(handler, _body, sequence):
+            if sequence == 1:
+                reply = provider.function_body(sequence, "create", "create_goal", {
+                    "source": "current_request"})
+            elif sequence == 2:
+                reply = provider.function_body(sequence, "status", "timer", {
+                    "text": question, "delay_ms": 1})
+            elif sequence == 5:
+                reply = provider.function_body(sequence, "complete", "update_goal", {
+                    "action": "complete"})
+            else:
+                if sequence == 4:
+                    asking.set()
+                    if not close_question.wait(5):
+                        return
+                reply = provider.response_body(sequence, "Fixture response.")
+            provider.reply(handler, reply.encode(), close_header=True)
+
+        provider.runtime_handler = respond
+        self.assertEqual(view.result(view.submit(objective, request=request))["status"], "committed")
+        self.assertTrue(asking.wait(5))
+        try:
+            current = view.until("state", lambda message: message["state"]["active"] and
+                                 message["state"]["active_goal_count"] == 1)["state"]
+            goal, = view.goal_page(view.goal_scope(current))["goals"]
+            self.assertEqual((goal["status"], goal["turns"]), ("active", 0))
+        finally:
+            close_question.set()
+        final = view.until("state", lambda message: not message["state"]["active"] and
+                           not message["state"]["active_goal_count"] and
+                           message["state"]["goal_set_revision"] > current["goal_set_revision"]
+                           )["state"]
+        completed, = view.goal_page(view.goal_scope(final))["goals"]
+        self.assertEqual((completed["id"], completed["status"], completed["turns"]),
+                         (goal["id"], "completed", 1))
+        direct, after_create, _, unrelated, assigned, after_complete = [
+            observed["body"] for observed in provider.requests]
+        self.assertIn(question, json.dumps(unrelated["input"]))
+        self.assertIn(goal["id"], json.dumps(assigned["input"]))
+        events = read_events(journal)
+        self.assertEqual([row["data"]["input_kind"] for row in events
+                          if row["type"] == "turn_started"], ["direct", "timer", "goal"])
+        self.assert_managed_goal_work(direct, False)
+        self.assert_managed_goal_work(after_create, True)
+        self.assert_managed_goal_work(assigned, True)
+        self.assert_managed_goal_work(after_complete, False)
+        self.assert_managed_goal_work(unrelated, False)
+
     def assert_managed_goal_schema(self, body):
         create, = [tool for tool in body["tools"] if tool.get("name") == "create_goal"]
         rewrite, = [tool for tool in body["tools"] if tool.get("name") == "update_goal"]
@@ -1234,6 +1291,7 @@ if __name__ == "__main__":
         "test_managed_lead_goal_policy", "test_managed_goal_requires_original_unsteered_request",
         "test_managed_goal_amendment_keeps_original_wording", "test_solo_v1_goals_from_direct_requests",
         "test_managed_goal_does_not_duplicate_blocked_objective",
+        "test_managed_goal_work_reminder_stays_with_its_turn",
         "test_managed_goal_onboards_distinct_direct_before_delegation",
         "test_managed_goal_holds_after_prior_protection_loss",
         "test_managed_checkpoint_after_input_admission",

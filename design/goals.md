@@ -117,8 +117,8 @@ creation. A distinct authorized task can start while another goal is blocked.
 
 A lead can keep working while a teammate handles an assignment. When progress
 requires a decision or a result, the lead should identify what it needs and who
-can provide it. A reply can start a turn. A blocked goal stays blocked until the
-operator resumes it.
+can provide it. A teammate's reply can start a turn. A blocked managed goal stays
+blocked until the operator resumes it.
 
 ## Continuation and recovery
 

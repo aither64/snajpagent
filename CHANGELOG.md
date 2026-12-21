@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Managed leads now check for existing goals before proposing a new one. They
+  get a reminder to finish available work before blocking their current goal.
+
 - Preserve the protected conversation across a verified provider failure in
   a fixed-gateway managed Team. A later successful turn can carry that
   history through ordinary Prepare and Restore.
