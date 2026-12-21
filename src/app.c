@@ -143,6 +143,7 @@ static void refresh_protected_direct(struct app_state *);
 static int view_goal_field(struct app_state *);
 static int view_queue_read(struct app_state *);
 static int view_queue_mutate(struct app_state *);
+static int update_interrupt_action(struct app_state *, bool active_pump);
 #endif
 static int refresh_metrics(struct app_state *, bool);
 
@@ -963,6 +964,12 @@ bool
 snag_app_hold_lost_goal_lease(struct app_state *app)
 {
     if (managed_goal_turn_authorized(app)) return false;
+#if SNAJPAGENT_VM
+    if (app->update_interrupt_generation &&
+        (app->interrupt_requested == SNAG_INTERRUPT_CANCEL_PENDING ||
+            app->interrupt_requested == SNAG_INTERRUPT_CANCEL_CLOSED))
+        return true;
+#endif
     app->interrupt_requested = SNAG_INTERRUPT_REQUESTED;
     return true;
 }
@@ -6277,6 +6284,7 @@ poll_input(struct app_state *app, int timeout_ms, enum snag_term_action *action,
         *action != SNAG_TERM_GOAL_POLICY && *action != SNAG_TERM_GOAL_MUTATE &&
         *action != SNAG_TERM_GOAL_FIELD && *action != SNAG_TERM_SNAPSHOT_READY &&
         *action != SNAG_TERM_QUEUE_READ && *action != SNAG_TERM_QUEUE_MUTATE &&
+        *action != SNAG_TERM_UPDATE_INTERRUPT &&
         !app->managed_initial_sha256 && !app->shutdown_prepared &&
         !snag_app_update_resume_held(app) && *action != SNAG_TERM_RELEASE_UPDATE &&
         snag_app_save_resume_options(app, error, sizeof(error)) < 0) {
@@ -6311,10 +6319,11 @@ again:;
     if (service_pager(app) < 0 || service_attachment(app, app->pager != NULL) < 0) return -1;
     if (app->pager && timeout_ms > 25u) timeout_ms = 25u;
     if (snag_mcp_watching(app->mcp) && timeout_ms > 100u) timeout_ms = 100u;
-    bool stopping = snag_app_shutdown(app) || snag_app_hold_lost_goal_lease(app);
+    bool shutdown = snag_app_shutdown(app);
+    bool stopping = shutdown || snag_app_hold_lost_goal_lease(app);
     if (stopping || (app->interrupt_requested && !leaving)) {
         snag_app_audio_close(app);
-        if (stopping) app->interrupt_requested = SNAG_INTERRUPT_REQUESTED;
+        if (shutdown) app->interrupt_requested = SNAG_INTERRUPT_REQUESTED;
         return 2;
     }
     if (!leaving &&
@@ -6379,6 +6388,10 @@ again:;
         return 0;
     }
 #if SNAJPAGENT_VM
+    if (action == SNAG_TERM_UPDATE_INTERRUPT) {
+        free(line);
+        return update_interrupt_action(app, true);
+    }
     if (action == SNAG_TERM_GOAL_FIELD || action == SNAG_TERM_QUEUE_READ ||
         action == SNAG_TERM_QUEUE_MUTATE) {
         free(line);
@@ -6645,6 +6658,11 @@ interrupt_turn(struct app_state *app, const char *turn_id, const char *cause, bo
         !atomic_load(&pending_shutdown_signal) && app->session.cancel_requested &&
         app->session.active_turn && !strcmp(id, app->session.active_turn_id) &&
         !strcmp(origin, "user") && !strcmp(reason, "cancelled");
+#if SNAJPAGENT_VM
+    if ((!reentry || app->protected_turn.turn.unknown_process_outcome) &&
+        app->update_interrupt_generation)
+        app->update_interrupt_generation = 0u;
+#endif
     if (scoped) app->interrupt_requested = SNAG_INTERRUPT_REQUESTED;
     if (rc < 0) return -1;
     if (app->input_closed && !app->session.cancel_requested)
@@ -10257,6 +10275,9 @@ run_tracked_turn(struct app_state *app, const char *prompt, const struct snag_qu
         queued = &queued_copy;
     }
     if (!app->input_closed) app->interrupt_requested = SNAG_INTERRUPT_NONE;
+#if SNAJPAGENT_VM
+    app->update_interrupt_generation = 0u;
+#endif
     if (!app->input_received_ms) app->input_received_ms = snag_time_ms();
     app->ui.input_received_ms = 0u;
     /* A later command can grant a new turn, but cannot change this turn's lease. */
@@ -10412,6 +10433,11 @@ run_tracked_turn(struct app_state *app, const char *prompt, const struct snag_qu
     app->managed_goal_work_generation = previous_goal_generation;
     app->managed_scoped_goal_work = previous_scoped;
     if (app->interrupt_requested && !app->input_closed &&
+#if SNAJPAGENT_VM
+        !(app->update_interrupt_generation &&
+            (app->interrupt_requested == SNAG_INTERRUPT_CANCEL_PENDING ||
+                app->interrupt_requested == SNAG_INTERRUPT_CANCEL_CLOSED)) &&
+#endif
         snag_goals_status(&app->session) == SNAG_GOAL_ACTIVE) {
         char error[256] = {0};
         if (snag_app_goal_pause(app, "user", error, sizeof(error)) < 0) (void)app_error(app, error);
@@ -11196,11 +11222,15 @@ prepare_shutdown_prefix_covered(struct app_state *app, const struct snag_wire_se
     const struct snag_session *session = &app->session;
     struct managed_resume resume = {
         .cut = {.seq = session->next_seq - 1u, .end = (uint64_t)session->log_end},
-        .initial_seq = app->managed_original_input_sequence,
     };
     memcpy(resume.cut.sha256, session->prev_sha256, sizeof(resume.cut.sha256));
-    memcpy(resume.initial_request, app->managed_original_input_request,
-        sizeof(resume.initial_request));
+    /* A Startup peer's first later Submit is a regular v4 request. It is
+     * never the initial lead request reserved by the restore validator. */
+    if (!app->ui.managed_peer_startup) {
+        resume.initial_seq = app->managed_original_input_sequence;
+        memcpy(resume.initial_request, app->managed_original_input_request,
+            sizeof(resume.initial_request));
+    }
 
     if (managed_typed_resume_lane(app)) {
         bool rows = json_object_get(session->fork, "rows") != NULL;
@@ -11330,6 +11360,143 @@ snapshot_ready_covered(const struct app_state *app)
         app->protected_turn.covered_turns == app->session.turn_count;
 }
 
+static bool
+snapshot_ready_room(const struct app_state *app)
+{
+#if defined(__linux__)
+    if (app->managed_irc_v2)
+        return snag_irc_custody_run_current(app->irc_custody, app->irc) &&
+            snag_irc_custody_live(app->irc_custody, app->irc);
+#else
+    (void)app;
+#endif
+    return true;
+}
+
+static bool
+update_interrupt_sources_current(struct app_state *app)
+{
+    return snag_app_typed_subscription(app) ? managed_typed_subscription_current(app) :
+        managed_gateway_key_current(snag_config_provider(app->config, app->config->provider));
+}
+
+static int
+update_interrupt_action(struct app_state *app, bool active_pump)
+{
+    struct snag_ui *ui = &app->ui;
+    const struct snag_session *session = &app->session;
+    const struct snag_protected_turn *proof = &app->protected_turn.turn;
+    json_t *request = ui->frontend_message;
+    const char *turn = snag_json_string(request, "turn_id");
+    const char *current = session->active_turn ? session->active_turn_id : "";
+    uint64_t generation, revision;
+    const char *refusal = NULL;
+    bool cancel = false;
+    json_t *result = NULL;
+    if (!turn || strcmp(turn, current) ||
+        strcmp(snag_json_string(request, "session"), session->id) ||
+        strcmp(snag_json_string(request, "instance"), ui->view_instance) ||
+        snag_json_integer_u64(request, "generation", &generation) < 0 || !generation ||
+        snag_json_integer_u64(request, "goal_set_revision", &revision) < 0 ||
+        revision != ui->goal_set_revision || (!*turn && !snag_ui_active_goal_count(session))) {
+        refusal = "update interruption target changed";
+    } else if (app->shutdown_prepared || app->input_closed || app->interrupt_requested ||
+        app->automatic_work_held || app->managed_startup_held || app->managed_startup_dispatch ||
+        app->managed_initial_sha256 ||
+        app->recovery_wait || app->control_requested || app->applying_controls ||
+        app->model_switch_requested || app->steering_requested || app->yield_requested ||
+        app->pager || app->attaching || app->transfer || app->transfer_waiting ||
+        app->queue_edit_id[0] || app->draft_content || session->pending_log ||
+        session->snapshot_read_only || session->delete_requested ||
+        session->append_rollback_pending || session->pending_input || session->pending_controls ||
+        session->started_controls || session->pending_steering_count ||
+        session->active_compact_id[0] || session->cancel_requested || session->policy_stopped ||
+        session->last_turn_failed || session->pending_queue_count || session->timer_id[0] ||
+        json_object_size(session->timers) || json_array_size(session->download_queue) ||
+        app->irc_urgent.len || app->irc_background.len || app->irc_background_refs.len ||
+        snag_app_irc_private_busy(app) || snag_tools_pinned_busy() ||
+        snag_app_goal_policy_pending(app) || !snapshot_ready_room(app) ||
+        !app->protected_turn.enabled || app->managed_subscription_protection_failed ||
+        proof->unknown_process_outcome ||
+        (session->active_turn
+            ? !active_pump || !proof->sampled || strcmp(proof->turn, current) ||
+                (!app->provider_active && !app->protected_turn.checked_dispatches) ||
+                app->protected_turn.covered_turns + 1u != session->turn_count
+            : app->provider_active || app->provider_request_ready || app->tool_waiting ||
+                app->tool_active || session->pending_call_count || session->process_count ||
+                !snapshot_ready_covered(app)) ||
+        !update_interrupt_sources_current(app)) {
+        refusal = "update interruption is not eligible";
+    } else {
+        result = json_copy(request);
+        if (!result ||
+            json_object_set_new(result, "type", json_string("update_interrupt_accepted")) < 0) {
+            refusal = "update interruption unavailable";
+        } else if (atomic_load(&pending_shutdown_signal) || snag_ui_leaving(ui) ||
+            snag_ui_interrupt_pending(ui) || snag_ui_yield_pending(ui) ||
+            generation != snag_ui_update_drain_generation(ui)) {
+            refusal = "update interruption reservation or owner changed";
+        } else {
+            /* The owner pump admits the exact scope at the lease check. A
+             * disconnect or lost acknowledgement cannot undo durable intent. */
+            char error[256] = {0};
+            app->update_interrupt_generation = generation;
+            app->update_interrupt_verified.next_seq = 0u;
+            if (snag_app_goal_pause(app, "turn_stopped", error, sizeof(error)) < 0 ||
+                snag_ui_active_goal_count(session)) {
+                refusal = "update goal pause did not complete";
+            } else if (*turn) {
+                struct snag_app_admission admission = {0};
+                (void)commit_event_with_request(app, "turn_cancel_requested",
+                    json_pack("{s:s}", "turn_id", turn), NULL, 0u, &admission,
+                    error, sizeof(error));
+                cancel = admission.committed;
+                if (!cancel) refusal = "update cancellation did not commit";
+            }
+            if (cancel) app->interrupt_requested = SNAG_INTERRUPT_CANCEL_PENDING;
+        }
+    }
+    if (refusal) {
+        json_decref(result);
+        result = json_pack("{s:s,s:s}", "type", "error", "message", refusal);
+    }
+    int rc = result ? snag_ui_view_read_result(ui, result) : -1;
+    json_decref(result);
+    ui->input_received_ms = 0u;
+    return cancel ? 2 : rc;
+}
+
+static bool
+update_interrupt_prefix_covered(struct app_state *app)
+{
+    const struct snag_session *session = &app->session;
+    struct snag_journal_cursor *verified = &app->update_interrupt_verified;
+    snag_file_info before, named;
+    if (snag_fstat(session->log_fd, &before) < 0 ||
+        snag_lstat_at(session->dir_fd, "journal.bin", &named) < 0 ||
+        !snag_file_unchanged(&before, &named) || before.st_size != session->log_end)
+        return false;
+    if (verified->next_seq == session->next_seq && verified->offset == session->log_end &&
+        !strcmp(verified->prev_sha256, session->prev_sha256) &&
+        snag_file_unchanged(&app->update_interrupt_journal, &before))
+        return true;
+    const struct snag_wire_secrets *chat_masks = NULL;
+    if (snag_app_typed_subscription(app)) {
+        uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
+        chat_masks = snag_app_managed_chat_secrets(app, deadline);
+        if (!chat_masks) return false;
+    }
+    if (!prepare_shutdown_prefix_covered(app, chat_masks) ||
+        snag_lstat_at(session->dir_fd, "journal.bin", &named) < 0 ||
+        !snag_file_unchanged(&before, &named))
+        return false;
+    app->update_interrupt_journal = before;
+    verified->next_seq = session->next_seq;
+    verified->offset = session->log_end;
+    memcpy(verified->prev_sha256, session->prev_sha256, sizeof(verified->prev_sha256));
+    return true;
+}
+
 static const char *
 snapshot_ready_refusal(struct app_state *app)
 {
@@ -11339,12 +11506,16 @@ snapshot_ready_refusal(struct app_state *app)
     const json_t *bound = json_object_get(request, "watermark");
     const json_t *goals = json_object_get(request, "goal_set_revision");
     const char *hash = snag_json_string(bound, "sha256");
+    uint64_t generation = snag_ui_update_drain_generation(ui);
+    bool update_interrupted = generation && generation == app->update_interrupt_generation;
     if (!app->managed_owner || !ui->snapshot_ready_access || app->managed_initial_sha256 ||
         !ui->submit_direct || !snag_app_model_enabled(app) || app->shutdown_prepared ||
         (goals && (!session->goal_work_enabled ||
             ui->goal_policy.phase == SNAG_GOAL_POLICY_ABSENT)))
         return "unavailable";
-    if (!owner_idle(app, false) || app->interrupt_requested || app->recovery_wait ||
+    if (!owner_idle(app, false) || (app->interrupt_requested &&
+            !(update_interrupted && app->interrupt_requested == SNAG_INTERRUPT_CANCEL_CLOSED)) ||
+        app->recovery_wait ||
         app->managed_startup_held || app->managed_startup_dispatch ||
         snag_app_update_resume_held(app) || snag_app_goal_policy_pending(app) ||
         atomic_load(&pending_shutdown_signal) || session->cancel_requested ||
@@ -11359,12 +11530,7 @@ snapshot_ready_refusal(struct app_state *app)
             (app->irc_background_refs.len || app->irc_summary ||
                 json_array_size(session->download_queue) || snag_tools_pinned_busy())))
         return "busy";
-#if defined(__linux__)
-    if (app->managed_irc_v2 &&
-        (!snag_irc_custody_run_current(app->irc_custody, app->irc) ||
-            !snag_irc_custody_live(app->irc_custody, app->irc)))
-        return "unavailable";
-#endif
+    if (!snapshot_ready_room(app)) return "unavailable";
     if ((app->managed_irc_v2 || app->managed_resume || snag_ui_update_draining(ui)) &&
         (!snapshot_ready_covered(app) || app->protected_turn.turn.compact[0] ||
             !prepare_shutdown_binary_settled(session)))
@@ -11377,6 +11543,13 @@ snapshot_ready_refusal(struct app_state *app)
         (goals && (!json_object_size(session->goals) ||
             (uint64_t)json_integer_value(goals) != ui->goal_set_revision)))
         return "conflict";
+    if (update_interrupted && (!update_interrupt_sources_current(app) ||
+            !update_interrupt_prefix_covered(app) || !update_interrupt_sources_current(app) ||
+            !snapshot_ready_room(app) ||
+            atomic_load(&pending_shutdown_signal) || snag_ui_leaving(ui) ||
+            snag_ui_interrupt_pending(ui) || generation != snag_ui_update_drain_generation(ui) ||
+            !prepare_shutdown_binary_settled(session)))
+        return "unavailable";
     return NULL;
 }
 
@@ -12839,6 +13012,12 @@ interactive_loop(struct app_state *app, const char *initial)
                 if (rc < 0) goto ui_failed;
                 continue;
             }
+#if SNAJPAGENT_VM
+            if (action == SNAG_TERM_UPDATE_INTERRUPT) {
+                if (update_interrupt_action(app, false) < 0) goto ui_failed;
+                continue;
+            }
+#endif
             if (snag_app_update_resume_held(app) && action != SNAG_TERM_EXIT &&
                 action != SNAG_TERM_GOAL_POLICY && action != SNAG_TERM_GOAL_FIELD &&
                 action != SNAG_TERM_QUEUE_READ) {

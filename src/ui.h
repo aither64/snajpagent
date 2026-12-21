@@ -220,6 +220,7 @@ void snag_ui_managed_initial_pending(struct snag_ui *, bool pending);
 int snag_ui_view_admission_acquire(struct snag_ui *, uint64_t generation);
 void snag_ui_view_admission_release(struct snag_ui *);
 bool snag_ui_update_draining(const struct snag_ui *);
+uint64_t snag_ui_update_drain_generation(const struct snag_ui *);
 bool snag_ui_update_admit(struct snag_ui *);
 void snag_ui_update_admitted(struct snag_ui *);
 bool snag_ui_update_drain_released(struct snag_ui *);

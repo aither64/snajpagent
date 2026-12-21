@@ -7,6 +7,10 @@
 - Let managed teams recover from an early disconnect or a temporary rejection
   on their primary gateway without repeating completed tools.
 
+- With operator consent, a managed Update can pause active goals and interrupt
+  the current protected turn on its original owner. The owner must close the
+  turn, collect its commands and verify the journal before restart.
+
 - Keep pending calls on their current provider during overload or credit
   exhaustion. Set `[agent] max_turn_retries_overloaded` and
   `max_turn_retries_overlimit` independently. Both default to 0 (unlimited).
