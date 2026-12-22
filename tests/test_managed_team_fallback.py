@@ -3829,7 +3829,8 @@ operator_nick = operator_{name}
         self.assertTrue(all(row["seq"] < channel["seq"] for row in older_room["rows"]))
         self.assertNotIn("/fixture steering", json.dumps(public_room))
         strict = self.protected(lead, bound, {"initial": {"seq": initial, "id": lead[5]}})
-        self.assertEqual(strict["type"], "coverage_hold")
+        self.assertEqual(strict["type"], "protected_turns_page")
+        self.assertEqual(strict["page_watermark"], bound)
 
     def role_snapshot(self, owner, bound, anchor, *, setup=None, inputs=()):
         view, journal, *_ = owner

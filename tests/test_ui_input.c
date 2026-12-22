@@ -1712,9 +1712,11 @@ test_priority_yield_retains_its_captured_input(void)
     display.turn_generation = 18u;
     display.render.verbosity = 1u;
     struct snag_ui ui = {.runtime = &runtime, .frontend = true};
+    assert(snag_ui_yield_pending(&ui));
     enum snag_term_action action;
     char *text = NULL;
     assert(snag_ui_poll(&ui, 0, &action, &text) == 1);
+    assert(!snag_ui_yield_pending(&ui));
     assert(action == SNAG_TERM_SUBMIT && text && !strcmp(text, "/yield"));
     assert(ui.input_received_ms && ui.input_turn_generation == 17u);
     assert(ui.input_active && ui.input_verbosity == 3);
