@@ -3434,13 +3434,6 @@ to disable future automatic switches, or
 .B /fallback off save
 to save that default.
 .sp
-A provider policy rejection or an explicit refusal stops the affected turn.
-Snajpagent does not retry, rephrase, or send the refused request to a fallback.
-An account or model access denial can use the configured fallback once for the
-failed API call. A policy refusal on either model ends the turn.
-Overload and exhausted credit keep the current provider and model.
-Context-capacity errors stay on the selected model and enter staged compaction
-and context recovery.
 The next API call uses the primary model and context window, including tool-result
 continuations in the same turn and calls after resume.
 Automatic fallback preserves the primary checkpoint. If the fallback cannot read
@@ -3469,10 +3462,9 @@ Ctrl-C or
 .B /retry auto off
 stops the retry. Switching to fallback and waiting for it leave the ordinary
 turn retry budget intact. Resume starts on the primary with that budget.
-Other fallback errors follow normal recovery or policy-stop handling. A separate
-primary API call can fall back again in the same turn. Each selected provider uses its
-configured credentials and access rules. Sessions using this feature require
-a binary with per-call fallback support for replay and resume.
+A separate primary API call can fall back again in the same turn. Each selected
+provider uses its configured credentials and access rules. Sessions using this
+feature require a binary with per-call fallback support for replay and resume.
 .TP
 .BR /fast " [on|ultra|off|status]"
 Show or set the requested service tier.
