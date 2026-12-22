@@ -925,11 +925,9 @@ append_summary(struct snag_buf *out, const struct patch_set *set)
 }
 
 static int
-workdir_valid(
-    const char *workdir, size_t len, const char *session_cwd, char *error, size_t error_size)
+workdir_valid(const char *workdir, size_t len, char *error, size_t error_size)
 {
     snag_file_info st;
-    (void)session_cwd;
     if (!len || len > SNAG_PATH_MAX_BYTES || !snag_path_root_len(workdir) ||
         !snag_utf8_valid((const unsigned char *)workdir, len, true) ||
         snag_stat(workdir, &st) < 0 || !S_ISDIR(st.st_mode)) {
@@ -981,7 +979,7 @@ snag_tools_apply_patch(const struct snag_response_item *call, const char *sessio
         }
         workdir = owned_workdir;
     }
-    if (workdir_valid(workdir, strlen(workdir), session_cwd, error, error_size) < 0) {
+    if (workdir_valid(workdir, strlen(workdir), error, error_size) < 0) {
         if (snag_buf_printf(&summary, "Patch rejected: %s.\n", error) < 0) goto out;
         goto result;
     }

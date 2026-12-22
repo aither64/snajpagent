@@ -62,7 +62,7 @@ int snag_tools_document(const struct snag_response_item *, struct snag_session *
     void *, snag_wake_fd, json_t **);
 typedef int (*snag_video_audio_fn)(void *, const json_t *, uint64_t, uint64_t, json_t **);
 int snag_tools_video(const struct snag_response_item *, struct snag_session *, snag_tool_pump_fn,
-    void *, snag_wake_fd, snag_video_audio_fn, json_t **);
+    void *, snag_video_audio_fn, json_t **);
 struct snag_image_crop;
 int snag_image_prepare(struct snag_session *, const char *, uint32_t,
     const struct snag_image_crop *, snag_tool_pump_fn, void *, json_t **, char *, size_t);

@@ -445,7 +445,7 @@ mismatch:
 }
 
 int
-snag_instructions_worknote(const char *cwd, char **note, char *error, size_t error_size)
+snag_instructions_worknote(const char *cwd, char **note)
 {
     struct snag_instruction_set probe = {0};
     char *canonical_cwd = NULL;
@@ -455,8 +455,6 @@ snag_instructions_worknote(const char *cwd, char **note, char *error, size_t err
     char scratch[256];
     int rc = -1;
 
-    (void)error;
-    (void)error_size;
     *note = NULL;
     /* Fail-soft by design: absence, invalid candidates and an unavailable global root all read
      * as "no note"; only allocation failure reports -1, and the caller treats it as no note. */

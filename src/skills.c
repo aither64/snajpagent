@@ -1145,11 +1145,10 @@ snag_skill_snapshot(const json_t *entry, char *error, size_t size)
 
 json_t *
 snag_skills_activate(const json_t *catalog, const char *id, const char *arguments,
-    bool explicit_selection, char *error, size_t size)
+    char *error, size_t size)
 {
     const json_t *entry = snag_skills_resolve(catalog, id, error, size);
     if (!entry) return NULL;
-    (void)explicit_selection; /* Vendor invocation preferences remain metadata. */
     json_t *skill = snag_skill_snapshot(entry, error, size);
     if (!skill) return NULL;
     json_t *result = snag_skill_invocation(skill, arguments, error, size);

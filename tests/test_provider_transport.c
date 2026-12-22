@@ -6943,7 +6943,7 @@ test_audio_transport(void)
         snprintf(endpoint, sizeof(endpoint), "http://127.0.0.1:%u/v1", server.port);
         assert(setenv("SNAJPAGENT_TEST_OPENAI_BASE", endpoint, 1) == 0);
         json_t *result = NULL;
-        assert(snag_tools_video(&call, &session, NULL, &fixture, SNAG_WAKE_INVALID,
+        assert(snag_tools_video(&call, &session, NULL, &fixture,
                    fixture_video_transcribe, &result) == 0);
         if (strcmp(snag_json_string(result, "status"), "succeeded"))
             fprintf(stderr, "video audio: %s\n", snag_json_string(result, "model_text"));

@@ -160,25 +160,25 @@ main(void)
 
     /* The work note: workspace first, then the global root; one note; fail-soft; no cap slot. */
     char *note = NULL;
-    assert(snag_instructions_worknote(leaf, &note, error, sizeof(error)) == 0);
+    assert(snag_instructions_worknote(leaf, &note) == 0);
     assert(note == NULL); /* absent everywhere */
-    assert(snag_instructions_worknote("", &note, error, sizeof(error)) == 0);
+    assert(snag_instructions_worknote("", &note) == 0);
     assert(note == NULL);
     assert(snprintf(path, sizeof(path), "%s/WORKNOTE.md", config) > 0);
     write_file(path, "global note\n");
-    assert(snag_instructions_worknote(leaf, &note, error, sizeof(error)) == 0);
+    assert(snag_instructions_worknote(leaf, &note) == 0);
     assert(note && strcmp(note, path) == 0); /* global-root fallback */
     free(note);
     note = NULL;
     assert(snprintf(path, sizeof(path), "%s/WORKNOTE.md", leaf) > 0);
     write_file(path, "workspace note\n");
-    assert(snag_instructions_worknote(leaf, &note, error, sizeof(error)) == 0);
+    assert(snag_instructions_worknote(leaf, &note) == 0);
     assert(note && strcmp(note, path) == 0); /* workspace wins */
     free(note);
     note = NULL;
     assert(unlink(path) == 0);
     assert(symlink("AGENTS.md", path) == 0);
-    assert(snag_instructions_worknote(leaf, &note, error, sizeof(error)) == 0);
+    assert(snag_instructions_worknote(leaf, &note) == 0);
     assert(note && strstr(note, "/snajpagent/WORKNOTE.md") != NULL); /* invalid candidate skipped */
     free(note);
     note = NULL;
@@ -199,7 +199,7 @@ main(void)
     assert(set.count == 16u); /* the work note is separate from discovered instructions */
     assert(snprintf(path, sizeof(path), "%s/WORKNOTE.md", deep) > 0);
     write_file(path, "deep note\n");
-    assert(snag_instructions_worknote(deep, &note, error, sizeof(error)) == 0);
+    assert(snag_instructions_worknote(deep, &note) == 0);
     assert(note && strcmp(note, path) == 0);
     free(note);
     note = NULL;
@@ -211,7 +211,7 @@ main(void)
     assert(snprintf(deep, sizeof(deep), "%s", level) > 0);
     assert(snag_instructions_discover(&set, deep, error, sizeof(error)) == 0);
     assert(set.count == 17u); /* discovery has no instruction-count ceiling */
-    assert(snag_instructions_worknote(deep, &note, error, sizeof(error)) == 0);
+    assert(snag_instructions_worknote(deep, &note) == 0);
     assert(note && strstr(note, "/snajpagent/WORKNOTE.md") != NULL);
     free(note);
     note = NULL;

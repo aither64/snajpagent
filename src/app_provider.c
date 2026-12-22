@@ -772,7 +772,7 @@ snag_app_tool_run(struct app_state *app, const struct snag_response_item *call,
                     snag_ui_wake_fd(&app->ui), result);
             else if (!strcmp(call->name, "view_video"))
                 rc = snag_tools_video(call, &app->session, snag_app_active_input_pump, app,
-                    snag_ui_wake_fd(&app->ui), video_transcribe, result);
+                    video_transcribe, result);
             else if (!strcmp(call->name, "view_image"))
                 rc = snag_tools_image(call, &app->session, snag_app_active_input_pump, app, result);
             else

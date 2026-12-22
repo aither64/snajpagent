@@ -21,7 +21,7 @@ const json_t *snag_skills_resolve(const json_t *catalog, const char *id,
 json_t *snag_skills_list(const json_t *catalog, const char *query, size_t offset,
     size_t limit);
 json_t *snag_skills_activate(const json_t *catalog, const char *id,
-    const char *arguments, bool explicit_selection, char *error, size_t size);
+    const char *arguments, char *error, size_t size);
 json_t *snag_skills_settings_load(const char *dotdir, char *error, size_t size);
 int snag_skills_settings_save(const char *, const json_t *, char *, size_t);
 json_t *snag_skills_manage(const char *dotdir, const char *action, const char *target,

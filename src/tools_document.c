@@ -37,12 +37,11 @@ image_part(int fd, json_t *parts, const struct snag_buf *image, char *error, siz
 
 static int
 pdf_pages(struct snag_session *session, const char *path, uint64_t first, uint64_t last,
-    json_t *parts, snag_tool_pump_fn pump, void *opaque, snag_wake_fd wake, uint64_t page_offset,
+    json_t *parts, snag_tool_pump_fn pump, void *opaque, uint64_t page_offset,
     const char *page_kind, char *error, size_t size)
 {
     struct snag_pdf *pdf = NULL;
     unsigned int count = 0;
-    (void)wake;
     int rc = snag_pdf_open(path, pump, opaque, &pdf, &count, error, size);
     if (rc) return rc;
     if (page_kind && (first != 1u || last != count)) {
@@ -229,7 +228,7 @@ snag_tools_document(const struct snag_response_item *call, struct snag_session *
             strcpy(error, "Select at most four PDF pages per call");
             goto out;
         }
-        rc = pdf_pages(session, retained, first, last, parts, pump, opaque, wake, 0u, NULL, error,
+        rc = pdf_pages(session, retained, first, last, parts, pump, opaque, 0u, NULL, error,
             sizeof(error));
     } else if (!strncmp(mime, "text/", 5u)) {
         if (last - first >= 200u) {
@@ -287,7 +286,7 @@ snag_tools_document(const struct snag_response_item *call, struct snag_session *
                 rc = -1;
             }
             if (!rc)
-                rc = pdf_pages(session, prepared, 1u, last - first + 1u, parts, pump, opaque, wake,
+                rc = pdf_pages(session, prepared, 1u, last - first + 1u, parts, pump, opaque,
                     first - 1u, kind, error, sizeof(error));
             free(dir);
             free(prepared);
@@ -325,8 +324,7 @@ out:
 
 int
 snag_tools_video(const struct snag_response_item *call, struct snag_session *session,
-    snag_tool_pump_fn pump, void *opaque, snag_wake_fd wake, snag_video_audio_fn audio,
-    json_t **result)
+    snag_tool_pump_fn pump, void *opaque, snag_video_audio_fn audio, json_t **result)
 {
     const char *path = snag_json_string(call->arguments, "path");
     uint64_t start = 0, end = 0, frames = 0;
@@ -337,7 +335,6 @@ snag_tools_video(const struct snag_response_item *call, struct snag_session *ses
     struct snag_av_video_info info = {0};
     int rc = -1;
     *result = NULL;
-    (void)wake;
     if (!snag_json_arg_keys(
             call->arguments, "path", "start_s end_s frames", error, sizeof(error)) ||
         !snag_json_arg_text(

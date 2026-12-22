@@ -1739,7 +1739,6 @@ append_worknote(struct context_builder *builder, const char *cwd)
 {
     struct snag_buf message = {0};
     snag_file_info st;
-    char error[256];
     char *note = NULL;
     char *text = NULL;
     size_t want = 0u;
@@ -1750,7 +1749,7 @@ append_worknote(struct context_builder *builder, const char *cwd)
     int fd = -1;
     int rc = 0;
 
-    if (snag_instructions_worknote(cwd, &note, error, sizeof(error)) < 0 || !note)
+    if (snag_instructions_worknote(cwd, &note) < 0 || !note)
         return append_host_input(builder->request_input, "Local work note: unavailable.");
     fd = snag_open_read(note, false);
     if (fd < 0) goto out;
@@ -2944,9 +2943,8 @@ image_tool_schema(void)
 }
 
 static json_t *
-tool_schemas(bool networked,
-    const struct snag_config *config, const struct snag_session *session, const char *provider_name,
-    bool read_only)
+tool_schemas(const struct snag_config *config, const struct snag_session *session,
+    const char *provider_name)
 {
     json_t *tools = json_array();
     const char *search_type =
@@ -2956,9 +2954,6 @@ tool_schemas(bool networked,
 
     /* Runtime state affects execution, not catalog visibility. Operator
      * configuration can disable a capability entirely. */
-    (void)networked;
-    (void)read_only;
-
     if (!tools) return NULL;
     if (json_array_append_new(tools, image_tool_schema()) < 0 ||
         json_array_append_new(tools,
@@ -3466,8 +3461,7 @@ json_t *
 snag_context_tool_catalog(const struct snag_config *config, const struct snag_session *session,
     const char *provider, const json_t *mcp_tools)
 {
-    json_t *tools = tool_schemas(false, config, session,
-        provider, session->active_read_only);
+    json_t *tools = tool_schemas(config, session, provider);
     if (tools && mcp_tools && json_array_extend(tools, (json_t *)mcp_tools) < 0) {
         json_decref(tools);
         tools = NULL;
@@ -3481,8 +3475,7 @@ snag_context_native_compact_parameters(json_t *request, const struct snag_config
     const char *effort, const json_t *mcp_tools)
 {
     if (!request || !config || !session || !provider || !effort) return snag_errno(EINVAL);
-    json_t *tools = tool_schemas(false, config, session,
-        provider->name, session->active_read_only);
+    json_t *tools = tool_schemas(config, session, provider->name);
     int rc = -1;
     if (!tools || (mcp_tools && json_array_extend(tools, (json_t *)mcp_tools) < 0) ||
         json_object_set(request, "tools", tools) < 0 ||
@@ -4536,8 +4529,7 @@ snag_context_build(struct snag_session *session, const char *model, const char *
     if (freeze_host_context(&builder, controller_start, projection) < 0) goto out;
     const char *provider_name =
         session->active_turn ? session->active_turn_provider : session->default_provider;
-    builder.tools = tool_schemas(builder.networked, config, session,
-        provider_name, session->active_read_only);
+    builder.tools = tool_schemas(config, session, provider_name);
     if (control && control->mcp_tools && builder.tools &&
         json_array_extend(builder.tools, (json_t *)control->mcp_tools) < 0) goto out;
     if (builder.deferred_irc_seq && projection->irc_seq >= builder.deferred_irc_seq)

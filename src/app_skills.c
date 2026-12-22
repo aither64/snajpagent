@@ -169,11 +169,10 @@ same_goals(const json_t *a, const json_t *b)
 }
 
 static json_t *
-activate(struct app_state *app, const char *id, const char *arguments, bool explicit_selection,
-    char *error, size_t size)
+activate(struct app_state *app, const char *id, const char *arguments, char *error, size_t size)
 {
     json_t *skill = snag_skills_activate(app->session.skills_catalog, id, arguments,
-        explicit_selection, error, size);
+        error, size);
     if (!skill) return NULL;
     bool query = app->session.active_read_only;
     bool independent = snag_goal_scope_active(&app->session);
@@ -311,7 +310,7 @@ snag_app_skills_begin(struct app_state *app, const char *prompt, bool continuing
         if (!id) return -1;
         memcpy(id, start, length);
         id[length] = '\0';
-        json_t *skill = activate(app, id, arguments, true, error, size);
+        json_t *skill = activate(app, id, arguments, error, size);
         free(id);
         if (!skill) return 1;
         json_decref(skill);
@@ -339,7 +338,7 @@ snag_app_skills_begin(struct app_state *app, const char *prompt, bool continuing
         if (start == i) continue;
         const char *id = prompt_skill(app->session.skills_catalog, prompt + start, i - start);
         if (!id) continue;
-        json_t *skill = activate(app, id, "", true, error, size);
+        json_t *skill = activate(app, id, "", error, size);
         if (!skill) return 1;
         json_decref(skill);
     }
@@ -414,7 +413,7 @@ snag_app_skills_tool(struct app_state *app, const struct snag_response_item *cal
         const json_t *entry = snag_skills_resolve(app->session.skills_catalog, id, error, size);
         if (entry) *result = snag_skill_snapshot(entry, error, size);
     } else if (!strcmp(action, "activate") && id) {
-        json_t *binding = activate(app, id, arguments, false, error, size);
+        json_t *binding = activate(app, id, arguments, error, size);
         *result = binding ? json_copy(binding) : NULL;
         json_decref(binding);
         /* The current-state projection supplies the pinned instructions once.

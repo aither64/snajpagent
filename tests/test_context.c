@@ -4346,7 +4346,7 @@ test_document_conversion(void)
         call.arguments =
             json_pack("{s:s,s:i,s:i,s:i}", "path", video, "start_s", 0, "end_s", 2, "frames", 2);
         assert(
-            snag_tools_video(&call, &session, NULL, NULL, SNAG_WAKE_INVALID, NULL, &result) == 0);
+            snag_tools_video(&call, &session, NULL, NULL, NULL, &result) == 0);
         if (strcmp(snag_json_string(result, "status"), "succeeded"))
             fprintf(stderr, "video: %s\n", snag_json_string(result, "model_text"));
         assert(!strcmp(snag_json_string(result, "status"), "succeeded"));
@@ -4362,7 +4362,7 @@ test_document_conversion(void)
         for (size_t i = 0; i < sizeof(bad_video) / sizeof(bad_video[0]); ++i) {
             call.arguments = json_loadb(bad_video[i], strlen(bad_video[i]), 0, NULL);
             assert(snag_tools_video(
-                       &call, &session, NULL, NULL, SNAG_WAKE_INVALID, NULL, &result) == 0);
+                       &call, &session, NULL, NULL, NULL, &result) == 0);
             assert(!strcmp(snag_json_string(result, "status"), "failed"));
             json_decref(result);
             json_decref(call.arguments);
@@ -4372,7 +4372,7 @@ test_document_conversion(void)
             if (variant)
                 assert(json_object_set_new(call.arguments, "frames", json_integer(2)) == 0);
             assert(snag_tools_video(
-                       &call, &session, NULL, NULL, SNAG_WAKE_INVALID, NULL, &result) == 0);
+                       &call, &session, NULL, NULL, NULL, &result) == 0);
             assert(!strcmp(snag_json_string(result, "status"), "succeeded"));
             json_decref(result);
             json_decref(call.arguments);
@@ -4386,7 +4386,7 @@ test_document_conversion(void)
         call.arguments =
             json_pack("{s:s,s:i,s:i,s:i}", "path", rotated, "start_s", 0, "end_s", 2, "frames", 1);
         assert(
-            snag_tools_video(&call, &session, NULL, NULL, SNAG_WAKE_INVALID, NULL, &result) == 0);
+            snag_tools_video(&call, &session, NULL, NULL, NULL, &result) == 0);
         assert(!strcmp(snag_json_string(result, "status"), "succeeded"));
         parts = json_object_get(result, "content");
         const json_t *rendered = json_object_get(json_array_get(parts, 3u), "asset");
@@ -4407,7 +4407,7 @@ test_document_conversion(void)
         call.arguments =
             json_pack("{s:s,s:i,s:i,s:i}", "path", playlist, "start_s", 0, "end_s", 1, "frames", 1);
         assert(
-            snag_tools_video(&call, &session, NULL, NULL, SNAG_WAKE_INVALID, NULL, &result) == 0);
+            snag_tools_video(&call, &session, NULL, NULL, NULL, &result) == 0);
         assert(result && strcmp(snag_json_string(result, "status"), "succeeded") &&
                !json_object_get(result, "content") && snag_tool_result_valid(result) == 0);
         json_decref(result);
@@ -4425,7 +4425,7 @@ test_document_conversion(void)
             json_pack("{s:s,s:i,s:i,s:i}", "path", av, "start_s", 0, "end_s", 2, "frames", 1);
         for (int mode = 0; mode <= 2; ++mode) {
             struct video_audio_result state = {.mode = mode};
-            assert(snag_tools_video(&call, &session, NULL, &state, SNAG_WAKE_INVALID,
+            assert(snag_tools_video(&call, &session, NULL, &state,
                        video_audio_result, &result) == (mode == 2 ? 2 : 0));
             assert(state.calls == 1u && snag_tool_result_valid(result) == 0);
             assert(!strcmp(snag_json_string(result, "status"), mode == 2 ? "failed" : "succeeded"));

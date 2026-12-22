@@ -50,8 +50,8 @@ test_legacy_bindings(void)
         NULL, error, sizeof(error)));
     app.session.skills_catalog = snag_app_skills_catalog(&app, path, NULL, error, sizeof(error));
     assert(app.session.skills_catalog);
-    json_t *current = activate(&app, "sample", "first", true, error, sizeof(error));
-    json_t *other = activate(&app, "sample", "second", true, error, sizeof(error));
+    json_t *current = activate(&app, "sample", "first", error, sizeof(error));
+    json_t *other = activate(&app, "sample", "second", error, sizeof(error));
     assert(current && other);
     json_t *old = json_copy(current);
     assert(old);
@@ -68,12 +68,12 @@ test_legacy_bindings(void)
                 json_pack("{s:O}", "active", legacy), NULL, error, sizeof(error)));
             json_decref(legacy);
             if (reactivate) {
-                json_t *binding = activate(&app, "sample", "first", true, error, sizeof(error));
+                json_t *binding = activate(&app, "sample", "first", error, sizeof(error));
                 assert(binding && json_array_size(app.session.active_skills) == 2u);
                 assert(json_equal(json_array_get(app.session.active_skills, 0), other));
                 assert(json_equal(json_array_get(app.session.active_skills, 1), current));
                 json_t *saved = json_array_get(app.session.active_skills, 1);
-                json_t *reused = activate(&app, "sample", "first", true, error, sizeof(error));
+                json_t *reused = activate(&app, "sample", "first", error, sizeof(error));
                 assert(reused == saved);
                 json_decref(reused);
                 json_decref(binding);
@@ -90,17 +90,17 @@ test_legacy_bindings(void)
     assert(!snag_session_commit(&app.session, "goal_started",
         json_pack("{s:s,s:s}", "goal_id", goal_a, "prompt", "first goal"), NULL,
         error, sizeof(error)));
-    json_t *single = activate(&app, "sample", "multiple", true, error, sizeof(error));
+    json_t *single = activate(&app, "sample", "multiple", error, sizeof(error));
     assert(single && !strcmp(snag_json_string(single, "goal_id"), goal_a));
     json_decref(single);
     assert(!snag_session_commit(&app.session, "goal_started",
         json_pack("{s:s,s:s}", "goal_id", goal_b, "prompt", "second goal"), NULL,
         error, sizeof(error)));
-    json_t *scoped = activate(&app, "sample", "multiple", true, error, sizeof(error));
+    json_t *scoped = activate(&app, "sample", "multiple", error, sizeof(error));
     assert(scoped && json_array_size(json_object_get(scoped, "goal_ids")) == 2u);
     assert(snag_skill_binding_active(&app.session, scoped));
     assert(json_array_size(app.session.active_skills) == 1u);
-    json_t *same = activate(&app, "sample", "multiple", true, error, sizeof(error));
+    json_t *same = activate(&app, "sample", "multiple", error, sizeof(error));
     assert(same && same == json_array_get(app.session.active_skills, 0));
     json_decref(same);
     char original_id[sizeof(app.session.id)];
@@ -112,7 +112,7 @@ test_legacy_bindings(void)
     assert(!snag_session_commit(&app.session, "goal_completed",
         json_pack("{s:s,s:s}", "goal_id", goal_b, "actor", "user"), NULL, error, sizeof(error)));
     assert(snag_skill_binding_active(&app.session, scoped));
-    single = activate(&app, "sample", "multiple", true, error, sizeof(error));
+    single = activate(&app, "sample", "multiple", error, sizeof(error));
     assert(single && !json_object_get(single, "goal_ids"));
     assert(!strcmp(snag_json_string(single, "goal_id"), goal_a));
     json_decref(single);
