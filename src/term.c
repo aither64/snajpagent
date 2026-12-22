@@ -1292,12 +1292,6 @@ prompt_cell_end(const unsigned char *data, size_t start, size_t end)
 }
 
 static size_t
-prompt_cell_start(const unsigned char *data, size_t start, size_t end)
-{
-    return start + snag_grapheme_floor(data + start, end - start, end - start - 1u);
-}
-
-static size_t
 colored_prefix(size_t label, size_t start, size_t end)
 {
     return label <= start ? 0u : label < end ? label - start : end - start;
@@ -1491,7 +1485,7 @@ paint_prompt(struct snag_term *term, struct snag_buf *frame, size_t label, size_
     /* EL on an empty continuation row can clear the preceding soft-wrap
      * marker (not just its cells). Restore it after shrinking to a margin. */
     if (repair_wrap) {
-        size_t last = prompt_cell_start(frame->data, 0u, frame->len);
+        size_t last = snag_grapheme_floor(frame->data, frame->len, frame->len - 1u);
         size_t last_row, last_col;
         frame_position(frame, last, term->columns, &last_row, &last_col);
         if (prompt_move(&out, &row, &col, last_row, last_col) < 0 ||

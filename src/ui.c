@@ -216,7 +216,7 @@ view_feedback(void *opaque, const json_t *route, enum snag_term_feedback kind,
     if (retain_output(display, &command) < 0) return -1;
     if (kind != SNAG_TERM_CANCELLED)
         return display->term.input_only ? 0 :
-            snag_presentation_apply(&display->render, &command, NULL);
+            snag_presentation_apply(&display->render, &command);
     if (!display->term.input_only) return 0;
     display->term.prompt_clock.captured = false;
     snag_term_capture_prompt_clock(&display->term, time(NULL));
@@ -280,7 +280,7 @@ present_local(struct snag_ui_display *display, enum snag_ui_operation kind, cons
         rc = frontend_feedback(display, route, kind == SNAG_UI_HOST ?
             SNAG_TERM_LOCAL_FEEDBACK : SNAG_TERM_ECHO, label ? label : "", text);
     if (!rc) rc = retain_output(display, &command);
-    if (!rc) rc = snag_presentation_apply(&display->render, &command, NULL);
+    if (!rc) rc = snag_presentation_apply(&display->render, &command);
     json_decref(route);
     return rc;
 }
@@ -2335,7 +2335,7 @@ apply_message(struct snag_ui_display *display, struct snag_ui_command *command, 
 
     if (command->kind == SNAG_UI_IRC && display_conversation_event(display, command->data.irc) < 0)
         return -1;
-    int presented = snag_presentation_apply(render, command, NULL);
+    int presented = snag_presentation_apply(render, command);
     if (!presented && display->native_barrier && command->kind == SNAG_UI_HISTORY &&
         !command->data.replay.turn)
         return snag_presentation_local(display->presentation, render);
@@ -3133,7 +3133,7 @@ display_prompt(struct snag_ui_display *display, struct ui_message *message)
     if (!term->input_only) {
         term->defer_redraw = true;
         struct snag_ui_command boundary = {.kind = SNAG_UI_BEFORE_PROMPT};
-        if (snag_presentation_apply(&display->render, &boundary, NULL) < 0) return -1;
+        if (snag_presentation_apply(&display->render, &boundary) < 0) return -1;
         term->defer_redraw = false;
     }
     if (command->data.prompt.active && !term->active) ++display->turn_generation;
@@ -3186,7 +3186,7 @@ apply_display(struct snag_ui_display *display, struct ui_message *message)
          * renderer so the canonical presentation has no duplicate operation. */
         if (display->term.input_only) return 0;
         int rc = display->render.rollout_open ? 0 :
-            snag_presentation_apply(&display->render, &message->command, NULL);
+            snag_presentation_apply(&display->render, &message->command);
         if (!rc) display->semantic_item = false;
         return rc;
     }
@@ -3201,7 +3201,7 @@ apply_display(struct snag_ui_display *display, struct ui_message *message)
             .kind = SNAG_UI_SUBMITTED, .label = submitted.label, .text = message->command.label};
         if (!rc) rc = retain_output(display, &echo);
         if (!rc && !display->term.input_only)
-            rc = snag_presentation_apply(&display->render, &echo, NULL);
+            rc = snag_presentation_apply(&display->render, &echo);
         snag_term_close(&submitted);
         return rc;
     }
@@ -4158,10 +4158,10 @@ snag_ui_validate_prompt(struct snag_ui *ui, const char *label,
 }
 
 int
-snag_ui_simple_prompt(struct snag_ui *ui, bool active)
+snag_ui_simple_prompt(struct snag_ui *ui)
 {
     const char *frames[SNAG_TERM_SPINNER_COUNT] = {" ", " ", " "};
-    return snag_ui_prompt(ui, active, active ? "» " : "› ", frames, 1u, 0u);
+    return snag_ui_prompt(ui, false, "› ", frames, 1u, 0u);
 }
 
 int

@@ -6,8 +6,7 @@
 #include <string.h>
 
 int
-snag_presentation_apply(struct snag_render *render, const struct snag_ui_command *command,
-    struct snag_buf *delivered)
+snag_presentation_apply(struct snag_render *render, const struct snag_ui_command *command)
 {
     switch (command->kind) {
     case SNAG_UI_HOST:
@@ -38,7 +37,7 @@ snag_presentation_apply(struct snag_render *render, const struct snag_ui_command
         return snag_render_rollout_begin(render, command->data.public.fd,
             command->label, command->data.public.kind);
     case SNAG_UI_PUBLIC:
-        return snag_render_rollout(render, command->text, command->len, delivered);
+        return snag_render_rollout(render, command->text, command->len, NULL);
     case SNAG_UI_ORIENTATION:
         return snag_render_orientation(render, command->text, command->label,
             command->data.orientation.turns, command->data.orientation.queued,
@@ -322,7 +321,7 @@ snag_presentation_replay(struct snag_render *render, const json_t *record, int j
             (const unsigned char *)source_text, length, previous.byte, NULL};
         previous.byte += length;
     }
-    rc = snag_presentation_apply(render, &command, NULL);
+    rc = snag_presentation_apply(render, &command);
     render->sink.source = previous;
     goto out;
 invalid:

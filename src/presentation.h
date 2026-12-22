@@ -7,8 +7,7 @@
 /* Apply one typed session output operation to either terminal or styled sink.
  * Return 1 for a control/editor operation, 0 when applied, -1 on failure.
  * Borrowed command storage remains alive through the call. */
-int snag_presentation_apply(struct snag_render *, const struct snag_ui_command *,
-    struct snag_buf *delivered);
+int snag_presentation_apply(struct snag_render *, const struct snag_ui_command *);
 
 /* Encoded output owns its strings; control operations return 1 and no record.
  * Journal descriptors are supplied by the reader, never stored as integers. */

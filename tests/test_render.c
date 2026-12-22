@@ -362,7 +362,7 @@ test_retained_presentation(void)
         (struct snag_render_sink){.text = collect_styled, .opaque = &actual, .columns = 40u};
     for (size_t i = 0u; i < sizeof(commands) / sizeof(*commands); ++i) {
         assert(!snag_presentation_append(writer, &commands[i]));
-        assert(!snag_presentation_apply(&direct, &commands[i], NULL));
+        assert(!snag_presentation_apply(&direct, &commands[i]));
     }
     snag_presentation_writer_close(writer);
     writer = snag_presentation_writer_open(dir, id);

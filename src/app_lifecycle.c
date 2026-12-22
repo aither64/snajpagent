@@ -90,7 +90,7 @@ confirm_delete(struct app_state *app, char prefix[9], char *error, size_t error_
     prefix[8] = '\0';
     if (snag_ui_text(&app->ui, SNAG_UI_HOST,
             "delete is irreversible; type the displayed 8-character id prefix to confirm") < 0 ||
-        snag_ui_simple_prompt(&app->ui, false) < 0) {
+        snag_ui_simple_prompt(&app->ui) < 0) {
         return snag_errorf(error, error_size, "delete confirmation prompt could not be displayed");
     }
     do {
@@ -122,7 +122,7 @@ confirm_delete(struct app_state *app, char prefix[9], char *error, size_t error_
                     "pending controls apply after delete confirmation; Ctrl-C cancels deletion") <
                     0)
                 return -1;
-            if (snag_ui_simple_prompt(&app->ui, false) < 0) return -1;
+            if (snag_ui_simple_prompt(&app->ui) < 0) return -1;
             rc = 0;
         }
     } while (rc == 0);

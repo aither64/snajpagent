@@ -1193,14 +1193,11 @@ tick_irc(struct app_state *app, char *error, size_t error_size)
 }
 
 static struct snag_queued_turn *
-queued_by_id(struct app_state *app, const char *queue_id, size_t *index)
+queued_by_id(struct app_state *app, const char *queue_id)
 {
-    for (size_t i = 0; i < app->session.pending_queue_count; ++i) {
-        if (strcmp(app->session.pending_queue[i].queue_id, queue_id) == 0) {
-            if (index) *index = i;
+    for (size_t i = 0; i < app->session.pending_queue_count; ++i)
+        if (strcmp(app->session.pending_queue[i].queue_id, queue_id) == 0)
             return &app->session.pending_queue[i];
-        }
-    }
     return NULL;
 }
 
@@ -1268,7 +1265,7 @@ finish_queue_edit(
     text = snag_prompt_parse(text, &read_only);
     len = strlen(text);
 
-    queued = queued_by_id(app, app->queue_edit_id, NULL);
+    queued = queued_by_id(app, app->queue_edit_id);
     if (!queued) {
         snag_errorf(error, error_size, "the queued turn being edited no longer exists");
         (void)snag_ui_text(&app->ui, SNAG_UI_ERROR, error);

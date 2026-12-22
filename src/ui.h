@@ -166,7 +166,7 @@ int snag_ui_composer(struct snag_ui *ui, bool active, const char *format,
                     uint32_t per_second, unsigned int states, const char *submitted);
 int snag_ui_validate_prompt(struct snag_ui *ui, const char *label,
                     const char *const spinners[SNAG_TERM_SPINNER_COUNT], uint32_t per_second);
-int snag_ui_simple_prompt(struct snag_ui *ui, bool active);
+int snag_ui_simple_prompt(struct snag_ui *ui);
 bool snag_ui_leaving(const struct snag_ui *ui);
 /* May be called by the workspace while it retains the UI's lifetime. */
 void snag_ui_request_exit(struct snag_ui *);

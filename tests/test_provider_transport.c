@@ -12059,7 +12059,7 @@ handover_engine(struct snag_session_process *process, const char *path, const ch
     char gate;
     if (target) {
         assert(read(control, &gate, 1u) == 1 && gate == 'Q');
-        assert(snag_ui_simple_prompt(&app.ui, false) == 0);
+        assert(snag_ui_simple_prompt(&app.ui) == 0);
         assert(snag_ui_voice(&app.ui, "[VOICE FIXTURE] ") == 0);
         json_t *notices = json_pack("[{s:s,s:s,s:s,s:s}]", "type", "voice_transcript", "speaker",
             "user", "item_id", "handover-original", "text", "handover source words");
@@ -12579,7 +12579,7 @@ test_native_ui(void)
         assert(snag_ui_text(ui, SNAG_UI_HOST, startup) == 0);
         assert(snag_ui_open(ui, error, sizeof(error)) == 0);
         assert(snag_ui_session_listen(ui, session) == 0);
-        assert(snag_ui_simple_prompt(ui, false) == 0);
+        assert(snag_ui_simple_prompt(ui) == 0);
         assert(snag_ui_insert_draft(ui, "retained draft") == 0);
         test_native_pager_reports(&app, &config, path);
         assert(snag_ui_input(ui, "/status", 2u) < 0 && errno == ESTALE);
