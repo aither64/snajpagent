@@ -674,6 +674,13 @@ lost reply is recovered by looking up the original ID before the supervisor
 drains the owner. EOF does not unseal the owner, and normal teardown does not
 append session options after preparation.
 
+A selectable gateway Solo with a renewed subscription can prepare for stop
+when its original masks still prove every completed turn. The owner checks
+the same changed login revision, original account, auth directory and gateway
+key before and after the protected prefix scan. The resulting stop proof has
+`direct_covered: false` and omits `auth_revision`. A managed restart still
+requires the original launch revision.
+
 The private managed restart replaces the fresh-name arguments with:
 
 ```text

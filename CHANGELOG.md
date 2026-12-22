@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Let an idle selectable gateway session prepare to stop after same-account
+  subscription renewal when its original protected history verifies.
+
 - Keep protected Team history available when an automatic checkpoint
   follows the start of compaction.
 

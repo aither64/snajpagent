@@ -3250,6 +3250,8 @@ protected history before accepting work. The session opens idle. Send a
 new request with the current input guard to continue.
 For subscription sessions, a change to the stored login can prevent a
 managed restart even when the account stays the same.
+An idle selectable gateway session can still prepare to stop after such a
+renewal when its original protected history verifies.
 .PP
 When a managed session restarts from a verified direct history, the owner
 rebuilds the credential masks for protected goal fields, queue text and
