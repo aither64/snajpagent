@@ -11478,13 +11478,23 @@ prepare_shutdown_action(struct app_state *app)
     const char *detail = prepare_shutdown_refusal(app);
     json_t *proof = NULL;
     char auth_revision[SNAG_AUTH_REVISION_MAX + 1u] = {0};
+    char renewed_revision[SNAG_AUTH_REVISION_MAX + 1u];
+    bool cold_prepare = false;
     const struct snag_wire_secrets *chat_masks = NULL;
     if (!detail && app->managed_subscription_primary) {
         bool exact =
             (snag_app_typed_subscription(app) || app->managed_subscription_gateway_covered) &&
             managed_subscription_auth_current(app, auth_revision);
-        if (!snag_app_typed_subscription(app) && !exact)
-            detail = "subscription credential protection is unavailable";
+        if (!snag_app_typed_subscription(app) && !exact) {
+            /* A selectable Solo can retire a fully covered cut with its original masks. */
+            cold_prepare = app->managed_primary_selection && !app->managed_irc_v2 &&
+                !app->session.fork && app->managed_subscription_auth_revision[0] &&
+                !app->managed_subscription_protection_failed &&
+                app->managed_subscription_gateway_covered &&
+                managed_subscription_sources_current(app, renewed_revision) &&
+                strcmp(renewed_revision, app->managed_subscription_auth_revision);
+            if (!cold_prepare) detail = "subscription credential protection is unavailable";
+        }
         if (snag_app_typed_subscription(app) && exact) {
             uint64_t deadline = snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS;
             chat_masks = snag_app_managed_chat_secrets(app, deadline);
@@ -11496,6 +11506,14 @@ prepare_shutdown_action(struct app_state *app)
         direct_covered = prepare_shutdown_prefix_covered(app, chat_masks);
         if (snag_app_typed_subscription(app) && !direct_covered)
             detail = "protected Team history is unavailable";
+    }
+    if (!detail && cold_prepare) {
+        char current[SNAG_AUTH_REVISION_MAX + 1u];
+        if (!direct_covered || !managed_subscription_sources_current(app, current) ||
+            strcmp(current, renewed_revision)) {
+            detail = "subscription credential protection is unavailable";
+        }
+        direct_covered = false;
     }
     if (!detail) {
         if (snag_app_typed_subscription(app) && !auth_revision[0]) direct_covered = false;

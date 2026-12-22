@@ -1180,6 +1180,116 @@ exact_token_count = false
         self.assertEqual(len(view.fixture_provider.requests), 2)
         self.stop_managed(owner)
 
+    def test_selectable_lead_prepares_cold_after_login_replacement(self):
+        def respond(provider, _wire, sequence):
+            self.assertEqual(sequence, 1)
+            return provider.response_body(sequence, "synthetic completion " + provider.credential)
+
+        view, journal, _, _, _, request, prompt, _, _ = self.launch(
+            "selectable", mixed=True, tagged_login=True, respond_with=respond)
+        initial = view.result(view.submit(prompt, request=request))
+        self.assertEqual(initial["status"], "committed")
+        self.completed(view, initial["seq"])
+        bound = read_boundary(journal)
+        index = journal.with_name("history.idx")
+        original = journal.read_bytes(), index.read_bytes()
+        before = self.protected_turns(view, journal, initial["seq"], request)
+        self.assertEqual(before["type"], "protected_turns_page")
+        self.assertEqual(before["page_watermark"], bound)
+        self.assertEqual(len(before["proofs"]), 1)
+        self.assertTrue([row["text"] for row in before["rows"]] ==
+                        [prompt, "synthetic completion <redacted:secret>"])
+
+        root = journal.parents[3]
+        auth = root / "auth"
+        login = auth / "codex.chatgpt.json"
+
+        def replace_login(account="fixture-account"):
+            replacement = auth / "synthetic-replacement"
+            replacement.write_text(json.dumps({
+                "kind": "chatgpt", "base_url": "https://chatgpt.com/backend-api/codex",
+                "access_token": "fixture-renewed-access", "refresh_token": "fixture-renewed-refresh",
+                "account_id": account, "expires_at_ms": int(time.time() * 1000) + 3600000,
+            }))
+            replacement.chmod(0o600)
+            os.setxattr(replacement, "user.snajpagent.auth-revision", uuid.uuid4().hex.encode())
+            replacement.replace(login)
+
+        def refused(watermark=bound):
+            reply = self.prepare_resume(view, journal, watermark)
+            self.assertEqual(reply["status"], "rejected")
+            self.assertNotIn("auth_revision", reply)
+            self.assertTrue((journal.read_bytes(), index.read_bytes()) == original)
+
+        with self.subTest(source="other account"):
+            replace_login("fixture-other-account")
+            refused()
+        with self.subTest(source="missing login"):
+            login.unlink()
+            refused()
+        with self.subTest(source="other directory"):
+            old = root / "original-auth"
+            auth.rename(old)
+            auth.mkdir(mode=0o700)
+            replace_login()
+            refused()
+            login.unlink()
+            auth.rmdir()
+            old.rename(auth)
+        replace_login()
+        with self.subTest(source="missing revision"):
+            os.removexattr(login, "user.snajpagent.auth-revision")
+            refused()
+            replace_login()
+        with self.subTest(source="changed gateway"):
+            key = root / "gateway.key"
+            key.write_text("synthetic changed gateway\n")
+            refused()
+            key.write_text(view.fixture_provider.credential + "\n")
+        with self.subTest(source="stale cut"):
+            refused(dict(bound, seq=bound["seq"] - 1))
+        with self.subTest(source="pending draft"):
+            draft = view.draft()
+            view.replace_draft(draft["revision"], "retained fixture draft")
+            refused()
+            draft = view.draft()
+            self.assertEqual(draft["text"], "retained fixture draft")
+            view.replace_draft(draft["revision"], "", edit=2)
+
+        self.assertTrue(self.protected_turns(view, journal, initial["seq"], request) == before)
+        seal = uuid.uuid4().hex
+        expected = dict(generation=view.generation, session=journal.parent.name,
+                        instance=view.capabilities["instance"], watermark=bound)
+        view.send(type="prepare_shutdown", id=seal, **expected)
+        view.until("result", lambda row: row["id"] == seal and row["status"] == "pending")
+
+        observer = View(journal.parent)
+        self.addCleanup(observer.close)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            receipt = observer.receipt(seal)
+            if receipt["status"] != "pending":
+                break
+            time.sleep(.02)
+        else:
+            self.fail("shutdown preparation did not settle")
+        view.close()
+        recovered = View(journal.parent)
+        self.addCleanup(recovered.close)
+        self.assertEqual(recovered.capabilities["instance"], expected["instance"])
+        self.assertEqual(recovered.receipt(seal), receipt)
+        self.assertEqual(receipt["status"], "prepared", receipt.get("event"))
+        self.assertEqual(receipt, {
+            "type": "result", "id": seal, "status": "prepared", "operation": "prepare_shutdown",
+            "expected": expected, "draft_cleared": 0, "watermark": bound, "direct_covered": False,
+            "initial_seq": initial["seq"], "initial_request_id": request,
+        })
+        view.fixture_frontend.close()
+        self.assertTrue(select.select([view.fixture_pidfd], [], [], 5)[0])
+        self.assertTrue((journal.read_bytes(), index.read_bytes()) == original)
+        self.assertTrue(self.protected_turns(view, journal, initial["seq"], request) == before)
+        self.assertEqual(len(view.fixture_provider.requests), 1)
+
     def resume_member(self, view, journal, initial, request, packet):
         bound, original = read_boundary(journal), journal.read_bytes()
         prepared, resume_args = self.sealed_resume(view, journal, initial, request, bound, original)
