@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Keep protected Team history available when an automatic checkpoint
+  follows the start of compaction.
+
 - Preserve the protected conversation across a verified provider failure in
   a fixed-gateway managed Team. A later successful turn can carry that
   history through ordinary Prepare and Restore.
