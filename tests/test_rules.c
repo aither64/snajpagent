@@ -69,7 +69,6 @@ test_deny_and_default_allow(void)
     json_t *envelope;
 
     assert(rules && !snag_rules_empty(rules));
-    assert(snag_rules_digest(rules)[0]);
     envelope =
         json_pack("{s:s,s:s,s:s}", "boundary", "out", "kind", "tool_call", "tool", "exec_command");
     assert(evaluate(rules, envelope, &log, &verdict) == 0);

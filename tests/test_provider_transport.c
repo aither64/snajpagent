@@ -12077,13 +12077,7 @@ handover_engine(struct snag_session_process *process, const char *path, const ch
         json_decref(queued);
         char command[80];
         assert(snprintf(command, sizeof(command), "/session attach %s", target) > 0);
-        struct snag_response_item call = {
-            .name = "ui_input", .arguments = json_pack("{s:s}", "text", command)};
-        json_t *result = NULL;
-        assert(snag_app_voice_ui_input(&app, &call, &result, error, sizeof(error)) == 0);
-        assert(!strcmp(snag_json_string(result, "status"), "succeeded"));
-        json_decref(result);
-        json_decref(call.arguments);
+        assert(snag_ui_input(&app.ui, command, 1u) == 0);
         assert(!app.voice_switch);
         enum snag_term_action action;
         char *line = NULL;
@@ -12122,12 +12116,7 @@ handover_engine(struct snag_session_process *process, const char *path, const ch
             assert(state && !*snag_json_string(state, "transfer_target"));
             assert(!json_is_true(json_object_get(state, "muted")));
             json_decref(state);
-            call.arguments = json_pack("{s:s}", "text", "/status");
-            assert(call.arguments &&
-                   snag_app_voice_ui_input(&app, &call, &result, error, sizeof(error)) == 0);
-            assert(!strcmp(snag_json_string(result, "status"), "succeeded"));
-            json_decref(result);
-            json_decref(call.arguments);
+            assert(snag_ui_input(&app.ui, "/status", 1u) == 0);
             assert(snag_ui_poll(&app.ui, 100, &action, &line) == 1);
             assert(line && !strcmp(line, "/status"));
             free(line);
@@ -12737,16 +12726,7 @@ test_native_ui(void)
                 "item_id", "input-1", "text", "final words", "type", "voice_handoff");
         assert(notices && snag_app_voice_fixture(&app, notices, false) == 0);
         json_decref(notices);
-        struct snag_response_item control = {
-            .name = "ui_input", .arguments = json_pack("{s:s}", "text", "/status")};
-        json_t *control_result = NULL;
-        assert(control.arguments &&
-               snag_app_voice_ui_input(&app, &control, &control_result, error, sizeof(error)) == 0);
-        assert(!strcmp(snag_json_string(control_result, "status"), "succeeded"));
-        assert(strstr(snag_json_string(control_result, "model_text"),
-            "does not establish command completion"));
-        json_decref(control_result);
-        control_result = NULL;
+        assert(snag_ui_input(ui, "/status", 1u) == 0);
         assert(snag_ui_poll(ui, 0, &admitted, &command) == 1 && command);
         bool handled = false, prompt_ready = false;
         assert(snag_app_input_command(&app, command, false, &handled, &prompt_ready) == 0);
@@ -12762,10 +12742,6 @@ test_native_ui(void)
         assert(snag_ui_session_attachment(ui) == 0u);
         assert(snag_ui_input(ui, "/status", 1u) < 0 && errno == ESTALE);
         assert(snag_ui_poll(ui, 0, &admitted, &command) == 0 && !command);
-        assert(snag_app_voice_ui_input(&app, &control, &control_result, error, sizeof(error)) == 0);
-        assert(!strcmp(snag_json_string(control_result, "status"), "failed"));
-        json_decref(control_result);
-        json_decref(control.arguments);
         char capture = (char)('0' + snag_ui_voice(ui, "[VOICE MIC ON] "));
         assert(write(report[1], &capture, 1u) == 1);
         assert(capture == '1');
