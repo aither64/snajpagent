@@ -787,7 +787,7 @@ done:
 
 int
 snag_mcp_login(struct snag_mcp *client, struct snag_mcp_server *server,
-    snag_mcp_pump_fn pump, void *opaque)
+    snag_mcp_pump_fn pump)
 {
     json_t *metadata = NULL;
     char *scope = NULL;
@@ -805,7 +805,7 @@ snag_mcp_login(struct snag_mcp *client, struct snag_mcp_server *server,
     unsigned char digest[32];
     struct snag_sha256 hash;
     bool network_ready = snag_network_init() == 0;
-    if (!network_ready || discover(server, pump, opaque, &metadata, &scope) < 0 ||
+    if (!network_ready || discover(server, pump, NULL, &metadata, &scope) < 0 ||
         snag_random_bytes(random, sizeof(random)) < 0 ||
         !(verifier = base64url(random, sizeof(random)))) goto done;
     snag_sha256_init(&hash);
@@ -834,13 +834,13 @@ snag_mcp_login(struct snag_mcp *client, struct snag_mcp_server *server,
     if (snag_random_id(grant) < 0 ||
         json_object_set_new(metadata, "grant_id", json_string(grant)) < 0 ||
         json_object_set_new(metadata, "scope", json_string(scope)) < 0) goto done;
-    code = wait_callback(server, listener, redirect, state, metadata, pump, opaque);
+    code = wait_callback(server, listener, redirect, state, metadata, pump, NULL);
     if (!code) goto done;
-    lock = auth_lock(client, server, pump, opaque);
+    lock = auth_lock(client, server, pump, NULL);
     if (lock < 0 || form_field(&form, "grant_type", "authorization_code") < 0 ||
         form_field(&form, "code", code) < 0 || form_field(&form, "redirect_uri", redirect) < 0 ||
         form_field(&form, "code_verifier", verifier) < 0) goto done;
-    rc = token_request(client, server, metadata, &form, pump, opaque);
+    rc = token_request(client, server, metadata, &form, pump, NULL);
 done:
     if (lock >= 0) (void)close(lock);
     if (listener != SNAG_SOCKET_INVALID) (void)snag_socket_close(listener);

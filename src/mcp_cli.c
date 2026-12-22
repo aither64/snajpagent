@@ -68,7 +68,7 @@ snag_mcp_cli(const struct snag_cli *cli)
             (void)snag_errorf(error, sizeof(error), "unknown MCP server");
             goto done;
         }
-        rc = snag_mcp_login(client, server, pump, NULL) < 0 ? 2 : 0;
+        rc = snag_mcp_login(client, server, pump) < 0 ? 2 : 0;
         if (rc) (void)snag_strcpy(error, sizeof(error), server->error);
         else (void)printf("%s: OAuth login saved. Use /configure in existing sessions.\n", name);
         goto done;

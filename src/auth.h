@@ -30,7 +30,7 @@ int snag_auth_load(int root_fd, const struct snag_provider_config *provider,
     struct snag_auth_tokens *tokens, char *error, size_t error_size);
 int snag_auth_save(int root_fd, const struct snag_provider_config *provider,
     const struct snag_auth_tokens *tokens, struct snag_auth_tokens *previous,
-    snag_auth_pump_fn pump, void *opaque, char *error, size_t error_size);
+    snag_auth_pump_fn pump, char *error, size_t error_size);
 int snag_auth_restore(int root_fd, const struct snag_provider_config *provider,
     const struct snag_auth_tokens *expected, const struct snag_auth_tokens *previous, char *error,
     size_t error_size);
@@ -41,12 +41,12 @@ int snag_auth_read(int root_fd, const struct snag_provider_config *provider, boo
     const char *stale, struct snag_credential *out, snag_auth_pump_fn pump, void *opaque,
     char *error, size_t error_size);
 int snag_auth_access_token(struct snag_auth_tokens *tokens, const char *key, snag_auth_pump_fn pump,
-    void *opaque, char *error, size_t error_size);
-int snag_auth_device(struct snag_auth_tokens *tokens, snag_auth_pump_fn pump, void *opaque,
+    char *error, size_t error_size);
+int snag_auth_device(struct snag_auth_tokens *tokens, snag_auth_pump_fn pump,
     char *error, size_t error_size);
 int snag_auth_refresh(struct snag_auth_tokens *tokens, snag_auth_pump_fn pump, void *opaque,
     char *error, size_t error_size);
-int snag_auth_device_meta(struct snag_auth_tokens *tokens, snag_auth_pump_fn pump, void *opaque,
+int snag_auth_device_meta(struct snag_auth_tokens *tokens, snag_auth_pump_fn pump,
     char *error, size_t error_size);
 int snag_auth_refresh_meta(struct snag_auth_tokens *tokens, snag_auth_pump_fn pump, void *opaque,
     char *error, size_t error_size);

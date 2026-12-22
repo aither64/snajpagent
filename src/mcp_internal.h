@@ -70,7 +70,7 @@ int snag_mcp_auth_load(struct snag_mcp *client, struct snag_mcp_server *server);
 int snag_mcp_auth_refresh(struct snag_mcp *client, struct snag_mcp_server *server,
     snag_mcp_pump_fn pump, void *opaque);
 int snag_mcp_login(struct snag_mcp *client, struct snag_mcp_server *server,
-    snag_mcp_pump_fn pump, void *opaque);
+    snag_mcp_pump_fn pump);
 int snag_mcp_logout(struct snag_mcp *client, struct snag_mcp_server *server,
     snag_mcp_pump_fn pump, void *opaque);
 int snag_mcp_auth_save(struct snag_mcp *client, struct snag_mcp_server *server);

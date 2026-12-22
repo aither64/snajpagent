@@ -38,7 +38,7 @@ auth_issuer(void)
 
 int
 snag_auth_access_token(struct snag_auth_tokens *tokens, const char *key, snag_auth_pump_fn pump,
-    void *opaque, char *error, size_t error_size)
+    char *error, size_t error_size)
 {
     json_t *response = NULL;
     long status = 0;
@@ -49,7 +49,7 @@ snag_auth_access_token(struct snag_auth_tokens *tokens, const char *key, snag_au
         return snag_errorf(error, error_size, "expected a Codex personal access token (at-)");
     if (snag_auth_key(tokens, key, error, error_size) < 0) return -1;
     if (snag_provider_auth_get(auth_issuer(), "/api/accounts/v1/user-auth-credential/whoami",
-            &tokens->credential, &response, &status, pump, opaque, error, error_size) < 0)
+            &tokens->credential, &response, &status, pump, NULL, error, error_size) < 0)
         goto out;
     if (status != 200) {
         snag_errorf(error, error_size,
@@ -297,8 +297,8 @@ meta_form_first(struct snag_buf *body, const char *name, const char *value)
 }
 
 int
-snag_auth_device(struct snag_auth_tokens *tokens, snag_auth_pump_fn pump, void *opaque, char *error,
-    size_t error_size)
+snag_auth_device(struct snag_auth_tokens *tokens, snag_auth_pump_fn pump,
+    char *error, size_t error_size)
 {
     json_t *request = NULL, *response = NULL, *code = NULL;
     char callback[4096];
@@ -310,7 +310,7 @@ snag_auth_device(struct snag_auth_tokens *tokens, snag_auth_pump_fn pump, void *
     struct snag_buf body = {.max = AUTH_BODY_MAX};
     request = json_object();
     if (!request || snag_json_set_new(request, "client_id", json_string(AUTH_CLIENT)) < 0 ||
-        post_json("/api/accounts/deviceauth/usercode", request, &response, &status, pump, opaque,
+        post_json("/api/accounts/deviceauth/usercode", request, &response, &status, pump, NULL,
             error, error_size) < 0)
         goto out;
     if (!json_object_get(response, "user_code") &&
@@ -358,7 +358,7 @@ snag_auth_device(struct snag_auth_tokens *tokens, snag_auth_pump_fn pump, void *
     response = NULL;
     deadline = snag_monotonic_ms() + 15u * 60u * 1000u;
     for (;;) {
-        if (post_json("/api/accounts/deviceauth/token", request, &code, &status, pump, opaque,
+        if (post_json("/api/accounts/deviceauth/token", request, &code, &status, pump, NULL,
                 error, error_size) < 0)
             goto out;
         if (status == 200) break;
@@ -375,7 +375,7 @@ snag_auth_device(struct snag_auth_tokens *tokens, snag_auth_pump_fn pump, void *
                 snag_errorf(error, error_size, "device login expired; start login again");
                 goto out;
             }
-            if (pump ? pump(opaque, 100u) != 0 : snag_sleep_ms(100u) < 0) {
+            if (pump ? pump(NULL, 100u) != 0 : snag_sleep_ms(100u) < 0) {
                 errno = ECANCELED;
                 snag_errorf(error, error_size, "device login cancelled");
                 goto out;
@@ -389,7 +389,7 @@ snag_auth_device(struct snag_auth_tokens *tokens, snag_auth_pump_fn pump, void *
         snag_auth_form_field(&body, "code_verifier", auth_string(code, "code_verifier")) < 0 ||
         snag_auth_form_field(&body, "redirect_uri", callback) < 0 ||
         auth_post("/oauth/token", "application/x-www-form-urlencoded", body.data, body.len,
-            &response, &status, pump, opaque, error, error_size) < 0)
+            &response, &status, pump, NULL, error, error_size) < 0)
         goto out;
     if (status != 200) {
         snag_errorf(error, error_size, "device login token exchange failed (HTTP %ld)", status);
@@ -554,7 +554,7 @@ out:
 }
 
 int
-snag_auth_device_meta(struct snag_auth_tokens *tokens, snag_auth_pump_fn pump, void *opaque,
+snag_auth_device_meta(struct snag_auth_tokens *tokens, snag_auth_pump_fn pump,
     char *error, size_t error_size)
 {
     json_t *response = NULL, *polled = NULL;
@@ -569,7 +569,7 @@ snag_auth_device_meta(struct snag_auth_tokens *tokens, snag_auth_pump_fn pump, v
     snag_auth_clear(tokens);
     if (meta_form_first(&body, "client_id", meta_client_id()) < 0 ||
         meta_post(META_AUTH_PATH, "application/x-www-form-urlencoded", body.data, body.len,
-            &response, &status, pump, opaque, error, error_size) < 0)
+            &response, &status, pump, NULL, error, error_size) < 0)
         goto out;
     if (status < 200 || status >= 300 ||
         !meta_token_valid(snag_json_string(response, "device_code")) ||
@@ -614,7 +614,7 @@ snag_auth_device_meta(struct snag_auth_tokens *tokens, snag_auth_pump_fn pump, v
             goto out;
         }
         if (meta_post(META_TOKEN_PATH, "application/x-www-form-urlencoded", poll.data, poll.len,
-                &polled, &status, pump, opaque, error, error_size) < 0)
+                &polled, &status, pump, NULL, error, error_size) < 0)
             goto out;
         if (status >= 200 && status < 300) {
             if (!meta_token_valid(snag_json_string(polled, "access_token"))) {
@@ -647,7 +647,7 @@ snag_auth_device_meta(struct snag_auth_tokens *tokens, snag_auth_pump_fn pump, v
                     error, error_size, "Meta sign-in expired before approval; start login again");
                 goto out;
             }
-            if (pump ? pump(opaque, 100u) != 0 : snag_sleep_ms(100u) < 0) {
+            if (pump ? pump(NULL, 100u) != 0 : snag_sleep_ms(100u) < 0) {
                 errno = ECANCELED;
                 snag_errorf(error, error_size, "Meta sign-in cancelled");
                 goto out;

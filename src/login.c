@@ -229,14 +229,14 @@ acquire_login(const struct snag_cli *cli, struct snag_provider_config *provider,
     if (provider->auth == SNAG_AUTH_CODEX_TOKEN) {
         rc = read_line("Codex access token (hidden): ", key, sizeof(key), true,
             cli->with_access_token, error, error_size);
-        if (rc == 0) rc = snag_auth_access_token(tokens, key, login_pump, NULL, error, error_size);
+        if (rc == 0) rc = snag_auth_access_token(tokens, key, login_pump, error, error_size);
         snag_secret_clear(key, sizeof(key));
         return rc;
     }
     if (provider->auth == SNAG_AUTH_META)
-        return snag_auth_device_meta(tokens, login_pump, NULL, error, error_size);
+        return snag_auth_device_meta(tokens, login_pump, error, error_size);
     if (provider->auth == SNAG_AUTH_CHATGPT)
-        return snag_auth_device(tokens, login_pump, NULL, error, error_size);
+        return snag_auth_device(tokens, login_pump, error, error_size);
     if (provider->api_key.kind != SNAG_SECRET_NONE)
         return snag_credential_resolve(&tokens->credential, &provider->api_key, error, error_size);
     rc = read_line("API key (hidden; blank selects a secret source): ", key, sizeof(key), true,
@@ -462,7 +462,7 @@ snag_login_dispatch(const struct snag_cli *cli, bool *handled)
     if (cancelled) goto out;
     if (snag_store_open(&store, dotdir, error, sizeof(error)) < 0) goto out;
     if (provider.api_key.kind == SNAG_SECRET_NONE) {
-        if (snag_auth_save(store.root_fd, &provider, &tokens, &previous, login_pump, NULL, error,
+        if (snag_auth_save(store.root_fd, &provider, &tokens, &previous, login_pump, error,
                 sizeof(error)) < 0)
             goto out;
         credentials_written = true;

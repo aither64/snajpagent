@@ -303,13 +303,13 @@ snag_auth_load(int root_fd, const struct snag_provider_config *provider,
 int
 snag_auth_save(int root_fd, const struct snag_provider_config *provider,
     const struct snag_auth_tokens *tokens, struct snag_auth_tokens *previous,
-    snag_auth_pump_fn pump, void *opaque, char *error, size_t error_size)
+    snag_auth_pump_fn pump, char *error, size_t error_size)
 {
     struct snag_auth_tokens local_previous;
     int dir = -1, lock = -1, rc = -1;
     if (!provider_valid(provider) || !tokens->credential.len) goto out;
     dir = auth_dir(root_fd, true);
-    if (dir < 0 || (lock = lock_provider(dir, provider->name, pump, opaque)) < 0) goto out;
+    if (dir < 0 || (lock = lock_provider(dir, provider->name, pump, NULL)) < 0) goto out;
     if (read_tokens(dir, provider, previous ? previous : &local_previous) < 0) goto out;
     rc = write_tokens(dir, provider, tokens);
 out:

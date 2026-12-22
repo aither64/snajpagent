@@ -3840,7 +3840,7 @@ snag_open_inspect_path(const char *cwd, const char *path)
 }
 
 int
-snag_open_inspect_security_path(const char *cwd, const char *path)
+snag_open_inspect_security_path(const char *path)
 {
-    return open_inspect_path(cwd, path, true);
+    return open_inspect_path(NULL, path, true);
 }
