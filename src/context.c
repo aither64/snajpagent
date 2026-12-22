@@ -3001,8 +3001,8 @@ managed_update_goal_schema(void)
 }
 
 static json_t *
-tool_schemas(const struct snag_config *config, const struct snag_session *session, const char *provider_name,
-    bool irc_supervised, bool irc_compaction_disabled,
+tool_schemas(const struct snag_config *config, const struct snag_session *session,
+    const char *provider_name, bool irc_supervised, bool irc_compaction_disabled,
     bool managed_goal_maintenance)
 {
     json_t *tools = json_array();
@@ -3537,7 +3537,8 @@ snag_context_tool_catalog(const struct snag_config *config, const struct snag_se
     const char *provider, const json_t *mcp_tools, bool irc_supervised,
     bool irc_compaction_disabled)
 {
-    json_t *tools = tool_schemas(config, session, provider, irc_supervised, irc_compaction_disabled, false);
+    json_t *tools =
+        tool_schemas(config, session, provider, irc_supervised, irc_compaction_disabled, false);
     if (tools && mcp_tools && json_array_extend(tools, (json_t *)mcp_tools) < 0) {
         json_decref(tools);
         tools = NULL;
@@ -3551,7 +3552,8 @@ snag_context_native_compact_parameters(json_t *request, const struct snag_config
     const char *effort, const json_t *mcp_tools, bool irc_supervised, bool irc_compaction_disabled)
 {
     if (!request || !config || !session || !provider || !effort) return snag_errno(EINVAL);
-    json_t *tools = tool_schemas(config, session, provider->name, irc_supervised, irc_compaction_disabled, false);
+    json_t *tools = tool_schemas(
+        config, session, provider->name, irc_supervised, irc_compaction_disabled, false);
     int rc = -1;
     if (!tools || (mcp_tools && json_array_extend(tools, (json_t *)mcp_tools) < 0) ||
         json_object_set(request, "tools", tools) < 0 ||
@@ -4664,8 +4666,11 @@ snag_context_build(struct snag_session *session, const char *model, const char *
     }
     const char *provider_name =
         session->active_turn ? session->active_turn_provider : session->default_provider;
-    builder.tools = wrapup ? json_array() : tool_schemas(config, session, provider_name, control && control->irc_supervised,
-        control && control->irc_compaction_disabled, control && control->managed_goal_maintenance);
+    builder.tools = wrapup ? json_array()
+                           : tool_schemas(config, session, provider_name,
+                               control && control->irc_supervised,
+                               control && control->irc_compaction_disabled,
+                               control && control->managed_goal_maintenance);
     if (!wrapup && control && control->mcp_tools && builder.tools &&
         json_array_extend(builder.tools, (json_t *)control->mcp_tools) < 0) goto out;
     if (!wrapup && control && control->host_tool && !session->active_read_only && builder.tools &&
