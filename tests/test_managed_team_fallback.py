@@ -4447,10 +4447,19 @@ operator_nick = operator_{name}
         self.assertLess(newest_cost, 2 * older_cost, "one-shot Room reread the evicted keys' prefix")
 
     def test_room_reads_after_native_timer_wake(self):
+        self.assert_room_reads_after_native_timer_wake(compacted=True)
+
+    def test_uncompacted_room_reads_after_native_timer_wake(self):
+        self.assert_room_reads_after_native_timer_wake(compacted=False)
+
+    def assert_room_reads_after_native_timer_wake(self, *, compacted):
         wait_event = ProtectedHistoryTests.wait_event
-        self.server.display_compaction = True
-        self.server.room_prior_compaction = True
-        self.server.extra_compact_responses = (2,)
+        self.server.display_compaction = compacted
+        self.server.room_prior_compaction = compacted
+        self.server.extra_compact_responses = (2,) if compacted else ()
+        if not compacted:
+            # Keep the initial turn on the gateway without triggering compaction.
+            self.server.page_budget_body = response()
         self.server.compaction_release.set()
         endpoint = b"team/0123456789abcdef0123456789abcdef".ljust(256, b"\0")
         with patch("test_managed_team_irc.ENDPOINT", endpoint):
@@ -4483,12 +4492,20 @@ operator_nick = operator_{name}
         self.send_room(peer, f"before timer {timer_text} {CODEX_KEY}", peer_route)
         early = room_row("before timer")
         no_summary = idle_after(early)
-        self.assertEqual(self.public_display(journal, setup, inputs, no_summary)["type"],
-                         "coverage_hold")
-        command = view.command("/compact")
-        summary = wait_event(self, journal, "compaction_completed", early)
-        self.assertEqual(view.result(command)["status"], "completed")
-        bound = idle_after(summary["seq"])
+        for timer_wakes in (False, True):
+            self.assertEqual(self.public_display(journal, setup, inputs, no_summary,
+                                                 timer_wakes=timer_wakes)["type"], "coverage_hold")
+        bound = no_summary
+        if compacted:
+            command = view.command("/compact")
+            summary = wait_event(self, journal, "compaction_completed", early)
+            self.assertEqual(view.result(command)["status"], "completed")
+            bound = idle_after(summary["seq"])
+        else:
+            # The first armed cut must qualify on a recurring record alone.
+            self.server.timer_steps = [
+                {"delay_ms": 60000, "text": "superseded fixture timer", "recurring": True},
+            ]
         with self.server.lock:
             self.server.timer_start = sum(path == GATEWAY_PATH for path, _ in self.server.calls)
             self.server.timer_text = timer_text
@@ -4507,6 +4524,25 @@ operator_nick = operator_{name}
         self.assertEqual([row["data"]["timer_id"] for row in schedule], [wake["data"]["timer_id"]] * 2)
         self.assertLess(early, schedule[0]["seq"])
         idle_after(terminal["seq"])
+        if not compacted:
+            self.assertFalse(any(row["type"].startswith("compaction_") for row in read_events(journal)))
+            self.assertEqual(schedule[0]["data"]["interval_ms"], 60000)
+            self.assertNotIn("interval_ms", schedule[1]["data"])
+
+            def cut_after(seq):
+                end, next_batch = next((start, batch) for start, _, batch in journal_frames(journal)
+                                       if int.from_bytes(batch[24:32], "little") == seq + 1)
+                return dict(seq=seq, end=end, sha256=next_batch[40:72].hex())
+
+            for seq in (schedule[0]["seq"], scheduled_turn["seq"]):
+                with self.subTest(armed=seq):
+                    armed = cut_after(seq)
+                    page = self.public_display(journal, setup, inputs, armed, timer_wakes=True)
+                    self.assertEqual((page["type"], page.get("watermark")), ("irc_read", armed))
+                    self.assertTrue(all(row["seq"] <= seq for row in page["rows"]))
+            pending = cut_after(wake["seq"])
+            self.assertEqual(self.public_display(journal, setup, inputs, pending, timer_wakes=True)["type"],
+                             "coverage_hold")
         self.send_room(peer, f"after timer {timer_text} {GATEWAY_KEY}", peer_route)
         late = room_row("after timer")
         tip = idle_after(late)
@@ -4522,6 +4558,10 @@ operator_nick = operator_{name}
         self.assertEqual(set(page), {"type", "status", "session", "instance", "watermark",
                                      "route", "rows", "next_before", "more"})
         self.assertEqual((page["status"], page["watermark"], page["route"]), ("ok", tip, route))
+        if not compacted:
+            stepped = self.public_display(journal, dict(setup, read_steps=1), inputs, tip,
+                                          timer_wakes=True)
+            self.assertEqual(stepped, page)
         rows = [row for row in page["rows"] if row["kind"] == "message"]
         self.assertEqual([row["seq"] for row in rows], [early, late])
         self.assertEqual([row["text"] for row in rows], [
@@ -7253,6 +7293,8 @@ if __name__ == "__main__":
         "test_compacted_public_display_reads_only_the_selected_goal_objective",
         "test_compacted_room_reads_the_same_public_stream_at_the_active_cut",
         "test_room_reads_after_compaction_of_prior_history",
+        "test_room_reads_after_native_timer_wake",
+        "test_uncompacted_room_reads_after_native_timer_wake",
         "test_public_display_checks_steering_after_a_compacted_turn",
         "test_public_display_reads_earlier_page_after_provider_failure",
         "test_public_display_reports_startup_peer_timer_until_cancelled",
