@@ -801,6 +801,17 @@ reply echoes the exact request watermark even when working rows stop
 earlier. Rows remain ordered by journal sequence with exclusive Older
 cursors. Display supplies read access only.
 
+The first eligible journal occurrence of a stream and sequence owns the
+row. A one-shot Room request deduplicates in a single pass and releases its
+keys with the request. A stepped Room child remembers the current stream's
+verified high sequence and uses a separate verified prefix cursor when an
+older or switched-stream key could already have occurred. Older's exclusive
+event boundary excludes later rows from that lookup. A stepped child can
+report `room_checked` in its empty `protected_progress`. It counts proved
+earlier records while the main cursor stays at the candidate. The counter
+can advance below `checked` after staging reaches the request watermark.
+Rows stay private until the final proof.
+
 ### Public display for a compacted Startup peer
 
 A qualified original managed peer supplies `startup` and `witness`
@@ -881,17 +892,6 @@ progress, row and receipt verification still govern eligibility for a
 page. Newest can request both strict final proof and timing. Older and
 stopped reads keep their existing wire contract. Timing supplies no
 action authority.
-
-
-For a Room page the first eligible journal occurrence of a stream and
-sequence owns the row. The display reader remembers the current stream's
-verified high sequence and uses a separate verified prefix cursor when an
-older or switched-stream key could already have occurred. Older's exclusive
-event boundary excludes later rows from that lookup. A stepped Room child
-can also report `room_checked` in its empty `protected_progress`. It counts
-proved earlier records while the main cursor stays at the candidate. A
-probe can advance this counter below `checked` after staging reaches the
-request watermark. Rows stay private until the final proof.
 
 ### Selected conversation session timing
 

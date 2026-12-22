@@ -4221,6 +4221,7 @@ struct display_room_candidate {
 
 struct display_room {
     struct display_rows pending;
+    json_t *one_shot_seen;
     struct display_room_candidate candidate;
     char stream[SNAG_ID_HEX_LEN + 1u];
     uint64_t high;
@@ -4411,6 +4412,14 @@ display_room_event(struct display_page *page, const struct snag_irc_event *event
         return event->kind == SNAG_IRC_HISTORY_READY ? display_room_row(page, event, data, seq) : 0;
     }
     if (!event->sequence) return 0;
+    if (room->one_shot_seen) {
+        /* One-shot Room keeps its single pass and releases these keys on exit. */
+        char key[SNAG_ID_HEX_LEN + 24u];
+        (void)snprintf(key, sizeof(key), "%s/%" PRIu64, event->stream, event->sequence);
+        if (json_object_get(room->one_shot_seen, key)) return 0;
+        if (json_object_set_new(room->one_shot_seen, key, json_true()) < 0) return -1;
+        return display_room_row(page, event, data, seq);
+    }
 
     bool same_stream = !strcmp(room->stream, event->stream);
     if (room->stream[0] && (!same_stream || event->sequence <= room->high)) {
@@ -5864,6 +5873,7 @@ display_read_close(struct display_read *read)
     snag_protected_turn_close(&page->irc);
     history_activity_clear(&page->activity);
     json_decref(page->corrections);
+    json_decref(page->room.one_shot_seen);
     display_clear(&page->room.pending);
     display_clear(&page->visible);
     if (page->goals) {
@@ -5896,7 +5906,7 @@ display_room_checked(const struct display_read *read)
 }
 
 static int
-display_room_scan(struct display_read *read, bool stepped)
+display_room_scan(struct display_read *read)
 {
     struct display_page *page = &read->page;
     const struct display_room_candidate *candidate = &page->room.candidate;
@@ -5904,25 +5914,15 @@ display_room_scan(struct display_read *read, bool stepped)
     for (;;) {
         if (candidate->position && !candidate->resolved) {
             int rc = display_room_resolve(page, &remaining);
-            if (rc < 0 || (rc && stepped)) return rc;
-            if (rc) {
-                remaining = SNAG_HISTORY_STAGE_BYTES;
-                continue;
-            }
+            if (rc) return rc;
         }
 
         int rc = snag_history_scan_records_budgeted(read->scan, SNAG_HISTORY_STAGE_BYTES,
             &remaining, display_record, page, &read->checked);
         if (rc < 0) return rc;
         if (forward_timed_out(&page->response)) return snag_errno(ETIMEDOUT);
-        if (!candidate->position || candidate->resolved) {
-            if (stepped || !rc) return rc;
-            remaining = SNAG_HISTORY_STAGE_BYTES;
-        } else if (stepped && (!remaining || display_slice_due(read))) {
-            return 1;
-        } else if (!remaining) {
-            remaining = SNAG_HISTORY_STAGE_BYTES;
-        }
+        if (!candidate->position || candidate->resolved) return rc;
+        if (!remaining || display_slice_due(read)) return 1;
     }
 }
 
@@ -5994,6 +5994,10 @@ read_display(struct snag_store *store, const char *id, const struct display_sour
     page->timed = json_object_get(request, "timing") != NULL;
     page->collect_totals = number_is(request, "timing", 2u);
     page->sampled = json_object_get(request, "activity") != NULL;
+    if (source->room && !stepped) {
+        page->room.one_shot_seen = json_object();
+        if (!page->room.one_shot_seen) goto done;
+    }
     snag_sha256_init(&page->inputs);
     read->view.history_cancel = forward_timed_out;
     read->view.history_cancel_opaque = &page->response;
@@ -6135,8 +6139,8 @@ advance:
     if (rc <= 0 || !matching) display_newest_clear(newest);
     if (!rc && stepped && read->staged > old_staged && display_slice_due(read)) {
         rc = 1;
-    } else if (!rc && source->room) {
-        rc = display_room_scan(read, stepped);
+    } else if (!rc && stepped && source->room) {
+        rc = display_room_scan(read);
     } else if (!rc) do {
         rc = snag_history_scan_records(read->scan, SNAG_HISTORY_STAGE_BYTES, display_record, page,
             &read->checked);
