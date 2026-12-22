@@ -447,12 +447,11 @@ media_encode(void *opaque, const unsigned char *data, size_t len)
 }
 
 static int
-media_base64(
-    int session_fd, const json_t *asset, struct snag_buf *out, char *error, size_t error_size)
+media_base64(int session_fd, const json_t *asset, struct snag_buf *out)
 {
     struct media_encoder encoder = {.output = out};
     size_t original = out->len;
-    int rc = media_read(session_fd, asset, media_encode, &encoder, NULL, NULL, error, error_size);
+    int rc = media_read(session_fd, asset, media_encode, &encoder, NULL, NULL, NULL, 0u);
     if (!rc) rc = snag_base64_finish(&encoder.stream, media_buffer, out);
     if (rc < 0) out->len = original;
     return rc;
@@ -536,7 +535,7 @@ media_content_resolve(int session_fd, const json_t *content)
         struct snag_buf url;
         snag_buf_init(&url, SNAG_MEDIA_REQUEST_MAX / 3u * 4u + 256u);
         int rc = snag_buf_printf(&url, "data:%s;base64,", snag_json_string(asset, "mime_type"));
-        if (!rc) rc = media_base64(session_fd, asset, &url, NULL, 0u);
+        if (!rc) rc = media_base64(session_fd, asset, &url);
         if (!rc) rc = snag_buf_terminate(&url);
         if (rc == 0)
             rc = json_array_append_new(

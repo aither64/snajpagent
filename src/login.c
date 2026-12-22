@@ -427,7 +427,7 @@ snag_login_dispatch(const struct snag_cli *cli, bool *handled)
                 rc = 0;
             } else {
                 rc = root_fd < 0 ? 0
-                                 : snag_auth_logout(root_fd, p, NULL, NULL, error, sizeof(error));
+                                 : snag_auth_logout(root_fd, p, error, sizeof(error));
                 if (rc == 0) (void)printf("%s: stored login removed\n", p->name);
             }
         }

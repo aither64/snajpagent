@@ -497,8 +497,7 @@ int snag_app_irc_query_target(struct app_state *, const struct snag_irc_scopes *
     enum snag_irc_identity, uint32_t, const char *, const struct snag_irc_query_target *,
     struct snag_irc_query_target *, char *, size_t);
 int snag_app_irc_channel_target(struct app_state *, const struct snag_irc_scopes *, const json_t *,
-    enum snag_irc_identity, uint32_t, const char *, struct snag_irc_channel_target *, char *,
-    size_t);
+    const char *, struct snag_irc_channel_target *, char *, size_t);
 int snag_app_irc_restore(struct app_state *app, char *error, size_t error_size);
 int snag_app_save_resume_options(struct app_state *, char *, size_t);
 int snag_app_restore_resume_options(

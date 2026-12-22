@@ -110,8 +110,8 @@ snag_app_irc_query_target(struct app_state *app, const struct snag_irc_scopes *s
 
 int
 snag_app_irc_channel_target(struct app_state *app, const struct snag_irc_scopes *scopes,
-    const json_t *directory, enum snag_irc_identity identity, uint32_t preferred,
-    const char *selector, struct snag_irc_channel_target *target, char *error, size_t error_size)
+    const json_t *directory, const char *selector, struct snag_irc_channel_target *target,
+    char *error, size_t error_size)
 {
     const char *id = !strncmp(selector, "channel:", 8u) ? selector + 8u : NULL;
     struct snag_irc_address address = {0};
@@ -125,7 +125,7 @@ snag_app_irc_channel_target(struct app_state *app, const struct snag_irc_scopes 
         if (address.session[0] && !session_address_matches(app, address.session))
             return snag_fail(error, error_size, EACCES,
                 "select the addressed session before sending");
-        selected = snag_irc_scope_resolve(scopes, preferred, address.endpoint, error, error_size);
+        selected = snag_irc_scope_resolve(scopes, 0u, address.endpoint, error, error_size);
         if (!selected) return -1;
     }
     for (size_t i = 0u; i < scopes->count; ++i) {
@@ -139,19 +139,18 @@ snag_app_irc_channel_target(struct app_state *app, const struct snag_irc_scopes 
             const json_t *route = json_object_get(data, "routing");
             const char *kind = snag_json_string(route, "conversation_kind");
             const char *role = snag_json_string(route, "identity");
-            if (!kind || !role || strcmp(kind, "channel") ||
-                strcmp(role, identity == SNAG_IRC_AGENT ? "agent" : "operator") ||
+            if (!kind || !role || strcmp(kind, "channel") || strcmp(role, "agent") ||
                 (id && strcmp(key, id))) continue;
             struct snag_irc_event event;
             if (snag_irc_event_record_read("irc_event_v2", data, &event) < 0) return -1;
-            if (!id && !snag_irc_name_equal(scope->casemapping[identity],
+            if (!id && !snag_irc_name_equal(scope->casemapping[SNAG_IRC_AGENT],
                 address.target, event.room)) continue;
             if (!event.route.joined || !event.route.membership[0] ||
                 event.route.generation != scope->target.generation)
                 return snag_fail(error, error_size, ESTALE, "IRC channel is not joined");
             /* The caller's directory pins the membership. Never reopen it in
              * the live runtime: PART/rejoin may have replaced that membership. */
-            *target = (struct snag_irc_channel_target){.identity = identity,
+            *target = (struct snag_irc_channel_target){.identity = SNAG_IRC_AGENT,
                 .destination = scope->target.destination, .generation = event.route.generation};
             memcpy(target->connection, event.route.connection, sizeof(target->connection));
             memcpy(target->conversation, event.route.conversation, sizeof(target->conversation));

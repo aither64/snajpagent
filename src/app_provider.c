@@ -593,7 +593,7 @@ irc_tool_channel_send(struct app_state *app, const char *selector, const char *t
     app->irc_tool_sends = topic ? NULL : json_object();
     if (!topic && !app->irc_tool_sends) goto fail;
     int rc = snag_app_irc_channel_target(app, &scopes, app->irc_request_conversations,
-        SNAG_IRC_AGENT, 0u, selector, &target, error, error_size);
+        selector, &target, error, error_size);
     if (!rc) {
         if (topic) {
             rc = snag_irc_channel_action(

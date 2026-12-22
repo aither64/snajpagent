@@ -35,7 +35,7 @@ int snag_auth_restore(int root_fd, const struct snag_provider_config *provider,
     const struct snag_auth_tokens *expected, const struct snag_auth_tokens *previous, char *error,
     size_t error_size);
 int snag_auth_logout(int root_fd, const struct snag_provider_config *provider,
-    snag_auth_pump_fn pump, void *opaque, char *error, size_t error_size);
+    char *error, size_t error_size);
 /* force only refreshes when the stored access token still equals stale. */
 int snag_auth_read(int root_fd, const struct snag_provider_config *provider, bool force,
     const char *stale, struct snag_credential *out, snag_auth_pump_fn pump, void *opaque,

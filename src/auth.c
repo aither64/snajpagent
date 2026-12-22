@@ -355,8 +355,8 @@ out:
 }
 
 int
-snag_auth_logout(int root_fd, const struct snag_provider_config *provider, snag_auth_pump_fn pump,
-    void *opaque, char *error, size_t error_size)
+snag_auth_logout(int root_fd, const struct snag_provider_config *provider, char *error,
+    size_t error_size)
 {
     char path[AUTH_PATH_MAX];
     struct snag_auth_tokens tokens;
@@ -367,7 +367,7 @@ snag_auth_logout(int root_fd, const struct snag_provider_config *provider, snag_
         if (errno == ENOENT) rc = 0;
         goto out;
     }
-    lock = lock_provider(dir, provider->name, pump, opaque);
+    lock = lock_provider(dir, provider->name, NULL, NULL);
     if (lock < 0 || read_tokens(dir, provider, &tokens) < 0) goto out;
     if (auth_path(dir, provider, path) < 0) goto out;
     if (snag_unlink_at(dir, path, false) < 0 && errno != ENOENT) goto out;
