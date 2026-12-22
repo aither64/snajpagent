@@ -787,10 +787,14 @@ after the Room setup advertises that capability. The reader verifies
 scheduled work with the same typed reduction as lead Messages. The
 reply remains `irc_read` and contains only public channel rows.
 
-The authenticated prefix must show the selected channel and a verified
-compaction completion. Its source may precede the current turn. An
-interrupted compaction supplies no completion proof. During work the
-page shows public stream echoes preceding the last verified gateway
+The authenticated prefix must show the selected channel. A verified
+compaction completion may precede the current turn and suffices for
+Room coverage. With `timer_wakes: 1`, a typed schedule or recurring
+schedule verified in the prefix also supplies coverage once both mask
+literals are retained. The proof survives replacement, cancellation
+and a verified wake. An interrupted compaction or the option alone
+supplies no coverage. A pending wake still holds the read. During work
+the page shows public stream echoes preceding the last verified gateway
 completion.
 After a turn closes, the same source proof also covers later public rows.
 The reader remasks nick and body against the entire verified cut when
