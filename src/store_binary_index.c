@@ -250,12 +250,12 @@ done:
     return rc;
 }
 
-int
-snag_binary_index_tree_append_batch(struct snag_buf *out, struct snag_binary_index_tree *tree,
+static int
+append_decoded_batch(struct snag_buf *out, struct snag_binary_index_tree *tree,
     const struct snag_binary_identity *identity, const struct snag_binary_anchor *before,
-    const struct snag_binary_anchor *after, const void *data, size_t size)
+    const struct snag_binary_anchor *after, const struct snag_binary_batch *batch)
 {
-    if (!tree || !identity || !before || !after || !after->next_seq ||
+    if (!tree || !identity || !after->next_seq ||
         tree->count == UINT64_MAX || before->next_seq != tree->count + 1u) {
         return snag_errno(EINVAL);
     }
@@ -264,16 +264,14 @@ snag_binary_index_tree_append_batch(struct snag_buf *out, struct snag_binary_ind
         snag_binary_index_end(after->next_seq - 1u, &end) < 0)) {
         return -1;
     }
-    struct snag_binary_batch batch;
-    if (checked_batch(before, after, data, size, &batch) < 0) return -1;
     struct snag_buf staged = {.max = SNAG_BINARY_INDEX_TREE_BATCH_MAX};
     struct snag_binary_index_tree next = *tree;
     uint64_t turn = before->turns;
     size_t offset = SNAG_BINARY_BATCH_HEADER_SIZE;
     int rc = -1;
-    for (uint32_t i = 0u; i < batch.count; ++i) {
+    for (uint32_t i = 0u; i < batch->count; ++i) {
         struct snag_binary_index_entry entry;
-        if (batch_entry(&batch, before, after, &offset, &turn, &entry) < 0 ||
+        if (batch_entry(batch, before, after, &offset, &turn, &entry) < 0 ||
             snag_binary_index_tree_append(out ? &staged : NULL, &next, identity, &entry) < 0) {
             goto done;
         }
@@ -287,6 +285,37 @@ snag_binary_index_tree_append_batch(struct snag_buf *out, struct snag_binary_ind
 done:
     snag_buf_free(&staged);
     return rc;
+}
+
+int
+snag_binary_index_tree_append_batch(struct snag_buf *out, struct snag_binary_index_tree *tree,
+    const struct snag_binary_identity *identity, const struct snag_binary_anchor *before,
+    const struct snag_binary_anchor *after, const void *data, size_t size)
+{
+    struct snag_binary_batch batch;
+    if (checked_batch(before, after, data, size, &batch) < 0) return -1;
+    return append_decoded_batch(out, tree, identity, before, after, &batch);
+}
+
+int
+snag_binary_index_tree_read_batch(struct snag_buf *out, struct snag_binary_index_tree *tree,
+    const struct snag_binary_identity *identity, int fd, uint64_t end,
+    struct snag_binary_anchor *boundary, struct snag_buf *scratch, size_t *remaining)
+{
+    struct snag_binary_batch batch;
+    struct snag_binary_anchor after;
+    int rc = remaining ? snag_binary_batch_read_budgeted(fd, end, boundary, scratch,
+        &batch, &after, remaining) : snag_binary_batch_read(fd, end, boundary, scratch,
+        &batch, &after);
+    if (rc) return rc;
+    if (batch.size != scratch->len) return snag_errno(EINVAL);
+    /* Finish before another read can invalidate the decoded scratch buffer. */
+    if (append_decoded_batch(out, tree, identity, boundary, &after, &batch) < 0 &&
+        (!out || append_decoded_batch(NULL, tree, identity, boundary, &after, &batch) < 0)) {
+        return -1;
+    }
+    *boundary = after;
+    return 0;
 }
 
 int

@@ -45,6 +45,10 @@ int snag_binary_legacy_decode(const struct snag_binary_record *record, const cha
 int snag_binary_response_start_legacy(const struct snag_binary_response_start *,
     json_t *host_context, json_t **data);
 
+/* Project an already validated response with all graph references resolved. */
+int snag_binary_response_complete_legacy(const struct snag_binary_response_complete *,
+    const char **type, json_t **data);
+
 /* Project a resolved whole instruction list, preserving path-only entries and
  * optional original snapshot metadata. New ownership only on success. */
 int snag_binary_instructions_legacy(const struct snag_binary_instructions *, bool snapshots,

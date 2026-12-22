@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Qualify managed Teams with the production binary and disposable providers."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import errno
 import fcntl
 import hashlib
@@ -643,7 +643,9 @@ operator_nick = operator_{name}
         if prior_bound is not None:
             requests.append(dict(request, watermark=prior_bound, through=prior_bound["seq"], live=1))
         if timing:
-            request["timing"] = 1
+            request["timing"] = int(timing)
+            if timing == 2 and requests:
+                requests[0]["timing"] = 2
         if final:
             request["final"] = 1
         if activity:
@@ -663,7 +665,10 @@ operator_nick = operator_{name}
         if prior_bound is not None:
             self.assertEqual(pages[0]["type"], "protected_turns_page")
             self.assertEqual(pages[0]["page_watermark"], prior_bound)
-            self.assertNotIn("timing", pages[0])
+            if timing == 2:
+                self.assertEqual(pages[0]["request"]["timing"], 2)
+            else:
+                self.assertNotIn("timing", pages[0])
         return pages[-1]
 
     def assert_turn_timing(self, journal, page, terminal=None):
@@ -3495,6 +3500,22 @@ operator_nick = operator_{name}
         self.assertNotIn("private-patch-body", json.dumps(display))
         self.assertNotIn("activity", self.protected(lead, bound, anchor, live=True))
 
+        measured = self.protected(lead, bound, anchor, live=True, timing=2, activity=True)
+        measured_display = self.public_display(journal, setup, inputs, bound, activity=True,
+                                               session_timing=True)
+        created = read_events(journal)[0]["time_ms"]
+        started = strict["timing"]["started_at_ms"]
+        opened = dict(coverage_start_ms=created, complete=True, working_ms=0,
+                      idle_ms=started - created, unclassified_ms=0,
+                      tail="working", tail_at_ms=started)
+        self.assertEqual(measured["totals"], opened)
+        self.assertEqual(measured_display["totals"], opened)
+        self.assertEqual(measured["rows"], strict["rows"])
+        self.assertEqual(measured_display["rows"], display["rows"])
+        self.assertEqual(measured["timing"], strict["timing"])
+        self.assertNotIn("totals", strict)
+        self.assertNotIn("totals", display)
+
         self.server.gateway_release.set()
         idle = view.until("state", lambda row: not row["state"]["active"] and
                           row["state"]["seq"] > bound["seq"])["state"]
@@ -3510,11 +3531,47 @@ operator_nick = operator_{name}
         self.assertEqual(self.protected(lead, newest, anchor, before=bound["seq"], activity=True),
                          {"type": "error", "code": "invalid"})
 
+        measured_idle = self.protected(lead, newest, anchor, timing=2, activity=True,
+                                       prior_bound=bound)
+        measured_public = self.public_display(journal, setup, inputs, newest, activity=True,
+                                              session_timing=True)
+        ended = closed["timing"]["completed_at_ms"]
+        idle_totals = dict(opened, working_ms=ended - started, tail="idle", tail_at_ms=ended)
+        self.assertEqual(measured_idle["totals"], idle_totals)
+        self.assertEqual(measured_public["totals"], idle_totals)
+        stepped = dict(setup, read_steps=1)
+        with self.public_display_connection(journal, stepped) as (ready, read):
+            self.assertEqual(ready["read_steps"], 1)
+            self.assertEqual(read(public["request"]), public)
+            # A request for optional totals alone keeps the proved v1 page.
+            self.assertEqual(read(measured_public["request"]),
+                             dict(public, request=measured_public["request"]))
+            self.assertEqual(read(public["request"]), public)
+        self.assertEqual(self.public_display(journal, stepped, inputs, newest, activity=True,
+                                             session_timing=True), measured_public)
+        older_timing = dict(measured_public["request"], before=bound["seq"])
+        _, denied = self.public_display_exchange(journal, stepped, [older_timing])
+        self.assertEqual(denied, dict(type="coverage_hold", reason="contradiction", rows=[]))
+        self.assertEqual(measured_idle["rows"], closed["rows"])
+        self.assertEqual(measured_idle["next_before"], closed["next_before"])
+        self.assertEqual(self.protected(lead, newest, anchor, before=bound["seq"], timing=2),
+                         {"type": "error", "code": "invalid"})
+        measured_final = self.protected(lead, newest, anchor, timing=2, final=True)
+        legacy_final = self.protected(lead, newest, anchor, timing=True, final=True)
+        self.assertEqual(measured_final["totals"], idle_totals)
+        self.assertEqual(measured_final["final"], legacy_final["final"])
+
         peer_view, peer_journal, *_ = peer
         startup = {"startup": peer_view.states[-1]["startup"]}
         empty = self.protected(peer, read_boundary(peer_journal), startup, live=True, activity=True)
         self.assertIsNone(empty["activity"])
         self.assertEqual(empty["rows"], [])
+        peer_bound = read_boundary(peer_journal)
+        peer_created = read_events(peer_journal)[0]["time_ms"]
+        peer_timing = self.protected(peer, peer_bound, startup, live=True, timing=2)
+        self.assertEqual(peer_timing["totals"], dict(coverage_start_ms=peer_created,
+            complete=True, working_ms=0, idle_ms=0, unclassified_ms=0,
+            tail="idle", tail_at_ms=peer_created))
 
         # The role's existing IRC operations remain marker-only.
         self.server.detail_tools = None
@@ -3942,6 +3999,35 @@ operator_nick = operator_{name}
         self.assertEqual(self.public_display(journal, setup, inputs, blocked_cut,
                                              goal_field="blocker")["type"], "coverage_hold")
 
+        selectors = [dict(goal_objective=blocked_selection, goal_field=field)
+                     for field in ("wait_for", "objective", "blocker")]
+        identify = ProtectedHistoryTests.file_identity
+        grouped = dict(watermark=blocked_cut, directory=identify(journal.parent),
+                       journal=identify(journal), through=blocked_cut["seq"], before=0,
+                       input_sha256=hashlib.sha256("".join(inputs).encode()).hexdigest(),
+                       goal_fields=selectors)
+        stepped = dict(setup, read_steps=1)
+        ready, fields = self.public_display_exchange(journal, stepped, [grouped])
+        self.assertEqual(ready, dict(type="display_ready", session=journal.parent.name,
+                                     timer_wakes=1, read_steps=1))
+        self.assertEqual(fields, dict(type="protected_goal_fields", session=journal.parent.name,
+                                      request=grouped, page_watermark=blocked_cut,
+                                      values=[blocked["data"]["wait_for"], objective,
+                                              blocked["data"]["reason"]]))
+        wrong = dict(goal_objective=dict(blocked_selection, revision=blocked_goal["revision"] + 1),
+                     goal_field="blocker")
+        for bad in ([selectors[0], wrong], [selectors[0], selectors[0]], [],
+                    [dict(selectors[0], goal_field="unknown")]):
+            _, denied = self.public_display_exchange(journal, stepped,
+                                                      [dict(grouped, goal_fields=bad)])
+            self.assertEqual(denied, dict(type="coverage_hold", reason="contradiction", rows=[]))
+        _, denied = self.public_display_exchange(journal, setup, [grouped])
+        self.assertEqual(denied, dict(type="error", code="invalid"))
+        for invalid in (True, "1", 0):
+            self.assertEqual(self.public_display_exchange(journal, dict(setup, read_steps=invalid),
+                                                          []),
+                             [dict(type="error", code="unavailable")])
+
         copied = self.root / "goal-index" / "state" / "sessions" / journal.parent.name
         copied.mkdir(mode=0o700, parents=True)
         for parent in (copied.parent, copied.parent.parent, copied.parent.parent.parent):
@@ -4167,6 +4253,8 @@ operator_nick = operator_{name}
         original = journal.read_bytes()
         page = self.public_display(journal, setup, inputs, cut)
         self.assertEqual(page["type"], "irc_read")
+        self.assertEqual(self.public_display(journal, dict(setup, read_steps=1), inputs, cut),
+                         page)
         self.assertEqual(set(page), {"type", "status", "session", "instance", "watermark",
                                      "route", "rows", "next_before", "more"})
         self.assertEqual((page["status"], page["session"], page["instance"], page["watermark"],
@@ -4183,6 +4271,8 @@ operator_nick = operator_{name}
         self.assertNotIn("sender-private query marker", json.dumps(page))
         older = self.public_display(journal, setup, inputs, cut, before=second)
         self.assertEqual(older["watermark"], cut)
+        self.assertEqual(self.public_display(journal, dict(setup, read_steps=1), inputs, cut,
+                                             before=second), older)
         self.assertEqual([row for row in older["rows"] if row["kind"] == "message"], rows[:1])
         self.assertEqual(self.public_display(journal, setup, inputs, uncompacted)["type"],
                          "coverage_hold")
@@ -4977,6 +5067,18 @@ operator_nick = operator_{name}
         self.assertEqual(newest["activity"]["tool_calls"], 2)
         self.assertEqual({key: value for key, value in newest.items() if key != "timer_due_ms"},
                          legacy)
+        measured = self.public_display(journal, setup, [], previous, activity=True,
+                                       session_timing=True)
+        self.assertEqual(measured["type"], "protected_public_page")
+        self.assertEqual(measured["timer_due_ms"], newest["timer_due_ms"])
+        self.assertEqual(measured["activity"], newest["activity"])
+        self.assertEqual(measured["rows"], newest["rows"])
+        created = read_events(journal)[0]["time_ms"]
+        started = newest["timing"]["started_at_ms"]
+        ended = newest["timing"]["completed_at_ms"]
+        self.assertEqual(measured["totals"], dict(coverage_start_ms=created,
+            complete=True, working_ms=ended - started, idle_ms=started - created,
+            unclassified_ms=0, tail="idle", tail_at_ms=ended))
 
         scheduled = previous
         previous = finish("Cancel the first wake", [
@@ -5091,9 +5193,14 @@ operator_nick = operator_{name}
                                            row["state"]["seq"] >= first["seq"])["state"])
         scheduled, later = [row["data"] for row in read_events(journal)
                             if row["type"] == "timer_scheduled"]
-        self.assertEqual(self.public_display(journal, setup, inputs, before,
-                                             timer_wakes=True)["timer_due_ms"], scheduled["due_ms"])
-        fired = wait_event(self, journal, "input_received", after=first["seq"])
+        armed = self.public_display(journal, setup, inputs, before, timer_wakes=True)
+        self.assertEqual(armed["timer_due_ms"], scheduled["due_ms"])
+        with self.public_display_connection(journal, setup) as (ready, read):
+            self.assertEqual(ready["timer_due"], 1)
+            self.assertEqual(read(armed["request"]), armed)
+            fired = wait_event(self, journal, "input_received", after=first["seq"])
+            expired = {key: value for key, value in armed.items() if key != "timer_due_ms"}
+            self.assertEqual(read(armed["request"]), expired)
         next_due = fired["data"]["next_due_ms"]
         self.assertEqual(fired["data"]["timer_id"], scheduled["timer_id"])
         self.assertGreater(next_due, scheduled["due_ms"])
@@ -5106,6 +5213,8 @@ operator_nick = operator_{name}
                                            row["state"]["seq"] >= closed["seq"])["state"])
         page = self.public_display(journal, setup, inputs, newest, timer_wakes=True)
         self.assertEqual(page["timer_due_ms"], next_due)
+        self.assertEqual(self.public_display(journal, dict(setup, read_steps=1), inputs, newest,
+                                             timer_wakes=True), page)
         self.assert_turn_timing(journal, page, "turn_completed")
 
     def test_public_display_reads_blocked_goal_after_native_timer_wake(self):
@@ -5115,6 +5224,7 @@ operator_nick = operator_{name}
         wait_event = ProtectedHistoryTests.wait_event
         objective = "Keep the synthetic goal while scheduled work runs"
         timer_text = "private scheduled fixture canary"
+        late_literal = "fixture literal declared by a later timer"
         self.server.timer_goal = objective
         self.server.timer_text = timer_text
         self.server.display_compaction = True
@@ -5155,7 +5265,7 @@ operator_nick = operator_{name}
         terminal = ProtectedHistoryTests.managed_attach(self, journal.parents[3] / "frozen.ini",
                                                         journal)
         terminal.until("›".encode(), 8)
-        text = f"Continue with {timer_text}"
+        text = f"Continue with {timer_text} and {late_literal}"
         os.write(terminal.master, (text + "\r").encode())
         self.assertTrue(self.server.after_timer_seen.wait(7))
         submitted = wait_event(self, journal, "input_received", before_attach["seq"])
@@ -5177,7 +5287,7 @@ operator_nick = operator_{name}
                 f"event/{seq}/input_received" for seq in (initial, submitted["seq"], *managed)])
             self.assertEqual([row.get("source") for row in rows],
                              [None, "native_plain", *([None] * len(managed))])
-            self.assertEqual(rows[1]["text"], "Continue with <redacted:secret>")
+            self.assertEqual(rows[1]["text"], f"Continue with <redacted:secret> and {late_literal}")
             self.assertNotIn(timer_text, json.dumps(page))
             self.assertNotIn(wake["data"]["timer_id"], json.dumps(page))
 
@@ -5241,12 +5351,65 @@ operator_nick = operator_{name}
             not envelope["state"]["active"] and envelope["state"]["seq"] >= final["seq"])
         tip = read_boundary(journal)
         known = dict(plain, managed_plain=[seq])
-        verify_page(self.public_display(journal, known, managed_inputs, tip, timer_wakes=True),
-                    managed=[seq])
-        verify_page(self.public_display(journal, known, managed_inputs, tip, frozen=bound,
-                                        before=bound["seq"], timer_wakes=True))
+        head = self.public_display(journal, known, managed_inputs, tip, timer_wakes=True)
+        prior = self.public_display(journal, known, managed_inputs, tip, frozen=bound,
+                                    before=bound["seq"], timer_wakes=True)
+        verify_page(head, managed=[seq])
+        verify_page(prior)
         self.assertEqual(self.public_display(journal, known, managed_inputs, tip,
                                              future_timer=True)["due_ms"], 0)
+        scope = observer.goal_scope(observer.states[-1])
+        current_goal, = observer.goal_page(scope)["goals"]
+        selection = {key: current_goal[key] for key in
+                     ("id", "status", "revision", "parent", "replaced_by")}
+        selection["goal_set_revision"] = scope["goal_set_revision"]
+        field = self.public_display(journal, known, managed_inputs, tip,
+                                    timer_wakes=True, goal_objective=selection)
+        self.assertEqual(field["type"], "protected_goal_objective")
+        self.assertEqual(field["objective"], objective)
+        group_request = dict(field["request"])
+        del group_request["goal_objective"]
+        group_request["goal_fields"] = [{"goal_objective": selection, "goal_field": "objective"}]
+        group = dict(type="protected_goal_fields", session=journal.parent.name,
+                     request=group_request, page_watermark=tip, values=[objective])
+
+        opted = dict(setup, read_steps=1,
+                     managed_plain_window=dict(count=1, sha256=digest(f"{seq}\n")))
+        demands = []
+        active_request = None
+
+        def provide(frame):
+            self.assertEqual(frame, dict(type="display_inputs_needed", session=journal.parent.name,
+                request=active_request, kind="managed_plain", offset=0))
+            demands.append(frame["offset"])
+            return json.dumps(dict(type="display_inputs", kind="managed_plain",
+                                   offset=0, entries=[seq]))
+
+        with self.public_display_connection(journal, opted, provide) as (ready, read):
+            self.assertEqual(ready["read_steps"], 1)
+            for expected in (head, prior, field, group, head):
+                active_request = expected["request"]
+                self.assertEqual(read(active_request), expected)
+        self.assertEqual(demands, [0] * 5)
+
+        joined = dict(known, room=room["room"])
+        room_head = self.public_display(journal, joined, managed_inputs, tip, timer_wakes=True)
+        self.assertEqual(room_head["type"], "irc_read")
+        before = next(row["seq"] for row in room_head["rows"] if row["text"] == marker)
+        room_older = self.public_display(journal, joined, managed_inputs, tip, before=before,
+                                        timer_wakes=True)
+        self.assertEqual(room_older["type"], "irc_read")
+        room_request = dict(head["request"])
+        del room_request["timing"]
+        demands = []
+        opted_room = dict(opted, room=room["room"])
+        with self.public_display_connection(journal, opted_room, provide) as (ready, read):
+            self.assertEqual(ready["read_steps"], 1)
+            for boundary, expected in ((0, room_head), (before, room_older)):
+                active_request = dict(room_request, before=boundary)
+                self.assertEqual(read(active_request), expected)
+        self.assertEqual(demands, [0, 0])
+
         for checked, lines in ((known, inputs), (plain, managed_inputs),
                                (dict(plain, managed_plain=[seq + 1]), managed_inputs)):
             self.assertEqual(self.public_display(journal, checked, lines, tip,
@@ -5255,6 +5418,70 @@ operator_nick = operator_{name}
             bad = dict(plain, managed_plain=malformed)
             self.assertEqual(self.public_display(journal, bad, managed_inputs, tip,
                                                  timer_wakes=True)["type"], "error")
+
+        # Extend only a disposable copy. The late schedule adds a mask after
+        # the native input has been reduced, even on an earlier Older cut.
+        copied = self.root / "late-literal" / "state" / "sessions" / journal.parent.name
+        copied.mkdir(mode=0o700, parents=True)
+        for directory in copied.parents[:3]:
+            directory.chmod(0o700)
+        copied_journal = copied / "journal.bin"
+        copied_index = copied / "history.idx"
+        with journal.open("rb") as stream:
+            copied_journal.write_bytes(stream.read(tip["end"]))
+        copied_journal.chmod(0o600)
+        copied_index.touch(mode=0o600)
+        # Escaped banner records charge more than one 32 MiB reducer budget
+        # without displacing either selected input from the visible window.
+        banner = {"type": "banner_updated", "data": {"text": '"' * 4096}}
+        schedule = {"type": "timer_scheduled", "data": {
+            "timer_id": "bc" * 16, "due_ms": final["time_ms"] + 60000, "text": late_literal,
+        }}
+        with tempfile.TemporaryFile(dir=self.root) as commands:
+            batch = (json.dumps([banner] * 8) + "\n").encode()
+            for _ in range(520):
+                commands.write(batch)
+            commands.write((json.dumps([schedule]) + "\n").encode())
+            commands.seek(0)
+            append = subprocess.run(
+                [str(READER), "--append-pager-fixture", str(copied_journal), str(copied_index)],
+                stdin=commands, capture_output=True, check=True, timeout=15)
+        later = json.loads(append.stdout.splitlines()[-1])
+        identify = ProtectedHistoryTests.file_identity
+        newest_request = dict(head["request"], watermark=later, through=later["seq"],
+                              directory=identify(copied), journal=identify(copied_journal))
+        older_request = dict(newest_request, through=tip["seq"], before=seq)
+        del older_request["timing"]
+        target = f"event/{submitted['seq']}/input_received"
+
+        for query in (newest_request, older_request):
+            with self.subTest(older=bool(query["before"])):
+                active_request = query
+                references = []
+                for window in (False, True):
+                    offered = opted if window else dict(known, read_steps=1)
+                    with self.public_display_connection(
+                            copied_journal, offered, provide if window else None) as (_, read):
+                        buffered = False
+                        while True:
+                            result = read(query)
+                            if result["type"] != "protected_progress":
+                                break
+                            self.assertEqual(result["request"], query)
+                            self.assertEqual(result["rows"], [])
+                            buffered |= submitted["seq"] <= result["checked"] < later["seq"]
+                        self.assertTrue(buffered, "fixture did not yield between input and schedule")
+                    self.assertEqual(result["type"], "protected_public_page")
+                    row, = (row for row in result["rows"] if row["id"] == target)
+                    self.assertEqual(row["source"], "native_plain")
+                    self.assertFalse(late_literal in json.dumps(result),
+                                     "late timer literal escaped final masking")
+                    self.assertTrue(row["text"] ==
+                                    "Continue with <redacted:secret> and <redacted:secret>",
+                                    "final native plain mask differs")
+                    references.append(result)
+                self.assertTrue(references[0] == references[1], "windowed page differs from inline")
+
 
     def test_public_display_holds_goal_matching_a_private_timer_prompt(self):
         self.assert_objective_after_timer(masked=True)
@@ -5525,6 +5752,8 @@ operator_nick = operator_{name}
         plain = send(second_cut, f"Plain follow-up quoting {later}")
         latest = idle_after(plain)
         newest = page(latest)
+        self.assertEqual(self.public_display(journal,
+            dict(setup, private_inputs=private_inputs, read_steps=1), inputs, latest), newest)
         rows = self.display_messages(newest)
         self.assertEqual(rows[:-4], closed_rows)
         self.assertEqual([(row["role"], row["text"]) for row in rows[-4:]], [
@@ -5540,6 +5769,64 @@ operator_nick = operator_{name}
             wire = json.dumps(checked)
             for literal in (path, second, later, "[private fixture]", "private_inputs"):
                 self.assertNotIn(literal, wire)
+
+        manifest = "".join(f"{row['seq']}:{private_digest(row['private_input'])}\n"
+                           for row in private_inputs)
+        commitment = dict(count=len(private_inputs), sha256=digest(manifest))
+        windowed = dict(setup, read_steps=1, private_inputs_window=commitment)
+
+        for mode, expected in (("matching", newest), ("exact-fit", newest),
+                               ("crossed-digest", dict(type="coverage_hold", reason="contradiction",
+                                                       rows=[])),
+                               ("replayed-offset", dict(type="coverage_hold", reason="contradiction",
+                                                       rows=[])),
+                               ("over-limit", dict(type="coverage_hold", reason="contradiction",
+                                                   rows=[]))):
+            with self.subTest(window=mode):
+                offsets = []
+
+                def answer(frame):
+                    offset = frame["offset"]
+                    self.assertEqual(frame, dict(type="display_inputs_needed",
+                        session=journal.parent.name, request=newest["request"],
+                        kind="private_inputs", offset=len(offsets)))
+                    offsets.append(offset)
+                    repeated = mode == "replayed-offset" and offset
+                    reply = dict(type="display_inputs", kind="private_inputs",
+                                 offset=0 if repeated else offset,
+                                 entries=[private_inputs[offset]])
+                    wire = json.dumps(reply, separators=(",", ":"))
+                    if mode == "exact-fit" or mode == "over-limit":
+                        wire = wire.ljust(32767 + (mode == "over-limit"))
+                    return wire
+
+                offered = windowed
+                if mode == "crossed-digest":
+                    offered = dict(windowed, private_inputs_window=dict(commitment, sha256="0" * 64))
+                with self.public_display_connection(journal, offered, answer) as (ready, read):
+                    self.assertEqual(ready["read_steps"], 1)
+                    self.assertEqual(read(newest["request"]), expected)
+                self.assertEqual(offsets, [0] if mode == "over-limit" else [0, 1])
+
+        demands = []
+        wanted = None
+
+        def fresh_windows(frame):
+            self.assertEqual(frame["request"], wanted)
+            self.assertEqual(frame["offset"], 0)
+            demands.append(frame["kind"])
+            return json.dumps(dict(type="display_inputs", kind="private_inputs",
+                                   offset=0, entries=private_inputs))
+
+        with self.public_display_connection(journal, windowed, fresh_windows) as (_, read):
+            for expected in (newest, older, newest):
+                wanted = expected["request"]
+                self.assertEqual(read(wanted), expected)
+        self.assertEqual(demands, ["private_inputs"] * 3)
+
+        for bad in (dict(windowed, private_inputs=private_inputs), dict(windowed, read_steps=0)):
+            self.assertEqual(self.public_display_exchange(journal, bad, []),
+                             [dict(type="error", code="unavailable")])
 
         extra = dict(seq=latest["seq"] + 1, private_input=annotation)
         unconsumed = self.public_display(journal,
@@ -5578,9 +5865,8 @@ operator_nick = operator_{name}
 
     def public_display(self, journal, setup, inputs, bound, *, frozen=None, before=0, activity=False,
                        goal_objective=None, failed_direct=None, timer_wakes=False,
-                       future_timer=False, goal_field=None):
+                       future_timer=False, goal_field=None, session_timing=False):
         identify = ProtectedHistoryTests.file_identity
-        root = journal.parents[3]
         frozen = frozen or bound
         request = dict(watermark=bound, directory=identify(journal.parent),
                        journal=identify(journal), through=frozen["seq"], before=before,
@@ -5592,20 +5878,14 @@ operator_nick = operator_{name}
         elif goal_objective is not None:
             request["goal_objective"] = goal_objective
         elif not future_timer and not before and "room" not in setup:
-            request["timing"] = 1
+            request["timing"] = 2 if session_timing else 1
         if goal_field is not None:
             request["goal_field"] = goal_field
         if activity:
             request["activity"] = 1
         if timer_wakes:
             request["timer_wakes"] = int(timer_wakes)
-        helper = subprocess.run(
-            [str(self.display_reader), "--internal-history-v1", str(root / "state"), journal.parent.name,
-             "display"], input=(json.dumps(setup) + "\n" + json.dumps(request) + "\n").encode(),
-            capture_output=True, timeout=10, cwd=root, env={"HOME": str(root)})
-        self.assertEqual(helper.returncode, 0)
-        self.assert_masked(helper.stdout.decode())
-        reply = [json.loads(line) for line in helper.stdout.splitlines()]
+        reply = self.public_display_exchange(journal, setup, [request])
         if reply == [{"type": "error", "code": "unavailable"}]:
             return reply[0]
         ready, page = reply
@@ -5614,11 +5894,50 @@ operator_nick = operator_{name}
             expected["timer_wakes"] = 1
         if setup.get("timer_due") == 1:
             expected["timer_due"] = 1
+        if setup.get("read_steps") == 1:
+            expected["read_steps"] = 1
         self.assertEqual(ready, expected)
         if page["type"] in ("protected_public_page", "protected_goal_objective", "protected_goal_field",
                             "protected_failed_direct", "protected_future_timer"):
             self.assertEqual((page["request"], page["page_watermark"]), (request, frozen))
         return page
+
+    def public_display_exchange(self, journal, setup, requests):
+        root = journal.parents[3]
+        helper = subprocess.run(
+            [str(self.display_reader), "--internal-history-v1", str(root / "state"), journal.parent.name,
+             "display"], input="".join(json.dumps(frame) + "\n"
+                                      for frame in [setup, *requests]).encode(),
+            capture_output=True, timeout=10, cwd=root, env={"HOME": str(root)})
+        self.assertEqual(helper.returncode, 0)
+        self.assert_masked(helper.stdout.decode())
+        return [json.loads(line) for line in helper.stdout.splitlines()]
+
+    @contextmanager
+    def public_display_connection(self, journal, setup, window_reply=None):
+        root = journal.parents[3]
+        with subprocess.Popen(
+            [str(self.display_reader), "--internal-history-v1", str(root / "state"),
+             journal.parent.name, "display"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            cwd=root, env={"HOME": str(root)}, text=True,
+        ) as helper:
+            def exchange(frame):
+                wire = json.dumps(frame)
+                while True:
+                    helper.stdin.write(wire + "\n")
+                    helper.stdin.flush()
+                    line = helper.stdout.readline()
+                    self.assert_masked(line)
+                    reply = json.loads(line)
+                    if reply["type"] != "display_inputs_needed" or window_reply is None:
+                        return reply
+                    wire = window_reply(reply)
+
+            try:
+                yield exchange(setup), exchange
+            finally:
+                helper.stdin.close()
+                self.assertEqual(helper.wait(timeout=10), 0)
 
     def test_large_protected_groups_keep_text_when_timestamps_fill_the_page(self):
         rows = 30
@@ -5628,7 +5947,7 @@ operator_nick = operator_{name}
         empty_rows = [dict(id="0" * 32 + f"/{i}", role="assistant", text="")
                       for i in range(rows)]
         metadata = sum(len(json.dumps(row, separators=(",", ":"))) + 65 for row in empty_rows)
-        text_bytes = (512 * 1024 - 1024 - 160 - 96 - metadata) // 6
+        text_bytes = (512 * 1024 - 1024 - 2 * 160 - 192 - metadata) // 6
         width, extra = divmod(text_bytes, rows)
         texts = ["<" * (width + (i < extra)) for i in range(rows)]
         self.server.page_budget_body = page_budget_response(texts)
@@ -5671,7 +5990,7 @@ operator_nick = operator_{name}
         inputs.append(f"{seq}:{bound['end']}:{bound['sha256']}:{digest}\n")
         latest = finish(seq)
         strict_new = self.protected(lead, latest, anchor)
-        display_new = self.public_display(journal, setup, inputs, latest)
+        display_new = self.public_display(journal, setup, inputs, latest, activity=True)
         self.assertTrue(strict_new["more"])
         self.assertTrue(display_new["more"])
         older = self.protected(lead, latest, anchor, through=latest["seq"],
@@ -5679,10 +5998,88 @@ operator_nick = operator_{name}
         public_older = self.public_display(journal, setup, inputs, latest,
                                           before=display_new["next_before"])
         self.assertEqual(older["rows"], strict["rows"])
-        self.assertEqual(public_older["rows"], display["rows"])
+        # Older can also fit the input because it carries no timing metadata.
+        self.assertEqual(public_older["rows"][0]["id"], f"event/{initial}/input_received")
+        self.assertEqual(public_older["rows"][1:], display["rows"])
         events = read_events(journal)
         self.assert_row_timestamps(events, dict(strict, rows=strict_dated))
         self.assert_row_timestamps(events, dict(display, rows=display_dated))
+
+        newest_request = display_new["request"]
+        older_request = public_older["request"]
+        ready, first, repeat, warm_older = self.public_display_exchange(
+            journal, setup, [newest_request, newest_request, older_request])
+        self.assertEqual(ready, dict(type="display_ready", session=journal.parent.name, timer_wakes=1))
+        self.assertEqual((first, repeat, warm_older), (display_new, display_new, public_older))
+
+        seq_before_append = latest["seq"]
+        send = view.direct_request("Next native cut", latest)
+        view.send(**send)
+        receipt = view.result(send["id"])
+        self.assertEqual(receipt["status"], "committed")
+        seq = receipt["seq"]
+        self.assertGreater(seq, seq_before_append)
+        digest = hashlib.sha256(send["text"].encode()).hexdigest()
+        inputs.append(f"{seq}:{latest['end']}:{latest['sha256']}:{digest}\n")
+        advanced = finish(seq)
+        frozen_older = self.public_display(journal, setup, inputs, advanced, frozen=latest,
+                                           before=display_new["next_before"])
+        self.assertEqual(frozen_older["type"], "protected_public_page")
+        self.assertEqual(frozen_older["rows"], public_older["rows"])
+        self.assertEqual(frozen_older["page_watermark"], latest)
+        advanced_new = self.public_display(journal, setup, inputs, advanced, activity=True)
+        self.assertEqual(advanced_new["type"], "protected_public_page")
+        _, warm, changed, recovered, appended, old = self.public_display_exchange(journal, setup, [
+            newest_request, dict(newest_request, input_sha256="0" * 64),
+            newest_request, advanced_new["request"], frozen_older["request"],
+        ])
+        self.assertEqual((warm, recovered), (display_new, display_new))
+        self.assertEqual(changed["type"], "coverage_hold")
+        self.assertEqual((appended, old), (advanced_new, frozen_older))
+
+        copied = self.root / "page-index" / "state" / "sessions" / journal.parent.name
+        copied.mkdir(mode=0o700, parents=True)
+        for parent in copied.parents[:3]:
+            parent.chmod(0o700)
+        copied_journal = copied / journal.name
+        copied_index = copied / "history.idx"
+        shutil.copy2(journal, copied_journal)
+        shutil.copy2(journal.with_name("history.idx"), copied_index)
+
+        def verify_copy():
+            return self.public_display(copied_journal, setup, inputs, advanced, frozen=latest,
+                                       before=display_new["next_before"])
+
+        valid_index = copied_index.read_bytes()
+        copied_new = self.public_display(copied_journal, setup, inputs, advanced, activity=True)
+        self.assertEqual(copied_new["type"], "protected_public_page")
+        with self.public_display_connection(copied_journal, setup) as (_, read):
+            request = copied_new["request"]
+            self.assertEqual(read(request), copied_new)
+            copied_index.write_bytes(valid_index[:112])
+            self.assertEqual(read(request)["type"], "coverage_hold")
+            self.assertEqual(verify_copy()["type"], "coverage_hold")
+            copied_index.write_bytes(valid_index)
+            self.assertEqual(verify_copy()["rows"], public_older["rows"])
+            self.assertEqual(read(request), copied_new)
+            gateway = journal.parents[3] / "key"
+            gateway.write_text("changed-fixture-key\n")
+            self.assertEqual(read(request)["type"], "coverage_hold")
+            gateway.write_text(GATEWAY_KEY + "\n")
+            self.assertEqual(read(request), copied_new)
+            with copied_journal.open("r+b") as damaged:
+                damaged.seek(latest["end"] - 1)
+                last = damaged.read(1)
+                damaged.seek(-1, os.SEEK_CUR)
+                damaged.write(bytes([last[0] ^ 1]))
+            self.assertEqual(read(request)["type"], "coverage_hold")
+            self.assertEqual(verify_copy()["type"], "coverage_hold")
+            shutil.copy2(journal, copied_journal)
+            self.assertEqual(read(request), copied_new)
+            replacement = copied_journal.with_suffix(".replacement")
+            shutil.copy2(copied_journal, replacement)
+            replacement.replace(copied_journal)
+            self.assertEqual(read(request)["type"], "coverage_hold")
 
     def assert_public_display_retains_history(self, *, failed, preview_items=1, pages_only=False):
         self.server.long_tools = True
@@ -5945,6 +6342,18 @@ operator_nick = operator_{name}
                                          failed_direct=bound_query)
             self.assertEqual((lookup["type"], lookup["failed_seq"]),
                              ("protected_failed_direct", close["seq"]))
+            stepped = dict(setup, read_steps=1)
+            self.assertEqual(self.public_display(journal, stepped, inputs, failed_cut,
+                                                 failed_direct=lookup["request"]["failed_direct"]),
+                             lookup)
+            timed = dict(lookup["request"], timing=2)
+            _, refused = self.public_display_exchange(journal, stepped, [timed])
+            self.assertEqual(refused["type"], "coverage_hold")
+            self.assertEqual(refused["rows"], [])
+            self.assertEqual(self.public_display(journal, setup, inputs, failed_cut,
+                                                 failed_direct=dict(bound_query,
+                                                                    extra="unexpected"))["type"],
+                             "coverage_hold")
             self.assertEqual(self.public_display(journal, setup, inputs, failed_cut,
                                                  failed_direct=query)["type"], "coverage_hold")
             for field in ("request_id", "instance"):
@@ -5961,6 +6370,8 @@ operator_nick = operator_{name}
                                      "coverage_hold")
             receipt, = (proof for proof in self.turn_receipts(journal)
                         if proof["outcome"] == "turn_failed")
+            self.assertEqual(receipt["input"], dict(seq=seq, source="submit", request=request))
+            self.assertEqual(receipt["instance"], bound_query["instance"])
             copy = self.root / "failed-lookup" / "state" / "sessions" / journal.parent.name
             copy.mkdir(mode=0o700, parents=True)
             for directory in (copy.parent, copy.parent.parent):
@@ -6795,6 +7206,7 @@ if __name__ == "__main__":
         "test_public_display_reads_blocked_goal_after_native_timer_wake",
         "test_public_display_holds_goal_matching_a_private_timer_prompt",
         "test_public_display_reads_frozen_page_after_overflow_and_cancel",
+        "test_large_protected_groups_keep_text_when_timestamps_fill_the_page",
         "test_shared_renewal_retains_masked_chat_and_cold_proofs",
         "test_denial_never_uses_subscription",
         "test_cancel_never_uses_subscription",

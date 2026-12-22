@@ -248,6 +248,35 @@ test_batches(void)
     assert(!binary_fixture_write(journal, batches[1].data, batches[1].len));
     assert(snag_seek(journal, 9, SEEK_SET) == 9);
     struct snag_buf scratch = {.max = SNAG_BINARY_BATCH_MAX};
+    struct snag_binary_index_tree staged_tree = {0};
+    struct snag_binary_anchor staged = anchors[0];
+    struct snag_buf staged_index = {.max = index.len};
+    assert(!snag_buf_append(&staged_index, index_header, sizeof(index_header)));
+    size_t budget = 1u;
+    assert(snag_binary_index_tree_read_batch(&staged_index, &staged_tree, &identity,
+        journal, anchors[2].end, &staged, &scratch, &budget) == 2);
+    assert(budget == 1u && staged.end == anchors[0].end && !staged_tree.count &&
+        staged_index.len == sizeof(index_header));
+    budget = SIZE_MAX;
+    assert(!snag_binary_index_tree_read_batch(&staged_index, &staged_tree, &identity,
+        journal, anchors[2].end, &staged, &scratch, &budget));
+    assert(budget < SIZE_MAX && staged.end == anchors[1].end && staged.turns == 2u);
+    assert(!snag_binary_index_tree_read_batch(&staged_index, &staged_tree, &identity,
+        journal, anchors[2].end, &staged, &scratch, NULL));
+    assert(staged.end == anchors[2].end && staged.next_seq == anchors[2].next_seq &&
+        staged.turns == anchors[2].turns && staged.previous == anchors[2].previous &&
+        !memcmp(staged.digest, anchors[2].digest, sizeof(staged.digest)));
+    assert(staged_index.len == index.len && !memcmp(staged_index.data, index.data, index.len));
+    assert(!memcmp(&staged_tree, &tree, sizeof(tree)));
+
+    struct snag_binary_index_tree logical = {0};
+    staged = anchors[0];
+    snag_buf_reset(&staged_index);
+    staged_index.max = 1u;
+    assert(!snag_binary_index_tree_read_batch(&staged_index, &logical, &identity,
+        journal, anchors[2].end, &staged, &scratch, NULL));
+    assert(!staged_index.len && staged.end == anchors[1].end && logical.count == 4u);
+    snag_buf_free(&staged_index);
     const uint64_t ordinal[] = {0u, 1u, 1u, 2u, 2u, 3u, 3u};
     struct snag_binary_index_entry entry;
     for (uint64_t sequence = 1u; sequence <= 7u; ++sequence) {
@@ -311,6 +340,9 @@ test_batches(void)
     assert(snag_binary_index_load_record(journal, &anchors[1], &entry, &scratch, &retained) < 0);
     assert(snag_binary_index_load_record(-1, &anchors[2], &entry, &scratch, &retained) < 0);
     assert(!snag_truncate(journal, (int64_t)anchors[2].end - 1));
+    assert(snag_binary_index_tree_read_batch(NULL, &logical, &identity,
+        journal, anchors[2].end, &staged, &scratch, NULL) < 0);
+    assert(staged.end == anchors[1].end && logical.count == 4u);
     assert(snag_binary_index_load_record(journal, &anchors[2], &entry, &scratch, &retained) < 0);
     assert(errno == EIO && !memcmp(&retained, &unchanged, sizeof(retained)));
     assert(snag_seek(journal, 0, SEEK_CUR) == 9);

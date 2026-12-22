@@ -620,18 +620,32 @@ struct snag_history_scan *snag_history_scan_open(
     struct snag_store *, struct snag_session *, const char *id, struct snag_binary_identity *);
 void snag_history_scan_close(struct snag_history_scan *);
 int snag_history_scan_check(struct snag_history_scan *, int64_t end);
+/* For a stepped frozen scan, check named custody and reprove the anchors on append. */
+int snag_history_scan_recheck(struct snag_history_scan *, const struct snag_journal_cursor *);
 /* Opt in before staging. An incomplete index proof keeps the verified cursor. */
 void snag_history_scan_compare_index(struct snag_history_scan *);
+/* Check a cooperative yield only after accepting the first unit in a step.
+ * The session's separate hard cancellation still fails the whole step. */
+void snag_history_scan_set_yield(struct snag_history_scan *, bool (*ready)(void *), void *);
+/* True only after staging completed with an exact canonical index comparison. */
+bool snag_history_scan_index_verified(const struct snag_history_scan *);
 /* 0 installed, 1 made a whole-batch cut, -1 failed. Drop the scan on failure. */
 int snag_history_scan_stage(struct snag_history_scan *, const struct snag_journal_cursor *,
     size_t budget, uint64_t *staged);
 /* Supplies optional records before they disappear from semantic replay. A NULL
  * type/data denotes an optional record. The two cuts bracket the actual record.
+ * A visitor may return SNAG_JOURNAL_STOP_AFTER to accept that record and yield.
  * 0 complete, 1 partial, -1 failed. Only successful calls commit a private cut. */
 typedef int (*snag_history_record_fn)(void *, const struct snag_binary_record *, uint64_t,
     const struct snag_binary_cursor *, const struct snag_binary_cursor *, const char *, json_t *);
 int snag_history_scan_records(
     struct snag_history_scan *, size_t budget, snag_history_record_fn, void *, uint64_t *checked);
+int snag_history_scan_records_budgeted(struct snag_history_scan *, size_t limit, size_t *remaining,
+    snag_history_record_fn, void *, uint64_t *checked);
+/* Walk raw records from the start to exclusive end without changing the main cut.
+ * Start with an empty independent cursor. Charge bytes to the supplied quantum. */
+int snag_history_scan_prefix(struct snag_history_scan *, struct snag_binary_cursor *, uint64_t end,
+    size_t limit, size_t *remaining, snag_history_record_fn, void *);
 /* Read an already checked range without moving the incremental scan cursor. */
 int snag_history_scan_range(struct snag_history_scan *, uint64_t first, uint64_t end,
     size_t *budget, snag_history_record_fn, void *);

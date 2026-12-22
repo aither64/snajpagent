@@ -33,6 +33,9 @@
 #define SNAG_HISTORY_ACTIVITY_REQUEST_BYTES 13u /* ,"activity":1 */
 #define SNAG_HISTORY_TIMER_WAKES_REQUEST_BYTES 16u /* ,"timer_wakes":1 */
 #define SNAG_HISTORY_OBJECTIVE_REQUEST_BYTES 320u
+#define SNAG_HISTORY_GOAL_FIELDS 6u
+#define SNAG_HISTORY_GOAL_FIELDS_REQUEST_BYTES (SNAG_HISTORY_REQUEST_BYTES + 32u + \
+    SNAG_HISTORY_GOAL_FIELDS * (SNAG_HISTORY_OBJECTIVE_REQUEST_BYTES + 32u))
 #define SNAG_HISTORY_FAILED_DIRECT_REQUEST_BYTES 1024u
 #define SNAG_HISTORY_ACTIVITY_REPLY_BYTES 160u
 #define SNAG_HISTORY_ACTIVITY_ROWS 16u
@@ -374,6 +377,7 @@ struct forward_history {
 
 #define SNAG_FORWARD_EVENTS 100u
 #define SNAG_FORWARD_TIMEOUT_MS 5000u
+#define SNAG_HISTORY_SLICE_MS 2500u
 
 static bool
 forward_timed_out(void *opaque)
@@ -1582,6 +1586,123 @@ history_set_timing(json_t *reply, const struct history_turn_timing *timing)
     return json_object_set_new(reply, "timing", sample);
 }
 
+struct history_session_totals {
+    struct history_turn_timing turn;
+    uint64_t start, floor, idle_from, work, idle, unclassified;
+    bool partial, recovered, invalid;
+};
+
+static void
+history_totals_gap(struct history_session_totals *totals)
+{
+    totals->partial = true;
+    totals->idle_from = 0u;
+    totals->turn = (struct history_turn_timing){0};
+    totals->recovered = false;
+}
+
+static void
+history_totals_record(struct history_session_totals *totals,
+    const struct snag_binary_record *record, uint64_t sequence, const json_t *data, bool fork)
+{
+    uint64_t time = record->timestamp_ms;
+    if (totals->invalid || (fork && sequence == 1u)) return;
+    if (sequence == 1u || (fork && sequence == 2u)) {
+        if ((!fork && record->kind != SNAG_BINARY_SESSION_CREATED) ||
+            (fork && record->kind != SNAG_BINARY_SESSION_FORKED &&
+                record->kind != SNAG_BINARY_SESSION_FORKED_GOALS &&
+                record->kind != SNAG_BINARY_SESSION_FORKED_ROWS)) {
+            totals->invalid = true;
+        } else if (time && time <= SNAG_HISTORY_SAFE_INTEGER) {
+            totals->start = totals->floor = totals->idle_from = time;
+        } else {
+            totals->partial = true;
+        }
+        return;
+    }
+    switch (record->kind) {
+    case SNAG_BINARY_TURN_STARTED:
+    case SNAG_BINARY_TURN_RECOVERY:
+    case SNAG_BINARY_TURN_COMPLETED:
+    case SNAG_BINARY_TURN_COMPLETED_SILENT:
+    case SNAG_BINARY_TURN_INTERRUPTED:
+    case SNAG_BINARY_TURN_FAILED:
+        break;
+    default:
+        return;
+    }
+    const char *turn = protected_id(data, "turn_id");
+    if (time && (time < totals->floor || time > SNAG_HISTORY_SAFE_INTEGER)) {
+        totals->invalid = true;
+        return;
+    }
+    if (!time || !turn) {
+        history_totals_gap(totals);
+        return;
+    }
+    totals->floor = time;
+    if (record->kind == SNAG_BINARY_TURN_STARTED) {
+        if (totals->turn.started) history_totals_gap(totals);
+        if (!totals->start) {
+            totals->start = time;
+            totals->partial = true;
+        }
+        if (totals->idle_from) totals->idle += time - totals->idle_from;
+        totals->idle_from = 0u;
+        memcpy(totals->turn.turn, turn, sizeof(totals->turn.turn));
+        totals->turn.started = time;
+    } else if (!totals->turn.started || strcmp(totals->turn.turn, turn)) {
+        history_totals_gap(totals);
+    } else if (record->kind == SNAG_BINARY_TURN_RECOVERY) {
+        /* Recovery has no measured close or restart. Keep the whole turn bounded. */
+        totals->recovered = totals->partial = true;
+    } else {
+        /* All accepted spans are ordered under the browser-safe time bound. */
+        uint64_t span = time - totals->turn.started;
+        if (totals->recovered)
+            totals->unclassified += span;
+        else
+            totals->work += span;
+        totals->turn = (struct history_turn_timing){0};
+        totals->recovered = false;
+        totals->idle_from = time;
+    }
+}
+
+static void
+history_set_totals(json_t *reply, const struct history_session_totals *totals)
+{
+    uint64_t tail_at = totals->turn.started ? totals->turn.started : totals->idle_from;
+    if (totals->invalid || !totals->start ||
+        (!tail_at && !totals->work && !totals->idle && !totals->unclassified))
+        return;
+    const char *tail = totals->turn.started ? (totals->recovered ? "unclassified" : "working") :
+        totals->idle_from ? "idle" : "none";
+    json_t *sample = json_pack("{s:I,s:b,s:I,s:I,s:I,s:s,s:I}",
+        "coverage_start_ms", (json_int_t)totals->start, "complete", !totals->partial,
+        "working_ms", (json_int_t)totals->work, "idle_ms", (json_int_t)totals->idle,
+        "unclassified_ms", (json_int_t)totals->unclassified,
+        "tail", tail, "tail_at_ms", (json_int_t)(tail_at ? tail_at : totals->floor));
+    if (sample) (void)json_object_set_new(reply, "totals", sample);
+}
+
+static int
+history_page_json(json_t *page, struct snag_buf *reply)
+{
+    if (json_dump_callback(page, append_json, reply, JSON_COMPACT) == 0 &&
+        snag_buf_putc(reply, '\n') == 0)
+        return 0;
+    if (!json_object_get(page, "totals")) return -1;
+
+    /* Lifetime timing must never displace already admitted rows. */
+    json_object_del(page, "totals");
+    snag_buf_reset(reply);
+    if (json_dump_callback(page, append_json, reply, JSON_COMPACT) < 0 ||
+        snag_buf_putc(reply, '\n') < 0)
+        return -1;
+    return 0;
+}
+
 static int
 set_row_timestamp(json_t *row, uint64_t milliseconds)
 {
@@ -2090,12 +2211,13 @@ struct protected_pager {
     size_t count, capacity;
     struct snag_protected_turn turn;
     struct history_turn_timing timing;
+    struct history_session_totals totals;
     struct history_turn_activity activity;
     const struct snag_secret_set *base_masks;
     struct snag_secret_set *file_masks;
     uint64_t turn_close;
     bool fork_seen, negotiated_turns, clean_possible, turn_possible;
-    bool startup_verified, startup_passive, collect_activity;
+    bool startup_verified, startup_passive, collect_activity, collect_totals;
 };
 
 static void
@@ -2713,6 +2835,8 @@ protected_pair_record(void *opaque, const struct snag_binary_record *record, uin
     if (type && (pager->clean_possible || pager->turn_possible) &&
         (!pager->read.has_sealed || sequence >= pager->read.sealed.next_seq))
         history_timing_record(&pager->timing, record, data);
+    if (type && pager->collect_totals && (pager->clean_possible || pager->turn_possible))
+        history_totals_record(&pager->totals, record, sequence, data, pager->fork != NULL);
     if (pager->count > groups) {
         if (sequence == 2u && number_is(pager->fork, "version", 3u)) {
             pager->clean_possible = false;
@@ -3283,11 +3407,11 @@ protected_pairs_json(struct protected_pager *pager, const json_t *request,
     }
     if (json_object_set_new(result, "next_before",
             json_integer(next_seed ? 2 : first ? (json_int_t)pager->pairs[first].input : 0)) < 0 ||
-        json_object_set_new(result, "more", json_boolean(next_seed || first)) < 0 ||
-        json_dump_callback(result, append_json, reply, JSON_COMPACT) < 0 ||
-        snag_buf_putc(reply, '\n') < 0)
+        json_object_set_new(result, "more", json_boolean(next_seed || first)) < 0)
         goto done;
-    rc = 0;
+    if (pager->collect_totals && number_is(request, "timing", 2u))
+        history_set_totals(result, &pager->totals);
+    rc = history_page_json(result, reply);
 
 done:
     json_decref(result);
@@ -3555,6 +3679,7 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
     bool final = json_object_get(request, "final") != NULL;
     bool live = json_object_get(request, "live") != NULL;
     bool timing = json_object_get(request, "timing") != NULL;
+    bool totals = number_is(request, "timing", 2u);
     bool activity = json_object_get(request, "activity") != NULL;
     bool fork_goals = protected_fork_goals(fork);
     bool fork_rows = number_is(fork, "version", 3u);
@@ -3563,14 +3688,14 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
     const char *fields = has_fork ? "watermark instance fork directory journal through before" :
         startup ? "watermark instance startup directory journal through before" :
                   "watermark instance initial directory journal through before";
-    const char *optional = fork_rows ? "sealed turns final seed_before" : has_sealed ?
+    const char *optional = fork_rows ? "sealed turns final seed_before timing" : has_sealed ?
         "sealed turns final live timing activity" : "turns final live timing activity";
     if (startup) initial.seq = 1u;
     if (!snag_json_arg_keys(request, fields, optional, NULL, 0u) ||
         ((fork_rows || turns) && !number_is(request, "turns", 1u)) ||
         (final && (!turns || !number_is(request, "final", 1u))) ||
         (live && (!turns || final || !number_is(request, "live", 1u))) ||
-        (timing && (!turns || !number_is(request, "timing", 1u))) ||
+        (timing && (!turns || (!totals && (fork_rows || !number_is(request, "timing", 1u))))) ||
         (activity && (!turns || !number_is(request, "activity", 1u))) ||
         !instance || !read_watermark(bound, &watermark) ||
         (has_sealed && !read_watermark(sealed_bound, &sealed)) ||
@@ -3600,7 +3725,9 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
         (json_object_get(request, "seed_before") &&
             (snag_json_integer_u64(request, "seed_before", &seed_before) < 0 ||
                 seed_before < 2u || before != 2u)) ||
-        ((final || timing || activity) && before) || watermark.offset < SNAG_BINARY_HEADER_SIZE ||
+        ((final || timing || activity) && before) ||
+        (totals && through + 1u != watermark.next_seq) ||
+        watermark.offset < SNAG_BINARY_HEADER_SIZE ||
         through < (has_fork ? 2u : initial.seq) ||
         through >= watermark.next_seq ||
         (has_sealed && (sealed.offset < (int64_t)SNAG_BINARY_HEADER_SIZE ||
@@ -3643,6 +3770,7 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
                 watermark.next_seq <= pager->watermark.next_seq)))
         goto done;
     pager->collect_activity = turns;
+    if (!pager->checked && totals) pager->collect_totals = true;
     pager->watermark = watermark;
     pager->read.deadline = deadline;
     pager->read.last = watermark.next_seq - 1u;
@@ -4000,7 +4128,8 @@ run_protected(struct snag_store *store, const char *id)
             (sealed ? SNAG_HISTORY_SEALED_REQUEST_BYTES : SNAG_HISTORY_REQUEST_BYTES);
         bool transfer = number_is(request, "snapshot", 3u);
         if (transfer) maximum = SNAG_HISTORY_FORK_REQUEST_BYTES;
-        if (number_is(request, "timing", 1u)) maximum += SNAG_HISTORY_TIMING_REQUEST_BYTES;
+        if (number_is(request, "timing", 1u) || number_is(request, "timing", 2u))
+            maximum += SNAG_HISTORY_TIMING_REQUEST_BYTES;
         if (number_is(request, "activity", 1u)) maximum += SNAG_HISTORY_ACTIVITY_REQUEST_BYTES;
         if (!request || length >= maximum) {
             rc = send_error("invalid");
@@ -4021,6 +4150,11 @@ run_protected(struct snag_store *store, const char *id)
 }
 
 #ifdef __linux__
+struct display_window_scope {
+    uint64_t count;
+    const char *sha256;
+};
+
 struct display_source {
     struct snag_config config;
     struct snag_auth_tokens login;
@@ -4030,10 +4164,11 @@ struct display_source {
     char revision[SNAG_AUTH_REVISION_MAX + 1u];
     const char *auth_path, *config_path;
     const json_t *room, *startup, *private_inputs, *managed_plain;
+    struct display_window_scope private_window, managed_window;
     struct snag_journal_cursor witness;
     struct snag_irc_conversation_target room_target;
     uint64_t initial;
-    bool timer_due;
+    bool timer_due, read_steps;
 };
 
 static bool
@@ -4090,41 +4225,45 @@ display_room_setup(struct display_source *source)
 }
 
 static bool
-display_private_inputs_valid(const struct display_source *source)
+display_position(const json_t *entry, bool private, uint64_t *seq)
 {
-    const json_t *inputs = source->private_inputs;
-    if (!inputs) return true;
-    if (source->room || source->startup || !json_array_size(inputs)) return false;
-    uint64_t previous = source->initial;
+    if (private) {
+        return snag_json_exact_keys(entry, "seq private_input") &&
+            snag_json_integer_u64(entry, "seq", seq) == 0 &&
+            snag_json_exact_keys(json_object_get(entry, "private_input"), "visible_bytes literals");
+    }
+    json_int_t pos = json_integer_value(entry);
+    if (pos <= 0) return false;
+    *seq = (uint64_t)pos;
+    return true;
+}
+
+static bool
+display_positions_valid(const json_t *entries, bool private, uint64_t initial)
+{
+    if (!entries) return true;
+    if (!json_is_array(entries) || (private && !json_array_size(entries))) return false;
+    uint64_t previous = initial;
     size_t i;
-    const json_t *input;
-    json_array_foreach((json_t *)inputs, i, input) {
+    const json_t *entry;
+    json_array_foreach((json_t *)entries, i, entry) {
         uint64_t seq;
-        if (!snag_json_exact_keys(input, "seq private_input") ||
-            snag_json_integer_u64(input, "seq", &seq) < 0 || seq <= previous ||
-            !snag_json_exact_keys(json_object_get(input, "private_input"),
-                "visible_bytes literals"))
-            return false;
+        if (!display_position(entry, private, &seq) || seq <= previous) return false;
         previous = seq;
     }
     return true;
 }
 
 static bool
-display_managed_plain_valid(const struct display_source *source)
+display_window_scope(struct display_window_scope *scope, const json_t *value,
+    const json_t *inline_entries, bool stepped)
 {
-    const json_t *positions = source->managed_plain;
-    if (!positions) return true;
-    if (!json_is_array(positions)) return false;
-    uint64_t previous = source->initial;
-    size_t i;
-    const json_t *item;
-    json_array_foreach((json_t *)positions, i, item) {
-        json_int_t seq = json_integer_value(item);
-        if (seq <= 0 || (uint64_t)seq <= previous) return false;
-        previous = (uint64_t)seq;
-    }
-    return true;
+    if (!value) return true;
+    scope->sha256 = snag_json_bounded_string(json_object_get(value, "sha256"), SNAG_SHA256_HEX_LEN);
+    return stepped && !inline_entries && snag_json_exact_keys(value, "count sha256") &&
+        snag_json_integer_u64(value, "count", &scope->count) == 0 &&
+        scope->count && scope->count <= SNAG_HISTORY_SAFE_INTEGER &&
+        scope->sha256 && snag_hex_is_lower(scope->sha256, SNAG_SHA256_HEX_LEN);
 }
 
 static bool
@@ -4141,12 +4280,16 @@ display_source_open(struct display_source *source, const json_t *setup, const ch
     source->private_inputs = json_object_get(setup, "private_inputs");
     source->managed_plain = json_object_get(setup, "managed_plain");
     source->timer_due = json_object_get(setup, "timer_due") != NULL;
+    source->read_steps = json_object_get(setup, "read_steps") != NULL;
     const char *fields = source->startup ?
         "config config_sha256 auth_dir auth_directory auth_revision_sha256 startup witness" :
         "config config_sha256 auth_dir auth_directory auth_revision_sha256 initial_seq";
     if (!snag_json_arg_keys(setup, fields,
-            source->startup ? "timer_due" : "room private_inputs managed_plain timer_due",
+            source->startup ? "timer_due read_steps" :
+                "room private_inputs managed_plain timer_due read_steps "
+                "private_inputs_window managed_plain_window",
             NULL, 0u) ||
+        (source->read_steps && !number_is(setup, "read_steps", 1u)) ||
         (source->timer_due && (source->room || !number_is(setup, "timer_due", 1u))) ||
         (source->room && !display_room_setup(source)) ||
         (source->startup ?
@@ -4155,8 +4298,13 @@ display_source_open(struct display_source *source, const json_t *setup, const ch
             !startup_valid(source->startup, &source->witness) :
             snag_json_integer_u64(setup, "initial_seq", &source->initial) < 0 ||
             !source->initial) ||
-        !display_private_inputs_valid(source) ||
-        !display_managed_plain_valid(source) ||
+        !display_window_scope(&source->private_window, json_object_get(setup,
+            "private_inputs_window"), source->private_inputs, source->read_steps) ||
+        !display_window_scope(&source->managed_window, json_object_get(setup,
+            "managed_plain_window"), source->managed_plain, source->read_steps) ||
+        (source->room && (source->private_inputs || source->private_window.count)) ||
+        !display_positions_valid(source->private_inputs, true, source->initial) ||
+        !display_positions_valid(source->managed_plain, false, source->initial) ||
         !path || path[0] != '/' || !digest || !snag_hex_is_lower(digest, SNAG_SHA256_HEX_LEN) ||
         !login_witness || !snag_hex_is_lower(login_witness, SNAG_SHA256_HEX_LEN) ||
         !source->auth_path || !read_protected_file(json_object_get(setup, "auth_directory"),
@@ -4199,9 +4347,19 @@ struct display_rows {
     bool more;
 };
 
+struct display_room_candidate {
+    struct snag_binary_cursor prefix;
+    uint64_t position, sequence, high;
+    char stream[SNAG_ID_HEX_LEN + 1u];
+    bool duplicate, resolved;
+};
+
 struct display_room {
     struct display_rows pending;
-    json_t *seen;
+    json_t *one_shot_seen;
+    struct display_room_candidate candidate;
+    char stream[SNAG_ID_HEX_LEN + 1u];
+    uint64_t high;
     bool endpoint_seen, compact_started_inside, compacted_inside;
 };
 
@@ -4214,17 +4372,32 @@ struct display_failed_direct {
     bool admitted, proof_possible, receipt_matched;
 };
 
+struct display_window {
+    struct snag_sha256 digest;
+    json_t *entries;
+    uint64_t supplied, last;
+    size_t next;
+    bool verified;
+};
+
 struct display_page {
     const struct display_source *source;
     struct forward_history response;
     struct snag_secret_set masks;
-    size_t next_private_input, next_managed_plain;
+    struct display_window private_window, managed_window;
+    const char *session;
+    const json_t *window_request;
+    uint64_t window_through;
+    uint64_t next_private_input, next_managed_plain;
+    size_t window_bytes;
     struct display_failed_direct failed_direct;
     struct history_turn_timing timing;
+    struct history_session_totals totals;
     struct history_turn_activity activity;
     struct snag_protected_turn irc;
-    struct snag_history_scan *peer_scan;
-    json_t *admitted, *corrections;
+    struct snag_history_scan *scan, *peer_scan;
+    json_t *corrections;
+    uint64_t admitted_source;
     struct role_snapshot *snapshot;
     json_t *snapshot_input;
     const char *snapshot_initial_id;
@@ -4244,7 +4417,7 @@ struct display_page {
     char candidate_final[SNAG_ID_HEX_LEN + 24u], final_id[SNAG_ID_HEX_LEN + 24u];
     char peer_endpoint[sizeof("team/") + SNAG_ID_HEX_LEN];
     bool gateway_proved, input_seen, witness_verified, cancelled, timed, sampled, timer_scheduled;
-    bool timer_due_valid;
+    bool timer_due_valid, collect_totals;
 };
 
 static int
@@ -4316,28 +4489,25 @@ display_room_promote(struct display_page *page)
     return 0;
 }
 
-static int
-display_room_event(struct display_page *page, const struct snag_irc_event *event,
-    const json_t *data, uint64_t seq)
+static bool
+display_room_matches(const struct display_page *page, const struct snag_irc_event *event)
 {
     const struct snag_irc_conversation_target *target = &page->source->room_target;
-    bool chat = event->kind == SNAG_IRC_MESSAGE || event->kind == SNAG_IRC_NOTICE;
-    if (!event->routed || event->route.kind != SNAG_IRC_CHANNEL ||
-        strcmp(target->endpoint, event->endpoint) ||
-        !snag_irc_name_equal(target->casemapping, target->room, event->room))
-        return 0;
-    page->room.endpoint_seen = true;
-    if (event->route.direction != SNAG_IRC_INCOMING ||
-        (chat ? !event->sequence : event->kind != SNAG_IRC_HISTORY_READY))
-        return 0;
-    if (chat) {
-        /* Keep the same durable row when a stream entry repeats across pages. */
-        char key[SNAG_ID_HEX_LEN + 24u];
-        (void)snprintf(key, sizeof(key), "%s/%" PRIu64, event->stream, event->sequence);
-        if (json_object_get(page->room.seen, key)) return 0;
-        if (json_object_set_new(page->room.seen, key, json_true()) < 0) return -1;
-    }
-    if (page->before && seq >= page->before) return 0;
+    return event->routed && event->route.kind == SNAG_IRC_CHANNEL &&
+        !strcmp(target->endpoint, event->endpoint) &&
+        snag_irc_name_equal(target->casemapping, target->room, event->room);
+}
+
+static bool
+display_room_chat(const struct snag_irc_event *event)
+{
+    return event->kind == SNAG_IRC_MESSAGE || event->kind == SNAG_IRC_NOTICE;
+}
+
+static int
+display_room_row(struct display_page *page, const struct snag_irc_event *event,
+    const json_t *data, uint64_t seq)
+{
     json_t *row = snag_ui_irc_history_row(event, data, seq, page->response.secrets,
         page->response.deadline);
     json_t *rows = json_array();
@@ -4346,6 +4516,141 @@ display_room_event(struct display_page *page, const struct snag_irc_event *event
     json_decref(row);
     json_decref(rows);
     return rc;
+}
+
+static bool
+display_room_has_row(const struct display_rows *window, const struct snag_irc_event *event)
+{
+    for (size_t group = 0u; group < window->count; ++group) {
+        size_t i;
+        const json_t *row;
+        json_array_foreach(window->groups[group].rows, i, row) {
+            if (snag_string_in(snag_json_string(row, "kind"), "message notice") &&
+                string_is(row, "stream", event->stream) &&
+                number_is(row, "sequence", event->sequence))
+                return true;
+        }
+    }
+    return false;
+}
+
+static int
+display_room_event(struct display_page *page, const struct snag_irc_event *event,
+    const json_t *data, uint64_t seq)
+{
+    struct display_room *room = &page->room;
+    if (!display_room_matches(page, event)) return 0;
+    room->endpoint_seen = true;
+    if (event->route.direction != SNAG_IRC_INCOMING ||
+        (page->before && seq >= page->before))
+        return 0;
+    if (!display_room_chat(event)) {
+        return event->kind == SNAG_IRC_HISTORY_READY ? display_room_row(page, event, data, seq) : 0;
+    }
+    if (!event->sequence) return 0;
+    if (room->one_shot_seen) {
+        /* One-shot Room keeps its single pass and releases these keys on exit. */
+        char key[SNAG_ID_HEX_LEN + 24u];
+        (void)snprintf(key, sizeof(key), "%s/%" PRIu64, event->stream, event->sequence);
+        if (json_object_get(room->one_shot_seen, key)) return 0;
+        if (json_object_set_new(room->one_shot_seen, key, json_true()) < 0) return -1;
+        return display_room_row(page, event, data, seq);
+    }
+
+    bool same_stream = !strcmp(room->stream, event->stream);
+    if (room->stream[0] && (!same_stream || event->sequence <= room->high)) {
+        if ((same_stream && event->sequence == room->high) ||
+            display_room_has_row(&room->pending, event) ||
+            display_room_has_row(&page->visible, event))
+            return 0;
+        /* Keep the candidate's position, not its event or its text. */
+        room->candidate = (struct display_room_candidate){.position = seq,
+            .sequence = event->sequence, .high = same_stream ? room->high : 0u};
+        memcpy(room->candidate.stream, event->stream, sizeof(room->candidate.stream));
+        return 0;
+    }
+    memcpy(room->stream, event->stream, sizeof(room->stream));
+    room->high = event->sequence;
+    return display_room_row(page, event, data, seq);
+}
+
+static int
+display_decode_irc(const struct snag_binary_record *record, struct snag_irc_event *event,
+    json_t **data)
+{
+    const char *type = NULL;
+    if ((record->kind != SNAG_BINARY_IRC_EVENT && record->kind != SNAG_BINARY_IRC_EVENT_V2) ||
+        snag_binary_legacy_decode(record, &type, data) != 0 ||
+        !snag_string_in(type, "irc_event irc_event_v2") ||
+        snag_irc_event_record_read(type, *data, event) < 0)
+        return snag_errno(ENOTSUP);
+    return 0;
+}
+
+static int
+display_room_prefix(void *opaque, const struct snag_binary_record *record, uint64_t seq,
+    const struct snag_binary_cursor *before, const struct snag_binary_cursor *after,
+    const char *type, json_t *unused)
+{
+    struct display_page *page = opaque;
+    struct display_room *room = &page->room;
+    struct display_room_candidate *candidate = &room->candidate;
+    (void)seq;
+    (void)before;
+    (void)after;
+    (void)type;
+    (void)unused;
+    if (record->kind != SNAG_BINARY_IRC_EVENT && record->kind != SNAG_BINARY_IRC_EVENT_V2)
+        return 0;
+    struct snag_irc_event event;
+    json_t *data = NULL;
+    int rc = display_decode_irc(record, &event, &data);
+    if (!rc && display_room_matches(page, &event) && display_room_chat(&event) &&
+        event.route.direction == SNAG_IRC_INCOMING && !strcmp(event.stream, candidate->stream)) {
+        if (event.sequence > candidate->high) candidate->high = event.sequence;
+        if (event.sequence == candidate->sequence) {
+            candidate->duplicate = true;
+            if (!strcmp(room->stream, candidate->stream)) rc = SNAG_JOURNAL_STOP_AFTER;
+        }
+    }
+    json_decref(data);
+    return rc;
+}
+
+static int
+display_room_resolve(struct display_page *page, size_t *remaining)
+{
+    struct display_room *room = &page->room;
+    struct display_room_candidate *candidate = &room->candidate;
+    bool same_stream = !strcmp(room->stream, candidate->stream);
+    if (!(candidate->duplicate && same_stream)) {
+        int rc = snag_history_scan_prefix(page->scan, &candidate->prefix, candidate->position,
+            SNAG_HISTORY_STAGE_BYTES, remaining, display_room_prefix, page);
+        if (rc < 0 || (rc && !(candidate->duplicate && same_stream))) return rc;
+    }
+
+    if (!candidate->duplicate) {
+        struct snag_buf scratch = {.max = SNAG_BINARY_BATCH_MAX};
+        struct snag_binary_record record;
+        struct snag_binary_anchor before, after;
+        struct snag_irc_event event;
+        json_t *data = NULL;
+        int rc = snag_history_scan_record(page->scan, candidate->position, &scratch,
+            &record, &before, &after);
+        if (!rc) rc = display_decode_irc(&record, &event, &data);
+        if (!rc && (!display_room_matches(page, &event) || !display_room_chat(&event) ||
+            event.route.direction != SNAG_IRC_INCOMING ||
+            strcmp(event.stream, candidate->stream) || event.sequence != candidate->sequence))
+            rc = snag_errno(EBADMSG);
+        if (!rc) rc = display_room_row(page, &event, data, candidate->position);
+        json_decref(data);
+        snag_buf_free(&scratch);
+        if (rc < 0) return -1;
+    }
+    memcpy(room->stream, candidate->stream, sizeof(room->stream));
+    room->high = candidate->high > candidate->sequence ? candidate->high : candidate->sequence;
+    candidate->resolved = true;
+    return 0;
 }
 
 static bool
@@ -4499,6 +4804,103 @@ display_input_digest(struct display_page *page, uint64_t seq,
     return 0;
 }
 
+/* A window request is part of this exchange. Only an accepted journal record
+ * or complete batch can advance the outer progress counters. */
+static int
+display_window_read(struct display_page *page, struct display_window *window,
+    const struct display_window_scope *scope, bool private)
+{
+    const char *kind = private ? "private_inputs" : "managed_plain";
+    struct snag_buf demand = {.max = SNAG_HISTORY_SETUP_BYTES};
+    json_t *request = json_pack("{s:s,s:s,s:O,s:s,s:I}", "type", "display_inputs_needed",
+        "session", page->session, "request", page->window_request, "kind", kind,
+        "offset", (json_int_t)window->supplied);
+    int rc = request ? json_dump_callback(request, append_json, &demand, JSON_COMPACT) : -1;
+    json_decref(request);
+    if (!rc) rc = snag_buf_putc(&demand, '\n');
+    if (!rc) rc = write_reply(&demand);
+    page->window_bytes += demand.len;
+    snag_buf_free(&demand);
+    if (rc < 0) return -1;
+
+    char line[SNAG_HISTORY_SETUP_BYTES];
+    size_t length;
+    int framed = read_line(line, sizeof(line), &length);
+    json_t *reply = framed == 1 ? json_loadb(line, length, JSON_REJECT_DUPLICATES, NULL) : NULL;
+    snag_secret_clear(line, sizeof(line));
+    if (framed == 1) page->window_bytes += length + 1u;
+    json_t *entries = json_object_get(reply, "entries");
+    uint64_t offset;
+    size_t count = json_array_size(entries);
+    uint64_t last = window->last ? window->last : page->source->initial;
+    bool valid = snag_json_exact_keys(reply, "type kind offset entries") &&
+        string_is(reply, "type", "display_inputs") && string_is(reply, "kind", kind) &&
+        snag_json_integer_u64(reply, "offset", &offset) == 0 && offset == window->supplied &&
+        count && count <= scope->count - window->supplied;
+    for (size_t i = 0u; valid && i < count; ++i) {
+        uint64_t seq;
+        valid = display_position(json_array_get(entries, i), private, &seq) &&
+            seq > last && seq <= page->window_through;
+        if (valid) last = seq;
+    }
+    if (valid) {
+        window->entries = json_incref(entries);
+        window->supplied += count;
+        window->last = last;
+        window->next = 0u;
+    }
+    json_decref(reply);
+    if (forward_timed_out(&page->response)) return snag_errno(ETIMEDOUT);
+    return valid ? 0 : snag_errno(EBADMSG);
+}
+
+static int
+display_input_entry(struct display_page *page, struct display_window *window,
+    const struct display_window_scope *scope, const json_t *inline_entries, uint64_t next,
+    bool private, const json_t **entry)
+{
+    if (!scope->count) {
+        *entry = json_array_get(inline_entries, (size_t)next);
+        return 0;
+    }
+    if (!window->entries && window->supplied < scope->count &&
+        display_window_read(page, window, scope, private) < 0)
+        return -1;
+    *entry = json_array_get(window->entries, window->next);
+    return 0;
+}
+
+static int
+display_window_consume(struct display_window *window, const struct display_window_scope *scope,
+    uint64_t seq, const char *private_sha)
+{
+    if (!window->entries) return 0;
+    char line[32u + SNAG_SHA256_HEX_LEN];
+    int length = private_sha ?
+        snprintf(line, sizeof(line), "%" PRIu64 ":%s\n", seq, private_sha) :
+        snprintf(line, sizeof(line), "%" PRIu64 "\n", seq);
+    snag_sha256_update(&window->digest, line, (size_t)length);
+    (void)json_array_set_new(window->entries, window->next++, json_null());
+    if (window->next != json_array_size(window->entries)) return 0;
+    json_decref(window->entries);
+    window->entries = NULL;
+    if (window->supplied == scope->count) {
+        char sha[SNAG_SHA256_HEX_LEN + 1u];
+        snag_sha256_final_hex(&window->digest, sha);
+        window->verified = !strcmp(sha, scope->sha256);
+        if (!window->verified) return snag_errno(EBADMSG);
+    }
+    return 0;
+}
+
+static bool
+display_window_complete(const struct display_window *window,
+    const struct display_window_scope *scope, const json_t *inline_entries, uint64_t consumed)
+{
+    return scope->count ? window->verified && consumed == scope->count :
+        consumed == json_array_size(inline_entries);
+}
+
 static int
 display_input(struct display_page *page, uint64_t seq, const struct snag_binary_record *record,
     const struct snag_binary_anchor *before, const json_t *data)
@@ -4511,21 +4913,31 @@ display_input(struct display_page *page, uint64_t seq, const struct snag_binary_
         (!page->input_seen && seq != page->source->initial) ||
         (page->input_seen && before->next_seq != seq))
         return snag_errno(ENOTSUP);
-    const json_t *entry = json_array_get(page->source->private_inputs, page->next_private_input);
+    const struct display_source *source = page->source;
+    const json_t *entry = NULL;
+    if (page->input_seen && display_input_entry(page, &page->private_window,
+        &source->private_window, source->private_inputs, page->next_private_input, true,
+        &entry) < 0)
+        return -1;
     uint64_t private_seq = (uint64_t)json_integer_value(json_object_get(entry, "seq"));
     if (entry && private_seq < seq) return snag_errno(ENOTSUP);
     const json_t *annotation = entry && private_seq == seq ?
         json_object_get(entry, "private_input") : NULL;
     bool native_plain = false;
-    if (page->source->managed_plain && page->input_seen) {
-        const json_t *position = json_array_get(page->source->managed_plain,
-            page->next_managed_plain);
+    if ((source->managed_plain || source->managed_window.count) && page->input_seen) {
+        const json_t *position;
+        if (display_input_entry(page, &page->managed_window, &source->managed_window,
+            source->managed_plain, page->next_managed_plain, false, &position) < 0)
+            return -1;
         uint64_t managed = (uint64_t)json_integer_value(position);
         if ((position && managed < seq) ||
             (annotation && (managed == seq || page->timer_scheduled)))
             return snag_errno(ENOTSUP);
         if (managed == seq) {
             ++page->next_managed_plain;
+            if (display_window_consume(&page->managed_window, &source->managed_window,
+                seq, NULL) < 0)
+                return -1;
         } else if (!annotation) {
             /* The qualified original writer cannot stage private input after this event. */
             if (!page->timer_scheduled || record->kind != SNAG_BINARY_INPUT_RECEIVED)
@@ -4544,6 +4956,9 @@ display_input(struct display_page *page, uint64_t seq, const struct snag_binary_
             return snag_errno(ENOTSUP);
         caption = (size_t)json_integer_value(json_object_get(annotation, "visible_bytes"));
         ++page->next_private_input;
+        if (display_window_consume(&page->private_window, &source->private_window,
+            seq, private_sha) < 0)
+            return -1;
     }
 
     if (!native_plain &&
@@ -4786,18 +5201,9 @@ display_irc_record(struct display_page *page, uint64_t seq, uint64_t millisecond
         snag_protected_turn_event(&page->irc, seq, type, data) < 0)
         return snag_errno(ENOTSUP);
     if (input) page->input = seq;
-    if (!page->admitted) {
-        page->admitted = json_object();
-        if (!page->admitted) return -1;
-    }
     const json_t *sequences = json_object_get(data, "sequences");
-    size_t i;
-    json_t *item;
-    json_array_foreach((json_t *)sequences, i, item) {
-        char source[32];
-        (void)snprintf(source, sizeof(source), "%" JSON_INTEGER_FORMAT, json_integer_value(item));
-        if (json_object_set_new(page->admitted, source, json_true()) < 0) return -1;
-    }
+    page->admitted_source = (uint64_t)json_integer_value(
+        json_array_get(sequences, json_array_size(sequences) - 1u));
     return display_peer_admission(page, seq, sequences);
 }
 
@@ -4831,16 +5237,47 @@ display_correction(struct display_page *page, const json_t *data)
 }
 
 static bool
-display_response_source(const struct display_page *page, const json_t *data)
+display_admitted_source(struct display_page *page, uint64_t source, uint64_t response)
+{
+    if (source >= response) return false;
+    if (source == page->admitted_source) return true;
+
+    /* Only earlier eligible IRC records can enter the pending list. An
+     * exact admission is the only way the reducer removes one. */
+    const uint64_t *pending = (const uint64_t *)page->irc.irc_sources.data;
+    const size_t count = page->irc.irc_sources.len / sizeof(*pending);
+    size_t first = 0u, end = count;
+    while (first < end) {
+        size_t middle = first + (end - first) / 2u;
+        if (pending[middle] < source) first = middle + 1u;
+        else end = middle;
+    }
+    if (first < count && pending[first] == source) return false;
+
+    struct snag_buf scratch = {.max = SNAG_BINARY_BATCH_MAX};
+    struct snag_binary_record record;
+    struct snag_binary_anchor before, after;
+    struct snag_irc_event event;
+    json_t *data = NULL;
+    bool exact = snag_history_scan_record(page->scan, source, &scratch,
+        &record, &before, &after) == 0 && display_decode_irc(&record, &event, &data) == 0 &&
+        event.input && event.routed && event.route.kind == SNAG_IRC_CHANNEL &&
+        snag_irc_event_model_visible(&event) &&
+        (!page->source->startup ||
+            (display_peer_channel(&event) && !strcmp(event.endpoint, page->peer_endpoint)));
+    json_decref(data);
+    snag_buf_free(&scratch);
+    if (exact) page->admitted_source = source;
+    return exact;
+}
+
+static bool
+display_response_source(struct display_page *page, uint64_t seq, const json_t *data)
 {
     uint64_t irc;
-    if (snag_json_integer_u64(data, "irc_seq", &irc) < 0 || (page->source->startup && !irc))
+    if (snag_json_integer_u64(data, "irc_seq", &irc) < 0 || (page->source->startup && !irc) ||
+        (irc && !display_admitted_source(page, irc, seq)))
         return false;
-    if (irc) {
-        char source[32];
-        (void)snprintf(source, sizeof(source), "%" PRIu64, irc);
-        if (!json_object_get(page->admitted, source)) return false;
-    }
     const json_t *steers = json_object_get(data, "steering_ids");
     if (!json_is_array(steers)) return false;
     size_t i;
@@ -5021,6 +5458,8 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
     const char *type, json_t *data)
 {
     struct display_page *page = opaque;
+    if (page->room.candidate.resolved)
+        page->room.candidate = (struct display_room_candidate){0};
     struct forward_history *response = &page->response;
     struct display_failed_direct *failure = &page->failed_direct;
     if (seq == page->through) page->boundary = after->before;
@@ -5145,7 +5584,8 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
             !string_is(data, "model", config->model) ||
             (peer_transfer && (!string_is(data, "effort", config->reasoning_effort) ||
                 !number_is(data, "cycle", response->cycle + 1u))) ||
-            !display_summary_is(page, data, "compact_id") || !display_response_source(page, data) ||
+            !display_summary_is(page, data, "compact_id") ||
+            !display_response_source(page, seq, data) ||
             forward_start(response, data) < 0)
             return snag_errno(ENOTSUP);
         if (page->snapshot && !peer_transfer && display_snapshot_steers(page, data) < 0)
@@ -5228,7 +5668,9 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
         }
     }
     if (page->timed) history_timing_record(&page->timing, record, data);
-    return seq == page->through ? display_preview(page, seq) : 0;
+    if (page->collect_totals) history_totals_record(&page->totals, record, seq, data, false);
+    if (seq == page->through && display_preview(page, seq) < 0) return -1;
+    return page->room.candidate.position ? SNAG_JOURNAL_STOP_AFTER : 0;
 }
 
 static int
@@ -5265,11 +5707,20 @@ display_room_mask(json_t *rows, const struct forward_history *response)
     return 0;
 }
 
+static int
+display_timer_due(json_t *reply, uint64_t due)
+{
+    return due > snag_time_ms() && due <= SNAG_HISTORY_SAFE_INTEGER ?
+        json_object_set_new(reply, "timer_due_ms", json_integer((json_int_t)due)) : 0;
+}
+
 static json_t *
 display_reply(struct display_page *page, const char *id, const json_t *request)
 {
     const json_t *room = page->source->room;
-    if (room && !page->turn[0] && display_room_promote(page) < 0) return NULL;
+    if (room && ((page->room.candidate.position && !page->room.candidate.resolved) ||
+        (!page->turn[0] && display_room_promote(page) < 0)))
+        return NULL;
     const struct display_rows *window = &page->visible;
     json_t *rows = json_array();
     if (!rows) return NULL;
@@ -5299,7 +5750,8 @@ display_reply(struct display_page *page, const char *id, const json_t *request)
         SNAG_HISTORY_TIMING_REPLY_BYTES - SNAG_HISTORY_ACTIVITY_REPLY_BYTES;
     size_t spare = window->bytes < budget ? budget - window->bytes : 0u;
     json_array_foreach(rows, i, row) {
-        if (page->source->managed_plain && string_is(row, "source", "native_plain") &&
+        /* A later schedule can add masks after a native plain row was buffered. */
+        if (string_is(row, "source", "native_plain") &&
             display_mask_field(row, "text", &page->response) < 0) {
             json_decref(rows);
             return NULL;
@@ -5319,9 +5771,53 @@ display_reply(struct display_page *page, const char *id, const json_t *request)
     uint64_t due = page->timer_due_valid ? page->timers->timer_due_ms : 0u;
     if (result && ((page->timed && history_set_timing(result, &page->timing) < 0) ||
                    (page->sampled && history_set_activity(result, &page->activity) < 0) ||
-                   (due > snag_time_ms() && due <= SNAG_HISTORY_SAFE_INTEGER &&
-                    json_object_set_new(result, "timer_due_ms",
-                        json_integer((json_int_t)due)) < 0))) {
+                   display_timer_due(result, due) < 0)) {
+        json_decref(result);
+        return NULL;
+    }
+    return result;
+}
+
+struct display_newest {
+    json_t *request, *projection;
+    uint64_t due;
+};
+
+static void
+display_newest_clear(struct display_newest *newest)
+{
+    json_decref(newest->request);
+    json_decref(newest->projection);
+    *newest = (struct display_newest){0};
+}
+
+static bool
+display_newest_matches(const struct display_newest *newest, const json_t *request)
+{
+    if (!newest->request) return false;
+    if (json_equal(newest->request, request)) return true;
+
+    /* An exact v1 page already has the latest-turn timing. Keep that page
+     * when optional session totals are the only new request. */
+    if (!number_is(newest->request, "timing", 1u) || !number_is(request, "timing", 2u) ||
+        json_object_size(newest->request) != json_object_size(request))
+        return false;
+    const char *key;
+    const json_t *value;
+    json_object_foreach((json_t *)request, key, value) {
+        if (strcmp(key, "timing") && !json_equal(value, json_object_get(newest->request, key)))
+            return false;
+    }
+    return true;
+}
+
+static json_t *
+display_newest_reply(const struct display_newest *newest, const char *id, const json_t *request)
+{
+    json_t *result = json_pack("{s:s,s:s,s:O}", "type", "protected_public_page",
+        "session", id, "request", request);
+    if (result && (json_object_update(result, newest->projection) < 0 ||
+        display_timer_due(result, newest->due) < 0)) {
         json_decref(result);
         return NULL;
     }
@@ -5336,11 +5832,51 @@ display_goal_field(const json_t *request)
     return snag_string_in(field, "blocker wait_for") ? field : NULL;
 }
 
-static json_t *
-display_goal_reply(const struct display_page *page, const char *id, const json_t *request,
-    const char *field)
+static bool
+display_goal_selection(const json_t *selection)
 {
-    const json_t *selection = json_object_get(request, "goal_objective");
+    return snag_json_exact_keys(selection,
+        "id goal_set_revision revision status parent replaced_by") && protected_id(selection, "id");
+}
+
+static bool
+display_goal_fields_valid(const json_t *fields)
+{
+    size_t count = json_array_size(fields);
+    if (!count || count > SNAG_HISTORY_GOAL_FIELDS) return false;
+    for (size_t i = 0u; i < count; ++i) {
+        const json_t *entry = json_array_get(fields, i);
+        const char *field = snag_json_bounded_string(json_object_get(entry, "goal_field"),
+            sizeof("objective") - 1u);
+        const json_t *selection = json_object_get(entry, "goal_objective");
+        uint64_t set, revision;
+        const char *status = snag_json_bounded_string(json_object_get(selection, "status"), 16u);
+        if (!snag_json_exact_keys(entry, "goal_objective goal_field") ||
+            !display_goal_selection(selection) ||
+            snag_json_integer_u64(selection, "goal_set_revision", &set) < 0 || !set ||
+            snag_json_integer_u64(selection, "revision", &revision) < 0 || !revision ||
+            !snag_string_in(status, "active paused blocked completed cancelled replaced "
+                "budget_limited usage_limited") ||
+            (!json_is_null(json_object_get(selection, "parent")) &&
+                !protected_id(selection, "parent")) ||
+            (!json_is_null(json_object_get(selection, "replaced_by")) &&
+                !protected_id(selection, "replaced_by")) ||
+            !snag_string_in(field, "objective blocker wait_for"))
+            return false;
+        for (size_t j = 0u; j < i; ++j) {
+            const json_t *earlier = json_array_get(fields, j);
+            if (string_is(earlier, "goal_field", field) &&
+                string_is(json_object_get(earlier, "goal_objective"), "id",
+                    protected_id(selection, "id")))
+                return false;
+        }
+    }
+    return true;
+}
+
+static json_t *
+display_goal_value(const struct display_page *page, const json_t *selection, const char *field)
+{
     const char *selected_id = protected_id(selection, "id");
     const json_t *goal = snag_goal_find(page->goals, selected_id);
     if (!goal) return NULL;
@@ -5379,14 +5915,38 @@ display_goal_reply(const struct display_page *page, const char *id, const json_t
     }
     if (value && !protected_chat_text(value, page->response.secrets, page->response.deadline))
         return NULL;
-    if (field) {
-        return json_pack("{s:s,s:s,s:O,s:o,s:s?}", "type", "protected_goal_field",
-            "session", id, "request", request, "page_watermark", protection_bound(&page->boundary),
-            "value", value);
+    return value ? json_string(value) : json_null();
+}
+
+static json_t *
+display_goal_reply(const struct display_page *page, const char *id, const json_t *request,
+    const char *field)
+{
+    const json_t *fields = json_object_get(request, "goal_fields");
+    json_t *values;
+    if (fields) {
+        values = json_array();
+        if (!values) return NULL;
+        size_t i;
+        const json_t *entry;
+        json_array_foreach((json_t *)fields, i, entry) {
+            const char *name = snag_json_string(entry, "goal_field");
+            json_t *value = display_goal_value(page, json_object_get(entry, "goal_objective"),
+                !strcmp(name, "objective") ? NULL : name);
+            if (json_array_append_new(values, value) < 0) {
+                json_decref(values);
+                return NULL;
+            }
+        }
+    } else {
+        values = display_goal_value(page, json_object_get(request, "goal_objective"), field);
+        if (!values) return NULL;
     }
-    return json_pack("{s:s,s:s,s:O,s:o,s:s}", "type", "protected_goal_objective",
-        "session", id, "request", request, "page_watermark", protection_bound(&page->boundary),
-        "objective", value);
+    const char *type = fields ? "protected_goal_fields" :
+        field ? "protected_goal_field" : "protected_goal_objective";
+    return json_pack("{s:s,s:s,s:O,s:o,s:o}", "type", type, "session", id, "request", request,
+        "page_watermark", protection_bound(&page->boundary),
+        fields ? "values" : field ? "value" : "objective", values);
 }
 
 static int
@@ -5469,211 +6029,31 @@ display_failed_direct_reply(const struct display_page *page, const char *id, con
         "turn_id", failure->turn, "failed_seq", (json_int_t)failure->failed);
 }
 
-static int
-read_display(struct snag_store *store, const char *id, const struct display_source *source,
-    const json_t *request)
-{
-    struct snag_journal_cursor watermark;
-    struct protected_initial identity = {0};
-    const char *literals[2] = {source->gateway.value, source->login.credential.value};
-    const struct snag_secret_set baseline = {.values = literals,
-        .wire = {.values = literals, .count = strcmp(literals[0], literals[1]) ? 2u : 1u}};
-    struct display_page *page = calloc(1u, sizeof(*page));
-    if (!page) return -1;
-    page->source = source;
-    if (source->room) page->room.seen = json_object();
-    page->response.deadline = snag_monotonic_ms() + SNAG_FORWARD_TIMEOUT_MS;
-    page->response.secrets = &baseline.wire;
-    snag_sha256_init(&page->inputs);
+struct display_read {
+    struct display_page page;
     struct snag_session view;
-    snag_session_init(&view);
-    view.history_cancel = forward_timed_out;
-    view.history_cancel_opaque = &page->response;
-    struct snag_history_scan *scan = NULL;
-    struct snag_binary_identity binary;
-    struct snag_buf reply = {.max = SNAG_HISTORY_PAGE_BYTES};
-    const char *hold = "contradiction";
-    bool transfer = number_is(request, "snapshot", 3u);
-    struct role_snapshot snapshot = {0};
-    snag_file_info stamp;
-    const char *input_sha = snag_json_string(request, "input_sha256");
-    page->timed = json_object_get(request, "timing") != NULL;
-    page->sampled = json_object_get(request, "activity") != NULL;
-    const json_t *objective = json_object_get(request, "goal_objective");
-    const char *goal_field = display_goal_field(request);
-    const json_t *failure = json_object_get(request, "failed_direct");
-    bool future_timer = json_object_get(request, "future_timer") != NULL;
-    bool timer_wakes = json_object_get(request, "timer_wakes") != NULL;
-    uint64_t future_due = 0u;
-    const snag_file_info *source_stamp = transfer || failure || future_timer ? &stamp : NULL;
-    if (json_object_get(request, "goal_field") && (!goal_field || !objective || transfer))
-        goto done;
-    if (source->managed_plain && (transfer || failure || (!timer_wakes && !future_timer)))
-        goto done;
-    if (transfer) {
-        const json_t *startup = json_object_get(request, "startup");
-        if (failure || source->room || source->private_inputs ||
-            !snapshot_request(request, true, &identity, &watermark) ||
-            (source->startup ? !json_equal(startup, source->startup) ||
-                source->witness.next_seq > watermark.next_seq ||
-                source->witness.offset > watermark.offset :
-                startup || identity.seq != source->initial) ||
-            !input_sha || json_string_length(json_object_get(request, "input_sha256")) !=
-                SNAG_SHA256_HEX_LEN || !snag_hex_is_lower(input_sha, SNAG_SHA256_HEX_LEN) ||
-            !snapshot_source_before(store, id, &identity, watermark.offset, &stamp))
-            goto done;
-        snapshot.rows = json_array();
-        if (!snapshot.rows) goto done;
-        page->snapshot = &snapshot;
-        page->snapshot_initial_id = identity.request;
-        page->through = watermark.next_seq - 1u;
-    } else if (!snag_json_arg_keys(request,
-            "watermark directory journal through before input_sha256",
-            "timing activity goal_objective goal_field failed_direct future_timer timer_wakes",
-            NULL, 0u) ||
-        (page->timed && !number_is(request, "timing", 1u)) ||
-        (page->sampled && !number_is(request, "activity", 1u)) ||
-        (source->room && (!page->room.seen || page->timed || page->sampled)) ||
-        !input_sha || !snag_hex_is_lower(input_sha, SNAG_SHA256_HEX_LEN) ||
-        !read_watermark(json_object_get(request, "watermark"), &watermark) ||
-        !read_protected_file(json_object_get(request, "directory"), &identity.directory) ||
-        !read_protected_file(json_object_get(request, "journal"), &identity.journal) ||
-        snag_json_integer_u64(request, "through", &page->through) < 0 ||
-        snag_json_integer_u64(request, "before", &page->before) < 0 ||
-        (source->startup ? page->through < source->witness.next_seq - 1u ||
-            source->witness.offset > watermark.offset : page->through < source->initial) ||
-        page->through >= watermark.next_seq ||
-        ((page->timed || page->sampled) && page->before) || page->before > page->through ||
-        ((!page->before || source->room) && page->through + 1u != watermark.next_seq) ||
-        (objective && (page->before || page->timed || page->sampled || source->room ||
-            source->startup || source->private_inputs ||
-            !snag_json_exact_keys(objective,
-                "id goal_set_revision revision status parent replaced_by") ||
-            !protected_id(objective, "id"))))
-        goto done;
-    if (failure && (objective ||
-        json_string_length(json_object_get(request, "input_sha256")) != SNAG_SHA256_HEX_LEN ||
-        json_string_length(json_object_get(json_object_get(request, "watermark"), "sha256")) !=
-            SNAG_SHA256_HEX_LEN ||
-        display_failed_direct_request(page, failure) < 0 ||
-        !snapshot_source_before(store, id, &identity, watermark.offset, &stamp)))
-        goto done;
-    if ((timer_wakes || future_timer) && (transfer || source->startup ||
-        failure || (timer_wakes && !number_is(request, "timer_wakes", 1u)) ||
-        (future_timer && (objective || timer_wakes || source->room ||
-            !number_is(request, "future_timer", 1u) ||
-            page->before || page->timed || page->sampled ||
-            json_string_length(json_object_get(request, "input_sha256")) != SNAG_SHA256_HEX_LEN ||
-            json_string_length(json_object_get(json_object_get(request, "watermark"), "sha256")) !=
-                SNAG_SHA256_HEX_LEN ||
-            !snapshot_source_before(store, id, &identity, watermark.offset, &stamp)))))
-        goto done;
-    page->timer_due_valid = source->timer_due && page->timed && (timer_wakes || source->startup);
-    if (timer_wakes || future_timer || page->timer_due_valid) {
-        page->timers = malloc(sizeof(*page->timers));
-        if (!page->timers) goto done;
-        snag_session_init(page->timers);
-        page->timers->strings = json_object();
-        if (!page->timers->strings) goto done;
-    }
-    if (source->private_inputs || timer_wakes || future_timer) {
-        if (snag_secret_set_limit(&page->masks, SNAG_WIRE_BODY_MAX) < 0 ||
-            snag_secret_set_merge_until(&page->masks, &baseline, page->response.deadline,
-                NULL, 0u) < 0)
-            goto done;
-        page->response.secrets = &page->masks.wire;
-    }
-    scan = snag_history_scan_open(store, &view, id, &binary);
-    if (!scan || !protected_source_matches(&view, &identity, source_stamp) ||
-        (transfer && (binary.required_read & SNAG_BINARY_FEATURE_FORK))) goto done;
-    if (failure) {
-        page->failed_direct.session = id;
-        page->failed_direct.created_ms = binary.created_ms;
-    }
-    if (objective) {
-        if (!(binary.required_read & SNAG_BINARY_FEATURE_GOAL_WORK)) goto done;
-        snag_history_scan_compare_index(scan);
-        page->goals = malloc(sizeof(*page->goals));
-        if (!page->goals) goto done;
-        snag_session_init(page->goals);
-        memcpy(page->goals->id, id, sizeof(page->goals->id));
-        page->goals->goal_work_enabled = true;
-        page->goals->strings = json_object();
-        if (!page->goals->strings) goto done;
-    }
-    if (source->startup && !source->room && !transfer && !objective && !failure) {
-        page->peer_scan = scan;
-    }
-    uint64_t staged, checked;
-    int rc;
-    do {
-        rc = snag_history_scan_stage(scan, &watermark, SNAG_HISTORY_STAGE_BYTES, &staged);
-    } while (rc > 0 && !forward_timed_out(&page->response));
-    if (!rc) do {
-        rc = snag_history_scan_records(scan, SNAG_HISTORY_STAGE_BYTES, display_record, page,
-            &checked);
-    } while (rc > 0 && !forward_timed_out(&page->response));
-    char actual_inputs[SNAG_SHA256_HEX_LEN + 1u];
-    snag_sha256_final_hex(&page->inputs, actual_inputs);
-    if (rc || !page->gateway_proved ||
-        !(source->startup ? page->witness_verified : page->input_seen) ||
-        (source->room && (!page->room.endpoint_seen || !page->summary[0])) ||
-        page->next_private_input != json_array_size(source->private_inputs) ||
-        page->next_managed_plain != json_array_size(source->managed_plain) ||
-        strcmp(input_sha, actual_inputs) || page->boundary.next_seq != page->through + 1u ||
-        (page->timers && page->timers->pending_input)) {
-        hold = forward_timed_out(&page->response) ? "limit" : "unsupported";
-        goto done;
-    }
-    if (transfer) {
-        if (page->turn[0] || page->response.response_id[0] || page->input ||
-            page->compact[0] || !page->room.compacted_inside ||
-            (source->startup && page->irc.irc_sources.len) ||
-            !snapshot_settled(store, id, &identity, &watermark, &stamp, forward_timed_out,
-                &page->response))
-            goto done;
-        if (role_snapshot_reply(&snapshot, id, request, &reply) == 0 &&
-            protected_source_matches(&view, &identity, &stamp) &&
-            snag_history_scan_check(scan, watermark.offset) == 0 &&
-            display_sources_current(source) && !forward_timed_out(&page->response))
-            hold = NULL;
-        goto done;
-    }
-    if ((failure && (!page->failed_direct.failed ||
-            (page->failed_direct.request_id && !page->failed_direct.receipt_matched))) ||
-        ((failure || future_timer) &&
-            !display_input_settled(store, id, &identity, &watermark, &stamp, &page->response,
-                future_timer ? &future_due : NULL))) {
-        hold = forward_timed_out(&page->response) ? "limit" : "contradiction";
-        goto done;
-    }
-    json_t *result = future_timer ?
-        json_pack("{s:s,s:s,s:O,s:o,s:I}", "type", "protected_future_timer",
-            "session", id, "request", request, "page_watermark", protection_bound(&page->boundary),
-            "due_ms", (json_int_t)future_due) :
-        failure ? display_failed_direct_reply(page, id, request) :
-        objective ? display_goal_reply(page, id, request, goal_field) :
-        display_reply(page, id, request);
-    if (result && json_dump_callback(result, append_json, &reply, JSON_COMPACT) == 0 &&
-        snag_buf_putc(&reply, '\n') == 0 &&
-        protected_source_matches(&view, &identity, source_stamp) &&
-        snag_history_scan_check(scan, watermark.offset) == 0 && display_sources_current(source) &&
-        !forward_timed_out(&page->response) && (!future_due || future_due > snag_time_ms()))
-        hold = NULL;
-    json_decref(result);
-done:
-    if (transfer && hold && (forward_timed_out(&page->response) || errno == E2BIG))
-        hold = "limit";
-    json_decref(snapshot.rows);
+    struct snag_history_scan *scan;
+    struct protected_initial identity;
+    struct snag_journal_cursor watermark;
+    json_t *request;
+    uint64_t staged, checked, slice;
+};
+
+static void
+display_read_close(struct display_read *read)
+{
+    if (!read) return;
+    struct display_page *page = &read->page;
     json_decref(page->snapshot_input);
+    json_decref(page->private_window.entries);
+    json_decref(page->managed_window.entries);
     forward_clear(&page->response, FORWARD_OK);
     snag_secret_set_free(&page->masks);
     snag_protected_turn_close(&page->irc);
     snag_protected_turn_close(&page->failed_direct.proof);
     history_activity_clear(&page->activity);
-    json_decref(page->admitted);
     json_decref(page->corrections);
-    json_decref(page->room.seen);
+    json_decref(page->room.one_shot_seen);
     display_clear(&page->room.pending);
     display_clear(&page->visible);
     if (page->goals) {
@@ -5684,12 +6064,377 @@ done:
         snag_session_close(page->timers);
         free(page->timers);
     }
-    free(page);
-    snag_history_scan_close(scan);
-    snag_session_close(&view);
+    json_decref(read->request);
+    snag_history_scan_close(read->scan);
+    snag_session_close(&read->view);
+    free(read);
+}
+
+static bool
+display_slice_due(void *opaque)
+{
+    const struct display_read *read = opaque;
+    return read->page.window_bytes >= SNAG_HISTORY_STAGE_BYTES ||
+        snag_monotonic_ms() >= read->slice;
+}
+
+static uint64_t
+display_room_checked(const struct display_read *read)
+{
+    const struct display_room_candidate *candidate = &read->page.room.candidate;
+    return candidate->position && candidate->prefix.next_seq ? candidate->prefix.next_seq - 1u : 0u;
+}
+
+static int
+display_room_scan(struct display_read *read)
+{
+    struct display_page *page = &read->page;
+    const struct display_room_candidate *candidate = &page->room.candidate;
+    size_t remaining = SNAG_HISTORY_STAGE_BYTES;
+    for (;;) {
+        if (candidate->position && !candidate->resolved) {
+            int rc = display_room_resolve(page, &remaining);
+            if (rc) return rc;
+        }
+
+        int rc = snag_history_scan_records_budgeted(read->scan, SNAG_HISTORY_STAGE_BYTES,
+            &remaining, display_record, page, &read->checked);
+        if (rc < 0) return rc;
+        if (forward_timed_out(&page->response)) return snag_errno(ETIMEDOUT);
+        if (!candidate->position || candidate->resolved) return rc;
+        if (!remaining || display_slice_due(read)) return 1;
+    }
+}
+
+static int
+read_display(struct snag_store *store, const char *id, const struct display_source *source,
+    json_t *request, struct display_newest *newest, struct display_read **retained)
+{
+    struct display_read *read = *retained;
+    bool resuming = read != NULL;
+    if (resuming && !json_equal(read->request, request)) {
+        display_read_close(read);
+        *retained = NULL;
+        display_newest_clear(newest);
+        int written = protected_hold("contradiction");
+        return written ? written : source->private_window.count || source->managed_window.count;
+    }
+    if (!read) {
+        read = calloc(1u, sizeof(*read));
+        if (!read) {
+            display_newest_clear(newest);
+            return -1;
+        }
+        snag_session_init(&read->view);
+    }
+    *retained = NULL;
+
+    const char *literals[2] = {source->gateway.value, source->login.credential.value};
+    const struct snag_secret_set baseline = {.values = literals,
+        .wire = {.values = literals, .count = strcmp(literals[0], literals[1]) ? 2u : 1u}};
+    struct display_page *page = &read->page;
+    uint64_t now = snag_monotonic_ms();
+    page->response.deadline = now + SNAG_FORWARD_TIMEOUT_MS;
+    page->window_bytes = 0u;
+    read->slice = now + SNAG_HISTORY_SLICE_MS;
+    page->response.secrets = page->masks.values ? &page->masks.wire : &baseline.wire;
+    struct snag_binary_identity binary;
+    struct snag_buf reply = {.max = SNAG_HISTORY_PAGE_BYTES};
+    json_t *result = NULL;
+    bool remember = false, progressed = false;
+    const char *hold = "contradiction";
+    bool transfer = number_is(request, "snapshot", 3u);
+    struct role_snapshot snapshot = {0};
+    snag_file_info stamp;
+    const char *input_sha = snag_json_string(request, "input_sha256");
+    const json_t *objective = json_object_get(request, "goal_objective");
+    const json_t *goal_fields = json_object_get(request, "goal_fields");
+    bool goal = objective || goal_fields;
+    const char *goal_field = display_goal_field(request);
+    const json_t *failure = json_object_get(request, "failed_direct");
+    bool future_timer = json_object_get(request, "future_timer") != NULL;
+    bool timer_wakes = json_object_get(request, "timer_wakes") != NULL;
+    uint64_t future_due = 0u;
+    const snag_file_info *source_stamp = transfer || failure || future_timer ? &stamp : NULL;
+    bool stepped = source->read_steps && !transfer && !failure && !future_timer;
+    bool windowed = source->private_window.count || source->managed_window.count;
+    bool private = source->private_inputs || source->private_window.count;
+    bool managed = source->managed_plain || source->managed_window.count;
+    uint64_t old_staged = read->staged, old_checked = read->checked;
+    uint64_t old_room_checked = display_room_checked(read);
+    int rc;
+    if (resuming) {
+        if (!protected_source_matches(&read->view, &read->identity, NULL) ||
+            snag_history_scan_recheck(read->scan, &read->watermark) < 0 ||
+            !display_sources_current(source))
+            goto done;
+        goto advance;
+    }
+    page->source = source;
+    page->timed = json_object_get(request, "timing") != NULL;
+    page->collect_totals = number_is(request, "timing", 2u);
+    page->sampled = json_object_get(request, "activity") != NULL;
+    if (source->room && !stepped) {
+        page->room.one_shot_seen = json_object();
+        if (!page->room.one_shot_seen) goto done;
+    }
+    snag_sha256_init(&page->inputs);
+    read->view.history_cancel = forward_timed_out;
+    read->view.history_cancel_opaque = &page->response;
+    if ((windowed && !stepped) ||
+        (page->collect_totals && (transfer || failure || future_timer || goal)) ||
+        (json_object_get(request, "goal_field") && (!goal_field || !objective || transfer)) ||
+        (goal_fields && (!stepped || objective || !display_goal_fields_valid(goal_fields))))
+        goto done;
+    if (managed && (transfer || failure || (!timer_wakes && !future_timer)))
+        goto done;
+    if (transfer) {
+        const json_t *startup = json_object_get(request, "startup");
+        if (failure || source->room || private ||
+            !snapshot_request(request, true, &read->identity, &read->watermark) ||
+            (source->startup ?
+                !json_equal(startup, source->startup) ||
+                    source->witness.next_seq > read->watermark.next_seq ||
+                    source->witness.offset > read->watermark.offset :
+                startup || read->identity.seq != source->initial) ||
+            !input_sha || json_string_length(json_object_get(request, "input_sha256")) !=
+                SNAG_SHA256_HEX_LEN || !snag_hex_is_lower(input_sha, SNAG_SHA256_HEX_LEN) ||
+            !snapshot_source_before(store, id, &read->identity, read->watermark.offset, &stamp))
+            goto done;
+        snapshot.rows = json_array();
+        if (!snapshot.rows) goto done;
+        page->snapshot = &snapshot;
+        page->snapshot_initial_id = read->identity.request;
+        page->through = read->watermark.next_seq - 1u;
+    } else if (!snag_json_arg_keys(request,
+            "watermark directory journal through before input_sha256",
+            "timing activity goal_objective goal_field goal_fields failed_direct "
+            "future_timer timer_wakes",
+            NULL, 0u) ||
+        (page->timed && !page->collect_totals && !number_is(request, "timing", 1u)) ||
+        (page->sampled && !number_is(request, "activity", 1u)) ||
+        (source->room && (page->timed || page->sampled)) ||
+        !input_sha || !snag_hex_is_lower(input_sha, SNAG_SHA256_HEX_LEN) ||
+        (stepped && json_string_length(json_object_get(request, "input_sha256")) !=
+            SNAG_SHA256_HEX_LEN) ||
+        !read_watermark(json_object_get(request, "watermark"), &read->watermark) ||
+        !read_protected_file(json_object_get(request, "directory"), &read->identity.directory) ||
+        !read_protected_file(json_object_get(request, "journal"), &read->identity.journal) ||
+        snag_json_integer_u64(request, "through", &page->through) < 0 ||
+        snag_json_integer_u64(request, "before", &page->before) < 0 ||
+        (source->startup ? page->through < source->witness.next_seq - 1u ||
+            source->witness.offset > read->watermark.offset : page->through < source->initial) ||
+        page->through >= read->watermark.next_seq ||
+        ((page->timed || page->sampled) && page->before) || page->before > page->through ||
+        ((!page->before || source->room) && page->through + 1u != read->watermark.next_seq) ||
+        (goal && (page->before || page->timed || page->sampled || source->room ||
+            source->startup || private)) ||
+        (objective && !display_goal_selection(objective)))
+        goto done;
+    if (failure && (goal ||
+        json_string_length(json_object_get(request, "input_sha256")) != SNAG_SHA256_HEX_LEN ||
+        json_string_length(json_object_get(json_object_get(request, "watermark"), "sha256")) !=
+            SNAG_SHA256_HEX_LEN ||
+        display_failed_direct_request(page, failure) < 0 ||
+        !snapshot_source_before(store, id, &read->identity, read->watermark.offset, &stamp)))
+        goto done;
+    if ((timer_wakes || future_timer) && (transfer || source->startup ||
+        failure || (timer_wakes && !number_is(request, "timer_wakes", 1u)) ||
+        (future_timer && (goal || timer_wakes || source->room ||
+            !number_is(request, "future_timer", 1u) ||
+            page->before || page->timed || page->sampled ||
+            json_string_length(json_object_get(request, "input_sha256")) != SNAG_SHA256_HEX_LEN ||
+            json_string_length(json_object_get(json_object_get(request, "watermark"), "sha256")) !=
+                SNAG_SHA256_HEX_LEN ||
+            !snapshot_source_before(store, id, &read->identity, read->watermark.offset, &stamp)))))
+        goto done;
+    if (windowed) {
+        read->request = json_incref(request);
+        page->window_request = read->request;
+        page->session = id;
+        page->window_through = read->watermark.next_seq - 1u;
+        uint64_t available = page->window_through - source->initial;
+        if (source->private_window.count > available ||
+            source->managed_window.count > available - source->private_window.count)
+            goto done;
+        snag_sha256_init(&page->private_window.digest);
+        snag_sha256_init(&page->managed_window.digest);
+    }
+    page->timer_due_valid = source->timer_due && page->timed && (timer_wakes || source->startup);
+    if (timer_wakes || future_timer || page->timer_due_valid) {
+        page->timers = malloc(sizeof(*page->timers));
+        if (!page->timers) goto done;
+        snag_session_init(page->timers);
+        page->timers->strings = json_object();
+        if (!page->timers->strings) goto done;
+    }
+    if (private || timer_wakes || future_timer) {
+        if (snag_secret_set_limit(&page->masks, SNAG_WIRE_BODY_MAX) < 0 ||
+            snag_secret_set_merge_until(&page->masks, &baseline, page->response.deadline,
+                NULL, 0u) < 0)
+            goto done;
+        page->response.secrets = &page->masks.wire;
+    }
+    read->scan = snag_history_scan_open(store, &read->view, id, &binary);
+    page->scan = read->scan;
+    if (!read->scan || !protected_source_matches(&read->view, &read->identity, source_stamp) ||
+        (transfer && (binary.required_read & SNAG_BINARY_FEATURE_FORK))) goto done;
+    if (failure) {
+        page->failed_direct.session = id;
+        page->failed_direct.created_ms = binary.created_ms;
+    }
+    if (goal) {
+        if (!(binary.required_read & SNAG_BINARY_FEATURE_GOAL_WORK)) goto done;
+        snag_history_scan_compare_index(read->scan);
+        page->goals = malloc(sizeof(*page->goals));
+        if (!page->goals) goto done;
+        snag_session_init(page->goals);
+        memcpy(page->goals->id, id, sizeof(page->goals->id));
+        page->goals->goal_work_enabled = true;
+        page->goals->strings = json_object();
+        if (!page->goals->strings) goto done;
+    } else if (!transfer && !failure && !future_timer &&
+        (!page->sampled || page->timed)) {
+        snag_history_scan_compare_index(read->scan);
+    }
+    if (source->startup && !source->room && !transfer && !goal && !failure) {
+        page->peer_scan = read->scan;
+    }
+    if (stepped) {
+        if (snag_history_scan_recheck(read->scan, &read->watermark) < 0) goto done;
+        snag_history_scan_set_yield(read->scan, display_slice_due, read);
+    }
+
+advance:
+    do {
+        rc = snag_history_scan_stage(read->scan, &read->watermark, SNAG_HISTORY_STAGE_BYTES,
+            &read->staged);
+    } while (!stepped && rc > 0 && !forward_timed_out(&page->response));
+    bool can_remember = !windowed && !source->startup && !source->room && !transfer &&
+        !goal && !failure && !future_timer && !page->before;
+    bool proved_newest = !rc && can_remember && snag_history_scan_index_verified(read->scan);
+    bool matching = can_remember && display_newest_matches(newest, request);
+    if (proved_newest && matching) {
+        result = display_newest_reply(newest, id, request);
+        goto publish;
+    }
+    /* A matching page can wait for staging to prove the whole cut. Once we
+     * need to reduce records, only the new walk can supply the projection. */
+    if (rc <= 0 || !matching) display_newest_clear(newest);
+    if (!rc && stepped && read->staged > old_staged && display_slice_due(read)) {
+        rc = 1;
+    } else if (!rc && stepped && source->room) {
+        rc = display_room_scan(read);
+    } else if (!rc) do {
+        rc = snag_history_scan_records(read->scan, SNAG_HISTORY_STAGE_BYTES, display_record, page,
+            &read->checked);
+    } while (!stepped && rc > 0 && !forward_timed_out(&page->response));
+    if (stepped && rc > 0) {
+        if (forward_timed_out(&page->response)) {
+            hold = "limit";
+            goto done;
+        }
+        uint64_t room_checked = display_room_checked(read);
+        if (read->staged > read->watermark.next_seq - 1u || read->checked > read->staged ||
+            read->staged < old_staged || read->checked < old_checked ||
+            (room_checked && (read->staged != read->watermark.next_seq - 1u ||
+                read->checked != page->room.candidate.position || room_checked >= read->checked)) ||
+            (read->staged == old_staged && read->checked == old_checked &&
+                room_checked <= old_room_checked))
+            goto done;
+        result = json_pack("{s:s,s:s,s:O,s:I,s:I,s:[]}", "type", "protected_progress",
+            "session", id, "request", request, "staged", (json_int_t)read->staged,
+            "checked", (json_int_t)read->checked, "rows");
+        if (room_checked && json_object_set_new(result, "room_checked",
+                json_integer((json_int_t)room_checked)) < 0)
+            goto done;
+        progressed = true;
+        goto publish;
+    }
+    if (rc < 0 && windowed && errno == EBADMSG) goto done;
+    char actual_inputs[SNAG_SHA256_HEX_LEN + 1u];
+    snag_sha256_final_hex(&page->inputs, actual_inputs);
+    if (rc || !page->gateway_proved ||
+        !(source->startup ? page->witness_verified : page->input_seen) ||
+        (source->room && (!page->room.endpoint_seen || !page->summary[0])) ||
+        !display_window_complete(&page->private_window, &source->private_window,
+            source->private_inputs, page->next_private_input) ||
+        !display_window_complete(&page->managed_window, &source->managed_window,
+            source->managed_plain, page->next_managed_plain) ||
+        strcmp(input_sha, actual_inputs) || page->boundary.next_seq != page->through + 1u ||
+        (page->timers && page->timers->pending_input)) {
+        hold = forward_timed_out(&page->response) ? "limit" : "unsupported";
+        goto done;
+    }
+    if (transfer) {
+        if (page->turn[0] || page->response.response_id[0] || page->input ||
+            page->compact[0] || !page->room.compacted_inside ||
+            (source->startup && page->irc.irc_sources.len) ||
+            !snapshot_settled(store, id, &read->identity, &read->watermark, &stamp,
+                forward_timed_out, &page->response))
+            goto done;
+        if (role_snapshot_reply(&snapshot, id, request, &reply) == 0 &&
+            protected_source_matches(&read->view, &read->identity, &stamp) &&
+            snag_history_scan_check(read->scan, read->watermark.offset) == 0 &&
+            display_sources_current(source) && !forward_timed_out(&page->response))
+            hold = NULL;
+        goto done;
+    }
+    if ((failure && (!page->failed_direct.failed ||
+            (page->failed_direct.request_id && !page->failed_direct.receipt_matched))) ||
+        ((failure || future_timer) &&
+            !display_input_settled(store, id, &read->identity, &read->watermark, &stamp,
+                &page->response, future_timer ? &future_due : NULL))) {
+        hold = forward_timed_out(&page->response) ? "limit" : "contradiction";
+        goto done;
+    }
+    result = future_timer ?
+        json_pack("{s:s,s:s,s:O,s:o,s:I}", "type", "protected_future_timer",
+            "session", id, "request", request, "page_watermark", protection_bound(&page->boundary),
+            "due_ms", (json_int_t)future_due) :
+        failure ? display_failed_direct_reply(page, id, request) :
+        goal ? display_goal_reply(page, id, request, goal_field) :
+        display_reply(page, id, request);
+    if (result && page->collect_totals) history_set_totals(result, &page->totals);
+    remember = proved_newest && page->turn_started && !page->turn[0] &&
+        !page->response.response_id[0] && !page->input && !page->compact[0] && !page->irc.input;
+publish:
+    if (result && history_page_json(result, &reply) == 0 &&
+        protected_source_matches(&read->view, &read->identity, source_stamp) &&
+        (stepped ? snag_history_scan_recheck(read->scan, &read->watermark) :
+            snag_history_scan_check(read->scan, read->watermark.offset)) == 0 &&
+        display_sources_current(source) &&
+        !forward_timed_out(&page->response) && (!future_due || future_due > snag_time_ms())) {
+        hold = NULL;
+        if (remember) {
+            /* Keep only bounded, already masked page fields. Rebuild the envelope
+             * and decide whether the verified timer is still due on every reply. */
+            (void)json_object_del(result, "type");
+            (void)json_object_del(result, "session");
+            (void)json_object_del(result, "request");
+            (void)json_object_del(result, "timer_due_ms");
+            newest->request = json_incref(request);
+            newest->projection = json_incref(result);
+            newest->due = page->timer_due_valid ? page->timers->timer_due_ms : 0u;
+        }
+    }
+done:
+    if (hold) display_newest_clear(newest);
+    json_decref(result);
+    if (hold && ((transfer && errno == E2BIG) ||
+        ((transfer || stepped) && forward_timed_out(&page->response))))
+        hold = "limit";
+    json_decref(snapshot.rows);
+    if (!hold && progressed) {
+        if (!read->request) read->request = json_incref(request);
+        page->response.secrets = NULL; /* The baseline is local to the exchange. */
+        *retained = read;
+    } else {
+        display_read_close(read);
+    }
     int written = hold ? protected_hold(hold) : write_reply(&reply);
     snag_buf_free(&reply);
-    return written;
+    return written ? written : hold && windowed;
 }
 
 static int
@@ -5698,6 +6443,8 @@ run_display(struct snag_store *store, const char *dotdir, const char *id)
     char line[SNAG_HISTORY_SETUP_BYTES];
     size_t length;
     struct display_source source = {.auth.fd = -1};
+    struct display_newest newest = {0};
+    struct display_read *retained = NULL;
     snag_config_init(&source.config);
     json_t *setup = read_line(line, sizeof(line), &length) == 1 ?
         json_loadb(line, length, JSON_REJECT_DUPLICATES, NULL) : NULL;
@@ -5709,11 +6456,12 @@ run_display(struct snag_store *store, const char *dotdir, const char *id)
     }
     const char *features = source.startup ? "" : ",\"timer_wakes\":1";
     int n = snprintf(line, sizeof(line),
-        "{\"type\":\"display_ready\",\"session\":\"%s\"%s%s}\n", id, features,
-        source.timer_due ? ",\"timer_due\":1" : "");
+        "{\"type\":\"display_ready\",\"session\":\"%s\"%s%s%s}\n", id, features,
+        source.timer_due ? ",\"timer_due\":1" : "", source.read_steps ? ",\"read_steps\":1" : "");
     rc = n < 0 ? -1 : snag_write_full(STDOUT_FILENO, line, (size_t)n);
     while (!rc) {
-        int framed = read_line(line, SNAG_HISTORY_FAILED_DIRECT_REQUEST_BYTES, &length);
+        int framed = read_line(line, source.read_steps ? SNAG_HISTORY_GOAL_FIELDS_REQUEST_BYTES :
+            SNAG_HISTORY_FAILED_DIRECT_REQUEST_BYTES, &length);
         if (framed <= 0) {
             rc = framed ? send_error("invalid") : 0;
             break;
@@ -5723,7 +6471,8 @@ run_display(struct snag_store *store, const char *dotdir, const char *id)
             SNAG_HISTORY_FAILED_DIRECT_REQUEST_BYTES :
             number_is(request, "snapshot", 3u) ?
             SNAG_HISTORY_FORK_REQUEST_BYTES : SNAG_HISTORY_REQUEST_BYTES;
-        if (number_is(request, "timing", 1u)) maximum += SNAG_HISTORY_TIMING_REQUEST_BYTES;
+        if (number_is(request, "timing", 1u) || number_is(request, "timing", 2u))
+            maximum += SNAG_HISTORY_TIMING_REQUEST_BYTES;
         if (number_is(request, "activity", 1u)) maximum += SNAG_HISTORY_ACTIVITY_REQUEST_BYTES;
         if (number_is(request, "timer_wakes", 1u))
             maximum += SNAG_HISTORY_TIMER_WAKES_REQUEST_BYTES;
@@ -5732,11 +6481,24 @@ run_display(struct snag_store *store, const char *dotdir, const char *id)
             const char *field = display_goal_field(request);
             if (field) maximum += sizeof(",\"goal_field\":\"\"") - 1u + strlen(field);
         }
-        rc = request && length < maximum ?
-            read_display(store, id, &source, request) : send_error("invalid");
+        if (source.read_steps && json_object_get(request, "goal_fields")) {
+            maximum = SNAG_HISTORY_GOAL_FIELDS_REQUEST_BYTES;
+        } else if (maximum > SNAG_HISTORY_FAILED_DIRECT_REQUEST_BYTES) {
+            maximum = SNAG_HISTORY_FAILED_DIRECT_REQUEST_BYTES;
+        }
+        if (request && length < maximum) {
+            rc = read_display(store, id, &source, request, &newest, &retained);
+        } else {
+            display_read_close(retained);
+            retained = NULL;
+            display_newest_clear(&newest);
+            rc = send_error("invalid");
+        }
         json_decref(request);
     }
 done:
+    display_read_close(retained);
+    display_newest_clear(&newest);
     json_decref(setup);
     snag_auth_clear(&source.login);
     snag_credential_clear(&source.gateway);

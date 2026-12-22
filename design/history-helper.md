@@ -563,7 +563,53 @@ A proved operator Steer uses `event/<seq>/steering_added` and the same
 masking. Room uses the same witness digest and includes channel rows only.
 The supervisor verifies accepted input custody and renders the native row.
 Older pages keep the frozen cut and use `next_before` as an exclusive event
-boundary. A non-null `final_id`
+boundary. Messages can walk the current cut sequentially after staging
+matches its canonical index prefix on the private descriptor. An incomplete
+comparison uses the verified cursor. Both paths verify the full cut and
+access referenced records through the verified index. Staging derives the
+index entries from each batch before releasing its verified read buffer.
+During each verified sequential scan step, the reader can reuse exact
+host-context source tuples from the last projected response and project an
+already validated response graph directly. Referenced items still resolve
+against the verified cut before projection. The scan step discards its host
+context when it returns.
+
+A qualified caller can send `"read_steps":1` in display setup. The helper
+echoes it in `display_ready`. For an eligible read, the helper can return
+`protected_progress` with `session`, the exact `request`, `staged`,
+`checked` and an empty `rows` array. The same child accepts the same request
+to continue the frozen cut. Both counters are nondecreasing. At least one
+advances and `checked <= staged <= watermark.seq`. Each exchange admits a
+bounded quantum of complete batches or accepted records. The reducer,
+masks and unfinished groups remain private to the helper. The caller
+rechecks authority at every exchange. The reader rechecks its named
+sources and frozen proof, including anchors when the files grow. Only
+terminal validation returns rows or a paging cursor.
+
+A stepped display setup can replace a nonempty inline `managed_plain` or
+`private_inputs` inventory with `managed_plain_window` or
+`private_inputs_window`. Each replacement commits to `count` and
+`sha256`. Keep an empty managed list inline and leave an absent list
+absent. Hash ascending decimal sequence lines ending in LF. Each private
+line includes a colon and the existing input annotation digest, which
+the reader verifies against the matching journal text.
+
+During input reduction, `display_inputs_needed` echoes `session` and the
+exact `request` and gives the inventory `kind` and next entry `offset`.
+The caller sends `display_inputs` with that `kind` and `offset` and a
+nonempty array of consecutive inline `entries`. Fit complete entries in
+32 KiB including LF. Each new read starts at offset zero for each kind,
+including an Older request on a reused child. Continuation of the same
+read keeps the accumulated offsets. Each exchange charges input frames
+to the read slice. Only accepted journal work earns progress. Before returning a page, the
+reader verifies full consumption, both applicable commitments and all
+ordinary input and mask checks.
+
+A display child can reuse one masked, closed lead Newest projection after
+restaging and matching the complete journal cut and index for the identical
+request. It checks the current sources and rebuilds the reply and timer
+expiry on every read. A changed request or failed proof clears the projection.
+A non-null `final_id`
 identifies an included masked row whose response and item match the latest
 proved turn close at the frozen cut. This display selection supplies no
 turn receipt, shutdown coverage or mutation grant.
@@ -628,6 +674,16 @@ blocker without waiting information returns `value: null` for `wait_for`.
 Present values must fit the preview bound unchanged under the masks.
 Older readers continue to accept the original objective request.
 
+On a child with `read_steps`, a request can replace the individual
+selection with `goal_fields`. Send one to six unique pairs of the full
+`goal_objective` selector and `goal_field` (`objective`, `blocker` or
+`wait_for`) in the required order. One reduction validates all selections
+against the same cut. A match returns `protected_goal_fields` with
+`session`, the exact `request`, `page_watermark` and the matching ordered
+`values`. Each value uses the individual field's validation and mask.
+Only `wait_for` may be null. If any selection fails, the whole request
+has no result.
+
 These requests check response and input continuity without constructing
 chat rows. The reader can walk that full journal cut sequentially once
 staging has matched the canonical index bytes through the cut on the
@@ -638,12 +694,19 @@ and selection checks for the exact cut.
 
 #### Retained lead provider failure proof
 
-The fixed-gateway lead display helper accepts a private Newest proof
-request with `failed_direct:{seq,predecessor:{seq,end,sha256},wire_sha256}`.
-Set `through` to the current watermark's sequence and `before` to zero,
-with the complete input issuance digest. The supervisor supplies the
-prior accepted plain Direct and independently verifies its original owner
-and receipt. Earlier verified file annotations remain part of the digest.
+The fixed-gateway lead display helper accepts a private, one-shot Newest
+proof for a plain Direct. Set `through` to the current watermark's
+sequence and `before` to zero and include the complete input issuance
+digest, including earlier verified file annotations. The supervisor
+supplies the prior accepted Direct and verifies its original owner and
+[Session View receipt](session-view.md).
+
+For an unreceipted failure on an eligible retained writer,
+`failed_direct` has exactly `seq`, `predecessor` (`seq`, `end`,
+`sha256`) and `wire_sha256`. For a receipted failure it also requires
+`request_id` and `instance`, matching the saved request and original owner
+in the adjacent v4 failed-turn receipt. The supervisor selects the query
+shape for the exact writer and reader pair.
 
 The reader matches the plain input, its predecessor and its admitted
 turn to a native provider failure. Independent read-only recovery
@@ -745,6 +808,17 @@ reply echoes the exact request watermark even when working rows stop
 earlier. Rows remain ordered by journal sequence with exclusive Older
 cursors. Display supplies read access only.
 
+The first eligible journal occurrence of a stream and sequence owns the
+row. A one-shot Room request deduplicates in a single pass and releases its
+keys with the request. A stepped Room child remembers the current stream's
+verified high sequence and uses a separate verified prefix cursor when an
+older or switched-stream key could already have occurred. Older's exclusive
+event boundary excludes later rows from that lookup. A stepped child can
+report `room_checked` in its empty `protected_progress`. It counts proved
+earlier records while the main cursor stays at the candidate. The counter
+can advance below `checked` after staging reaches the request watermark.
+Rows stay private until the final proof.
+
 ### Public display for a compacted Startup peer
 
 A qualified original managed peer supplies `startup` and `witness`
@@ -825,6 +899,35 @@ progress, row and receipt verification still govern eligibility for a
 page. Newest can request both strict final proof and timing. Older and
 stopped reads keep their existing wire contract. Timing supplies no
 action authority.
+
+### Selected conversation session timing
+
+An adapter paired with the exact supporting reader can request integer
+`timing: 2` on full-source Newest. The echo changes to `2` and `timing`
+retains its version 1 shape. Startup, strict final proof, Activity and
+supported public timer options can share the request. Older and role
+snapshot transfers retain their existing contract.
+
+A successful page may also include `totals`. Its exact keys are
+`coverage_start_ms`, `complete`, `working_ms`, `idle_ms`,
+`unclassified_ms`, `tail` and `tail_at_ms`. The first five fields describe
+the measured local coverage and its closed spans. A verified child starts
+at its fork, excluding seed turns. A recovery-affected turn contributes
+unclassified time once its start and close are paired. Missing anchors
+leave gaps and set `complete` to false. The open tail is `working`, `idle`,
+`unclassified` or `none`. Its anchor is a journal timestamp in UTC Unix
+milliseconds. For `none`, it bounds the last measured span without
+authorizing an extension. Observation and any tail extension belong to
+the adapter after it verifies the matching STATE cut.
+
+The reducer keeps fixed counters in the existing History walk. The reader
+omits totals with insufficient evidence or when the added fields would
+exceed the page budget. Progress carries the exact request and empty rows.
+The same retained walk keeps its timing counters until the terminal page.
+A warm strict walk begun with version 1 can continue with totals omitted.
+An otherwise identical version 2 request can reuse a proved version 1
+public Newest page with the version 2 request echo and totals omitted.
+Readers paired for version 1 keep the earlier timing shape.
 
 ### Fixed mixed coding turns
 
