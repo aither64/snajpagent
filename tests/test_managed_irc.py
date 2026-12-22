@@ -55,7 +55,7 @@ class ManagedIRCTests(unittest.TestCase):
 
     def launch(self, name, opt_in=True, invalid_fd=False, host_packet=None, host_digest=None,
                respond_with=None, mixed=False, login_first=False, tagged_login=False,
-               steering_all=False):
+               steering_all=False, packets=(), alias=False):
         temporary = tempfile.TemporaryDirectory(prefix="sjirc-")
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name).resolve()
@@ -142,6 +142,18 @@ exact_token_count = false
             setup = "import os,sys; os.dup2(4,5); os.close(4); os.execv(sys.argv[1],sys.argv[1:])"
             program = [sys.executable, "-c", setup, str(BINARY)] if host_packet is None else [
                 str(BINARY)]
+            channels = []
+            children = []
+            for packet in packets:
+                if alias and channels:
+                    channel, child = channels[0], children[0]
+                else:
+                    channel, child = self.pair(socket.SOCK_SEQPACKET)
+                    for sock in (channel, child):
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                self.assertEqual(channel.send(packet), len(packet))
+                channels.append(channel)
+                children.append(child)
             command = [sys.executable, "-c", history.MANAGED_FRONTEND_CUSTODIAN,
                        str(child_control.fileno()), str(child_status.fileno()),
                        str(child_ready.fileno()), str(child_irc.fileno()), "0", "0",
@@ -157,9 +169,15 @@ exact_token_count = false
                 command.extend(("--host-tool-v1", host_digest or
                                 hashlib.sha256(host_packet).hexdigest()))
             inherited = (child_control, child_status, child_ready, child_irc)
+            extra_env = {}
+            if packets:
+                for packet in packets:
+                    command.extend(("--host-tool-v2", hashlib.sha256(packet).hexdigest()))
+                inherited += tuple(set(children))
+                extra_env["SNAG_TEST_TOOL_FDS"] = " ".join(str(s.fileno()) for s in children)
             process = subprocess.Popen(command, stdin=tty, stdout=tty, stderr=tty, cwd=root,
                 pass_fds=tuple(sock.fileno() for sock in inherited),
-                env={"HOME": str(root), "LANG": "C.UTF-8", "TERM": "xterm-256color",
+                env={**extra_env, "HOME": str(root), "LANG": "C.UTF-8", "TERM": "xterm-256color",
                      "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1",
                      "https_proxy": "http://127.0.0.1:1", "ALL_PROXY": "http://127.0.0.1:1"})
             for sock in inherited:
@@ -193,6 +211,7 @@ exact_token_count = false
         view.fixture_frontend = front
         view.fixture_pidfd = observer.fixture_pidfd
         view.fixture_provider = provider
+        view.fixture_tools = channels
         self.assertEqual(view.capabilities["instance"], observer.capabilities["instance"])
         view.bind()
         instance = view.capabilities["instance"].encode()
@@ -839,6 +858,85 @@ exact_token_count = false
                 "name": name, "description": "Deliver fixture evidence.", "parameters": {
                     "type": "object", "properties": {"detail": {"type": "string"}},
                     "required": ["detail"], "additionalProperties": False}}}).encode()
+
+    def definition_v2(self, name):
+        tool = json.loads(self.host_definition(name))["tool"]
+        tool["parameters"]["properties"]["optional"] = {"type": "string"}
+        return json.dumps({"v": 2, "type": "host_tool", "tool": tool}).encode()
+
+    def test_host_v2_startup(self):
+        one, two = self.definition_v2("one"), self.definition_v2("two")
+        invalid = [one.replace(b'"object"', b'"array"'), one.replace(b'"v": 2', b'"v": 1'),
+                   one.replace(b'"v": 2', b'"v": 2, "v": 2'), self.definition_v2("exec_command"),
+                   self.definition_v2("host_reserved"), self.host_definition("one")]
+        for packet in invalid + [one]:
+            self.launch("bad", invalid_fd=True, opt_in=False, host_packet=self.host_definition(),
+                        packets=[one, packet])
+        self.launch("alias", invalid_fd=True, opt_in=False, host_packet=self.host_definition(),
+                    packets=[one, two], alias=True)
+        self.launch("duplicate", invalid_fd=True, opt_in=False, host_packet=self.host_definition(),
+                    packets=[self.definition_v2("record_result")])
+
+    def test_host_v2_output(self):
+        def respond(provider, wire, sequence):
+            tools = [t for t in wire["tools"] if t.get("name") == "host_build_status"]
+            assert len(tools) == 1 and tools[0]["strict"] is False
+            assert tools[0]["parameters"]["required"] == ["detail"]
+            assert "optional" in tools[0]["parameters"]["properties"]
+            if sequence > 1:
+                assert messages[sequence - 2] in str(wire["input"])
+            if sequence <= len(replies):
+                return provider.function_body(sequence, "build-" + str(sequence),
+                                              "host_build_status", {"detail": "build"})
+            return provider.response_body(sequence, "checked build")
+
+        replies = [("committed", {"state": "passed"}), ("committed", "complete"),
+                   ("rejected", "missing"), ("unknown", "inspect first")]
+        messages = ['{"state":"passed"}', "complete", "rejected: missing", "unknown: inspect first"]
+        view, _, _, _, _, request, prompt, _, _ = self.launch(
+            "build", opt_in=False, respond_with=respond, packets=[self.definition_v2("build_status")])
+        tool, = view.fixture_tools
+        result = view.result(view.submit(prompt, request=request))
+        for status, output in replies:
+            call = json.loads(tool.recv(128 * 1024))
+            self.assertEqual((call["v"], call["name"]), (2, "build_status"))
+            self.assertEqual(call["arguments"], {"detail": "build"})
+            tool.send(json.dumps(dict(v=2, type="result", call_id=call["call_id"],
+                                      status=status, output=output)).encode())
+        self.completed(view, result["seq"])
+        self.assertEqual(len(view.fixture_provider.requests), len(replies) + 1)
+        self.stop_managed(view)
+
+    def test_host_v2_isolation(self):
+        def respond(provider, wire, sequence):
+            names = [tool.get("name") for tool in wire["tools"]]
+            assert names.count("host_record_result") == names.count("host_weather") == 1
+            assert names.count("host_lookup") == int(sequence == 1)
+            if sequence > 1:
+                assert ["unknown", "sunny", "committed"][sequence - 2] in str(wire["input"])
+            if sequence <= 3:
+                name = ["lookup", "weather", "record_result"][sequence - 1]
+                return provider.function_body(sequence, name, "host_" + name, {"detail": "a"})
+            return provider.response_body(sequence, "finished")
+
+        view, _, report, _, _, request, prompt, _, _ = self.launch(
+            "isolated", opt_in=False, host_packet=self.host_definition(), respond_with=respond,
+            packets=[self.definition_v2("lookup"), self.definition_v2("weather")])
+        first, second = view.fixture_tools
+        result = view.result(view.submit(prompt, request=request))
+        for channel, name in [(first, "lookup"), (second, "weather"), (report, "record_result")]:
+            call = json.loads(channel.recv(128 * 1024))
+            self.assertEqual(call["name"], name)
+            reply = dict(v=call["v"], type="result", status="committed", call_id=call["call_id"])
+            if channel != report:
+                reply.update(output="sunny")
+            if channel == first:
+                reply.update(call_id="0" * 32)
+            channel.send(json.dumps(reply).encode())
+        self.completed(view, result["seq"])
+        self.assertEqual(first.recv(1), b"")
+        self.assertEqual(len(view.fixture_provider.requests), 4)
+        self.stop_managed(view)
 
     def test_host_tool_detached_exact_call_and_result(self):
         self.host_result(mismatch=False)

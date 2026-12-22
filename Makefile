@@ -1144,6 +1144,12 @@ install: $(BIN) $(BIN).1
 	mkdir -p $(DESTDIR)$(PREFIX)/bin
 	cp $(BIN) $(DESTDIR)$(PREFIX)/bin/$(BIN)
 	chmod 0755 $(DESTDIR)$(PREFIX)/bin/$(BIN)
+	# A reused prefix may describe the previous binary.
+	rm -f $(DESTDIR)$(PREFIX)/share/snajpagent/host-tools $(DESTDIR)$(PREFIX)/share/snajpagent/host-tasks
+ifeq ($(TARGET_OS)-$(WITH_VM),Linux-1)
+	mkdir -p $(DESTDIR)$(PREFIX)/share/snajpagent
+	echo 2 > $(DESTDIR)$(PREFIX)/share/snajpagent/host-tools
+endif
 	mkdir -p $(DESTDIR)$(MANPREFIX)/man1
 	cp $(BIN).1 $(DESTDIR)$(MANPREFIX)/man1/$(BIN).1
 	chmod 0644 $(DESTDIR)$(MANPREFIX)/man1/$(BIN).1

@@ -12,7 +12,7 @@ struct app_state;
 struct snag_context_control;
 struct snag_response_item;
 struct snag_host_tool {
-    int fd;
+    int fd, version;
     pid_t pid;
     uid_t uid;
     gid_t gid;
@@ -20,11 +20,19 @@ struct snag_host_tool {
     char name[SNAG_HOST_TOOL_NAME_MAX + 1u];
 };
 
-int snag_host_tool_open(struct snag_host_tool *, int, const char *);
+struct snag_host_tools {
+    struct snag_host_tool *items;
+    size_t count;
+};
+
+int snag_host_tools_open(struct snag_host_tools *, const struct snag_host_tool *, char **, size_t);
+void snag_host_tools_close(struct snag_host_tools *);
+int snag_host_tool_open(struct snag_host_tool *, int, const char *, int);
 int snag_host_context_open(struct snag_host_tool *, int, const char *);
 void snag_host_tool_close(struct snag_host_tool *);
-bool snag_host_tool_named(const struct snag_host_tool *, const char *);
-void snag_host_tool_context(const struct snag_host_tool *, struct snag_context_control *);
-int snag_host_tool_run(struct app_state *, const struct snag_response_item *, json_t **);
+struct snag_host_tool *snag_host_tool_find(const struct app_state *, const char *);
+void snag_host_tool_context(const struct app_state *, struct snag_context_control *, bool);
+int snag_host_tool_run(struct app_state *, struct snag_host_tool *,
+    const struct snag_response_item *, json_t **);
 #endif
 #endif

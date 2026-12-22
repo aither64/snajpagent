@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "context.h"
+#include "host_tool.h"
 #include "skills.h"
 #include "base.h"
 #include "credential.h"
@@ -4760,6 +4761,14 @@ snag_context_build(struct snag_session *session, const char *model, const char *
     if (!wrapup && control && control->host_tool && !session->active_read_only && builder.tools &&
         json_array_append(builder.tools, (json_t *)control->host_tool) < 0)
         goto out;
+#if defined(__linux__) && SNAJPAGENT_VM
+    if (!wrapup && control && control->host_tools && !session->active_read_only && builder.tools) {
+        for (size_t i = 0; i < control->host_tools->count; ++i) {
+            const struct snag_host_tool *tool = &control->host_tools->items[i];
+            if (tool->fd >= 0 && json_array_append(builder.tools, tool->schema) < 0) goto out;
+        }
+    }
+#endif
     if (builder.deferred_irc_seq && projection->irc_seq >= builder.deferred_irc_seq)
         projection->irc_seq = builder.deferred_irc_seq - 1u;
     /* State and system policy do not themselves start a continuation request.

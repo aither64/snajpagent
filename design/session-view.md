@@ -1545,6 +1545,39 @@ The definition belongs to the original owner. A retained function-call
 record conveys no execution permission. Readers that predate the reserved
 namespace can refuse a journal containing one of these calls.
 
+A package with `share/snajpagent/host-tools` containing `2\n` also
+accepts repeated `--host-tool-v2 SHA256` pairs at the end of the launch
+arguments, after any IRC flags. Assign a separate socket to each pair,
+starting at FD 7 in argument order. This leaves the report, control and
+fork descriptors in place. Apply the same packet digest, size, name and
+credential rules to each definition. The owner checks the entire set
+before READY. Use a unique name across both versions.
+
+```json
+{"v":2,"type":"host_tool","tool":{"name":"build_status","description":"Look up a build.","parameters":{"type":"object","properties":{"build":{"type":"string"}}}}}
+```
+
+V2 definitions carry an object schema and no instructions. The owner
+presents each live tool once with `strict: false`, so optional arguments
+stay optional. The supervisor validates arguments and authorizes each
+call. Read-only and wrap-up requests omit the tools.
+
+Use the same call fields with `v:2`. Both calls and replies fit in 128 KiB.
+Allow up to 125 seconds for the handler. The owner waits up to 130 seconds.
+A reply has exactly these fields.
+
+```json
+{"v":2,"type":"result","call_id":"44444444444444444444444444444444","status":"committed","output":{"state":"passed"}}
+```
+
+For a confirmed operation, return an object or a nonempty string. The
+model sees compact JSON or the original text. For a refusal without
+effects, use `rejected`. If the operation may have taken effect, use
+`unknown`. Both require a nonempty explanation and the model sees the
+status with it. A valid reply keeps the channel open. A lost, late or
+invalid reply retires only that tool and leaves its outcome unknown.
+Check the original operation before deciding whether to retry.
+
 For a fixed managed IRC cohort, append `--host-context-v1 SHA256
 --irc-control-v2`. A lead retains `--initial-sha256 C`. A fresh peer
 supplies the single `--peer` flag in its place. FD 4 accepts one packet

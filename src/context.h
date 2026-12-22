@@ -57,6 +57,7 @@ struct snag_context_control {
     const char *host_instructions;
     const char *developer_instructions;
     const json_t *host_tool;
+    const struct snag_host_tools *host_tools;
     /* Permit an idle display projection and keep checkpoint writes disabled.
      * The derived request cache may advance; no turn or request is admitted. */
     bool preview;

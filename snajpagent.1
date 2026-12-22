@@ -3133,11 +3133,22 @@ For a direct subscription, the private IRC gateway must also support that
 combination. Daybreak sessions check access for the selected model and effort.
 A covered Resume restores the last saved selection.
 .PP
-On Linux, a supervisor can provide one tool when it starts a new managed
+On Linux, a supervisor can provide a tool when it starts a managed
 session. The model sees the tool name with the prefix
 .BR host_ .
 Only a writable turn can call it. If the result is unknown, check the operation
 with the supervisor before trying again.
+.PP
+A Linux supervisor can offer several tools to a managed session.
+Append
+.B --host-tool-v2 SHA256
+once per tool.
+Pass the sockets on file descriptors 7 and up in the same order.
+Each tool can return text or a JSON object.
+If the outcome is unknown, check the original operation before you retry.
+See
+.I design/session-view.md
+for the packet format and examples.
 .PP
 For supervised IRC on Linux, a launcher can provide fixed instructions on
 file descriptor 4 with

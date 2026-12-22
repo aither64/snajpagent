@@ -56,6 +56,8 @@ control_fd, status_fd, report_fd, auxiliary_fd, write_fault, status_fault = \
     map(int, sys.argv[1:7])
 irc_fd = int(os.environ.pop("SNAG_TEST_IRC_FD", "-1"))
 seed_fd = int(os.environ.pop("SNAG_TEST_SEED_FD", "-1"))
+tools = list(map(int, os.environ.pop("SNAG_TEST_TOOL_FDS", "").split()))
+first_free = 7 + len(tools)
 binary = sys.argv[7]
 arguments = sys.argv[7:]
 if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
@@ -71,12 +73,13 @@ if front == 0:
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
         if write_fault:
             signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-        report_copy = (fcntl.fcntl(report_fd, fcntl.F_DUPFD_CLOEXEC, 7)
+        report_copy = (fcntl.fcntl(report_fd, fcntl.F_DUPFD_CLOEXEC, first_free)
                        if report_fd >= 0 else -1)
-        auxiliary_copy = (fcntl.fcntl(auxiliary_fd, fcntl.F_DUPFD_CLOEXEC, 7)
+        auxiliary_copy = (fcntl.fcntl(auxiliary_fd, fcntl.F_DUPFD_CLOEXEC, first_free)
                           if auxiliary_fd >= 0 else -1)
-        irc_copy = fcntl.fcntl(irc_fd, fcntl.F_DUPFD_CLOEXEC, 7) if irc_fd >= 0 else -1
-        seed_copy = fcntl.fcntl(seed_fd, fcntl.F_DUPFD_CLOEXEC, 7) if seed_fd >= 0 else -1
+        irc_copy = fcntl.fcntl(irc_fd, fcntl.F_DUPFD_CLOEXEC, first_free) if irc_fd >= 0 else -1
+        seed_copy = fcntl.fcntl(seed_fd, fcntl.F_DUPFD_CLOEXEC, first_free) if seed_fd >= 0 else -1
+        copies = [fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, first_free) for fd in tools]
         if report_fd >= 0:
             os.dup2(report_copy, 3)
         if auxiliary_fd >= 0:
@@ -90,7 +93,10 @@ if front == 0:
         if seed_fd >= 0:
             os.dup2(seed_copy, 6)
             targets.add(6)
-        for descriptor in {report_fd, auxiliary_fd, irc_fd, seed_fd,
+        for target, fd in enumerate(copies, 7):
+            os.dup2(fd, target)
+            targets.add(target)
+        for descriptor in {report_fd, auxiliary_fd, irc_fd, seed_fd, *tools, *copies,
                            report_copy, auxiliary_copy, irc_copy, seed_copy}:
             if descriptor >= 0 and descriptor not in targets:
                 os.close(descriptor)
@@ -105,6 +111,8 @@ if irc_fd >= 0:
     os.close(irc_fd)
 if seed_fd >= 0:
     os.close(seed_fd)
+for fd in set(tools):
+    os.close(fd)
 null = os.open(os.devnull, os.O_RDWR)
 for descriptor in (0, 1, 2):
     os.dup2(null, descriptor)

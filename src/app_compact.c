@@ -344,7 +344,7 @@ run_compaction_attempt(struct app_state *app, const char *reason, bool active_pr
     struct snag_context_control control = {
         .cancelled = snag_app_context_cancelled, .opaque = app};
 #if defined(__linux__) && SNAJPAGENT_VM
-    if (app->managed_irc_v2) snag_host_tool_context(app->host_tool, &control);
+    snag_host_tool_context(app, &control, true);
 #endif
     for (;;) {
         if (snag_app_provider_activity(app, true) < 0) goto out;

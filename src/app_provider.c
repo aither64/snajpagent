@@ -812,8 +812,8 @@ snag_app_tool_run(struct app_state *app, const struct snag_response_item *call,
         return *result ? 0 : -1;
     }
 #if defined(__linux__) && SNAJPAGENT_VM
-    if (app->host_tool && call && snag_host_tool_named(app->host_tool, call->name))
-        return snag_host_tool_run(app, call, result);
+    struct snag_host_tool *host = call ? snag_host_tool_find(app, call->name) : NULL;
+    if (host) return snag_host_tool_run(app, host, call, result);
 #endif
     if (call && call->name && !strncmp(call->name, "mcp_", 4u))
         return snag_mcp_call(app->mcp, call, snag_app_active_input_pump, app, result);

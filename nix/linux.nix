@@ -213,6 +213,7 @@ in {
         'DEBUG=${if debug then "1" else "0"}'
         ${pkgs.lib.optionalString (updateBase != "") "'UPDATE_BASE_URL=${updateBase}' 'UPDATE_TARGET=${updateTarget}'"}
         'TARGET_OS=Linux'
+        'WITH_VM=1'
         'WITH_AUDIO_DEVICE=1'
         ${pkgs.lib.optionalString residentVoice ''
         'WITH_RESIDENT_VOICE=1'
@@ -263,6 +264,8 @@ in {
       runHook preInstall
       mkdir -p "$out/bin" "$debug"
       cp ${packageName} "$out/bin/"
+      mkdir -p "$out/share/snajpagent"
+      echo 2 > "$out/share/snajpagent/host-tools"
       cp ${if debug then "${packageName}" else "debug-${packageName}"} "$debug/"
       ln -s "$debug" "$out/bin/.debug"
       ${pkgs.lib.optionalString residentVoice ''

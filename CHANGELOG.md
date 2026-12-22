@@ -17,6 +17,10 @@
 - Support whole-room reconnect with a compatible managed Team supervisor.
   The same sessions keep their drafts, goals and saved history.
 
+- Linux supervisors can offer several tools to a managed session. Each
+  tool has its own channel and can return text or a JSON object. If a
+  reply goes missing, the other tools remain available.
+
 - Keep protected Team history available when an automatic checkpoint
   follows the start of compaction.
 

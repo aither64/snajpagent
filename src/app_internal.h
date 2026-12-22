@@ -222,6 +222,7 @@ struct app_state {
 #if defined(__linux__) && SNAJPAGENT_VM
     struct snag_irc_custody *irc_custody;
     struct snag_host_tool *host_tool;
+    struct snag_host_tools *host_tools;
 #endif
     bool irc_supervised, managed_irc_v2;
     bool irc_history_sources_changed;

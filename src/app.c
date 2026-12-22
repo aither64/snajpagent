@@ -2133,7 +2133,7 @@ context_preview(struct app_state *app, const struct snag_provider_config *provid
         .goal_recovery_rebase = app->history_recovery_rebase,
         .mcp_tools = snag_mcp_tools(app->mcp)};
 #if defined(__linux__) && SNAJPAGENT_VM
-    if (app->host_tool) snag_host_tool_context(app->host_tool, &control);
+    snag_host_tool_context(app, &control, false);
 #endif
     struct snag_input_observation input = {0};
     struct snag_auth_tokens tokens = {0};
@@ -13767,6 +13767,7 @@ struct managed_new {
     int *irc_control;
 #if defined(__linux__) && SNAJPAGENT_VM
     struct snag_host_tool *host_tool;
+    struct snag_host_tools *host_tools;
 #endif
 };
 
@@ -14848,6 +14849,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         app.managed_irc_v2 = app.managed_startup_held = managed->irc_v2;
 #if defined(__linux__) && SNAJPAGENT_VM
         app.host_tool = managed->host_tool;
+        app.host_tools = managed->host_tools;
 #endif
         app.managed_resume = managed->resume != NULL && !recovering;
         app.automatic_work_held = recovering;
@@ -16201,6 +16203,13 @@ snag_app_managed_new_main(int argc, char **argv)
 #if SNAJPAGENT_VM
     struct managed_resume resume = {0};
     json_t *fork = NULL;
+    struct snag_host_tools host_tools = {0};
+    size_t tool_count = 0u;
+    while (argc >= 15 && !strcmp(argv[argc - 2], "--host-tool-v2")) {
+        ++tool_count;
+        argc -= 2;
+    }
+    char **registrations = &argv[argc];
     bool irc_v2 = argc >= 16 && !strcmp(argv[argc - 1], "--irc-control-v2");
     bool supervised_irc = irc_v2 || (argc >= 15 && !strcmp(argv[argc - 1], "--irc-control-v1"));
     int irc_control = supervised_irc ? 5 : -1;
@@ -16308,10 +16317,12 @@ snag_app_managed_new_main(int argc, char **argv)
         free(cwd);
         if (work_root) {
             if (host_definition && ((!creating && !resuming) || selection ||
-                    snag_host_tool_open(&host_tool, 4, host_definition) < 0)) {
+                    snag_host_tool_open(&host_tool, 4, host_definition, 1) < 0)) {
                 if (host_tool.fd < 0) (void)close(4);
                 goto refused;
             }
+            if (snag_host_tools_open(&host_tools, &host_tool, registrations, tool_count) < 0)
+                goto refused;
             if (context_sha256 && snag_host_context_open(&host_tool, 4, context_sha256) < 0) {
                 if (host_tool.fd < 0) (void)close(4);
                 goto refused;
@@ -16334,6 +16345,7 @@ snag_app_managed_new_main(int argc, char **argv)
                 .allow_primary_selection = selection, .goal_policy = goal_policy,
                 .allow_fixed_primary_selection = fixed_selection,
                 .irc_control = supervised_irc ? &irc_control : NULL,
+                .host_tools = tool_count ? &host_tools : NULL,
                 .host_tool = (host_definition || context_sha256) ? &host_tool : NULL};
             struct snag_session_process process;
             int rc = snag_session_process_start(&process);
@@ -16341,6 +16353,7 @@ snag_app_managed_new_main(int argc, char **argv)
                 rc = run_owner(&cli, argv[0], &process, report_fd, NULL, &managed);
             } else {
                 (void)close(report_fd);
+                snag_host_tools_close(&host_tools);
                 snag_host_tool_close(&host_tool);
                 if (irc_control >= 0) {
                     (void)close(irc_control);
@@ -16357,6 +16370,7 @@ snag_app_managed_new_main(int argc, char **argv)
             snag_cli_free(&cli);
             json_decref(fork);
             if (fork_input) (void)close(4);
+            snag_host_tools_close(&host_tools);
             snag_host_tool_close(&host_tool);
             if (irc_control >= 0) (void)close(irc_control);
             return rc < 0 ? 3 : rc;
@@ -16364,6 +16378,7 @@ snag_app_managed_new_main(int argc, char **argv)
     }
 refused:
     json_decref(fork);
+    snag_host_tools_close(&host_tools);
     snag_host_tool_close(&host_tool);
     if (irc_control >= 0) (void)close(irc_control);
 #else
