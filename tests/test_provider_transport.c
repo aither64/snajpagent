@@ -2399,8 +2399,8 @@ test_mixed_message_only_failure(void)
             .private_mixed_diagnostics = private_mixed != 0u,
         };
         connection.transport = &mixed_transport;
-        assert(snag_provider_responses_create(&connection, request, NULL, NULL, NULL, NULL, NULL,
-                   NULL, &graph, &failure, NULL, error, sizeof(error), NULL) < 0);
+        assert(snag_provider_responses_create(&connection, request, NULL, NULL, NULL, NULL,
+                   &graph, &failure, NULL, error, sizeof(error), NULL) < 0);
         assert(!failure.code[0] && !failure.type[0]);
         assert((failure.message[0] == '\0') ==
                (private_mixed != 0u || fixtures[i] == MODEL_CREATE_EMPTY_FAILURE));
@@ -2687,6 +2687,89 @@ test_create_retries(void)
         snag_credential_clear(&credential);
         snag_config_free(&config);
         json_decref(request);
+        stop_server(&server);
+    }
+    retry_case = NULL;
+}
+
+struct observed_readiness {
+    unsigned int ready, progress;
+    bool reject;
+};
+
+static int
+count_observed_ready(void *opaque)
+{
+    struct observed_readiness *observation = opaque;
+    if (!observation->ready) assert(!observation->progress);
+    ++observation->ready;
+    return observation->reject ? -1 : 0;
+}
+
+static int
+count_observed_progress(void *opaque, size_t output_bytes)
+{
+    struct observed_readiness *observation = opaque;
+    (void)output_bytes;
+    assert(observation->ready);
+    ++observation->progress;
+    return 0;
+}
+
+static void
+test_observed_create_readiness(void)
+{
+    static const char created[] =
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"discarded\",\"status\":"
+        "\"in_progress\",\"output\":[]}}\n\n";
+    static const char transient[] =
+        "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":"
+        "\"server_error\"}}}\n\n";
+    const struct retry_case once = {"", "", 200, 0, 0, false, NULL, ""};
+    const struct retry_case retried = {created, transient, 200, 1, 1, false, NULL, ""};
+    const struct {
+        const struct retry_case *response;
+        unsigned int ready;
+        bool reject;
+        const char *diagnostic;
+    } cases[] = {
+        {NULL, 0u, false, "Responses event has no type"},
+        {&once, 1u, false, NULL},
+        {&retried, 2u, false, NULL},
+        {&once, 1u, true, "SSE consumer rejected"},
+    };
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        struct local_server server;
+        struct snag_config config;
+        struct snag_credential credential;
+        struct snag_response_graph graph = {0};
+        struct observed_readiness observation = {.reject = cases[i].reject};
+        unsigned int retries = 99u;
+        char error[512] = {0};
+
+        retry_case = cases[i].response;
+        start_server(&server, retry_case ? MODEL_CREATE_RETRY : MODEL_CREATE_TYPELESS,
+            false, "/v1");
+        struct snag_provider_connection connection =
+            transport_connection(&config, &credential, server.endpoint);
+        connection.pump_opaque = &observation;
+        connection.progress = count_observed_progress;
+        json_t *request = request_with_marker("observed-readiness");
+        int rc = snag_provider_responses_create_observed(&connection, request, NULL, NULL,
+            NULL, NULL, count_observed_ready, &observation, &graph, NULL, NULL, NULL,
+            error, sizeof(error), &retries);
+        if (cases[i].diagnostic) {
+            assert(rc < 0 && strstr(error, cases[i].diagnostic));
+            assert(!observation.progress && !retries);
+        } else {
+            assert(!rc && graph.provider_response_id[0] && observation.progress);
+            assert(retries == cases[i].response->retries);
+        }
+        assert(observation.ready == cases[i].ready);
+        json_decref(request);
+        snag_response_graph_free(&graph);
+        snag_config_free(&config);
+        snag_credential_clear(&credential);
         stop_server(&server);
     }
     retry_case = NULL;
@@ -13499,6 +13582,12 @@ main(int argc, char **argv)
 {
     if (argc == 5 && !strcmp(argv[1], "--idle-voice-owner"))
         return idle_voice_owner(argv[2], argv[3], argv[4]);
+    if (argc == 2 && !strcmp(argv[1], "--observed-create-readiness")) {
+        test_observed_create_readiness();
+        test_local_provider_transport();
+        puts("test_provider_transport observed create readiness: ok");
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--structured-create-failures")) {
         test_structured_create_failures();
 #if SNAJPAGENT_VM
@@ -13796,6 +13885,7 @@ main(int argc, char **argv)
     test_large_completion_transport();
     test_typeless_create_diagnostic();
     test_create_retries();
+    test_observed_create_readiness();
     test_terminal_policy_after_reasoning();
     test_count_capability_statuses();
     test_count_modes();
