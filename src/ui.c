@@ -994,7 +994,6 @@ display_conversation_event(struct snag_ui_display *display, const struct snag_ir
                 /* The live default-room draft gains its first exact route. */
                 display->conversation = tab;
                 term->conversation = tab->target;
-                focused = true;
             } else {
                 struct snag_buf empty = tab->draft;
                 tab->draft = main->text;

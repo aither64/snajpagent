@@ -297,11 +297,11 @@ snag_metrics_read(int root_fd, const char *session_id, struct snag_metrics_view 
         uint64_t value;
         int parsed;
         if (next) *next++ = '\0';
-        if ((parsed = info_label(line, "provider", view->provider, sizeof(view->provider))) < 0 ||
-            (parsed = info_label(line, "model", view->model, sizeof(view->model))) < 0 ||
-            (parsed = info_label(line, "active_turn_id", view->active_turn_id,
-                       sizeof(view->active_turn_id))) < 0 ||
-            (parsed = info_label(line, "state", view->state, sizeof(view->state))) < 0)
+        if (info_label(line, "provider", view->provider, sizeof(view->provider)) < 0 ||
+            info_label(line, "model", view->model, sizeof(view->model)) < 0 ||
+            info_label(line, "active_turn_id", view->active_turn_id,
+                sizeof(view->active_turn_id)) < 0 ||
+            info_label(line, "state", view->state, sizeof(view->state)) < 0)
             goto out;
         if ((parsed = parse_u64_metric(line, "snajpagent_session_turns_total",
                 &value)) < 0) goto out;

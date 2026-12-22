@@ -2149,7 +2149,6 @@ markdown_table_render(struct snag_render *render)
     size_t offset = 0u;
     size_t body_offset;
     size_t total;
-    unsigned int terminal_columns = render_columns(render);
     bool ended_lf = md->table.len && text[md->table.len - 1u] == '\n';
     bool grid, wrapped;
 
@@ -2184,7 +2183,7 @@ markdown_table_render(struct snag_render *render)
         if (widths[i] > SIZE_MAX - total - 3u) return snag_errno(EOVERFLOW);
         total += widths[i] + 3u;
     }
-    terminal_columns = render_columns(render);
+    unsigned int terminal_columns = render_columns(render);
     size_t minimum_total = 1u + 3u * header_count;
     for (size_t i = 0u; i < header_count; ++i) minimum_total += minimum[i];
     grid = terminal_columns >= 10u && minimum_total < terminal_columns;

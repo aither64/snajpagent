@@ -149,7 +149,6 @@ run_responses_compaction(struct app_state *app, const json_t *create_request,
         rc = SNAG_PROVIDER_REJECTED;
     }
     if (rc != 0) goto out;
-    rc = -1;
     if (snag_response_graph_classify(&graph, &decision, error, error_size) < 0) {
         /* The provider answered: a summary we cannot use is a rejection for this
          * command, not a lost body worth retrying with a smaller source. */

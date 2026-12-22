@@ -7776,10 +7776,7 @@ interactive_loop(struct app_state *app, const char *initial)
             if (!app->automatic_work_held)
                 owned = snag_app_irc_take_pending(app, &local_operator, false);
             if (owned) {
-                if (snag_app_queue_arm(app, false) < 0) {
-                    rc = 3;
-                    goto operation_failed;
-                }
+                if (snag_app_queue_arm(app, false) < 0) goto operation_failed;
                 rc = run_tracked_turn(app, owned, NULL, false, false, NULL, false);
                 if (rc == 3 || rc == 6) goto operation_failed;
                 if ((rc == 0 || rc == SNAG_APP_INPUT_READY) &&
@@ -7832,7 +7829,6 @@ interactive_loop(struct app_state *app, const char *initial)
                 char error[256] = {0};
                 if (tick_irc(app, error, sizeof(error)) < 0) {
                     (void)app_error(app, error[0] ? error : "IRC event loop failed");
-                    rc = 3;
                     goto operation_failed;
                 }
             }
@@ -7936,7 +7932,6 @@ operation_failed:
         snag_app_hold_work(app);
         initial = NULL;
         startup_prompt = false;
-        rc = 0;
         if (set_input_prompt(app, app->session.active_turn) == 0 && restore_submission)
             (void)snag_ui_restore_input(&app->ui, restore_submission);
         (void)snag_sleep_ms(100u);

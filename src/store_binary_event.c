@@ -5163,9 +5163,7 @@ snag_binary_host_ref_resolve(const struct snag_binary_ref *reference,
     struct snag_binary_text text;
     struct snag_binary_ref source;
     size_t offset = 0u;
-    int rc;
-    while ((rc = snag_binary_host_next(
-        &event.data.response_started, &offset, &text, &source)) == 0) {
+    while (snag_binary_host_next(&event.data.response_started, &offset, &text, &source) == 0) {
         if (!source.sequence && text.size == reference->size &&
             (size_t)(text.data - record.payload) == reference->offset) {
             *out = text;
