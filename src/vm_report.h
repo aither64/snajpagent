@@ -8,7 +8,7 @@
 
 /* Redact known secrets and replace bytes that JSON text cannot represent. */
 int snag_vm_report_text(const unsigned char *, size_t, const struct snag_wire_secrets *,
-    bool (*cancel)(void *), void *, struct snag_buf *);
+    struct snag_buf *);
 bool snag_vm_report_valid(const json_t *);
 /* The caller holds the native session writer. Bytes and ordered catalogue
  * publication are durable before the returned reference may be advertised. */

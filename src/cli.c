@@ -321,6 +321,26 @@ parse_options(
     return 0;
 }
 
+static char *
+join_prompt_words(char *const *words, size_t count)
+{
+    struct snag_buf buf = {.max = SNAG_MAX_DIRECT_PROMPT + 1u};
+    for (size_t i = 0; i < count; ++i) {
+        size_t len = strlen(words[i]);
+        if (!snag_utf8_valid((const unsigned char *)words[i], len, true) ||
+            (i && snag_buf_putc(&buf, ' ') < 0) || snag_buf_append(&buf, words[i], len) < 0) {
+            snag_buf_free(&buf);
+            errno = EINVAL;
+            return NULL;
+        }
+    }
+    if (snag_buf_terminate(&buf) < 0) {
+        snag_buf_free(&buf);
+        return NULL;
+    }
+    return (char *)buf.data;
+}
+
 int
 snag_cli_parse(struct snag_cli *cli, int argc, char **argv, char *error, size_t error_size)
 {
@@ -450,16 +470,14 @@ snag_cli_parse(struct snag_cli *cli, int argc, char **argv, char *error, size_t 
         if (cli->last && positional >= 0 && !dashdash)
             return snag_errorf(error, error_size, "--last cannot be combined with a session id");
         if (positional >= 0 && positional < argc) {
-            cli->prompt = snag_join_words(
-                argv + positional, (size_t)(argc - positional), SNAG_MAX_DIRECT_PROMPT);
+            cli->prompt = join_prompt_words(argv + positional, (size_t)(argc - positional));
             if (!cli->prompt)
                 return snag_errorf(error, error_size, "prompt is invalid or exceeds 1 MiB");
         }
     } else if (!cli->list && positional >= 0 && positional < argc) {
         if (cli->execute && !dashdash)
             return snag_errorf(error, error_size, "-e requires -- before its prompt");
-        cli->prompt =
-            snag_join_words(argv + positional, (size_t)(argc - positional), SNAG_MAX_DIRECT_PROMPT);
+        cli->prompt = join_prompt_words(argv + positional, (size_t)(argc - positional));
         if (!cli->prompt) return -1;
     }
     if (cli->execute && !cli->prompt && read_execute_prompt(cli, error, error_size) < 0) return -1;

@@ -601,26 +601,6 @@ snag_strdup_checked(const char *s, size_t max)
     return copy;
 }
 
-char *
-snag_join_words(char *const *words, size_t count, size_t max)
-{
-    struct snag_buf buf = {.max = max + 1u};
-    for (size_t i = 0; i < count; ++i) {
-        size_t len = strlen(words[i]);
-        if (!snag_utf8_valid((const unsigned char *)words[i], len, true) ||
-            (i && snag_buf_putc(&buf, ' ') < 0) || snag_buf_append(&buf, words[i], len) < 0) {
-            snag_buf_free(&buf);
-            errno = EINVAL;
-            return NULL;
-        }
-    }
-    if (snag_buf_terminate(&buf) < 0) {
-        snag_buf_free(&buf);
-        return NULL;
-    }
-    return (char *)buf.data;
-}
-
 #define ROR32(x, n) (((x) >> (n)) | ((x) << (32u - (n))))
 
 static const uint32_t sha256_k[64] = {0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,

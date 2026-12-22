@@ -5999,7 +5999,7 @@ draw_window(void *opaque, const struct snag_vm_rectangle *rectangle)
             const char *command = snag_json_string(row, "command");
             if (snag_buf_printf(&text, "%.8s  ", snag_json_string(row, "id")) < 0 ||
                 snag_vm_report_text((const unsigned char *)command, strlen(command),
-                    &vm->secrets.wire, NULL, NULL, &text) < 0) {
+                    &vm->secrets.wire, &text) < 0) {
                 snag_buf_free(&text);
                 return -1;
             }

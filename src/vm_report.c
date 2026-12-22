@@ -290,10 +290,9 @@ report_text(const unsigned char *data, size_t length,
 
 int
 snag_vm_report_text(const unsigned char *data, size_t length,
-    const struct snag_wire_secrets *secrets, bool (*cancel)(void *), void *opaque,
-    struct snag_buf *out)
+    const struct snag_wire_secrets *secrets, struct snag_buf *out)
 {
-    return report_text(data, length, secrets, cancel, opaque, out, NULL);
+    return report_text(data, length, secrets, NULL, NULL, out, NULL);
 }
 
 struct snag_vm_document *

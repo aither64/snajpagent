@@ -863,14 +863,15 @@ append_retry_suffix(
         request_may_have_been_sent ? "; request may have been sent during an earlier attempt" : "");
 }
 
-static int
+static void
 classify_non2xx(struct provider_ctx *ctx, char *error, size_t error_size)
 {
     int rc;
 
     if (ctx->body_failed) {
-        return snag_fail(error, error_size, EOVERFLOW,
+        (void)snag_fail(error, error_size, EOVERFLOW,
             ctx->error[0] ? ctx->error : "provider error body could not be retained");
+        return;
     }
     /* Final error classification also runs when automatic retries are disabled. */
     json_t *failure = snag_json_load_strict(
@@ -900,7 +901,7 @@ classify_non2xx(struct provider_ctx *ctx, char *error, size_t error_size)
         (void)snprintf(error, error_size, "provider HTTP %ld", ctx->http_status);
     }
     snag_buf_free(&redacted);
-    return snag_errno(EIO);
+    errno = EIO;
 }
 
 static int
@@ -1615,7 +1616,7 @@ provider_request_perform(struct provider_ctx *ctx, const char *failure, char *er
         return snag_errno(EIO);
     }
     if (ctx->http_status < 200 || ctx->http_status >= 300) {
-        (void)classify_non2xx(ctx, error, error_size);
+        classify_non2xx(ctx, error, error_size);
         append_retry_suffix(error, error_size, *retry_out, ctx->request_may_have_been_sent);
         return -1;
     }
