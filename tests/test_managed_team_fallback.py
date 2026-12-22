@@ -344,6 +344,11 @@ class Provider(BaseHTTPRequestHandler):
             if self.path == GATEWAY_PATH:
                 if self.server.room_prior_compaction and count == 2:
                     return self.reply(long_tool_response(tools=1, input_tokens=20000))
+                if self.server.steer_before_compaction:
+                    if count == 1:
+                        return self.reply_held_prefix()
+                    if count == 2:
+                        return self.reply(long_tool_response(hosted_search=True))
                 if count == 1 and not self.server.extra_compact_responses:
                     self.server.gateway_seen.set()
                     if not self.server.gateway_release.wait(10):
@@ -492,6 +497,7 @@ class ManagedTeamFallback(ManagedTeamIRCTests):
         self.server.hosted_search = False
         self.server.hosted_search_full = False
         self.server.display_compaction = False
+        self.server.steer_before_compaction = False
         self.server.compacting_goal = None
         self.server.before_goal_compaction = threading.Event()
         self.server.goal_compaction_input_release = threading.Event()
@@ -3662,6 +3668,85 @@ operator_nick = operator_{name}
         self.assert_turn_timing(journal, closed, "turn_completed")
         self.assertEqual(closed["activity"], dict(working["activity"], assistant_messages=1))
 
+    def test_first_protected_close_after_checkpoint_at_compaction_start(self):
+        self.check_first_protected_close_at_compaction_cadence(checkpoint_after_start=True)
+
+    def test_first_protected_close_after_checkpoint_at_compaction_completion(self):
+        self.check_first_protected_close_at_compaction_cadence(checkpoint_after_start=False)
+
+    def check_first_protected_close_at_compaction_cadence(self, *, checkpoint_after_start):
+        self.server.display_compaction = self.server.fixed_primary = True
+        self.server.steer_before_compaction = True
+        self.server.held_prefix_items = 0
+        self.server.gateway_release.clear()
+        self.server.compaction_release.set()
+        lead, peer, initial, _ = self.start_team(fixed_primary=True)
+        view, journal, *_ = lead
+        anchor = {"initial": {"seq": initial, "id": lead[5]}}
+        self.assertTrue(self.server.gateway_seen.wait(7))
+        response_start = ProtectedHistoryTests.wait_event(self, journal, "response_started")
+        self.assertEqual(response_start["seq"], 16)
+
+        # One passive Room event moves the compaction start onto upkeep cadence.
+        padding = 4 if checkpoint_after_start else 3
+        route = self.joined_room(peer)
+        for ordinal in range(padding):
+            self.send_room(peer, f"Compaction cadence {ordinal}", route)
+        target = response_start["seq"] + padding
+        active = view.until("state", lambda row: row["state"]["seq"] >= target)["state"]
+        self.assertEqual(read_boundary(journal)["seq"], target)
+        self.send_room(peer, "@lead fixture Room instruction", route)
+        steer = dict(type="steer", id=uuid.uuid4().hex, turn_id=active["active_turn_id"],
+                     generation=view.generation, text="Fixture operator steering")
+        view.send(**steer)
+        receipt = view.result(steer["id"])
+        self.assertEqual((receipt["status"], receipt["event"]), ("committed", "steering_added"))
+        ProtectedHistoryTests.wait_event(self, journal, "response_interrupted", after=receipt["seq"])
+        self.server.gateway_release.set()
+
+        first = ProtectedHistoryTests.wait_event(self, journal, "turn_completed")
+        view.until("state", lambda row: not row["state"]["active"] and
+                   row["state"]["seq"] >= first["seq"])
+        cut = read_boundary(journal)
+        events = read_events(journal)
+        started, = [event for event in events if event["type"] == "compaction_started"]
+        completed, = [event for event in events if event["type"] == "compaction_completed"]
+        positions = (started["seq"], completed["seq"], self.latest_checkpoint_sequence(journal),
+                     first["seq"])
+        self.assertEqual(positions, (131, 133, 132, 138) if checkpoint_after_start else
+                         (130, 131, 132, 137))
+        self.assertEqual([event["seq"] for event in events if event["type"] == "input_received"],
+                         [initial])
+        self.assertEqual(sum(event["type"] == "irc_admitted" for event in events), 1)
+        self.assertEqual(sum(event["type"] == "hosted_search_finished" for event in events), 1)
+        self.assertEqual([event["data"]["result"]["status"] for event in events
+                          if event["type"] == "tool_finished"], ["succeeded"] * 50)
+        final = self.protected(lead, cut, anchor)
+        self.assertEqual(final["type"], "protected_turns_page", final.get("reason"))
+        self.assertEqual([proof["v"] for proof in final["proofs"]], [4])
+        self.assertEqual(cut["seq"], first["seq"] + 1)
+        _, _, batch = list(journal_frames(journal))[-1]
+        record = int.from_bytes(batch[20:24], "little")
+        self.assertEqual(int.from_bytes(batch[24:32], "little"), cut["seq"])
+        self.assertEqual(batch[record + 24:record + 28], b"\x02\x80\x04\x00")
+        self.assertEqual(final["rows"][-1]["text"],
+                         "Public final <redacted:secret> then <redacted:secret>")
+
+        crossed = {"initial": {"seq": initial, "id": uuid.uuid4().hex}}
+        self.assertEqual(self.protected(lead, cut, crossed)["type"], "coverage_hold")
+        direct = view.direct_request("Follow up after the protected compacted turn", cut)
+        view.send(**direct)
+        receipt = view.result(direct["id"])
+        self.assertEqual((receipt["status"], receipt["event"]), ("committed", "input_received"))
+        later = view.until("state", lambda row: not row["state"]["active"] and
+                           row["state"].get("last_completed_response", {}).get("seq", 0) >
+                           receipt["seq"])["state"]
+        newest = self.protected(lead, self.watermark(later), anchor)
+        self.assertEqual(newest["type"], "protected_turns_page", newest.get("reason"))
+        self.assertTrue(newest["more"])
+        older = self.protected(lead, self.watermark(later), anchor, before=newest["next_before"])
+        self.assertEqual((older["rows"], older["proofs"]), (final["rows"], final["proofs"]))
+
     def test_public_display_reads_first_turn_during_compaction_with_team_steering(self):
         self.server.display_compaction = True
         self.server.gateway_release.clear()
@@ -6696,6 +6781,8 @@ if __name__ == "__main__":
         "test_public_display_reads_compacted_startup_peer",
         "test_public_display_keeps_verified_file_captions_and_masks",
         "test_retained_provider_failure_proof_and_ordinary_submit",
+        "test_first_protected_close_after_checkpoint_at_compaction_start",
+        "test_first_protected_close_after_checkpoint_at_compaction_completion",
         "test_public_display_reads_first_turn_during_compaction_with_team_steering",
         "test_compacted_public_display_reads_only_the_selected_goal_objective",
         "test_compacted_room_reads_the_same_public_stream_at_the_active_cut",

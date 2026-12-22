@@ -8398,8 +8398,17 @@ snag_app_protected_compact_dispatch(struct app_state *app,
     const struct snag_protected_turn *turn = &app->protected_turn.turn;
     char hash[SNAG_SHA256_HEX_LEN + 1u];
     size_t size;
-    if (session->next_seq != projection->source.next_seq + 1u ||
-        session->log_end <= projection->source.offset ||
+    const struct snag_journal_cursor *source = &projection->source;
+    bool started = source->next_seq < UINT64_MAX &&
+        session->next_seq == source->next_seq + 1u;
+    /* Upkeep can acknowledge a checkpoint immediately after compaction_started. */
+    bool checkpoint = source->next_seq <= UINT64_MAX - 2u &&
+        session->next_seq == source->next_seq + 2u &&
+        session->committed_start == source->offset &&
+        session->committed_end > session->committed_start &&
+        session->checkpoint_seq == source->next_seq + 1u &&
+        snag_session_has_adjacent_checkpoint(session);
+    if ((!started && !checkpoint) || session->log_end <= source->offset ||
         session->active_compact_source_seq != projection->source_seq ||
         !turn->compact[0] || strcmp(session->active_compact_id, turn->compact) ||
         strcmp(session->active_compact_source_sha256, projection->model_input.sha256) ||
