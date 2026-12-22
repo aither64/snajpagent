@@ -37,10 +37,7 @@ int snag_media_read(
 
 /* Durable content holds asset references; resolved content holds provider parts. */
 bool snag_media_content_valid(const json_t *content);
-json_t *snag_media_content_resolve(
-    int session_fd, const json_t *content, char *error, size_t error_size);
-json_t *snag_media_message_content(
-    int session_fd, const char *text, const json_t *content, char *error, size_t error_size);
+json_t *snag_media_message_content(int session_fd, const char *text, const json_t *content);
 /* Provider-generic high-detail image input budget plus bounded textual request
  * bytes; no per-model or per-route constant is required. A nonzero
  * configured_image_tokens is a provider-documented per-image ceiling for the

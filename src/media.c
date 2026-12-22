@@ -496,15 +496,11 @@ snag_media_content_valid(const json_t *content)
     return true;
 }
 
-json_t *
-snag_media_content_resolve(int session_fd, const json_t *content, char *error, size_t error_size)
+static json_t *
+media_content_resolve(int session_fd, const json_t *content)
 {
-    json_t *out = NULL;
-    if (!snag_media_content_valid(content)) {
-        snag_errorf(error, error_size, "invalid retained media content");
-        return NULL;
-    }
-    out = json_array();
+    if (!snag_media_content_valid(content)) return NULL;
+    json_t *out = json_array();
     if (!out) return NULL;
     for (size_t i = 0; i < json_array_size(content); ++i) {
         json_t *part = json_array_get(content, i), *asset = json_object_get(part, "asset");
@@ -528,7 +524,7 @@ snag_media_content_resolve(int session_fd, const json_t *content, char *error, s
         }
         json_t *source = json_object_get(part, "source");
         if (source) {
-            if (snag_media_verify(session_fd, source, NULL, NULL, error, error_size) < 0) goto fail;
+            if (snag_media_verify(session_fd, source, NULL, NULL, NULL, 0u) < 0) goto fail;
             char note[1280];
             (void)snprintf(note, sizeof(note), "Image source asset:%s; normalized asset:%s. %s",
                 snag_json_string(source, "id"), snag_json_string(asset, "id"),
@@ -540,7 +536,7 @@ snag_media_content_resolve(int session_fd, const json_t *content, char *error, s
         struct snag_buf url;
         snag_buf_init(&url, SNAG_MEDIA_REQUEST_MAX / 3u * 4u + 256u);
         int rc = snag_buf_printf(&url, "data:%s;base64,", snag_json_string(asset, "mime_type"));
-        if (!rc) rc = media_base64(session_fd, asset, &url, error, error_size);
+        if (!rc) rc = media_base64(session_fd, asset, &url, NULL, 0u);
         if (!rc) rc = snag_buf_terminate(&url);
         if (rc == 0)
             rc = json_array_append_new(
@@ -556,11 +552,10 @@ fail:
 }
 
 json_t *
-snag_media_message_content(
-    int session_fd, const char *text, const json_t *content, char *error, size_t error_size)
+snag_media_message_content(int session_fd, const char *text, const json_t *content)
 {
     if (!content) return json_string(text);
-    json_t *parts = snag_media_content_resolve(session_fd, content, error, error_size);
+    json_t *parts = media_content_resolve(session_fd, content);
     if (!parts) return NULL;
     json_t *out = json_pack("[{s:s,s:s}]", "type", "input_text", "text", text);
     int rc = out ? json_array_extend(out, parts) : -1;

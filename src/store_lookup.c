@@ -1308,36 +1308,30 @@ snag_store_catalog_monitor(
 }
 
 int
-snag_store_catalog_refresh(struct snag_store *store, bool (*cancel)(void *), void *opaque,
-    char *error, size_t error_size)
+snag_store_catalog_refresh(struct snag_store *store)
 {
-    struct snag_directory *directory = open_sessions_dir(store, error, error_size);
+    struct snag_directory *directory = open_sessions_dir(store, NULL, 0u);
     if (!directory) return -1;
     struct snag_session *snapshot = malloc(sizeof(*snapshot));
     if (!snapshot) { (void)snag_directory_close(directory); return -1; }
     const char *id;
     int rc = 0;
     while ((id = snag_directory_next(directory))) {
-        if (cancel && cancel(opaque)) {
-            rc = snag_fail(error, error_size, ECANCELED, "catalog refresh canceled");
-            break;
-        }
         struct catalog_row row;
         if (strlen(id) != SNAG_ID_HEX_LEN || !snag_hex_is_lower(id, SNAG_ID_HEX_LEN)) continue;
         struct snag_metrics_view metrics;
         if (snag_metrics_read(store->root_fd, id, &metrics, NULL, 0u) == 0 && metrics.valid)
             continue;
         if (load_catalog_row(store, snapshot, id, 0u, CATALOG_CELLS,
-                cancel, opaque, NULL, &row)) {
-            if (!row.published)
-                rc = snag_fail(error, error_size, EIO, "cannot publish session metadata");
+                NULL, NULL, NULL, &row)) {
+            if (!row.published) rc = snag_errno(EIO);
             json_decref(row.owner);
             snag_session_close(snapshot);
         } else {
-            rc = snag_fail(error, error_size, EIO, "cannot read session metadata");
+            rc = snag_errno(EIO);
         }
     }
     free(snapshot);
-    int closed = finish_directory(directory, error, error_size);
+    int closed = finish_directory(directory, NULL, 0u);
     return rc < 0 ? rc : closed;
 }

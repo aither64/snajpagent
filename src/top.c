@@ -850,7 +850,7 @@ request_catalog(struct top_context *context, char *error, size_t error_size)
         (void)close(STDIN_FILENO);
         (void)close(STDOUT_FILENO);
         (void)close(STDERR_FILENO);
-        int rc = snag_store_catalog_refresh(&context->store, NULL, NULL, NULL, 0u);
+        int rc = snag_store_catalog_refresh(&context->store);
         _exit(rc < 0 ? 1 : 0);
     }
     context->catalog_pid = child;
