@@ -608,7 +608,7 @@ reject_admission(struct snag_session *source, const int images[2], uint64_t floo
     char error[128] = {0};
     errno = 0;
     int rc = snag_store_admit_binary_context_checkpoint(source, &target, images, floor,
-        NULL, &recovery, &origins, &admission, control, error, sizeof(error));
+        &recovery, &origins, &admission, control, error, sizeof(error));
     if (rc >= 0 || errno != expected_errno)
         fprintf(stderr, "admission rejection: rc=%d errno=%d expected=%d %s\n",
             rc, errno, expected_errno, error);
@@ -646,7 +646,7 @@ admission_result(struct snag_session *source, struct snag_session *expected,
     struct snag_binary_context_admission admission = {.access = {.max = SIZE_MAX}};
     assert(!snag_buf_append(&admission.access, "old owner", 10u));
     int rc = snag_store_admit_binary_context_checkpoint(source, &restored, images, floor,
-        NULL, &recovered, &got, &admission, control, error, sizeof(error));
+        &recovered, &got, &admission, control, error, sizeof(error));
     if (rc < 0) fprintf(stderr, "native checkpoint admission: %s (%d)\n", error, errno);
     assert(admission.access.len && admission.available.boundary.end >= floor &&
         admission.tree.count == recovered.verified.next_seq - 1u);
@@ -1716,7 +1716,7 @@ checkpoint_suffix_matches(struct snag_session *source, struct snag_session *expe
     struct snag_binary_checkpoint_sources before = {0}, after = {0};
     char error[256] = {0};
     assert(snag_store_reconcile_binary_context_prefix(source, &prefix, &anchor,
-        &recovery, &before, NULL, error, sizeof(error)) == 0);
+        &recovery, &before, error, sizeof(error)) == 0);
     suffix_open += prefix.response_open;
     suffix_process += prefix.process_count != 0u;
     suffix_voice += prefix.voice_history.adopted_seq != 0u;
@@ -1783,7 +1783,7 @@ prefix_matches(struct snag_session *source, struct snag_session *expected,
     char error[256] = {0};
     snag_session_init(&prefix);
     assert(snag_store_reconcile_binary_context_prefix(source, &prefix, &recovery.verified,
-        &recovery, &origins, NULL, error, sizeof(error)) == 0);
+        &recovery, &origins, error, sizeof(error)) == 0);
     assert(!recovery.incomplete_tail_bytes && !recovery.problem_seq);
     same_cache(expected, &prefix, false);
     json_t *left = checkpoint_facts(expected);
@@ -1825,7 +1825,7 @@ prefix_rejections(struct snag_session *source, struct snag_session *target,
         char error[256] = {0};
         errno = 0;
         assert(snag_store_reconcile_binary_context_prefix(source, target,
-            variant == 10u ? NULL : &bad, &recovery, origins, NULL, error, sizeof(error)) < 0);
+            variant == 10u ? NULL : &bad, &recovery, origins, error, sizeof(error)) < 0);
         assert(errno == EINVAL && *error && !recovery.incomplete_tail_bytes);
         assert(!memcmp(old_state, target, sizeof(*target)));
         assert(!memcmp(old_origins, origins, sizeof(*origins)));

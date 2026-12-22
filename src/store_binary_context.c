@@ -810,27 +810,23 @@ snag_binary_context_admission_free(struct snag_binary_context_admission *admissi
 static int
 admission_frontier(int fd, const struct snag_binary_checkpoint_frame *frame,
     const struct snag_binary_checkpoint_receipt *receipt,
-    const struct snag_binary_checkpoint_index *supplement,
     const struct snag_binary_anchor *stop, struct snag_buf *scratch,
     struct snag_binary_context_admission *admission, const struct snag_buf *additional,
     const struct snag_context_control *control, char *error, size_t error_size)
 {
     struct snag_binary_checkpoint_index embedded;
-    if (!supplement) {
-        if (snag_binary_checkpoint_index_decode(frame->access.data, frame->access.size,
-                &frame->identity, &frame->boundary, receipt->index_root, &embedded) < 0) {
-            return -1;
-        }
-        supplement = &embedded;
+    if (snag_binary_checkpoint_index_decode(frame->access.data, frame->access.size,
+            &frame->identity, &frame->boundary, receipt->index_root, &embedded) < 0) {
+        return -1;
     }
     admission->access.max = SIZE_MAX;
-    if (copy_access(&admission->access, supplement, additional) < 0 ||
+    if (copy_access(&admission->access, &embedded, additional) < 0 ||
         snag_binary_checkpoint_index_decode(admission->access.data, admission->access.len,
             &frame->identity, &frame->boundary, receipt->index_root,
             &admission->available) < 0) {
         return -1;
     }
-    admission->tree = supplement->tree;
+    admission->tree = embedded.tree;
     struct snag_binary_anchor cursor = frame->boundary;
     while (cursor.end < stop->end) {
         if (checkpoint_cancelled(control, error, error_size) < 0) return -1;
@@ -853,7 +849,6 @@ admission_frontier(int fd, const struct snag_binary_checkpoint_frame *frame,
 int
 snag_store_admit_binary_context_checkpoint(struct snag_session *source,
     struct snag_session *restored, const int images[2], uint64_t floor,
-    const struct snag_binary_checkpoint_index *const available[2],
     struct snag_binary_recovery *recovery, struct snag_binary_checkpoint_sources *sources,
     struct snag_binary_context_admission *admission,
     const struct snag_context_control *control, char *error, size_t error_size)
@@ -918,12 +913,12 @@ snag_store_admit_binary_context_checkpoint(struct snag_session *source,
     if (snag_binary_checkpoint_image_read(images[slot], &identity, &receipts[slot], &image,
             &frame, control ? control->cancelled : NULL, control ? control->opaque : NULL) < 0 ||
         resume_pinned(source, candidate, &frame, &receipts[slot], &found.verified,
-            available ? available[slot] : NULL, &suffix, &origins, &additional,
+            NULL, &suffix, &origins, &additional,
             control, error, error_size) < 0 ||
         checkpoint_cancelled(control, error, error_size) < 0) goto done;
     if (admission) {
         if (admission_frontier(source->log_fd, &frame, &receipts[slot],
-                available ? available[slot] : NULL, &found.verified, &scratch,
+                &found.verified, &scratch,
                 &staged, &additional, control, error, error_size) < 0) goto done;
         for (size_t i = 0u; i < 2u; ++i) {
             if (!(pinned & (1 << i))) continue;
@@ -1049,7 +1044,7 @@ snag_store_recover_binary_context(struct snag_session *session,
     uint64_t floor = through.end > window ? through.end - window : SNAG_BINARY_HEADER_SIZE;
     if (floor < SNAG_BINARY_HEADER_SIZE) floor = SNAG_BINARY_HEADER_SIZE;
     if (checkpoint_images_open(session, images, error, error_size) < 0 ||
-        snag_store_admit_binary_context_checkpoint(session, candidate, images, floor, NULL,
+        snag_store_admit_binary_context_checkpoint(session, candidate, images, floor,
             &recovery, NULL, &admission, control, error, error_size) < 0) goto done;
     unsigned char expected_root[32], recovered_root[32];
     if (!same_anchor(&through, &recovery.verified) || strcmp(session->id, candidate->id) ||
@@ -1189,7 +1184,7 @@ snag_store_load_binary_session(struct snag_session *session, enum snag_tail_poli
     if (control.cancelled && control.cancelled(control.opaque)) { errno = ECANCELED; goto done; }
     if (checkpoint_images_open(session, images, error, error_size) < 0) goto done;
     if (source_header(session->log_fd, &identity, &initial) < 0) goto done;
-    if (snag_store_admit_binary_context_checkpoint(session, candidate, images, floor, NULL,
+    if (snag_store_admit_binary_context_checkpoint(session, candidate, images, floor,
             &recovery, &sources, &admission, &control, error, error_size) < 0) {
         /* Writeback is asynchronous. A torn final batch may include its wire
          * delimiter, so ordinary incomplete-tail detection is insufficient.
@@ -1217,7 +1212,7 @@ snag_store_load_binary_session(struct snag_session *session, enum snag_tail_poli
             goto done;
         if (error_size) error[0] = '\0';
         if (snag_store_admit_binary_context_checkpoint(session, candidate, images,
-                SNAG_BINARY_HEADER_SIZE, NULL, &recovery, &sources, &admission, &control,
+                SNAG_BINARY_HEADER_SIZE, &recovery, &sources, &admission, &control,
                 error, error_size) < 0) goto done;
     }
     if (restore_checkpoint_clock(session->log_fd, &admission, &recovery.verified, candidate) < 0 ||
@@ -1485,10 +1480,10 @@ int
 snag_store_reconcile_binary_context_prefix(struct snag_session *source,
     struct snag_session *restored, const struct snag_binary_anchor *prefix,
     struct snag_binary_recovery *recovery, struct snag_binary_checkpoint_sources *sources,
-    const struct snag_context_control *control, char *error, size_t error_size)
+    char *error, size_t error_size)
 {
     if (!prefix) return snag_fail(error, error_size, EINVAL, "missing native context boundary");
-    return reconcile_context(source, restored, prefix, NULL, 0u, false, recovery, sources, control,
+    return reconcile_context(source, restored, prefix, NULL, 0u, false, recovery, sources, NULL,
         error, error_size);
 }
 

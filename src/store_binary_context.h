@@ -24,7 +24,7 @@ int snag_store_reconcile_binary_context(struct snag_session *source,
 int snag_store_reconcile_binary_context_prefix(struct snag_session *source,
     struct snag_session *restored, const struct snag_binary_anchor *prefix,
     struct snag_binary_recovery *recovery, struct snag_binary_checkpoint_sources *sources,
-    const struct snag_context_control *control, char *error, size_t error_size);
+    char *error, size_t error_size);
 
 /* Rebuild a lost provider cache through the current owner's ACK boundary.
  * Uses canonical checkpoint admission and bounded suffix work, without lifetime
@@ -89,8 +89,8 @@ void snag_binary_context_admission_free(struct snag_binary_context_admission *);
  * their latest ordinal, then read exactly its pinned image and jointly restore
  * through the discovered tail. A damaged/unsupported selected image fails; no
  * implicit lifetime scan, older-state adoption, rewrite or truncation follows.
- * Optional available[slot] supplements that capture under the independent proof
- * contract above. Caller owns immutable source/images and the exclusive writer
+ * The selected image supplies the capture's access table.
+ * Caller owns immutable source/images and the exclusive writer
  * lock, or marks a read-only snapshot that fails if the source stamp changes.
  * Success atomically installs state-only core/origins/provider; recovery counts
  * only suffix batches and reports physical open-tail bytes without repair authority.
@@ -99,7 +99,6 @@ void snag_binary_context_admission_free(struct snag_binary_context_admission *);
  * descriptor. Missing image/pin is ENOENT. Failure preserves all output owners. */
 int snag_store_admit_binary_context_checkpoint(struct snag_session *source,
     struct snag_session *restored, const int images[2], uint64_t floor,
-    const struct snag_binary_checkpoint_index *const available[2],
     struct snag_binary_recovery *recovery, struct snag_binary_checkpoint_sources *sources,
     struct snag_binary_context_admission *admission,
     const struct snag_context_control *control, char *error, size_t error_size);
