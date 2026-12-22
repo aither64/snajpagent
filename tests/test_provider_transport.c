@@ -5854,7 +5854,7 @@ test_provider_auth(void)
     /* Offline voice handoff checks must use the owner's retained login. */
     assert(snag_auth_config_open(store.root_fd, &config, error, sizeof(error)) == 0);
     assert(snag_auth_logout(
-               store.root_fd, &config.providers[0], NULL, NULL, error, sizeof(error)) == 0);
+               store.root_fd, &config.providers[0], error, sizeof(error)) == 0);
     assert(snag_auth_load(store.root_fd, &config.providers[0], &loaded, error, sizeof(error)) == 0);
     assert(strcmp(loaded.credential.value, "stored-key") == 0);
     snag_auth_config_close(&config);
@@ -5891,7 +5891,7 @@ test_provider_auth(void)
     assert(snag_auth_load(store.root_fd, &config.providers[0], &loaded, error, sizeof(error)) == 0);
     assert(strcmp(loaded.credential.value, "stored-key") == 0);
     assert(snag_auth_logout(
-               store.root_fd, &config.providers[0], NULL, NULL, error, sizeof(error)) == 0);
+               store.root_fd, &config.providers[0], error, sizeof(error)) == 0);
     assert(symlinkat("outside", store.root_fd, "auth/default.json") == 0);
     assert(snag_auth_load(store.root_fd, &config.providers[0], &loaded, error, sizeof(error)) < 0);
     assert(snag_auth_save(store.root_fd, &config.providers[0], &tokens, &previous, NULL, NULL,
@@ -6078,7 +6078,7 @@ test_provider_auth(void)
     assert(snag_auth_load(store.root_fd, &config.providers[1], &loaded, error, sizeof(error)) == 0);
     assert(!strcmp(loaded.credential.value, "old-access"));
     assert(snag_auth_logout(
-               store.root_fd, &config.providers[1], NULL, NULL, error, sizeof(error)) == 0);
+               store.root_fd, &config.providers[1], error, sizeof(error)) == 0);
     assert(unlinkat(store.root_fd, "auth/other.lock", 0) == 0);
     for (unsigned int pass = 0u; pass < 4u; ++pass) {
         json_t *request = request_with_marker("transport-compact");
@@ -6108,7 +6108,7 @@ test_provider_auth(void)
     }
     assert(unsetenv("SNAJPAGENT_TEST_OPENAI_BASE") == 0);
     assert(snag_auth_logout(
-               store.root_fd, &config.providers[0], NULL, NULL, error, sizeof(error)) == 0);
+               store.root_fd, &config.providers[0], error, sizeof(error)) == 0);
     assert(unlinkat(store.root_fd, "auth/default.lock", 0) == 0);
     assert(unlinkat(store.root_fd, "auth", AT_REMOVEDIR) == 0);
     assert(unlinkat(store.root_fd, "sessions", AT_REMOVEDIR) == 0);
