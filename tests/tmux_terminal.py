@@ -10,7 +10,6 @@ import queue
 import re
 import shlex
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -6447,7 +6446,6 @@ def run_host_cache_prefix_case(binary, root):
         running = "\n".join(str(i.get("content", "")) for i in current_host_context(requests[1]))
         assert "The preceding JSON describes unsettled commands" in running
         assert "Host tool feedback for the latest batch" in running and "8000" in running and "6000" in running
-        settled = "\n".join(str(i.get("content", "")) for i in current_host_context(requests[2]))
         assert not unsettled_commands(requests[2])
         assert "cache-result" in json.dumps(gateway_conversation(requests[2]))
         print("host cache prefix running/collected/timed-input/feedback: ok", flush=True)

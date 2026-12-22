@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
-import time
 import unittest
 
 BINARY = str(Path(os.environ.get("SNAJPAGENT_TEST_BIN", "./snajpagent")).resolve())

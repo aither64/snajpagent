@@ -235,8 +235,7 @@ reject_damaged_frames(void)
     n = receive(receiver, title, size, now, reply);
     assert(n > 0 && snag_clipboard_send_input(sender, reply, (size_t)n, now));
     uint64_t deadline = snag_monotonic_ms() + 5000u;
-    struct snag_clipboard *verified = NULL;
-    while (!(verified = snag_clipboard_receive_osc(receiver))) {
+    while (!snag_clipboard_receive_osc(receiver)) {
         snag_clipboard_receive_poll(receiver, now);
         assert(snag_monotonic_ms() < deadline);
         (void)snag_wakeup_wait(snag_clipboard_receive_fd(receiver), 1);

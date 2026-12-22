@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Optional prompt identities follow saved names and accepted IRC endpoints."""
-import json
 import os
 import re
 import socket

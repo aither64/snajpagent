@@ -71,7 +71,7 @@ class HostedChannelTests(QueryFixture):
         # Long names exceed the legacy 4096-byte completion snapshot without
         # turning this terminal test into the separate 1024-socket stress test.
         for index in range(160):
-            peer = self.connect('capacity-member-%04d-full-name' % index)
+            self.connect('capacity-member-%04d-full-name' % index)
             while self.term.read(0):
                 pass
         self.term.write(b'/chat 1/#lab\r')
