@@ -4361,6 +4361,7 @@ struct display_room {
     char stream[SNAG_ID_HEX_LEN + 1u];
     uint64_t high;
     bool endpoint_seen, compact_started_inside, compacted_inside;
+    bool timer_schedule_seen;
 };
 
 struct display_failed_direct {
@@ -5401,6 +5402,10 @@ display_timer_event(struct display_page *page, const struct snag_binary_record *
         json_decref(literals);
         if (rc < 0) return -1;
         if (record->kind == SNAG_BINARY_TIMER_SCHEDULED) page->timer_scheduled = true;
+        if (page->source->room && (record->kind == SNAG_BINARY_TIMER_SCHEDULED ||
+                record->kind == SNAG_BINARY_TIMER_RECURRING)) {
+            page->room.timer_schedule_seen = true;
+        }
     }
     return 0;
 }
@@ -6356,7 +6361,8 @@ advance:
     snag_sha256_final_hex(&page->inputs, actual_inputs);
     if (rc || !page->gateway_proved ||
         !(source->startup ? page->witness_verified : page->input_seen) ||
-        (source->room && (!page->room.endpoint_seen || !page->summary[0])) ||
+        (source->room && (!page->room.endpoint_seen ||
+            (!page->summary[0] && !(timer_wakes && page->room.timer_schedule_seen)))) ||
         !display_window_complete(&page->private_window, &source->private_window,
             source->private_inputs, page->next_private_input) ||
         !display_window_complete(&page->managed_window, &source->managed_window,
