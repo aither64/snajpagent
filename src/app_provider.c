@@ -395,6 +395,7 @@ snag_app_provider_run(struct app_state *app, const char *prompt, const json_t *s
             }
         }
     }
+    if (snag_app_request_ready(app) < 0) return -1;
     /* Keep the accepted rebased request in flight so typeahead can steer it. */
     if (strcmp(prompt, "capacity_recovery_steer") == 0 && cycle == 2u)
         for (unsigned int i = 0u; i < 100u; ++i) {

@@ -15,6 +15,7 @@ struct snag_ui;
 struct snag_secret_set;
 
 typedef int (*snag_provider_pump_fn)(void *opaque, unsigned int timeout_ms);
+/* Called once per observed attempt after response.created is validated. */
 typedef int (*snag_provider_ready_fn)(void *opaque);
 /* Retained response bytes after a validated SSE record, with pump_opaque. */
 typedef int (*snag_provider_progress_fn)(void *opaque, size_t output_bytes);

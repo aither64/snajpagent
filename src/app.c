@@ -6427,10 +6427,9 @@ again:;
                     /* A steer during pre-response compaction belongs in the
                      * next projection, not in an interruption of compaction.
                      * Explicitly deferred steers likewise wait for turn end. */
-                    if (!app->session.steering_deferred && !app->session.active_compact_id[0]) {
+                    if (!app->session.steering_deferred && !app->session.active_compact_id[0])
                         app->steering_requested = true;
-                        app->provider_request_ready = false;
-                    }
+                    if (app->steering_requested) app->provider_request_ready = false;
                     rc = set_input_prompt(app, true);
                 }
             }
