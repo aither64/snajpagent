@@ -502,6 +502,31 @@ Provider-hosted search activity may occur within a matched open response.
 It contributes no protected rows. The paired reader accepts the surrounding
 public text with the original writer's proof.
 
+### Earlier protected bound
+
+The supervisor can invoke `--internal-history-v1 ABS_DOTDIR FULL_NATIVE_ID
+earlier` to discover a closed prefix in an original managed lead's journal.
+This one-request child sends `{"type":"protected_earlier_ready","session":ID}`.
+Send the exact current `watermark`, original owner `instance`, authenticated
+`initial` object with `seq` and `id`, and the ordinary `directory` and
+`journal` identities. The supervisor owns authority, current source custody,
+and pending-delivery checks.
+
+The helper verifies the native batch chain and the existing index through
+the requested watermark. It follows contiguous v4 groups until a checked
+record occupies a required receipt position or a matched, settled provider
+failure closes an unsupported turn. A nonempty proved prefix ending at a
+batch boundary returns `protected_earlier_bound` with `session`, the exact
+`request` and the earlier `page_watermark`. Invalid or changed evidence,
+a tail without a proved gap, or exhausted verification yields a fixed refusal.
+The existing five-second native verification budget applies.
+
+Use a distinct ordinary `protected` child with the earlier bound as its
+`watermark` and `through` coordinate. Keep its Older cursor scoped to that
+bound. The supervisor retains the actual current pin and verifies the
+earlier bound, original owner and delivery authority before each publication.
+Use the bound only as a display coordinate.
+
 ### Authenticated fixed gateway display
 
 On Linux, `--internal-history-v1 ABS_DOTDIR FULL_NATIVE_ID display` is a

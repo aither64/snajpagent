@@ -1540,6 +1540,7 @@ read_protected_file(const json_t *data, struct protected_file *identity)
 struct protected_pair {
     uint64_t input, receipt, close, cwd_source;
     char instance[SNAG_ID_HEX_LEN + 1u];
+    bool has_rows;
 };
 
 struct history_turn_timing {
@@ -2682,6 +2683,7 @@ protected_turn_receipt(struct protected_pager *pager, const struct snag_binary_r
         if (!rc) rc = protected_pair_append(pager, turn->start, sequence, sequence, instance);
         if (!rc) {
             pager->pairs[pager->count - 1u].cwd_source = pager->activity.turn_cwd_source;
+            pager->pairs[pager->count - 1u].has_rows = json_array_size(rows) != 0u;
             const json_t *row = turn->final_row ? json_array_get(rows, turn->final_row - 1u) : NULL;
             protected_final(pager, row);
         }
@@ -3369,6 +3371,149 @@ protected_pager_source(struct protected_pager *pager, const struct protected_ini
             (pager->read.identity.required_read & SNAG_BINARY_FEATURE_FORK) &&
             (pager->read.identity.required_write & SNAG_BINARY_FEATURE_FORK))) &&
         snag_history_scan_check(pager->scan, watermark->offset) == 0;
+}
+
+struct earlier_history {
+    struct protected_pager *pager;
+    struct snag_binary_anchor bound;
+    uint64_t failed_response;
+    bool gap, has_rows;
+};
+
+static int
+earlier_record(void *opaque, const struct snag_binary_record *record, uint64_t sequence,
+    const struct snag_binary_cursor *before, const struct snag_binary_cursor *after,
+    const char *type, json_t *data)
+{
+    struct earlier_history *earlier = opaque;
+    struct protected_pager *pager = earlier->pager;
+    const struct snag_protected_turn *turn = &pager->turn;
+    bool occupied = pager->turn_close && sequence == pager->turn_close + 1u &&
+        before->before.next_seq == sequence && type &&
+        record->kind != SNAG_BINARY_PUBLIC_PROJECTION;
+    bool failed = pager->turn_possible &&
+        record->kind == SNAG_BINARY_TURN_FAILED && string_is(data, "turn_id", turn->turn) &&
+        string_is(data, "class", "provider") && turn->start && turn->sampled &&
+        !turn->response_open && !turn->cancelled && !turn->compact[0] &&
+        !turn->unsettled_process && !json_object_size(turn->calls) &&
+        earlier->failed_response && earlier->failed_response + 1u == sequence &&
+        before->before.next_seq == sequence && after->before.next_seq == sequence + 1u;
+    if (occupied || failed) {
+        earlier->gap = true;
+        return SNAG_JOURNAL_STOP_AFTER;
+    }
+
+    size_t groups = pager->count;
+    int rc = protected_pair_record(pager, record, sequence, before, after, type, data);
+    if (rc < 0) return rc;
+    if (record->kind == SNAG_BINARY_RESPONSE_FAILED && pager->turn_possible)
+        earlier->failed_response = sequence;
+    if (pager->count != groups) {
+        if (record->kind != SNAG_BINARY_PUBLIC_PROJECTION ||
+            record->version != SNAG_BINARY_TURN_PROJECTION_VERSION ||
+            after->before.next_seq != sequence + 1u) {
+            return snag_errno(ENOTSUP);
+        }
+        earlier->bound = after->before;
+        earlier->has_rows |= pager->pairs[groups].has_rows;
+    }
+    return 0;
+}
+
+static int
+read_protected_earlier(struct snag_store *store, const char *id, const json_t *request)
+{
+    const char *instance = protected_id(request, "instance");
+    const json_t *input = json_object_get(request, "initial");
+    struct protected_initial initial = {
+        .next = 1u, .request = protected_id(input, "id"),
+        .streamed = {.max = SNAG_MAX_PUBLIC_ITEM}, .turn_number = 1u};
+    struct snag_journal_cursor watermark;
+    if (!snag_json_exact_keys(request, "watermark instance initial directory journal") ||
+        !instance || !snag_json_exact_keys(input, "seq id") || !initial.request ||
+        snag_json_integer_u64(input, "seq", &initial.seq) < 0 || !initial.seq ||
+        !read_watermark(json_object_get(request, "watermark"), &watermark) ||
+        watermark.offset < SNAG_BINARY_HEADER_SIZE ||
+        initial.seq >= watermark.next_seq ||
+        !read_protected_file(json_object_get(request, "directory"), &initial.directory) ||
+        !read_protected_file(json_object_get(request, "journal"), &initial.journal)) {
+        return send_error("invalid");
+    }
+
+    struct protected_pager *pager = protected_pager_open(
+        store, id, instance, &initial, NULL, NULL, NULL, true);
+    if (!pager) return protected_hold("contradiction");
+    pager->read.deadline = snag_monotonic_ms() + SNAG_FORWARD_TIMEOUT_MS;
+    pager->read.last = watermark.next_seq - 1u;
+    struct earlier_history earlier = {.pager = pager};
+    struct snag_buf reply = {.max = SNAG_HISTORY_REQUEST_BYTES * 2u};
+    const char *hold = "contradiction";
+    snag_file_info journal, index, current_index;
+    if (snag_fstat(pager->view.log_fd, &journal) < 0 ||
+        snag_lstat_at(pager->view.dir_fd, "history.idx", &index) < 0 ||
+        !protected_pager_source(pager, &initial, &watermark) ||
+        snag_history_scan_recheck(pager->scan, &watermark) < 0)
+        goto done;
+
+    /* Verify every index entry through W before reducing the protected prefix. */
+    snag_history_scan_compare_index(pager->scan);
+    int rc;
+    do {
+        rc = snag_history_scan_stage(pager->scan, &watermark, SNAG_HISTORY_STAGE_BYTES,
+            &pager->staged);
+    } while (rc > 0 && !protection_timed_out(&pager->read));
+    if (rc || !snag_history_scan_index_verified(pager->scan)) {
+        if (rc < 0 && errno == E2BIG) hold = "limit";
+        goto done;
+    }
+    do {
+        rc = snag_history_scan_records(pager->scan, SNAG_JOURNAL_PAGE_BYTES, earlier_record,
+            &earlier, &pager->checked);
+    } while (rc > 0 && !earlier.gap && !protection_timed_out(&pager->read));
+
+    if (rc < 0 || !earlier.gap || !earlier.has_rows ||
+        earlier.bound.next_seq >= watermark.next_seq) {
+        if (rc >= 0 || errno == ENOTSUP) hold = "unsupported";
+        else if (errno == E2BIG) hold = "limit";
+        goto done;
+    }
+    json_t *frame = json_pack("{s:s,s:s,s:O,s:o}", "type", "protected_earlier_bound",
+        "session", id, "request", request, "page_watermark", protection_bound(&earlier.bound));
+    if (frame && json_dump_callback(frame, append_json, &reply, JSON_COMPACT) == 0 &&
+        snag_buf_putc(&reply, '\n') == 0 &&
+        snag_history_scan_recheck(pager->scan, &watermark) == 0 &&
+        protected_source_matches(&pager->view, &initial, &journal) &&
+        snag_lstat_at(pager->view.dir_fd, "history.idx", &current_index) == 0 &&
+        snag_file_unchanged(&index, &current_index)) {
+        hold = NULL;
+    }
+    json_decref(frame);
+
+done:
+    if (protection_timed_out(&pager->read)) hold = "limit";
+    protected_pager_close(pager);
+    int written = hold ? protected_hold(hold) : write_reply(&reply);
+    snag_buf_free(&reply);
+    return written;
+}
+
+static int
+run_protected_earlier(struct snag_store *store, const char *id)
+{
+    char ready[96];
+    int n = snprintf(ready, sizeof(ready),
+        "{\"type\":\"protected_earlier_ready\",\"session\":\"%s\"}\n", id);
+    if (n <= 0 || (size_t)n >= sizeof(ready) ||
+        snag_write_full(STDOUT_FILENO, ready, (size_t)n) < 0)
+        return -1;
+    char line[SNAG_HISTORY_REQUEST_BYTES];
+    size_t length;
+    int framed = read_line(line, sizeof(line), &length);
+    if (framed <= 0) return framed < 0 ? send_error("invalid") : 0;
+    json_t *request = json_loadb(line, length, JSON_REJECT_DUPLICATES, NULL);
+    int rc = request ? read_protected_earlier(store, id, request) : send_error("invalid");
+    json_decref(request);
+    return rc;
 }
 
 struct protected_restore {
@@ -6333,7 +6478,7 @@ int
 snag_history_helper_main(int argc, char **argv)
 {
     if (argc != 3 || !snag_hex_is_lower(argv[1], SNAG_ID_HEX_LEN) ||
-        !snag_string_in(argv[2], "live stopped forward protected"
+        !snag_string_in(argv[2], "live stopped forward protected earlier"
 #ifdef __linux__
                                " display"
 #endif
@@ -6349,6 +6494,7 @@ snag_history_helper_main(int argc, char **argv)
         return 1;
     }
     int rc = !strcmp(argv[2], "protected") ? run_protected(&store, argv[1]) :
+        !strcmp(argv[2], "earlier") ? run_protected_earlier(&store, argv[1]) :
 #ifdef __linux__
         !strcmp(argv[2], "display") ? run_display(&store, argv[0], argv[1]) :
 #endif

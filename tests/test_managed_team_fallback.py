@@ -3305,6 +3305,151 @@ operator_nick = operator_{name}
         self.assertEqual(self.public_display(journal, setup, inputs, bound, goal_objective=selected,
                                              future_timer=True)["type"], "coverage_hold")
 
+    def earlier_bound(self, owner, initial_seq, cut, **changes):
+        view, journal, *_ = owner
+        identify = ProtectedHistoryTests.file_identity
+        request = dict(watermark=cut, instance=view.capabilities["instance"],
+                       initial={"seq": initial_seq, "id": owner[5]},
+                       directory=identify(journal.parent), journal=identify(journal))
+        request.update(changes)
+        wire = json.dumps(request, separators=(",", ":")).encode()
+        root = journal.parents[3]
+        result = subprocess.run(
+            [str(self.display_reader), "--internal-history-v1", str(root / "state"),
+             journal.parent.name, "earlier"], input=wire + b"\n", capture_output=True,
+            timeout=7, cwd=root, env={"HOME": str(root)})
+        self.assertEqual(result.returncode, 0)
+        self.assert_masked(result.stdout.decode())
+        self.assert_masked(result.stderr.decode())
+        hello, terminal = result.stdout.splitlines()
+        self.assertEqual(json.loads(hello), {"type": "protected_earlier_ready",
+                                            "session": journal.parent.name})
+        frame = json.loads(terminal)
+        if frame["type"] == "protected_earlier_bound":
+            self.assertEqual(set(frame), {"type", "session", "request", "page_watermark"})
+            self.assertEqual((frame["session"], frame["request"]), (journal.parent.name, request))
+            self.assertIn(b'"request":' + wire + b',', terminal)
+        return frame
+
+    def test_earlier_bound_requires_a_proved_gap(self):
+        self.server.long_tools = True
+        self.server.long_tool_count = 1
+        lead, peer, initial, _ = self.start_team()
+        view, journal, *transport = lead
+        hold = {"type": "coverage_hold", "reason": "unsupported", "rows": []}
+
+        def finish(after):
+            view.until("state", lambda envelope:
+                not envelope["state"]["active"] and
+                envelope["state"].get("last_completed_response", {}).get("seq", 0) > after)
+            return read_boundary(journal)
+
+        first = finish(initial)
+        anchor = {"initial": {"seq": initial, "id": lead[5]}}
+        first_page = self.protected(lead, first, anchor)
+        earlier_cut = first_page["proofs"][-1]["receipt"]
+        self.assertEqual(self.earlier_bound(lead, initial, first), hold)
+        self.server.gateway_seen.clear()
+        self.server.gateway_release.clear()
+        second = view.direct_request("Second synthetic input", first)
+        view.send(**second)
+        accepted = view.result(second["id"])
+        self.assertEqual(accepted["status"], "committed")
+        self.assertTrue(self.server.gateway_seen.wait(7))
+        self.assertEqual(self.earlier_bound(lead, initial, read_boundary(journal)), hold)
+        self.server.gateway_release.set()
+        newest = finish(accepted["seq"])
+        close = ProtectedHistoryTests.wait_event(self, journal, "turn_completed", after=accepted["seq"])
+        self.assertGreater(newest["seq"], close["seq"])
+        self.assertEqual(self.earlier_bound(lead, initial, newest), hold)
+
+        newest_page = self.protected(lead, newest, anchor)
+        newest_receipt = newest_page["proofs"][-1]["receipt"]
+        self.server.long_action = "fail"
+        failed = view.direct_request("Synthetic provider refusal", newest)
+        view.send(**failed)
+        accepted = view.result(failed["id"])
+        self.assertEqual(accepted["status"], "committed")
+        terminal = ProtectedHistoryTests.wait_event(
+            self, journal, "turn_failed", after=accepted["seq"])
+        self.assertEqual(terminal["data"]["class"], "provider")
+        view.until("state", lambda envelope:
+            not envelope["state"]["active"] and envelope["state"]["seq"] >= terminal["seq"])
+        failed_cut = read_boundary(journal)
+        earlier = self.earlier_bound(lead, initial, failed_cut)
+        self.assertEqual(earlier["type"], "protected_earlier_bound")
+        self.assertEqual(earlier["page_watermark"], newest_receipt)
+
+        directory = self.root / "no-receipt" / "state" / "sessions" / journal.parent.name
+        directory.mkdir(mode=0o700, parents=True)
+        for parent in (directory.parent, directory.parent.parent, directory.parent.parent.parent):
+            parent.chmod(0o700)
+        copy = directory / journal.name
+        index = directory / "history.idx"
+        cut, = (start for start, _, frame in journal_frames(journal)
+                if int.from_bytes(frame[24:32], "little") == close["seq"] + 1)
+        copy.write_bytes(journal.read_bytes()[:cut])
+        copy.chmod(0o600)
+        index.touch(mode=0o600)
+        detached = (view, copy, *transport)
+        append = [str(READER), "--append-pager-fixture", str(copy), str(index)]
+        subprocess.run(append, input=b"", check=True, capture_output=True, timeout=5)
+        pending = read_boundary(copy)
+        self.assertEqual(pending["seq"], close["seq"])
+        self.assertEqual(self.earlier_bound(detached, initial, pending), hold)
+
+        wrong = [{"type": "projection", "data": {}}]
+        result = subprocess.run(append, input=(json.dumps(wrong) + "\n").encode(), check=True,
+                                capture_output=True, timeout=5)
+        refused = json.loads(result.stdout)
+        self.assertEqual(self.earlier_bound(detached, initial, refused), hold)
+        # Restore the private fixture to the still-unreceipted close.
+        with copy.open("r+b") as output:
+            output.truncate(pending["end"])
+        index.write_bytes(b"")
+        subprocess.run(append, input=b"", check=True, capture_output=True, timeout=5)
+
+        event = [{"type": "banner_updated", "data": {"text": "Private fixture growth"}}]
+        wire = (json.dumps(event) + "\n").encode()
+        grown = []
+        for _ in range(2):
+            added = subprocess.run(append, input=wire, check=True, capture_output=True, timeout=5)
+            grown.append(json.loads(added.stdout))
+        for bound in grown:
+            result = self.earlier_bound(detached, initial, bound)
+            self.assertEqual(result["type"], "protected_earlier_bound")
+            self.assertEqual(result["page_watermark"], earlier_cut)
+        earlier = self.protected(detached, earlier_cut, anchor)
+        self.assertEqual(earlier["type"], "protected_turns_page")
+        self.assertEqual(earlier["page_watermark"], earlier_cut)
+        self.assertTrue(earlier["rows"])
+        self.assertEqual(self.protected(detached, grown[-1], anchor), hold)
+
+        for crossed in (dict(instance="e" * 32), dict(initial=dict(seq=initial, id="f" * 32)),
+                        dict(directory=ProtectedHistoryTests.file_identity(journal.parent)),
+                        dict(journal=ProtectedHistoryTests.file_identity(journal)),
+                        dict(watermark=dict(grown[-1], sha256="d" * 64))):
+            with self.subTest(keys=tuple(crossed)):
+                denied = self.earlier_bound(detached, initial, grown[-1], **crossed)
+                self.assertEqual((denied["type"], denied["rows"]), ("coverage_hold", []))
+        self.assertEqual(self.earlier_bound(detached, initial, grown[-1], before=initial),
+                         {"type": "error", "code": "invalid"})
+        original_journal = ProtectedHistoryTests.file_identity(copy)
+        data = bytearray(index.read_bytes())
+        data[-1] ^= 1
+        index.write_bytes(data)
+        self.assertEqual(self.earlier_bound(detached, initial, grown[-1]),
+                         {"type": "coverage_hold", "reason": "contradiction", "rows": []})
+        data[-1] ^= 1
+        index.write_bytes(data)
+        replacement = copy.with_name("replacement.bin")
+        replacement.write_bytes(copy.read_bytes())
+        replacement.chmod(0o600)
+        replacement.replace(copy)
+        self.assertEqual(self.earlier_bound(detached, initial, grown[-1], journal=original_journal),
+                         {"type": "coverage_hold", "reason": "contradiction", "rows": []})
+        self.release_team(lead, peer)
+
     def test_retained_provider_failure_proof_and_ordinary_submit(self):
         self.server.long_tools = True
         self.server.long_tool_count = 1
@@ -4376,6 +4521,7 @@ if __name__ == "__main__":
         "test_public_display_reads_active_and_closed_long_turn",
         "test_public_display_reads_compacted_startup_peer",
         "test_public_display_keeps_verified_file_captions_and_masks",
+        "test_earlier_bound_requires_a_proved_gap",
         "test_retained_provider_failure_proof_and_ordinary_submit",
         "test_public_display_reads_first_turn_during_compaction_with_team_steering",
         "test_compacted_public_display_reads_only_the_selected_goal_objective",

@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Let a qualified managed viewer find an earlier protected message boundary
+  when the current history cannot be verified.
+
 - Show masked plain messages entered through Attach on a qualified managed
   lead after a verified timer schedule.
 
