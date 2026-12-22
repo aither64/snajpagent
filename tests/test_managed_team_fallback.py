@@ -17,6 +17,7 @@ import shutil
 import signal
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -2560,6 +2561,32 @@ operator_nick = operator_{name}
     def test_update_interrupt_stops_pending_gateway_reconnect(self):
         self.check_gateway_reconnect_under_update(interrupt=True)
 
+    def wait_for_gateway_retry_warning(self, presentation, after):
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            frames = journal_frames(presentation)
+            while True:
+                try:
+                    start, _, batch = next(frames)
+                except (StopIteration, ValueError):
+                    # A concurrent append can temporarily lack its final delimiter.
+                    break
+                if start < after:
+                    continue
+                count, record = struct.unpack_from("<II", batch, 16)
+                self.assertEqual((count, record), (1, 112))
+                size, _, _, kind, version, flags = struct.unpack_from("<QQQHHI", batch, record)
+                if (kind, version, flags) != (1, 1, 0):
+                    continue
+                self.assertLessEqual(record + 32, record + size)
+                self.assertLessEqual(record + size, len(batch) - 80)
+                row = json.loads(batch[record + 32:record + size])
+                if (row.get("op") == "warning" and
+                        (row.get("text") or "").startswith("provider attempt 1/2 failed:")):
+                    return
+            time.sleep(.01)
+        self.fail("missing retained native retry diagnostic after clean drop")
+
     def check_gateway_reconnect_under_update(self, *, interrupt):
         self.server.gateway_handler = lambda handler, *_: handler.reply(
             response(text="Synthetic initial response"))
@@ -2603,15 +2630,19 @@ operator_nick = operator_{name}
         view.close()
         drain, scope = self.reserve_update_interrupt(journal)
         with closing(drain), closing(View(journal.parent)) as observer:
+            presentation = journal.parent / ".view-presentation.snb"
+            presentation_end = presentation.stat().st_size if interrupt else 0
             drop.set()
             self.assertTrue(dropped.wait(5))
             if interrupt:
+                self.wait_for_gateway_retry_warning(presentation, presentation_end)
+                self.assertEqual(len(self.server.calls), calls + 2)
                 target = dict(turn_id=active["active_turn_id"],
                               goal_set_revision=active["goal_set_revision"])
                 drain.send(type="interrupt_update", **scope, **target)
                 self.assertEqual(drain.until("update_interrupt_accepted"),
                                  dict(type="update_interrupt_accepted", **scope, **target))
-            _, rows = self.gateway_closed((observer, journal), receipt["seq"])
+            idle, rows = self.gateway_closed((observer, journal), receipt["seq"])
             kinds = [row["type"] for row in rows]
             for kind in ("input_received", "turn_started", "tool_started", "tool_finished"):
                 self.assertEqual(kinds.count(kind), 1, (kind, kinds))
@@ -2624,7 +2655,7 @@ operator_nick = operator_{name}
                 self.assertEqual(kinds.count("turn_cancel_requested"), 1)
                 self.assertNotIn("turn_completed", kinds)
                 close, = (row for row in rows if row["type"] == "turn_interrupted")
-                observer.until("state", lambda row: row["state"]["seq"] > close["seq"])
+                self.assertGreaterEqual(idle["seq"], close["seq"])
                 self.assert_update_interrupt_proof(lead, active, close,
                     {"initial": {"seq": initial, "id": lead[5]}})
             else:
@@ -4428,7 +4459,8 @@ operator_nick = operator_{name}
         self.assertTrue(all(row["seq"] < channel["seq"] for row in older_room["rows"]))
         self.assertNotIn("/fixture steering", json.dumps(public_room))
         strict = self.protected(lead, bound, {"initial": {"seq": initial, "id": lead[5]}})
-        self.assertEqual(strict["type"], "coverage_hold")
+        self.assertEqual(strict["type"], "protected_turns_page")
+        self.assertEqual(strict["page_watermark"], bound)
 
     def role_snapshot(self, owner, bound, anchor, *, setup=None, inputs=()):
         view, journal, *_ = owner
