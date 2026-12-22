@@ -2,7 +2,6 @@
 """Command reports remain readable in short terminals through the configured pager."""
 
 import fcntl
-import json
 import os
 import select
 import shlex

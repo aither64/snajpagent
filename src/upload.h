@@ -10,7 +10,6 @@
 struct snag_upload_file {
     char name[SNAG_NAME_MAX_BYTES + 1u];
     char leaf[SNAG_ID_HEX_LEN + 1u];
-    uint64_t bytes;
     int fd; /* Open only during the wire phase; -1 after verified close. */
 };
 

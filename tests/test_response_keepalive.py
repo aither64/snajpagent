@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Trailing transport heartbeats preserve completed turns without recovery."""
-import json
 import os
 import subprocess
 import sys

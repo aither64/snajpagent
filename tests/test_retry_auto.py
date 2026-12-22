@@ -2,7 +2,6 @@
 """Automatic retry policy through real HTTP, live input and durable sessions."""
 
 import json
-import re
 import time
 import unittest
 

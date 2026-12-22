@@ -326,18 +326,15 @@ snag_metrics_read(int root_fd, const char *session_id, struct snag_metrics_view 
         if ((parsed = parse_rate_metric(line, "snajpagent_session_decode_tokens_per_second",
                 &value)) < 0) goto out;
         if (parsed) view->decode_microtokens_per_second = value;
-        if ((parsed = parse_u64_metric(line, "snajpagent_session_last_response_duration_ms",
-                &value)) < 0) goto out;
-        if (parsed) view->last_response_ms = value;
+        if (parse_u64_metric(line, "snajpagent_session_last_response_duration_ms", &value) < 0)
+            goto out;
         if ((parsed = parse_u64_metric(line, "snajpagent_session_process_started_ms",
                 &value)) < 0) goto out;
         if (parsed) view->process_started_ms = value;
         if ((parsed = parse_u64_metric(line, "snajpagent_session_process_uptime_ms",
                 &value)) < 0) goto out;
         if (parsed) view->process_uptime_ms = value;
-        if ((parsed = parse_u64_metric(line, "snajpagent_session_observed_ms",
-                &value)) < 0) goto out;
-        if (parsed) view->observed_ms = value;
+        if (parse_u64_metric(line, "snajpagent_session_observed_ms", &value) < 0) goto out;
         if ((parsed = parse_u64_metric(line, "snajpagent_session_process_pid",
                 &value)) < 0) goto out;
         if (parsed) view->process_pid = value;

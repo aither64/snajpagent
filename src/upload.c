@@ -637,7 +637,6 @@ receive_file(struct upload_io *io, struct upload_frame *frame,
     uint64_t size;
     if (read_integer(io, frame, "SIZE", &size) < 0) return -1;
     if (!size || size > SNAG_MEDIA_FILE_MAX) return snag_errno(EFBIG);
-    file->bytes = size;
     if (send_integer(io, size) < 0) return -1;
 
     struct snag_upload_md5 hash;

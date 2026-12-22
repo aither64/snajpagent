@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Stopped collection conversion keeps originals and independent outcomes."""
 import fcntl
-import os
 import signal
 import subprocess
 import sys

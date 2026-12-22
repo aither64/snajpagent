@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Resume needs only a selector and a nondefault state directory."""
-import json
 import os
 import shlex
 import select

@@ -8,7 +8,6 @@ production executable. Neither endpoint nor provider uses external services.
 import hashlib
 import http.server
 import json
-import os
 from pathlib import Path
 import shutil
 import ssl

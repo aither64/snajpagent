@@ -33,12 +33,10 @@ struct snag_metrics_view {
     char state[16];
     uint64_t process_started_ms;
     uint64_t process_pid;
-    uint64_t observed_ms;
     uint64_t turns;
     uint64_t process_total_tokens;
     uint64_t session_total_tokens;
     uint64_t decode_microtokens_per_second;
-    uint64_t last_response_ms;
     uint64_t process_uptime_ms;
     bool turn_active;
     bool response_open;

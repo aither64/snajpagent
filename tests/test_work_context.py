@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Temporary project/harness roles exercise the real session and provider path."""
 import json
-from pathlib import Path
 import unittest
 
 import skills

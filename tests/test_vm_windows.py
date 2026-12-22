@@ -5,7 +5,6 @@ On a POSIX test host BINARY can be a wrapper that execs Wine and the Windows
 executable. The assertions require the production direct-engine backend.
 """
 
-import json
 import sys
 import threading
 import time
