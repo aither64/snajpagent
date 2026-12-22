@@ -250,8 +250,6 @@ void snag_app_voice_event(struct app_state *, const char *, const json_t *);
 json_t *snag_app_voice_tools(void);
 int snag_app_voice_read(
     struct app_state *, const struct snag_response_item *, json_t **, char *, size_t);
-int snag_app_voice_ui_input(
-    struct app_state *, const struct snag_response_item *, json_t **, char *, size_t);
 int snag_app_voice_submit(struct app_state *, const json_t *, const char *target,
     char id[SNAG_ID_HEX_LEN + 1u], json_t **, char *, size_t);
 int snag_app_voice_interrupt(struct app_state *, const char *turn, json_t **, char *, size_t);

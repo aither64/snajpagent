@@ -2017,7 +2017,9 @@ session_command(enum snag_ui_operation kind)
     return kind >= SNAG_UI_SESSION_START && kind <= SNAG_UI_SESSION_READY;
 }
 
+#ifdef SNAJPAGENT_TEST_TRANSPORT_ENDPOINTS
 static int admit_input(struct snag_ui_display *, const char *, uint64_t);
+#endif
 
 static json_t *
 prompt_strings(const json_t *previous, const char *const *strings, size_t count)
@@ -2702,8 +2704,10 @@ apply_message(struct snag_ui_display *display, struct snag_ui_command *command, 
             display->update =
                 snag_update_start(command->label, command->text, display->runtime->commands[1]);
         return 0;
+#ifdef SNAJPAGENT_TEST_TRANSPORT_ENDPOINTS
     case SNAG_UI_INPUT:
         return admit_input(display, command->text, command->data.seq);
+#endif
     case SNAG_UI_STOP:
         return 0;
     default:
@@ -2890,6 +2894,7 @@ fail:
     return -1;
 }
 
+#ifdef SNAJPAGENT_TEST_TRANSPORT_ENDPOINTS
 static int
 admit_input(struct snag_ui_display *display, const char *text, uint64_t attachment)
 {
@@ -2913,6 +2918,7 @@ admit_input(struct snag_ui_display *display, const char *text, uint64_t attachme
     item->interface_input = true;
     return finish_input(display, item, 1);
 }
+#endif /* SNAJPAGENT_TEST_TRANSPORT_ENDPOINTS */
 
 static int local_feedback(struct snag_ui_display *display);
 
@@ -3362,9 +3368,11 @@ presentation_main(void *opaque)
             message->result = apply_display(display, message);
             message->saved_errno = errno;
             if (message->result < 0 && message->command.kind != SNAG_UI_VALIDATE &&
+#ifdef SNAJPAGENT_TEST_TRANSPORT_ENDPOINTS
                 !(message->command.kind == SNAG_UI_INPUT &&
                     (message->saved_errno == ESTALE || message->saved_errno == EAGAIN ||
                         message->saved_errno == EINVAL)) &&
+#endif
                 !session_command(message->command.kind) &&
                 !(message->saved_errno == ECANCELED && atomic_load(&runtime->exit_requested))) {
                 int error = errno ? errno : EIO;
@@ -4198,6 +4206,7 @@ snag_ui_caption(struct snag_ui *ui, unsigned int speaker, const char *text)
         ui, (struct snag_ui_command){.kind = message.kind, .data = message.data, .text = text});
 }
 
+#ifdef SNAJPAGENT_TEST_TRANSPORT_ENDPOINTS
 int
 snag_ui_input(struct snag_ui *ui, const char *text, uint64_t attachment)
 {
@@ -4206,6 +4215,7 @@ snag_ui_input(struct snag_ui *ui, const char *text, uint64_t attachment)
         ui, (struct snag_ui_command){
                 .kind = SNAG_UI_INPUT, .text = text, .len = strlen(text), .data.seq = attachment});
 }
+#endif
 
 static int history_snapshot(struct snag_ui *ui, bool refresh);
 

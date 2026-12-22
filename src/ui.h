@@ -176,10 +176,11 @@ int snag_ui_audio(struct snag_ui *, const char *, bool);
 /* Acknowledged live-capture label, with normal keyboard submission enabled. */
 int snag_ui_voice(struct snag_ui *, const char *);
 int snag_ui_caption(struct snag_ui *, unsigned int speaker, const char *);
-/* Admission to the same action queue as keyboard input, without replacing the
- * draft. A matching attachment (zero for a direct terminal) is required.
- * Success acknowledges admission only; the session owner executes the input. */
+#ifdef SNAJPAGENT_TEST_TRANSPORT_ENDPOINTS
+/* Fixture injection into the keyboard action queue without replacing the draft.
+ * A matching attachment is required; success acknowledges admission only. */
 int snag_ui_input(struct snag_ui *, const char *, uint64_t attachment);
+#endif
 int snag_ui_poll(struct snag_ui *ui, int timeout_ms,
                  enum snag_term_action *action, char **text);
 int snag_ui_submitted(struct snag_ui *ui, const char *label, const char *text,

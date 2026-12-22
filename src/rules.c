@@ -23,7 +23,6 @@ struct snag_rule {
 struct snag_rules {
     struct snag_rule *rules;
     size_t rule_count;
-    char digest[SNAG_SHA256_HEX_LEN + 1u];
 };
 
 static int
@@ -188,24 +187,7 @@ snag_rules_compile(const json_t *definition, char *error, size_t size)
     struct snag_rules *rules;
     const json_t *list;
 
-    if (!definition || json_is_null(definition)) {
-        json_t *empty;
-
-        rules = calloc(1u, sizeof(*rules));
-        if (!rules) return NULL;
-        empty = json_object();
-        if (!empty) {
-            free(rules);
-            return NULL;
-        }
-        if (snag_json_digest(empty, rules->digest) < 0) {
-            json_decref(empty);
-            free(rules);
-            return NULL;
-        }
-        json_decref(empty);
-        return rules;
-    }
+    if (!definition || json_is_null(definition)) return calloc(1u, sizeof(*rules));
     if (!json_is_object(definition)) {
         invalid(error, size, "rules must be an object with a rules array");
         return NULL;
@@ -227,7 +209,8 @@ snag_rules_compile(const json_t *definition, char *error, size_t size)
     }
     rules = calloc(1u, sizeof(*rules));
     if (!rules) return NULL;
-    if (snag_json_digest(definition, rules->digest) < 0) goto fail;
+    /* Preserve the canonical encoding check without computing an unused digest. */
+    if (snag_json_digest_bounded(definition, SNAG_MAX_EVENT_LINE, NULL, NULL) < 0) goto fail;
     size_t count = list ? json_array_size(list) : 0u;
     rules->rules = calloc(count ? count : 1u, sizeof(*rules->rules));
     if (!rules->rules) goto fail;
@@ -254,12 +237,6 @@ bool
 snag_rules_empty(const struct snag_rules *rules)
 {
     return !rules || rules->rule_count == 0u;
-}
-
-const char *
-snag_rules_digest(const struct snag_rules *rules)
-{
-    return rules ? rules->digest : "";
 }
 
 const char *

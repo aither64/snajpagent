@@ -45,7 +45,6 @@ struct snag_rules *snag_rules_compile(const json_t *definition, char *error, siz
 void snag_rules_free(struct snag_rules *rules);
 bool snag_rules_empty(const struct snag_rules *rules);
 bool snag_rules_boundary(const char *boundary);
-const char *snag_rules_digest(const struct snag_rules *rules);
 
 const char *snag_rule_name(const struct snag_rule *rule);
 enum snag_rule_verb snag_rule_verb(const struct snag_rule *rule);

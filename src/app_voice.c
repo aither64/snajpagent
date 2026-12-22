@@ -3313,35 +3313,6 @@ history_observation(const struct app_voice *v, uint64_t seq, const char *type, c
     return (seq < boundary || previous) && !strcmp(record_type, "voice_response");
 }
 
-int
-snag_app_voice_ui_input(struct app_state *app, const struct snag_response_item *call,
-    json_t **result, char *error, size_t size)
-{
-    const char *text = NULL;
-    *result = NULL;
-    if (!snag_json_arg_keys(call->arguments, "text", "", error, size) ||
-        !snag_json_arg_text(
-            call->arguments, "text", 1u, SNAG_MAX_DIRECT_PROMPT, false, &text, error, size)) {
-        *result = snag_tool_result_terminal(false, error);
-        return *result ? 0 : -1;
-    }
-    struct app_voice *v = app->voice;
-    if (!v || atomic_load(&v->stop) || (atomic_load(&v->done) && !v->retryable) ||
-        voice_attachment_lost(v)) {
-        *result = snag_tool_result_terminal(
-            false, "Voice input no longer belongs to an active attachment; nothing was admitted.");
-        return *result ? 0 : -1;
-    }
-    int rc = snag_ui_input(&app->ui, text, v->attachment);
-    *result = snag_tool_result_terminal(rc == 0,
-        rc == 0 ? "UI input accepted. This acknowledgement does not establish command completion. "
-                  "Read subsequent UI output for execution, refusal or confirmation."
-        : errno == EAGAIN ? "UI input queue is busy; nothing was admitted."
-        : errno == ESTALE ? "Originating attachment ended; nothing was admitted."
-                          : "UI input could not be admitted.");
-    return *result ? 0 : -1;
-}
-
 static int
 voice_transcript(
     struct app_state *app, struct app_voice *v, const json_t *event, char *error, size_t size)
