@@ -1478,7 +1478,7 @@ def test_split_utf8_steering():
 def test_typing_pause_and_transient_composer():
     config = write_config("typing-pause.ini", "[provider openai]\n[ui]\ntyping_pause_ms = 300\n")
     child = Child(["--config", str(config)], DEFAULT_IDLE_PROMPT)
-    first_end = child.send_wait(b"typing_stream\r", b"model-output-one")
+    child.send_wait(b"typing_stream\r", b"model-output-one")
 
     edit_start = len(child.buf)
     child.send_wait(b"a", b"a", start=edit_start)
@@ -1489,7 +1489,7 @@ def test_typing_pause_and_transient_composer():
     quiet_start = len(child.buf)
     child.drain(0.15)
     assert b"model-output-two" not in child.buf[quiet_start:]
-    second_end = child.wait(b"model-output-two", start=quiet_start)
+    child.wait(b"model-output-two", start=quiet_start)
     assert time.monotonic() - second_start >= 0.20
 
     edit_start = len(child.buf)
@@ -2082,7 +2082,7 @@ def test_agents_md_config():
 def test_interrupt():
     child = Child([], PROMPT.rstrip())
     child.send_wait(b"slow\r", b"working slowly")
-    interrupted_end = child.send_wait(b"\x03", b"turn interrupted")
+    child.send_wait(b"\x03", b"turn interrupted")
     child.drain(0.1)
     assert os.waitpid(child.pid, os.WNOHANG) == (0, 0), bytes(child.buf)
     idle_cancel = len(child.buf)
@@ -3407,7 +3407,7 @@ def test_saved_goal_restored_without_lookup():
         wording = "obnovit žluťoučký plán bez opakování"
         start = len(child.buf)
         changed = child.send_wait(("/goal set " + wording + "\r").encode(), GOAL_UPDATED, start=start)
-        locked = child.send_wait_idle(b"/goal lock\r", b"Goal wording locked against model changes", start=changed)
+        child.send_wait_idle(b"/goal lock\r", b"Goal wording locked against model changes", start=changed)
         child.exit_now()
     session_id = child.session_id()
     original = events(session_id)
@@ -3446,7 +3446,7 @@ def test_resume_preserves_inactive_and_queued_goal_states():
             answer = child.send_wait_idle(b"/goal blocked goal\r", b"goal done")
             if state != "blocked":
                 start = len(child.buf)
-                cleared = child.send_wait_idle(b"/goal " + (b"complete" if state == "completed" else b"cancel") + b"\r", GOAL_CLEARED, start=start)
+                child.send_wait_idle(b"/goal " + (b"complete" if state == "completed" else b"cancel") + b"\r", GOAL_CLEARED, start=start)
             child.exit_now()
         session_id = child.session_id()
         original = events(session_id)
@@ -3627,13 +3627,13 @@ def test_active_verbosity():
 def test_runtime_verbosity_resume():
     for level in (0, 1, 6):
         with Child(["-vvv"], ready=DEFAULT_IDLE_PROMPT) as child:
-            answered = child.send_wait_idle(b"ping\r", b"pong")
-            end = child.send_wait_idle(f"/verbose {level}\r".encode(), f"verbosity: {level} (".encode())
+            child.send_wait_idle(b"ping\r", b"pong")
+            child.send_wait_idle(f"/verbose {level}\r".encode(), f"verbosity: {level} (".encode())
             command = child.exit_now()
             assert "-v" not in shlex.split(command), command
         with Child.from_command(command) as resumed:
             resumed.wait_idle_prompt()
-            end = resumed.send_wait_idle(b"/verbose\r", f"verbosity: {level} (".encode())
+            resumed.send_wait_idle(b"/verbose\r", f"verbosity: {level} (".encode())
             resumed.exit_now()
 
 
@@ -4060,7 +4060,6 @@ def cached_timestamp(cache):
 
 
 def test_uncached_typed_model_selection():
-    before = session_ids()
     cache_path = Path(DOTDIR) / "models.json"
     default_codex_cache = Path(os.environ["HOME"]) / ".codex" / "models_cache.json"
     custom_codex_home = Path(os.environ["SNAJPAGENT_TEST_ROOT"]) / "codex-home"
@@ -4636,7 +4635,7 @@ def test_model_configuration_save():
     config.rmdir()
     config.write_bytes(saved)
     os.chmod(config, original_mode)
-    answered = child.send_wait_idle(b"ping\r", b"pong", start=status_end)
+    child.send_wait_idle(b"ping\r", b"pong", start=status_end)
     child.exit_now()
 
     log = events(child.session_id())
@@ -5172,7 +5171,7 @@ def test_exit_resume_matrix():
                 child.send_wait(b"slow\r", b"working slowly")
                 child.send_wait(b"\x04", RESUME_HEADER, timeout=1.0)
             else:
-                answered = child.send_wait_idle(b"ping\r", b"pong")
+                child.send_wait_idle(b"ping\r", b"pong")
             session_id = new_session(before)
             if action == "cancel":
                 start = len(child.buf)
@@ -5446,7 +5445,7 @@ def test_network_resume_roles():
     client.assert_unsubmitted()
     first_links = accept_connections(upstream, 2)
     switched = client.send_wait_idle(b"/rollout\r", "── rollout ──".encode())
-    answered = client.send_wait_idle(b"ping\r", b"pong", start=switched)
+    client.send_wait_idle(b"ping\r", b"pong", start=switched)
     client_id = new_session(before)
     client_command = client.exit_now()
     for connection in first_links:
@@ -6485,7 +6484,7 @@ def test_goal_orderly_quit_resume(modes=("eof", "five-ctrl-c", "sigterm", "sighu
                     "-n", "goalagent", "-o", "goalop", "-r", "lab"]
         with Child(args, ready=chat_prompt("goalop") if mode.startswith("host") else PROMPT.rstrip()) as child:
             if mode == "host":
-                switched = child.send_wait_idle(b"/rollout\r", "── rollout ──".encode())
+                child.send_wait_idle(b"/rollout\r", "── rollout ──".encode())
             if chat_only:
                 child.send(b"/goal slow goal\r")
                 deadline = time.monotonic() + 4.0

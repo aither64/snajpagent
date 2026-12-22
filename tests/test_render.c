@@ -4192,7 +4192,7 @@ test_append_only_views(unsigned int verbosity)
     used = drain_available(capture.fd, output, sizeof(output), used);
     assert(count_text(output, "offline-retained") == 1u);
     assert(snag_render_set_view(&render, SNAG_RENDER_ROLLOUT) == 0);
-    used = drain_available(capture.fd, output, sizeof(output), used);
+    (void)drain_available(capture.fd, output, sizeof(output), used);
     assert(count_text(output, "offline-private") == 1u);
     assert(snag_render_view(&render) == SNAG_RENDER_ROLLOUT);
     assert(snag_render_public_begin(&render, STDERR_FILENO, NULL) == 0);
@@ -4260,7 +4260,7 @@ test_chat_room_views(void)
     strcpy(event.text, "one-later");
     assert(snag_render_irc_event(&render, &event) == 0);
     assert(snag_render_set_chat_room(&render, "irc-a", "#one", true) == 0);
-    used = drain_available(capture.fd, output, sizeof(output), used);
+    (void)drain_available(capture.fd, output, sizeof(output), used);
     assert(strstr(output, "one-later"));
     assert(count_text(output, "two-before") == 1u);
     assert(count_text(output, "two-hidden") == 1u);

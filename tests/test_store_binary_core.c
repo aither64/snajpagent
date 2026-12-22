@@ -304,14 +304,14 @@ closure_label_precision(int fd, const struct snag_binary_anchor *through,
         size_t cursor = SNAG_BINARY_BATCH_HEADER_SIZE;
         struct snag_binary_record record;
         uint64_t sequence;
-        int rc;
-        while ((rc = snag_binary_record_next(&batch, &cursor, &record, &sequence)) == 0) {
+        while (snag_binary_record_next(&batch, &cursor, &record, &sequence) == 0) {
             if (sequence != wanted) continue;
             struct snag_binary_event event;
             assert(!snag_binary_event_decode(&record, &event));
             assert(event.kind == SNAG_BINARY_RESPONSE_COMPLETED);
             size_t offset = 0u;
             struct snag_binary_graph_item item;
+            int rc;
             while ((rc = snag_binary_graph_items_next(&event.data.response_completed.items,
                     &offset, &item)) == 0) {
                 if (item.kind == SNAG_BINARY_ITEM_TOOL_CALL ||
