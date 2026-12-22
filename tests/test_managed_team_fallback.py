@@ -3500,10 +3500,58 @@ operator_nick = operator_{name}
 
         self.server.room_release.set()
         terminal = wait_event(self, journal, "turn_completed", turn["seq"])
-        closed = self.public_display(journal, setup, inputs,
-                                     self.watermark(state_at(terminal["seq"], False)))
+        closed_bound = self.watermark(state_at(terminal["seq"], False))
+        closed = self.public_display(journal, setup, inputs, closed_bound)
         self.assertEqual([row["seq"] for row in closed["rows"] if row["kind"] == "message"],
                          [earlier, later, late])
+        self.assert_one_shot_room_deduplicates_evicted_keys(journal, setup, inputs, closed_bound,
+                                                           earlier)
+
+    def assert_one_shot_room_deduplicates_evicted_keys(self, journal, setup, inputs, bound, earlier):
+        template = next(row["data"] for row in read_events(journal) if row["seq"] == earlier)
+
+        def chat(stream, number):
+            return {"type": "irc_event_v2", "data": dict(template, stream=stream, sequence=number)}
+
+        stream_a, stream_b = "a" * 32, "b" * 32
+        first = [chat(stream_a, 1), chat(stream_b, 1)]
+        # Move both keys beyond the pending and visible row windows.
+        unique = first + [chat(stream_a, number) for number in range(2, 242)]
+        records = unique + first * 16
+        copy = self.root / "room-eviction" / "state" / "sessions" / journal.parent.name
+        copy.mkdir(mode=0o700, parents=True)
+        for directory in copy.parents[:3]:
+            directory.chmod(0o700)
+        copied_journal = copy / journal.name
+        with journal.open("rb") as source:
+            copied_journal.write_bytes(source.read(bound["end"]))
+        copied_journal.chmod(0o600)
+        index = copy / "history.idx"
+        index.touch(mode=0o600)
+        appended = subprocess.run(
+            [str(READER), "--append-pager-fixture", str(copied_journal), str(index)],
+            input="".join(json.dumps(records[i:i + 8]) + "\n" for i in range(0, len(records), 8)),
+            text=True, capture_output=True, check=True, timeout=5)
+        cut = json.loads(appended.stdout.splitlines()[-1])
+
+        identify = ProtectedHistoryTests.file_identity
+        request = dict(watermark=cut, directory=identify(copy), journal=identify(copied_journal),
+                       through=cut["seq"], before=0, input_sha256=digest("".join(inputs)))
+        read_costs = []
+        with self.public_display_connection(copied_journal, setup, read_costs=read_costs) as (ready, read):
+            self.assertEqual(ready["type"], "display_ready")
+            self.assertNotIn("read_steps", ready)
+            older = read(dict(request, before=bound["seq"] + len(unique) + 1))
+            newest = read(request)
+        self.assertEqual(older["type"], "irc_read")
+        last_unique = bound["seq"] + len(unique)
+        self.assertEqual([row["seq"] for row in older["rows"]],
+                         list(range(last_unique - 99, last_unique + 1)))
+        self.assertEqual(newest, older)
+        # Both requests verify the same cut. Visiting the duplicate suffix
+        # must not reread the earlier journal once per evicted key.
+        _, older_cost, newest_cost = read_costs
+        self.assertLess(newest_cost, 2 * older_cost, "one-shot Room reread the evicted keys' prefix")
 
     def test_room_reads_after_native_timer_wake(self):
         wait_event = ProtectedHistoryTests.wait_event
@@ -5080,14 +5128,19 @@ operator_nick = operator_{name}
         return [json.loads(line) for line in helper.stdout.splitlines()]
 
     @contextmanager
-    def public_display_connection(self, journal, setup, window_reply=None):
+    def public_display_connection(self, journal, setup, window_reply=None, *, read_costs=None):
         root = journal.parents[3]
         with subprocess.Popen(
             [str(self.display_reader), "--internal-history-v1", str(root / "state"),
              journal.parent.name, "display"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             cwd=root, env={"HOME": str(root)}, text=True,
         ) as helper:
+            def bytes_read():
+                stats = Path(f"/proc/{helper.pid}/io").read_text().splitlines()
+                return int(next(line.split()[1] for line in stats if line.startswith("rchar:")))
+
             def exchange(frame):
+                before = bytes_read() if read_costs is not None else 0
                 wire = json.dumps(frame)
                 while True:
                     helper.stdin.write(wire + "\n")
@@ -5096,6 +5149,8 @@ operator_nick = operator_{name}
                     self.assert_masked(line)
                     reply = json.loads(line)
                     if reply["type"] != "display_inputs_needed" or window_reply is None:
+                        if read_costs is not None:
+                            read_costs.append(bytes_read() - before)
                         return reply
                     wire = window_reply(reply)
 
