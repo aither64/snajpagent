@@ -102,11 +102,10 @@ for abi in 0 2; do
 	grep -q 'patched snajpagent-vterm dependency is required' "$tmp/out" ||
 		fail "terminal ABI $abi failed outside the dependency probe"
 done
-# POSIX shells can retain assignments made before a shell function call.
-VTERM_CFLAGS=$saved_vterm_cflags
+printf '#define SNAJPAGENT_VTERM_ABI 1\n' > "$tmp/vterm-include/vterm.h"
 
 check 'all-off run' 0 either \
-	--without-av --without-pdf --without-audio-device \
+	--without-vm --without-av --without-pdf --without-audio-device \
 	--without-office --without-office-commands
 if ! awk '
 	BEGIN {
@@ -114,17 +113,19 @@ if ! awk '
 		expected["CC"] = "cc"
 		expected["CXX"] = "c++"
 		expected["DEBUG"] = "0"
-		expected["WITH_VM"] = "1"
+		expected["WITH_VM"] = "0"
 		expected["WITH_AV"] = "0"
 		expected["WITH_PDF"] = "0"
 		expected["HAVE_POPPLER_NEW_API"] = "0"
 		expected["HAVE_POPPLER_SUBSTREAM_UNIQUE_PTR"] = "0"
 		expected["WITH_AUDIO_DEVICE"] = "0"
+		expected["WITH_RESIDENT_VOICE"] = "0"
 		expected["WITH_OFFICE"] = "0"
 		expected["WITH_OFFICE_COMMANDS"] = "0"
 	}
 	/^[A-Z_]+ (\?=|=) / && ($1 in expected) {
 		seen[$1]++
+		if ($1 == "WITH_RESIDENT_VOICE") $2 = "="
 		print $1, $2, expected[$1]
 		next
 	}
@@ -140,7 +141,7 @@ elif ! cmp -s "$tmp/all-off.mk" "$tmp/config.mk"; then
 fi
 
 cp "$tmp/config.mk" "$tmp/once.mk"
-(cd "$tmp" && sh ./configure --without-av --without-pdf --without-audio-device \
+(cd "$tmp" && sh ./configure --without-vm --without-av --without-pdf --without-audio-device \
 	--without-office --without-office-commands >"$tmp/out2" 2>&1)
 rc=$?
 [ "$rc" = 0 ] || fail "second all-off run: exit $rc, expected 0"
@@ -148,14 +149,14 @@ cmp -s "$tmp/once.mk" "$tmp/config.mk" || fail 'all-off run is not idempotent'
 
 # Exercise both VM transitions from the same all-off modality profile.
 check_input="$tmp/once.mk"
-check 'workspace can be omitted' 0 changed --without-vm --without-av --without-pdf \
-	--without-audio-device --without-office --without-office-commands
-grep -q '^WITH_VM ?= 0$' "$tmp/config.mk" || fail '--without-vm was not recorded'
-cp "$tmp/config.mk" "$tmp/vm-off.mk" || exit 1
-check_input="$tmp/vm-off.mk"
 check 'workspace is included explicitly' 0 changed --with-vm --without-av --without-pdf \
 	--without-audio-device --without-office --without-office-commands
 grep -q '^WITH_VM ?= 1$' "$tmp/config.mk" || fail '--with-vm was not recorded'
+cp "$tmp/config.mk" "$tmp/vm-on.mk" || exit 1
+check_input="$tmp/vm-on.mk"
+check 'workspace can be omitted' 0 changed --without-vm --without-av --without-pdf \
+	--without-audio-device --without-office --without-office-commands
+cmp -s "$tmp/once.mk" "$tmp/config.mk" || fail '--without-vm did not restore the all-off profile'
 check_input="$tmp/pristine.mk"
 
 check 'minimal profile resets even preceding requirements' 0 changed \
