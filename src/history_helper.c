@@ -3420,21 +3420,45 @@ earlier_record(void *opaque, const struct snag_binary_record *record, uint64_t s
     return 0;
 }
 
+static bool
+earlier_frontier_matches(const struct earlier_history *earlier,
+    const struct snag_journal_cursor *frontier, const struct snag_journal_cursor *watermark)
+{
+    if (frontier->next_seq == earlier->bound.next_seq)
+        return anchor_matches_tail(&earlier->bound, frontier);
+    if (frontier->next_seq < earlier->bound.next_seq || frontier->next_seq >= watermark->next_seq ||
+        (uint64_t)frontier->offset <= earlier->bound.end || frontier->offset >= watermark->offset)
+        return false;
+
+    /* A leaf inside a batch shares its digest. Require the exact end of that batch. */
+    struct snag_buf scratch = {.max = SNAG_BINARY_BATCH_MAX};
+    struct snag_binary_record record;
+    struct snag_binary_anchor before, after;
+    bool matches = snag_history_scan_record(earlier->pager->scan, frontier->next_seq - 1u,
+        &scratch, &record, &before, &after) == 0 && anchor_matches_tail(&after, frontier);
+    snag_buf_free(&scratch);
+    return matches;
+}
+
 static int
 read_protected_earlier(struct snag_store *store, const char *id, const json_t *request)
 {
     const char *instance = protected_id(request, "instance");
     const json_t *input = json_object_get(request, "initial");
+    const json_t *requested_frontier = json_object_get(request, "frontier");
     struct protected_initial initial = {
         .next = 1u, .request = protected_id(input, "id"),
         .streamed = {.max = SNAG_MAX_PUBLIC_ITEM}, .turn_number = 1u};
-    struct snag_journal_cursor watermark;
-    if (!snag_json_exact_keys(request, "watermark instance initial directory journal") ||
+    struct snag_journal_cursor watermark, frontier;
+    if (!snag_json_arg_keys(request, "watermark instance initial directory journal", "frontier",
+            NULL, 0u) ||
         !instance || !snag_json_exact_keys(input, "seq id") || !initial.request ||
         snag_json_integer_u64(input, "seq", &initial.seq) < 0 || !initial.seq ||
         !read_watermark(json_object_get(request, "watermark"), &watermark) ||
         watermark.offset < SNAG_BINARY_HEADER_SIZE ||
         initial.seq >= watermark.next_seq ||
+        (requested_frontier && (!read_watermark(requested_frontier, &frontier) ||
+            frontier.next_seq <= 1u || frontier.offset < SNAG_BINARY_HEADER_SIZE)) ||
         !read_protected_file(json_object_get(request, "directory"), &initial.directory) ||
         !read_protected_file(json_object_get(request, "journal"), &initial.journal)) {
         return send_error("invalid");
@@ -3477,6 +3501,8 @@ read_protected_earlier(struct snag_store *store, const char *id, const json_t *r
         else if (errno == E2BIG) hold = "limit";
         goto done;
     }
+    if (requested_frontier && !earlier_frontier_matches(&earlier, &frontier, &watermark))
+        goto done;
     json_t *frame = json_pack("{s:s,s:s,s:O,s:o}", "type", "protected_earlier_bound",
         "session", id, "request", request, "page_watermark", protection_bound(&earlier.bound));
     if (frame && json_dump_callback(frame, append_json, &reply, JSON_COMPACT) == 0 &&

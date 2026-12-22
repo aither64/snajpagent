@@ -521,6 +521,15 @@ batch boundary returns `protected_earlier_bound` with `session`, the exact
 a tail without a proved gap, or exhausted verification yields a fixed refusal.
 The existing five-second native verification budget applies.
 
+For one unresolved Direct with an older saved frontier, the supervisor may
+include `frontier` with the exact native `seq`, `end` and `sha256` tuple.
+The helper still discovers the page bound independently. It accepts a full
+match to the page bound or a frontier strictly between that bound and the
+current watermark in both sequence and byte end. An interior frontier must
+match a batch end on the index already verified through the watermark. The
+same terminal echoes the whole request. The supervisor binds the claim before
+the call and rechecks it through publication and each Older request.
+
 Use a distinct ordinary `protected` child with the earlier bound as its
 `watermark` and `through` coordinate. Keep its Older cursor scoped to that
 bound. The supervisor retains the actual current pin and verifies the

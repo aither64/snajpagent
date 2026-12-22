@@ -3434,11 +3434,42 @@ operator_nick = operator_{name}
                 self.assertEqual((denied["type"], denied["rows"]), ("coverage_hold", []))
         self.assertEqual(self.earlier_bound(detached, initial, grown[-1], before=initial),
                          {"type": "error", "code": "invalid"})
+
+        # One interior batch must end at the supplied sequence, not merely contain it.
+        batch = subprocess.run(append, input=(json.dumps(event * 2) + "\n").encode(),
+                               check=True, capture_output=True, timeout=5)
+        current = json.loads(batch.stdout)
+        self.assertEqual(current["seq"], grown[-1]["seq"] + 2)
+        later = subprocess.run(append, input=wire, check=True, capture_output=True, timeout=5)
+        later_cut = json.loads(later.stdout)
+        for bound, frontier in ((grown[-1], earlier_cut), (grown[-1], grown[0]),
+                                (later_cut, current)):
+            with self.subTest(frontier=frontier["seq"]):
+                result = self.earlier_bound(detached, initial, bound, frontier=frontier)
+                self.assertEqual(result["type"], "protected_earlier_bound")
+                self.assertEqual(result["page_watermark"], earlier_cut)
+                self.assertEqual(result["request"]["watermark"], bound)
+        for frontier in (dict(earlier_cut, sha256="e" * 64),
+                         dict(grown[0], end=grown[0]["end"] - 1),
+                         dict(grown[0], sha256="e" * 64),
+                         dict(current, seq=current["seq"] - 1),
+                         dict(earlier_cut, seq=earlier_cut["seq"] - 1),
+                         dict(grown[0], end=earlier_cut["end"]),
+                         dict(later_cut, end=later_cut["end"] - 1),
+                         later_cut, dict(later_cut, seq=later_cut["seq"] + 1)):
+            with self.subTest(denied_frontier=frontier["seq"]):
+                self.assertEqual(self.earlier_bound(detached, initial, later_cut, frontier=frontier),
+                                 {"type": "coverage_hold", "reason": "contradiction", "rows": []})
+        for malformed in (None, {}, dict(grown[0], extra=True), dict(grown[0], seq=0)):
+            self.assertEqual(self.earlier_bound(detached, initial, later_cut, frontier=malformed),
+                             {"type": "error", "code": "invalid"})
         original_journal = ProtectedHistoryTests.file_identity(copy)
         data = bytearray(index.read_bytes())
         data[-1] ^= 1
         index.write_bytes(data)
-        self.assertEqual(self.earlier_bound(detached, initial, grown[-1]),
+        self.assertEqual(self.earlier_bound(detached, initial, later_cut),
+                         {"type": "coverage_hold", "reason": "contradiction", "rows": []})
+        self.assertEqual(self.earlier_bound(detached, initial, later_cut, frontier=grown[0]),
                          {"type": "coverage_hold", "reason": "contradiction", "rows": []})
         data[-1] ^= 1
         index.write_bytes(data)

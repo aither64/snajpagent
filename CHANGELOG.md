@@ -5,7 +5,8 @@
 ## Unreleased
 
 - Let a qualified managed viewer find an earlier protected message boundary
-  when the current history cannot be verified.
+  when the current history cannot be verified, including when a single
+  unresolved Direct has a verified frontier at or after that boundary.
 
 - Show masked plain messages entered through Attach on a qualified managed
   lead after a verified timer schedule.
