@@ -5842,7 +5842,7 @@ test_provider_auth(void)
     config.providers[0].auth = SNAG_AUTH_API_KEY;
     assert(snag_auth_load(store.root_fd, &config.providers[0], &tokens, error, sizeof(error)) == 1);
     assert(snag_auth_key(&tokens, "stored-key", error, sizeof(error)) == 0);
-    assert(snag_auth_save(store.root_fd, &config.providers[0], &tokens, &previous, NULL, NULL,
+    assert(snag_auth_save(store.root_fd, &config.providers[0], &tokens, &previous, NULL,
                error, sizeof(error)) == 0);
     assert(!previous.credential.len);
     assert(fstatat(store.root_fd, "auth/default.json", &st, AT_SYMLINK_NOFOLLOW) == 0);
@@ -5859,7 +5859,7 @@ test_provider_auth(void)
     assert(strcmp(loaded.credential.value, "stored-key") == 0);
     snag_auth_config_close(&config);
     assert(snag_auth_load(store.root_fd, &config.providers[0], &loaded, error, sizeof(error)) == 1);
-    assert(snag_auth_save(store.root_fd, &config.providers[0], &tokens, &previous, NULL, NULL,
+    assert(snag_auth_save(store.root_fd, &config.providers[0], &tokens, &previous, NULL,
                error, sizeof(error)) == 0);
     assert(snag_secret_source_parse(&config.providers[0].api_key, "${SNAG_MISSING_EXPLICIT_KEY}",
                NULL, error, sizeof(error)) == 0);
@@ -5884,7 +5884,7 @@ test_provider_auth(void)
     assert(snag_auth_load(store.root_fd, &config.providers[0], &loaded, error, sizeof(error)) < 0);
     assert(fchmodat(store.root_fd, "auth/default.json", 0600, 0) == 0);
     assert(snag_auth_key(&tokens, "replacement", error, sizeof(error)) == 0);
-    assert(snag_auth_save(store.root_fd, &config.providers[0], &tokens, &previous, NULL, NULL,
+    assert(snag_auth_save(store.root_fd, &config.providers[0], &tokens, &previous, NULL,
                error, sizeof(error)) == 0);
     assert(snag_auth_restore(
                store.root_fd, &config.providers[0], &tokens, &previous, error, sizeof(error)) == 0);
@@ -5894,7 +5894,7 @@ test_provider_auth(void)
                store.root_fd, &config.providers[0], error, sizeof(error)) == 0);
     assert(symlinkat("outside", store.root_fd, "auth/default.json") == 0);
     assert(snag_auth_load(store.root_fd, &config.providers[0], &loaded, error, sizeof(error)) < 0);
-    assert(snag_auth_save(store.root_fd, &config.providers[0], &tokens, &previous, NULL, NULL,
+    assert(snag_auth_save(store.root_fd, &config.providers[0], &tokens, &previous, NULL,
                error, sizeof(error)) < 0);
     assert(unlinkat(store.root_fd, "auth/default.json", 0) == 0);
 
@@ -5920,7 +5920,7 @@ test_provider_auth(void)
         assert(setenv("SNAJPAGENT_TEST_AUTH_BASE", server.endpoint, 1) == 0);
         error[0] = '\0';
         int rc = snag_auth_device(&tokens, mode == MODEL_AUTH_CANCEL ? cancel_device_poll : NULL,
-            NULL, error, sizeof(error));
+            error, sizeof(error));
         if (mode == MODEL_AUTH_DEVICE) {
             assert(rc == 0);
             assert(strcmp(tokens.credential.value, "new-access") == 0);
@@ -5938,7 +5938,7 @@ test_provider_auth(void)
         strcpy(tokens.refresh_token, "old-refresh");
         strcpy(tokens.credential.account_id, "acct-test");
         tokens.expires_at_ms = mode >= MODEL_AUTH_401 ? snag_time_ms() + 3600000u : 1u;
-        assert(snag_auth_save(store.root_fd, &config.providers[0], &tokens, NULL, NULL, NULL, error,
+        assert(snag_auth_save(store.root_fd, &config.providers[0], &tokens, NULL, NULL, error,
                    sizeof(error)) == 0);
         start_server(&server, (enum model_fixture)mode, false, "");
         assert(setenv("SNAJPAGENT_TEST_AUTH_BASE", server.endpoint, 1) == 0);
@@ -6033,7 +6033,7 @@ test_provider_auth(void)
         start_server(&server, (enum model_fixture)mode, false, "");
         assert(setenv("SNAJPAGENT_TEST_META_AUTH_BASE", server.endpoint, 1) == 0);
         memset(error, 0, sizeof(error));
-        int rc = snag_auth_device_meta(&tokens, NULL, NULL, error, sizeof(error));
+        int rc = snag_auth_device_meta(&tokens, NULL, error, sizeof(error));
         if (mode == MODEL_META_DEVICE) {
             assert(rc == 0);
             assert(!strcmp(tokens.credential.value, "meta-access"));
@@ -6050,7 +6050,7 @@ test_provider_auth(void)
         assert(snag_auth_key(&tokens, "old-access", error, sizeof(error)) == 0);
         strcpy(tokens.refresh_token, "meta-old-refresh");
         tokens.expires_at_ms = 1u;
-        assert(snag_auth_save(store.root_fd, &config.providers[1], &tokens, NULL, NULL, NULL, error,
+        assert(snag_auth_save(store.root_fd, &config.providers[1], &tokens, NULL, NULL, error,
                    sizeof(error)) == 0);
         start_server(&server, (enum model_fixture)mode, false, "");
         assert(setenv("SNAJPAGENT_TEST_META_AUTH_BASE", server.endpoint, 1) == 0);
@@ -12499,13 +12499,13 @@ test_native_ui(void)
     strcpy(tokens.refresh_token, "native-old-refresh");
     strcpy(tokens.credential.account_id, "native-fixture-account");
     tokens.expires_at_ms = 1u;
-    assert(snag_auth_save(auth_store.root_fd, &auth_config.providers[0], &tokens, NULL, NULL, NULL,
+    assert(snag_auth_save(auth_store.root_fd, &auth_config.providers[0], &tokens, NULL, NULL,
                error, sizeof(error)) == 0);
     snag_config_provider_init(&auth_config.providers[1], "native-key");
     auth_config.provider_count = 2u;
     strcpy(auth_config.providers[1].base_url, credential_endpoint);
     assert(snag_auth_key(&tokens, "native-stored-secret", error, sizeof(error)) == 0);
-    assert(snag_auth_save(auth_store.root_fd, &auth_config.providers[1], &tokens, NULL, NULL, NULL,
+    assert(snag_auth_save(auth_store.root_fd, &auth_config.providers[1], &tokens, NULL, NULL,
                error, sizeof(error)) == 0);
     int auth_lock =
         openat(auth_store.root_fd, "auth/default.lock", O_RDWR | O_NOFOLLOW | O_CLOEXEC);
