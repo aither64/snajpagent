@@ -3270,6 +3270,21 @@ put_response_complete(json_t *data, const struct snag_binary_response_complete *
     return snag_json_set_new(data, "usage", usage);
 }
 
+int
+snag_binary_response_complete_legacy(const struct snag_binary_response_complete *value,
+    const char **type, json_t **data)
+{
+    json_t *result = json_object();
+    if (!result) return -1;
+    if (put_response_complete(result, value) < 0 || canonical_data(result) < 0) {
+        json_decref(result);
+        return -1;
+    }
+    *type = "response_completed";
+    *data = result;
+    return 0;
+}
+
 static int
 put_transfer_archive(json_t *data, const struct snag_binary_voice_archive *value)
 {

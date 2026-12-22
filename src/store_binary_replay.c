@@ -321,6 +321,7 @@ project_graph(const struct replay_context *context, const struct snag_binary_rec
     struct snag_binary_event event;
     if (snag_binary_event_decode(record, &event) < 0) return -1;
     struct snag_binary_response_complete *fields = &event.data.response_completed;
+    bool forward_scan = context->source_projection && context->cache_host;
     size_t offset = 0u, count = 0u, bytes = 0u;
     bool references = false;
     struct snag_binary_graph_item value;
@@ -340,6 +341,9 @@ project_graph(const struct replay_context *context, const struct snag_binary_rec
     }
     if (rc < 0) return -1;
     if (!references) {
+        if (forward_scan) {
+            return snag_binary_response_complete_legacy(fields, type, data);
+        }
         return snag_binary_legacy_decode(record, type, data);
     }
 
@@ -363,6 +367,11 @@ project_graph(const struct replay_context *context, const struct snag_binary_rec
     if (snag_binary_graph_items_encode(&items, values, count) < 0 ||
         snag_binary_graph_items_decode(items.data, items.len, &fields->items) < 0 ||
         snag_binary_event_encode(&literal, &event) < 0) {
+        goto done;
+    }
+    if (forward_scan) {
+        /* Encoding above preserves the resolved record's size and validation. */
+        rc = snag_binary_response_complete_legacy(fields, type, data);
         goto done;
     }
     struct snag_binary_record resolved = *record;

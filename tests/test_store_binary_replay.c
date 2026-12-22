@@ -2447,6 +2447,7 @@ test_host_reference_rejection(int fd, const struct snag_binary_anchor *through,
 
 struct host_snapshots {
     json_t *expected;
+    json_t *previous;
     size_t count;
 };
 
@@ -2461,6 +2462,51 @@ visit_host_snapshot(void *opaque, const struct snag_session *state, uint64_t seq
         ++snapshots->count;
     }
     return 0;
+}
+
+static int
+visit_host_history(void *opaque, const struct snag_binary_record *record, uint64_t sequence,
+    const struct snag_binary_cursor *before, const struct snag_binary_cursor *after,
+    const char *type, json_t *data)
+{
+    (void)before;
+    (void)after;
+    if (record->kind != SNAG_BINARY_RESPONSE_STARTED) return 0;
+    struct host_snapshots *snapshots = opaque;
+    size_t i = snapshots->count;
+    assert(!visit_host_snapshot(snapshots, NULL, sequence, type, data, NULL, 0u));
+    json_t *host = json_object_get(data, "host_context");
+    if (i == 1u || i == 4u || i == 6u || i == 8u) {
+        assert(json_array_get(host, 3u) == json_array_get(snapshots->previous, 3u));
+    }
+    json_decref(snapshots->previous);
+    snapshots->previous = json_incref(host);
+    return 0;
+}
+
+static void
+test_host_history_projection(struct snag_store *store, const struct snag_session *writer,
+    json_t *expected)
+{
+    struct snag_session view;
+    snag_session_init(&view);
+    struct snag_binary_identity identity;
+    struct snag_history_scan *scan = snag_history_scan_open(store, &view, writer->id, &identity);
+    assert(scan);
+    struct snag_journal_cursor bound = {.offset = writer->log_end, .next_seq = writer->next_seq};
+    memcpy(bound.prev_sha256, writer->prev_sha256, sizeof(bound.prev_sha256));
+    snag_history_scan_compare_index(scan);
+    uint64_t checked;
+    assert(!snag_history_scan_stage(scan, &bound, 4u * 1024u * 1024u, &checked));
+    assert(snag_history_scan_index_verified(scan));
+    struct host_snapshots snapshots = {.expected = expected};
+    assert(!snag_history_scan_records(
+        scan, 4u * 1024u * 1024u, visit_host_history, &snapshots, &checked));
+    assert(snapshots.count == 9u && checked == bound.next_seq - 1u);
+    assert(!snag_history_scan_check(scan, bound.offset));
+    json_decref(snapshots.previous);
+    snag_history_scan_close(scan);
+    snag_session_close(&view);
 }
 
 static void
@@ -2625,6 +2671,7 @@ test_host_snapshot_references(struct snag_store *store, const char *cwd)
     assert(!snag_store_reconcile_binary(&session, &restored, visit_host_snapshot, &snapshots,
         &recovery, &sources, error, sizeof(error)));
     assert(snapshots.count == 9u && restored.next_seq == session.next_seq);
+    test_host_history_projection(store, &session, expected);
     test_host_checkpoint_projection(&session, &through, expected, sequences);
     test_store_binary_core_state(session.log_fd, &through, &sources, &restored);
     snag_binary_checkpoint_sources_free(&sources);
