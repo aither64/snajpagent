@@ -2719,6 +2719,15 @@ base_url = https://chatgpt.com/backend-api/codex
             return
         peer.until("state", lambda message: {key: message["state"][key] for key in keys} == bound)
 
+    def wait_receipt(self, peer, request):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            result = peer.receipt(request)
+            if result["status"] != "pending":
+                return result
+            time.sleep(.02)
+        self.fail("receipt did not settle")
+
     def live_tail_active(self, journal, peer, receipt, preceding, phase_text, start=0):
         response = self.wait_event(journal, "response_started", start)
         bound = read_boundary(journal)
@@ -3341,15 +3350,6 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
     def managed_shutdown_resume(self, root, dotdir, sid, configuration, digest, journal,
                                 owner, observer, provider, front, initial_request, initial_result,
                                 followup, values, release, cancelled_release):
-        def prepared_receipt(peer, operation):
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline:
-                result = peer.receipt(operation)
-                if result["status"] != "pending":
-                    return result
-                time.sleep(.02)
-            self.fail("shutdown preparation did not settle")
-
         bound = read_boundary(journal)
         original = journal.read_bytes()
         request_id = uuid.uuid4().hex
@@ -3371,7 +3371,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         owner.send(type="detach", generation=owner.generation)
         owner.until("detached")
         owner.close()
-        refused = prepared_receipt(observer, cancelled_prepare["id"])
+        refused = self.wait_receipt(observer, cancelled_prepare["id"])
         self.assertEqual(refused["status"], "rejected")
         self.assertEqual(journal.read_bytes(), original)
         owner = View(journal.parent)
@@ -3398,7 +3398,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         })
         # Observe completion without reading it on the initiating controller.
         # Disconnect that controller and recover the same proof on a fresh peer.
-        witnessed = prepared_receipt(observer, request_id)
+        witnessed = self.wait_receipt(observer, request_id)
         owner.close()
         recovered = View(journal.parent)
         self.addCleanup(recovered.close)
@@ -3520,7 +3520,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
                             instance=controller.capabilities["instance"], watermark=watermark)
             controller.until("result", lambda row: row["id"] == operation and
                              row["status"] == "pending")
-            result = prepared_receipt(controller, operation)
+            result = self.wait_receipt(controller, operation)
             self.assertEqual((result["status"], result.get("direct_covered")),
                              ("prepared", covered), result)
             self.assertEqual(result["watermark"], watermark)
@@ -3645,11 +3645,22 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             owner.send(**request)
             owner.send(type="detach", generation=owner.generation)
             owner.until("detached")
+            owner.close()
+            unknown = self.wait_receipt(observer, request["id"])
+            recovered = View(journal.parent)
+            self.addCleanup(recovered.close)
+            recovered.bind()
+            if unknown["status"] == "rejected":
+                # Detach may win before append. Exercise the write fault on the new controller.
+                self.assertEqual(unknown["event"], "originating controller detached")
+                self.assertEqual(journal.read_bytes(), before)
+                attempt = dict(request, id=uuid.uuid4().hex, generation=recovered.generation)
+                recovered.send(**attempt)
+                unknown = recovered.result(attempt["id"])
+                self.assertEqual(observer.receipt(attempt["id"]), unknown)
         finally:
             resource.prlimit(pid, resource.RLIMIT_FSIZE, limits)
-        owner.close()
 
-        unknown = observer.receipt(request["id"])
         self.assertEqual((unknown["operation"], unknown["status"], unknown["seq"]),
                          ("select_primary", "unknown", 0))
         self.assertEqual(journal.read_bytes(), before)
@@ -3665,9 +3676,6 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
                 "protected_direct_revision" not in message["state"])["state"]
         self.assertEqual({key: withdrawn[key] for key in ("seq", "end", "sha256")}, bound)
 
-        recovered = View(journal.parent)
-        self.addCleanup(recovered.close)
-        recovered.bind()
         current = recovered.states[-1] if recovered.states else recovered.until("state")["state"]
         held = dict(request, id=uuid.uuid4().hex, generation=recovered.generation,
                     expected_settings_revision=current["settings_revision"])
@@ -3972,7 +3980,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         owner.close()
         recovered = View(journal.parent)
         self.addCleanup(recovered.close)
-        result = recovered.receipt(restore_id)
+        result = self.wait_receipt(recovered, restore_id)
         self.assertEqual((result["operation"], result["status"], result["changed"],
                           result["seq"], result["event"]),
                          ("select_primary", "committed", True, second_change["seq"],
@@ -4499,11 +4507,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         owner.close()
         passive = View(journal.parent)
         self.addCleanup(passive.close)
-        outcome = passive.receipt(third["id"])
-        deadline = time.monotonic() + 5
-        while outcome["status"] == "pending" and time.monotonic() < deadline:
-            time.sleep(.02)
-            outcome = passive.receipt(third["id"])
+        outcome = self.wait_receipt(passive, third["id"])
         self.assertEqual((outcome["status"], outcome["seq"], outcome["event"]),
                          ("committed", event["seq"], "input_received"))
         self.assertEqual(event["data"]["text"], third["text"])
