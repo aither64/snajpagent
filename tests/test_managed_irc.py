@@ -185,6 +185,8 @@ exact_token_count = false
             self.wait_terminal(master, b"READY>")
             os.write(master, b"unauthorized terminal input\r")
             self.wait_terminal(master, b"READY>")
+            # Keep the owner pidfd, but stop queuing state on this startup-only peer.
+            observer.close()
         front.wait(8)
         view = View(journal.parent)
         self.addCleanup(view.close)
