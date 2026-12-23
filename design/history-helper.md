@@ -502,6 +502,36 @@ Provider-hosted search activity may occur within a matched open response.
 It contributes no protected rows. The paired reader accepts the surrounding
 public text with the original writer's proof.
 
+#### Managed recovery interval
+
+A supervisor with separate authorization for a recovered owner can request
+strict Turns over the new interval. Use `turns: 1`, the original `initial` or
+`startup` anchor, the successor `instance`, `directory`, `journal`, and the
+settled physical head as `watermark`. Set `through` to that head's sequence.
+Include `interval: {version: 1, operation, predecessor, config_sha256,
+boundary}`, where `boundary` is the exact batch end of the required
+`context_recovery_boundary` event. Start with `before: 0`. The requested fields
+identify the recovery and provide no authorization on their own.
+
+The helper verifies the original anchor, boundary record and both batch ends,
+the journal and index through the current head, and the successor's protected
+turns. For a lead, the original Submit receipt belongs to the predecessor. It
+occupies one standalone batch immediately after its exact native turn close
+or response terminal, with the corresponding anchor. Coverage starts at zero
+after the boundary. An unproved turn or a
+pending adjacent receipt holds the interval. A verified empty interval is valid.
+The terminal `protected_interval_page` echoes the exact request and has
+`gap: true` alongside the ordinary Turns page fields. The gap records the
+separate historical interval. Each returned Older position is exclusive,
+belongs to a proved new group, and stays above the boundary at the same head.
+The caller binds its cursor and each continuation to the authenticated
+operation, seat, owner and cut, and rechecks authorization through publication.
+
+Read original material only on a separately authorized surface at its original
+proved cut. Interval pages carry no snapshot, Goal field, or whole-prefix
+coverage. Keep the recovered journal away from unaware writable open and repair
+paths. Older writers may treat an unknown required record as a damaged tail.
+
 ### Authenticated fixed gateway display
 
 On Linux, `--internal-history-v1 ABS_DOTDIR FULL_NATIVE_ID display` is a

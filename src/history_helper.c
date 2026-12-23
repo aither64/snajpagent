@@ -48,6 +48,8 @@
 #define SNAG_HISTORY_SEALED_REQUEST_BYTES 640u
 #define SNAG_HISTORY_FORK_REQUEST_BYTES 768u
 #define SNAG_HISTORY_FORK_SEALED_REQUEST_BYTES 896u
+/* The interval adds a second watermark, two IDs and a configuration digest. */
+#define SNAG_HISTORY_INTERVAL_REQUEST_BYTES 1024u
 #define SNAG_HISTORY_PAGE_BYTES (512u * 1024u)
 #define SNAG_HISTORY_ROWS 100u
 
@@ -1116,6 +1118,7 @@ protected_event(void *opaque, const struct snag_session *state, uint64_t seq,
     struct protected_read *read = opaque;
     if (seq > read->last) return 1;
     if (protection_timed_out(read)) return snag_errno(ETIMEDOUT);
+    if (!strcmp(type, "context_recovery_boundary")) return snag_errno(ENOTSUP);
     if (!strcmp(type, "response_completed")) {
         if (read->proof) return snag_errno(ENOTSUP);
         if (read_projection(read, seq, data) < 0) return -1;
@@ -1255,6 +1258,7 @@ protected_initial_event(void *opaque, const struct snag_session *state, uint64_t
     struct protected_read *read = opaque;
     struct protected_initial *initial = read->initial;
     if (protection_timed_out(read)) return snag_errno(ETIMEDOUT);
+    if (!strcmp(type, "context_recovery_boundary")) return snag_errno(ENOTSUP);
     if (seq != initial->next || seq > read->last) return snag_errno(ENOTSUP);
     ++initial->next;
     if (seq == 1u) {
@@ -2205,6 +2209,7 @@ struct protected_pager {
     char instance[SNAG_ID_HEX_LEN + 1u], request[SNAG_ID_HEX_LEN + 1u];
     uint64_t first, staged, checked, terminal_seq;
     struct snag_journal_cursor watermark;
+    struct snag_journal_cursor interval_floor;
     json_t *terminal, *turns, *responses, *requests, *items, *fork, *final, *startup;
     struct protected_pair *pairs;
     struct role_snapshot *snapshot;
@@ -2215,7 +2220,10 @@ struct protected_pager {
     struct history_turn_activity activity;
     const struct snag_secret_set *base_masks;
     struct snag_secret_set *file_masks;
-    uint64_t turn_close;
+    uint64_t turn_close, interval_before;
+    json_t *interval;
+    uint16_t interval_previous_kind;
+    bool interval_origin_seen, interval_origin_proved, interval_started, interval_pending;
     bool fork_seen, negotiated_turns, clean_possible, turn_possible;
     bool startup_verified, startup_passive, collect_activity, collect_totals;
 };
@@ -2236,6 +2244,7 @@ protected_pager_close(struct protected_pager *pager)
     json_decref(pager->fork);
     json_decref(pager->final);
     json_decref(pager->startup);
+    json_decref(pager->interval);
     json_decref(pager->read.rows);
     json_decref(pager->read.proof);
     json_decref(pager->initial.input);
@@ -2541,7 +2550,7 @@ turn_input_matches(struct protected_pager *pager, const json_t *input, const cha
     if (strcmp(kind, "direct")) return input == NULL;
     if (!number_is(input, "seq", start)) return false;
     const char *request = protected_id(input, "request");
-    bool first = !pager->fork && !pager->startup && !pager->count;
+    bool first = !pager->interval && !pager->fork && !pager->startup && !pager->count;
 
     if (string_is(input, "source", "submit")) {
         const json_t *private_digest = json_object_get(input, "private_input_sha256");
@@ -2713,7 +2722,8 @@ protected_turn_receipt(struct protected_pager *pager, const struct snag_binary_r
 {
     struct snag_protected_turn *turn = &pager->turn;
     if (!turn->outcome || !pager->turn_possible ||
-        (!pager->fork && !pager->startup && !pager->count && turn->start != pager->first) ||
+        (!pager->interval && !pager->fork && !pager->startup && !pager->count &&
+            turn->start != pager->first) ||
         !pager->turn_close || sequence != pager->turn_close + 1u ||
         before->next_seq != sequence || after->next_seq != sequence + 1u ||
         before->end >= after->end)
@@ -2783,6 +2793,7 @@ protected_pair_record(void *opaque, const struct snag_binary_record *record, uin
     const char *type, json_t *data)
 {
     struct protected_pager *pager = opaque;
+    if (snag_string_in(type, "context_recovery_boundary")) return snag_errno(ENOTSUP);
     if (!pager->negotiated_turns)
         return protected_clean_record(pager, record, sequence, before, after, type, data);
 
@@ -2865,6 +2876,109 @@ protected_pair_record(void *opaque, const struct snag_binary_record *record, uin
         anchor_matches_tail(&after->before, &pager->read.sealed))
         pager->read.sealed_verified = true;
     return pager->clean_possible || pager->turn_possible ? 0 : snag_errno(ENOTSUP);
+}
+
+static int
+protected_interval_lead_origin(struct protected_pager *pager,
+    const struct snag_binary_record *record, uint64_t sequence,
+    const struct snag_binary_cursor *before, const struct snag_binary_cursor *after)
+{
+    uint16_t previous = pager->interval_previous_kind;
+    pager->interval_previous_kind = record->kind;
+    if (!pager->interval_origin_seen &&
+        (record->kind == SNAG_BINARY_INPUT_RECEIVED || record->kind == SNAG_BINARY_IRC_ADMITTED ||
+            record->kind == SNAG_BINARY_INPUT_TIMER_RECEIVED ||
+            record->kind == SNAG_BINARY_TURN_STARTED)) {
+        if (record->kind != SNAG_BINARY_INPUT_RECEIVED || sequence != pager->first)
+            return snag_errno(EBADMSG);
+        pager->interval_origin_seen = true;
+    }
+    if (!pager->interval_origin_seen || record->kind != SNAG_BINARY_PUBLIC_PROJECTION ||
+        record->flags != SNAG_BINARY_RECORD_OPTIONAL) return 0;
+    if (record->size > SNAG_BINARY_PUBLIC_PROJECTION_BYTES) return snag_errno(EBADMSG);
+
+    json_t *receipt = json_loadb((const char *)record->payload, record->size,
+        JSON_REJECT_DUPLICATES, NULL);
+    const json_t *input = json_object_get(receipt, "input");
+    bool matches_sequence = number_is(input, "seq", pager->first);
+    if (matches_sequence) {
+        bool v4 = record->version == SNAG_BINARY_TURN_PROJECTION_VERSION;
+        bool v2 = record->version == SNAG_BINARY_INITIAL_PROJECTION_VERSION;
+        json_t *anchor = protection_bound(&before->before);
+        const char *predecessor = protected_id(pager->interval, "predecessor");
+        /* Match the writer's role proof using the receipt's whole batch and
+         * the immediately preceding canonical close or terminal. */
+        pager->interval_origin_proved = before->before.next_seq == sequence &&
+            after->before.next_seq == sequence + 1u &&
+            ((v4 && previous == SNAG_BINARY_TURN_COMPLETED) ||
+                (v2 && previous == SNAG_BINARY_RESPONSE_COMPLETED)) &&
+            anchor && json_equal(anchor, json_object_get(receipt, v4 ? "close" : "terminal")) &&
+            string_is(receipt, "session", pager->view.id) &&
+            number_is(receipt, "created_ms", pager->read.identity.created_ms) &&
+            number_is(receipt, "policy", 1u) && predecessor &&
+            string_is(receipt, "instance", predecessor) &&
+            string_is(input, "request", pager->request) && string_is(input, "source", "submit");
+        json_decref(anchor);
+    }
+    json_decref(receipt);
+    return matches_sequence && !pager->interval_origin_proved ? snag_errno(EBADMSG) : 0;
+}
+
+static int
+protected_interval_record(void *opaque, const struct snag_binary_record *record, uint64_t sequence,
+    const struct snag_binary_cursor *before, const struct snag_binary_cursor *after,
+    const char *type, json_t *data)
+{
+    struct protected_pager *pager = opaque;
+    if (pager->interval_started) {
+        /* Idle recovery does not authorize an automatic turn on a saved Goal. */
+        if (snag_string_in(type, "turn_started") && string_is(data, "input_kind", "goal"))
+            return snag_errno(ENOTSUP);
+        int rc = protected_pair_record(pager, record, sequence, before, after, type, data);
+        /* The Turns reducer cannot carry an unresolved process across a receipt. */
+        return !rc && pager->turn.unsettled_process ? snag_errno(ENOTSUP) : rc;
+    }
+
+    uint64_t marker = pager->interval_floor.next_seq - 1u;
+    bool boundary = snag_string_in(type, "context_recovery_boundary");
+    if (sequence < marker) {
+        /* Verify only the origin. No pre-boundary record reaches the turn reducer. */
+        if (boundary) return snag_errno(ENOTSUP);
+        if (pager->startup) {
+            if (sequence == 1u)
+                pager->interval_origin_proved =
+                    startup_record_matches(pager->startup, record, &after->before, type);
+        } else if (!pager->interval_origin_proved) {
+            return protected_interval_lead_origin(pager, record, sequence, before, after);
+        }
+        return 0;
+    }
+
+    enum snag_binary_kind kind;
+    struct snag_journal_cursor predecessor;
+    const json_t *interval = pager->interval;
+    if (sequence != marker || !boundary || !pager->interval_origin_proved ||
+        snag_binary_event_kind("context_recovery_boundary", &kind) < 0 ||
+        record->kind != (uint16_t)kind || record->flags || record->active_time ||
+        record->version != 1u || before->before.turns != after->before.turns ||
+        !snag_json_exact_keys(data,
+            "operation session predecessor successor config_sha256 role cut") ||
+        !string_is(data, "session", pager->view.id) ||
+        !string_is(data, "successor", pager->instance) ||
+        !string_is(data, "role", pager->startup ? "startup" : "lead") ||
+        !json_equal(json_object_get(data, "operation"), json_object_get(interval, "operation")) ||
+        !json_equal(json_object_get(data, "predecessor"),
+            json_object_get(interval, "predecessor")) ||
+        !json_equal(json_object_get(data, "config_sha256"),
+            json_object_get(interval, "config_sha256")) ||
+        !read_watermark(json_object_get(data, "cut"), &predecessor) ||
+        predecessor.next_seq != marker || predecessor.offset < SNAG_BINARY_HEADER_SIZE ||
+        !anchor_matches_tail(&before->before, &predecessor) ||
+        !anchor_matches_tail(&after->before, &pager->interval_floor))
+        return snag_errno(ENOTSUP);
+
+    pager->interval_started = true;
+    return 0;
 }
 
 static size_t
@@ -3271,7 +3385,7 @@ protected_pairs_json(struct protected_pager *pager, const json_t *request,
     size_t end = seed_before ? 1u : before ? protected_pair_before(pager, before) : stop;
     bool fork_rows = number_is(pager->fork, "version", 3u);
     bool empty = !stop && !before && !pager->count &&
-        (live || (pager->startup_verified && pager->startup_passive));
+        (live || pager->interval_started || (pager->startup_verified && pager->startup_passive));
     if ((!stop && !empty) || (stop && pager->pairs[stop - 1u].close > through) ||
         (before && !seed_before && (end >= stop || pager->pairs[end].input != before || !end)))
         return snag_errno(EBADMSG);
@@ -3291,11 +3405,13 @@ protected_pairs_json(struct protected_pager *pager, const json_t *request,
     rows = json_array();
     if (!proofs || !rows) goto done;
     /* Reserve the complete wire envelope with the longest possible cursor. */
-    const char *type = pager->negotiated_turns ? "protected_turns_page" : "protected_pairs_page";
+    const char *type = pager->interval ? "protected_interval_page" :
+        pager->negotiated_turns ? "protected_turns_page" : "protected_pairs_page";
     result = json_pack("{s:s,s:s,s:O,s:o,s:O,s:O,s:I,s:b}", "type", type,
         "session", pager->view.id, "request", request, "page_watermark", protection_bound(&page),
         "proofs", proofs, "rows", rows, "next_before", (json_int_t)INT64_MAX, "more", 0);
     if (!result) goto done;
+    if (pager->interval && json_object_set_new(result, "gap", json_true()) < 0) goto done;
     if (fork_rows && json_object_set_new(result, "next_seed_before", json_integer(INT64_MAX)) < 0)
         goto done;
     if (json_object_get(request, "final") &&
@@ -3309,10 +3425,12 @@ protected_pairs_json(struct protected_pager *pager, const json_t *request,
     /* A group's times must agree across cursor and timing/final variants.
      * Reserve the largest request, fixed reply fields (including final)
      * and timing independently of this page's actual envelope. */
-    const size_t timestamp_wire = SNAG_HISTORY_PAGE_BYTES - SNAG_HISTORY_REQUEST_BYTES -
+    size_t timestamp_wire = SNAG_HISTORY_PAGE_BYTES - SNAG_HISTORY_REQUEST_BYTES -
         SNAG_HISTORY_FORK_SEALED_REQUEST_BYTES - SNAG_HISTORY_TIMING_REQUEST_BYTES -
         SNAG_HISTORY_TIMING_REPLY_BYTES - SNAG_HISTORY_ACTIVITY_REQUEST_BYTES -
         SNAG_HISTORY_ACTIVITY_REPLY_BYTES;
+    if (pager->interval)
+        timestamp_wire -= SNAG_HISTORY_INTERVAL_REQUEST_BYTES - SNAG_HISTORY_REQUEST_BYTES;
     const size_t timestamp_shared = SNAG_HISTORY_PAGE_BYTES - shared;
     while (first && end - first < SNAG_HISTORY_ROWS) {
         if (fork_rows && first == 1u) break;
@@ -3660,6 +3778,43 @@ snag_history_restore_protected_turns(struct snag_store *store, struct snag_sessi
     return closed ? 0 : snag_errno(ENOTSUP);
 }
 
+static bool
+read_interval_scope(const json_t *request, const json_t *origin, const char *instance,
+    const struct snag_journal_cursor *head, uint64_t through, uint64_t before,
+    struct snag_journal_cursor *floor)
+{
+    const json_t *interval = json_object_get(request, "interval");
+    const json_t *boundary = json_object_get(interval, "boundary");
+    const char *predecessor = protected_id(interval, "predecessor");
+    const char *config = snag_json_bounded_string(json_object_get(interval, "config_sha256"),
+        SNAG_SHA256_HEX_LEN);
+    return snag_json_exact_keys(request, origin ?
+            "turns directory journal instance startup watermark through before interval" :
+            "turns directory journal instance initial watermark through before interval") &&
+        snag_json_exact_keys(interval, "version operation predecessor config_sha256 boundary") &&
+        number_is(interval, "version", 1u) && protected_id(interval, "operation") &&
+        predecessor && strcmp(predecessor, instance) && config &&
+        snag_hex_is_lower(config, SNAG_SHA256_HEX_LEN) &&
+        read_watermark(boundary, floor) &&
+        json_string_length(json_object_get(boundary, "sha256")) == SNAG_SHA256_HEX_LEN &&
+        floor->next_seq > 2u && floor->next_seq <= head->next_seq &&
+        floor->offset > SNAG_BINARY_HEADER_SIZE && floor->offset <= head->offset &&
+        (floor->next_seq < head->next_seq ?
+            floor->offset < head->offset : same_tail(floor, head)) &&
+        through == head->next_seq - 1u && (!before || before >= floor->next_seq);
+}
+
+static bool
+interval_source(const struct protected_pager *pager, const struct snag_journal_cursor *head,
+    const snag_file_info *original_index, snag_file_info *index)
+{
+    int64_t end;
+    return snag_binary_index_end(head->next_seq - 1u, &end) == 0 &&
+        snag_lstat_at(pager->view.dir_fd, "history.idx", index) == 0 &&
+        S_ISREG(index->st_mode) && index->st_size == end &&
+        (!original_index || snag_file_unchanged(original_index, index));
+}
+
 static int
 read_protected_pairs(struct snag_store *store, const char *id, const json_t *request,
     struct protected_pager **retained)
@@ -3669,10 +3824,11 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
     const json_t *input = json_object_get(request, "initial");
     const json_t *fork = json_object_get(request, "fork");
     const json_t *startup = json_object_get(request, "startup");
+    json_t *interval = json_object_get(request, "interval");
     const char *instance = protected_id(request, "instance");
     struct protected_initial initial = {
         .next = 1u, .streamed = {.max = SNAG_MAX_PUBLIC_ITEM}, .turn_number = 1u};
-    struct snag_journal_cursor watermark, sealed = {0};
+    struct snag_journal_cursor watermark, sealed = {0}, floor = {0};
     uint64_t through, before, seed_before = 0u, fork_seq = 0u, fork_end = 0u;
     bool has_sealed = sealed_bound != NULL, has_fork = fork != NULL;
     bool turns = json_object_get(request, "turns") != NULL;
@@ -3690,6 +3846,7 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
                   "watermark instance initial directory journal through before";
     const char *optional = fork_rows ? "sealed turns final seed_before timing" : has_sealed ?
         "sealed turns final live timing activity" : "turns final live timing activity";
+    if (interval) optional = "turns interval";
     if (startup) initial.seq = 1u;
     if (!snag_json_arg_keys(request, fields, optional, NULL, 0u) ||
         ((fork_rows || turns) && !number_is(request, "turns", 1u)) ||
@@ -3736,7 +3893,9 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
             sealed.offset > watermark.offset ||
             (sealed.next_seq == watermark.next_seq && !same_tail(&sealed, &watermark)))) ||
         (before ? (!seed_before && before <= (has_fork ? 2u : initial.seq)) || before > through
-                : through + 1u != watermark.next_seq))
+                : through + 1u != watermark.next_seq) ||
+        (interval && (!turns || !read_interval_scope(request, startup, instance, &watermark,
+            through, before, &floor) || initial.seq >= floor.next_seq - 1u)))
         return send_error("invalid");
     if (has_fork) {
         initial.seq = 2u;
@@ -3748,6 +3907,7 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
     struct protected_pager *pager = *retained;
     const char *hold = "contradiction";
     struct snag_buf reply = {.max = SNAG_HISTORY_PAGE_BYTES};
+    snag_file_info journal_stamp, index_stamp, index;
     if (!pager) {
         pager = protected_pager_open(
             store, id, instance, &initial, has_sealed ? &sealed : NULL, fork, startup, turns);
@@ -3755,6 +3915,12 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
         if (!pager) {
             if (errno == ENOTSUP) hold = "unsupported";
             goto done;
+        }
+        if (interval) {
+            pager->interval = json_incref(interval);
+            pager->interval_floor = floor;
+            pager->clean_possible = false;
+            snag_history_scan_compare_index(pager->scan);
         }
     }
     if (pager->negotiated_turns != turns || pager->first != initial.seq ||
@@ -3766,10 +3932,15 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
         (has_sealed && !same_tail(&pager->read.sealed, &sealed)) ||
         !protected_pager_source(pager, &initial, &watermark) ||
         (pager->watermark.next_seq && !same_tail(&watermark, &pager->watermark) &&
-            (watermark.offset <= pager->watermark.offset ||
-                watermark.next_seq <= pager->watermark.next_seq)))
+            (interval || watermark.offset <= pager->watermark.offset ||
+                watermark.next_seq <= pager->watermark.next_seq)) ||
+        (interval && (!json_equal(interval, pager->interval) ||
+            (pager->interval_pending && before != pager->interval_before) ||
+            !snapshot_source_before(store, id, &initial, watermark.offset, &journal_stamp) ||
+            !interval_source(pager, &watermark, NULL, &index_stamp) ||
+            snag_history_scan_recheck(pager->scan, &watermark) < 0)))
         goto done;
-    pager->collect_activity = turns;
+    pager->collect_activity = turns && !interval;
     if (!pager->checked && totals) pager->collect_totals = true;
     pager->watermark = watermark;
     pager->read.deadline = deadline;
@@ -3777,8 +3948,9 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
     uint64_t old_staged = pager->staged, old_checked = pager->checked;
     int rc = snag_history_scan_stage(pager->scan, &watermark, SNAG_HISTORY_STAGE_BYTES,
         &pager->staged);
+    if (!rc && interval && !snag_history_scan_index_verified(pager->scan)) goto done;
     if (!rc) rc = snag_history_scan_records(pager->scan, SNAG_JOURNAL_PAGE_BYTES,
-        protected_pair_record, pager, &pager->checked);
+        interval ? protected_interval_record : protected_pair_record, pager, &pager->checked);
     if (rc < 0) {
         hold = errno == ENOTSUP ? "unsupported" :
             protection_timed_out(&pager->read) || errno == E2BIG || errno == EOVERFLOW ||
@@ -3805,8 +3977,10 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
             !pager->terminal && (pager->count || pager->startup_verified ||
                 (!pager->turn.input_irc && pager->turn.input_seq == initial.seq));
         bool empty = (pager->startup_verified && pager->startup_passive) ||
-            (live_prefix && !before);
+            (live_prefix && !before) || (pager->interval_started && !before);
         if ((!pager->count && !empty) || (!closed && !live_prefix) ||
+            (interval && (!pager->interval_started || pager->turn.irc_sources.len ||
+                json_object_size(pager->turn.queue) || json_object_size(pager->turn.steers))) ||
             (has_fork && !pager->fork_seen) ||
             (has_sealed && !pager->read.sealed_verified)) {
             hold = "unsupported";
@@ -3838,6 +4012,16 @@ read_protected_pairs(struct snag_store *store, const char *id, const json_t *req
         }
     }
     hold = protected_pager_source(pager, &initial, &watermark) ? NULL : "contradiction";
+    if (!hold && interval &&
+        (!protected_source_matches(&pager->view, &initial, &journal_stamp) ||
+            !interval_source(pager, &watermark, &index_stamp, &index) ||
+            snag_history_scan_recheck(pager->scan, &watermark) < 0 ||
+            protection_timed_out(&pager->read)))
+        hold = "contradiction";
+    if (!hold && interval) {
+        pager->interval_pending = rc > 0;
+        pager->interval_before = before;
+    }
 
 done:
     if (hold) {
@@ -4109,11 +4293,10 @@ run_protected(struct snag_store *store, const char *id)
     if (n <= 0 || (size_t)n >= sizeof(ready) ||
         snag_write_full(STDOUT_FILENO, ready, (size_t)n) < 0)
         return -1;
-    struct protected_pager *pager = NULL, *turns = NULL;
+    struct protected_pager *pager = NULL, *turns = NULL, *interval = NULL;
     int rc;
     for (;;) {
-        char line[SNAG_HISTORY_FORK_SEALED_REQUEST_BYTES + SNAG_HISTORY_TIMING_REQUEST_BYTES +
-            SNAG_HISTORY_ACTIVITY_REQUEST_BYTES + 1u];
+        char line[SNAG_HISTORY_INTERVAL_REQUEST_BYTES + 1u];
         size_t length;
         int framed = read_line(line, sizeof(line), &length);
         if (framed <= 0) {
@@ -4127,12 +4310,16 @@ run_protected(struct snag_store *store, const char *id)
             SNAG_HISTORY_FORK_REQUEST_BYTES) :
             (sealed ? SNAG_HISTORY_SEALED_REQUEST_BYTES : SNAG_HISTORY_REQUEST_BYTES);
         bool transfer = number_is(request, "snapshot", 3u);
+        bool recovered = json_object_get(request, "interval") != NULL;
         if (transfer) maximum = SNAG_HISTORY_FORK_REQUEST_BYTES;
         if (number_is(request, "timing", 1u) || number_is(request, "timing", 2u))
             maximum += SNAG_HISTORY_TIMING_REQUEST_BYTES;
         if (number_is(request, "activity", 1u)) maximum += SNAG_HISTORY_ACTIVITY_REQUEST_BYTES;
+        if (recovered) maximum = SNAG_HISTORY_INTERVAL_REQUEST_BYTES;
         if (!request || length >= maximum) {
             rc = send_error("invalid");
+        } else if (recovered) {
+            rc = read_protected_pairs(store, id, request, &interval);
         } else if (transfer) {
             rc = read_role_snapshot(store, id, request);
         } else {
@@ -4146,6 +4333,7 @@ run_protected(struct snag_store *store, const char *id)
     }
     protected_pager_close(pager);
     protected_pager_close(turns);
+    protected_pager_close(interval);
     return rc;
 }
 
@@ -5469,6 +5657,7 @@ display_record(void *opaque, const struct snag_binary_record *record, uint64_t s
     struct display_failed_direct *failure = &page->failed_direct;
     if (seq == page->through) page->boundary = after->before;
     if (forward_timed_out(response)) return snag_errno(ETIMEDOUT);
+    if (snag_string_in(type, "context_recovery_boundary")) return snag_errno(ENOTSUP);
     if (failure->failed && record->kind != SNAG_BINARY_CHECKPOINT_RECEIPT &&
         record->kind != SNAG_BINARY_LEGACY_CHECKPOINT)
         return display_failed_receipt(page, record, seq, before, after);
