@@ -8,8 +8,9 @@ Storage uses kernel-managed asynchronous disk writeback across
 journals, checkpoints, presentation/history, configuration, credentials, caches,
 media, uploads, tools, skills and updater files. Successful writes and atomic
 renames are immediately visible; command, display and request handling never wait
-for an application-issued disk barrier. A process or power failure may lose the
-newest tail. The retained `durable` anchor names identify checked logical
+for an application-issued disk barrier. The held administrative recovery
+operation has its own journal barrier. A process or power failure may lose the
+newest ordinary tail. The retained `durable` anchor names identify checked logical
 acknowledgements, not power-loss persistence guarantees.
 
 Session resume holds the exclusive session lock and restores a verified prefix.
@@ -1294,6 +1295,48 @@ recorded inputs plus the active requested-output count. Provider/model/source
 binding and replacement of the accounting/usage anchor remain state operations.
 The codecs preserve only field values; they neither apply a rebase nor adopt a
 new capacity limit.
+
+### Held managed recovery boundary
+
+Required kind 228, payload version 1 and flags 0, records
+`context_recovery_boundary`. The fields are operation, session, predecessor and
+successor IDs (16 bytes each), the target configuration digest (32 bytes), the
+role (1 byte, lead = 1 or Startup = 2), the predecessor sequence and byte end
+(two little-endian 64-bit integers), and the predecessor batch digest (32 bytes).
+Its decoded object contains `operation`, `session`, `predecessor`, `successor`,
+`config_sha256`, `role`, and `cut` with `seq`, `end`, and `sha256`.
+
+The held storage operation consumes a supervisor-authorized original scope and
+role anchor. On Linux it acquires the exact existing directory, lock and native
+journal and strictly reduces the original chain to the physical end. The
+operator first syncs `lock.recovery`, a second name for the pinned empty
+`lock` inode. Both names must identify the same private file with exactly
+two links before and after the writer takes its lock. Preserve both names
+through backup and restore. Ordinary private opens reject this linked inode. A lead supplies
+the first recorded Submit anchor. A Startup peer supplies the original standalone
+creation boundary and its context digest. The supervisor binds that role,
+configuration, operation, fresh authority and predecessor and successor instances.
+The event bears those bindings for verification, while the supervisor owns
+admission and the all-client exclusion.
+
+At a settled idle cut the writer appends one record at the next global sequence
+without advancing the turn count. It reads back the standalone batch against
+its exact predecessor, compares the full canonical native index through that
+batch, and waits for both storage barriers before returning the new watermark.
+If the index append or synchronization fails, the held operation can observe
+the existing batch on retry. An exact complete index can be synchronized again;
+a missing, incomplete or divergent index remains held without a second event. A repeated operation reads back
+the same physical bytes. A crossed operation or an incomplete append holds.
+The original header and prefix stay byte-for-byte intact. No projection, v4
+receipt, prompt or goal transition is created by the append.
+
+Ordinary context reconstruction and checkpoint production refuse a journal at
+this marker. A prior checkpoint cannot carry the journal past the marker into
+ordinary Resume. Release requires a separate context owner that reconstructs
+only the new interval and independently authorizes reads and fresh masks. All
+unaware writers and repair paths, including restore and rollback tools, must be
+excluded before a real append. An old exclusive tail repair may discard an
+unknown required record.
 
 ### Response-start accounting payload
 

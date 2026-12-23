@@ -603,6 +603,7 @@ snag_binary_checkpoint_core_encode_version(struct snag_buf *out,
     uint16_t version)
 {
     if (!out || !sources || !state || out->len > out->max) return snag_errno(EINVAL);
+    if (state->context_recovery_seq) return snag_errno(ENOTSUP);
     size_t count = core_blocks(version);
     if (!count || (state->fork && version < SNAG_BINARY_CORE_VERSION) ||
         (count > GOAL_WORK) != state->goal_work_enabled ||

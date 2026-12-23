@@ -10,11 +10,24 @@
 struct snag_binary_recovery {
     struct snag_binary_anchor verified;
     uint64_t batches;
+    /* Any encountered required recovery marker bars ordinary tail repair. */
+    bool crossed_recovery_boundary;
     uint64_t incomplete_tail_bytes;
     uint64_t problem_seq; /* Zero on success. */
     /* Physical error range; decoded-record errors identify their containing batch. */
     uint64_t problem_start, problem_end;
 };
+
+/* Held owner operation only. Before calling, the supervisor must authorize and
+ * fence the exact operation, owners, configuration and original role anchor,
+ * retire the old owner, and exclude all unaware writers and repair tools.
+ * The origin is the corresponding protected initial or Startup object.
+ * On success returns the exact single-record frontier (also on reconciliation).
+ * Failure can leave an unacknowledged or partial marker; no ordinary retry,
+ * tail repair or subsequent application ingress is authorized by this API. */
+int snag_store_write_recovery_boundary(struct snag_store *,
+    const struct snag_managed_resume_cut *, const json_t *event, const json_t *origin,
+    struct snag_journal_cursor *boundary, char *, size_t);
 
 /* A verified prefix in an unlocked read-only snapshot tolerates later appends
  * to the same file. Locked recovery retains its whole-source stamp check. */

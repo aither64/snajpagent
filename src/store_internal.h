@@ -70,6 +70,14 @@ int snag_session_binary_snapshot_capture(const struct snag_session *,
 #define SNAG_TRASH_SUFFIX_HEX_LEN SNAG_ID_HEX_LEN
 #define SNAG_TRASH_NAME_LEN (SNAG_ID_HEX_LEN + 1u + SNAG_TRASH_SUFFIX_HEX_LEN)
 
+#define SNAG_RECOVERY_LOCK_NAME "lock.recovery"
+
+/* Open only the pinned native files and acquire the existing two-name lock. */
+int snag_store_open_recovery_files(struct snag_store *, struct snag_session *, const char *,
+    const struct snag_managed_resume_cut *, char *, size_t);
+int snag_store_recheck_recovery_files(const struct snag_store *, const struct snag_session *,
+    const struct snag_managed_resume_cut *);
+
 enum snag_tail_policy { SNAG_TAIL_REJECT, SNAG_TAIL_TRUNCATE, SNAG_TAIL_IGNORE };
 
 struct snag_legacy_recovery {

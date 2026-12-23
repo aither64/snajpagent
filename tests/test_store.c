@@ -38,6 +38,44 @@ static size_t catalog_marker_reads;
 static bool storage_read_watch;
 static uint64_t storage_read_calls, storage_read_bytes;
 static void (*catalog_after_stat)(int, const struct stat *);
+static struct stat recovery_index_target;
+static int recovery_index_failure;
+
+void
+fixture_recovery_index_failure(int fd, int failure)
+{
+    if (failure) assert(syscall(SYS_fstat, fd, &recovery_index_target) == 0);
+    recovery_index_failure = failure;
+}
+
+static bool
+recovery_index_matches(int fd)
+{
+    struct stat status;
+    return recovery_index_failure && syscall(SYS_fstat, fd, &status) == 0 &&
+        status.st_dev == recovery_index_target.st_dev &&
+        status.st_ino == recovery_index_target.st_ino;
+}
+
+ssize_t
+write(int fd, const void *bytes, size_t count)
+{
+    if (recovery_index_matches(fd) && recovery_index_failure <= 2) {
+        if (recovery_index_failure == 1 && count > 1u) {
+            recovery_index_failure = 2;
+            return syscall(SYS_write, fd, bytes, 1u);
+        }
+        return snag_errno(EIO);
+    }
+    return syscall(SYS_write, fd, bytes, count);
+}
+
+int
+fsync(int fd)
+{
+    if (recovery_index_matches(fd) && recovery_index_failure == 3) return snag_errno(EIO);
+    return (int)syscall(SYS_fsync, fd);
+}
 
 /* Count actual metadata transfers, including the privacy helper's libc call. */
 int
@@ -3902,10 +3940,62 @@ void test_store_binary_payloads(void);
 void test_store_binary_event(void);
 void test_store_binary_legacy(void);
 void test_store_binary_replay(struct snag_store *store, const char *cwd);
+void test_store_recovery_boundary(struct snag_store *store, const char *cwd);
+void test_store_binary_recovery_codec(void);
+
+/* Test binary only. The caller supplies disposable, already sealed fixtures. */
+static int
+fixture_recovery_boundary(const char *dotdir, const char *path)
+{
+    char error[256] = {0};
+    json_t *input = json_load_file(path, JSON_REJECT_DUPLICATES, NULL);
+    assert(input);
+    const json_t *event = json_object_get(input, "event");
+    const json_t *cut = json_object_get(event, "cut");
+    const json_t *files = json_object_get(input, "files");
+    struct snag_managed_resume_cut pins;
+    assert(!snag_json_integer_u64(files, "directory_dev", &pins.directory_dev));
+    assert(!snag_json_integer_u64(files, "directory_ino", &pins.directory_ino));
+    assert(!snag_json_integer_u64(files, "lock_dev", &pins.lock_dev));
+    assert(!snag_json_integer_u64(files, "lock_ino", &pins.lock_ino));
+    assert(!snag_json_integer_u64(files, "journal_dev", &pins.journal_dev));
+    assert(!snag_json_integer_u64(files, "journal_ino", &pins.journal_ino));
+    assert(!snag_json_integer_u64(cut, "seq", &pins.seq));
+    assert(!snag_json_integer_u64(cut, "end", &pins.end));
+    assert(snag_strcpy(pins.sha256, sizeof(pins.sha256), snag_json_string(cut, "sha256")));
+    struct snag_store store;
+    snag_store_init(&store);
+    assert(!snag_store_open(&store, dotdir, error, sizeof(error)));
+    struct snag_journal_cursor boundary;
+    int rc = snag_store_write_recovery_boundary(&store, &pins, event,
+        json_object_get(input, "origin"), &boundary, error, sizeof(error));
+    if (rc < 0) {
+        fprintf(stderr, "%s\n", error);
+    } else {
+        printf("{\"seq\":%llu,\"end\":%llu,\"sha256\":\"%s\"}\n",
+            (unsigned long long)(boundary.next_seq - 1u),
+            (unsigned long long)boundary.offset, boundary.prev_sha256);
+    }
+    snag_store_close(&store);
+    json_decref(input);
+    return rc < 0;
+}
 
 int
 main(int argc, char **argv)
 {
+    if (argc == 3 && !strcmp(argv[1], "--check-context-recovery")) {
+        struct snag_store store;
+        char error[256];
+        snag_store_init(&store);
+        assert(!snag_store_open(&store, argv[2], error, sizeof(error)));
+        test_store_binary_recovery_codec();
+        test_store_recovery_boundary(&store, argv[2]);
+        snag_store_close(&store);
+        return 0;
+    }
+    if (argc == 4 && !strcmp(argv[1], "--fixture-recovery-boundary"))
+        return fixture_recovery_boundary(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "--check-update-goal-resume")) {
         struct snag_store store;
         char error[256];

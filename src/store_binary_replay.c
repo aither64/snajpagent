@@ -8,6 +8,7 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* Queue creation determines order and content. Edits replace text without
  * changing that creation sequence or content. Keep original field provenance
@@ -866,6 +867,41 @@ done:
     return rc;
 }
 
+static bool
+recovery_idle(const struct snag_session *state)
+{
+    return !state->context_recovery_seq && !state->delete_requested &&
+        !state->active_turn && !state->pending_input && !state->response_open &&
+        !state->pending_queue_count && !state->queue_armed && !state->pending_steering_count &&
+        !state->pending_controls && !state->started_controls && !state->pending_call_count &&
+        !state->process_count && !state->active_compact_id[0] && !state->cancel_requested &&
+        !state->irc_sleep_until_ms && !state->timer_id[0] && !json_object_size(state->timers) &&
+        !json_array_size(state->download_queue) && snag_goals_status(state) != SNAG_GOAL_ACTIVE;
+}
+
+static bool
+recovery_cut_matches(const json_t *cut, uint64_t seq, int64_t end, const char *digest)
+{
+    uint64_t saved_seq, saved_end;
+    const char *saved_digest = snag_json_bounded_string(json_object_get(cut, "sha256"),
+        SNAG_SHA256_HEX_LEN);
+    return end > 0 && snag_json_integer_u64(cut, "seq", &saved_seq) == 0 &&
+        snag_json_integer_u64(cut, "end", &saved_end) == 0 && saved_seq == seq &&
+        saved_end == (uint64_t)end && saved_digest && !strcmp(saved_digest, digest);
+}
+
+static int
+reduce_recovery_boundary(struct snag_session *state, const json_t *data, uint64_t sequence,
+    char *error, size_t error_size)
+{
+    if (!recovery_idle(state) || strcmp(snag_json_string(data, "session"), state->id) ||
+        !recovery_cut_matches(json_object_get(data, "cut"), sequence - 1u,
+            state->log_end, state->prev_sha256))
+        return snag_fail(error, error_size, ENOTSUP, "recovery boundary is not at a settled cut");
+    state->context_recovery_seq = sequence;
+    return 0;
+}
+
 static int
 reduce_record(struct replay_context *context, struct snag_session *state,
     const struct snag_binary_record *record,
@@ -877,6 +913,19 @@ reduce_record(struct replay_context *context, struct snag_session *state,
             return snag_fail(error, error_size, errno, "invalid legacy checkpoint marker");
         }
         return 0;
+    }
+    if (record->kind == SNAG_BINARY_CONTEXT_RECOVERY_BOUNDARY) {
+        const char *type = NULL;
+        json_t *data = NULL;
+        if (record->active_time || snag_binary_legacy_decode(record, &type, &data) != 0)
+            return snag_fail(error, error_size, ENOTSUP, "invalid required recovery boundary");
+        int rc = reduce_recovery_boundary(state, data, sequence, error, error_size);
+        if (!rc && context->fn) {
+            state->next_seq = sequence + 1u;
+            rc = context->fn(context->opaque, state, sequence, type, data, error, error_size);
+        }
+        json_decref(data);
+        return rc;
     }
     if (record->flags & SNAG_BINARY_RECORD_OPTIONAL) {
         if (snag_binary_event_name((enum snag_binary_kind)record->kind))
@@ -954,6 +1003,13 @@ replay_batches(struct replay_context *context, struct snag_session *state,
             if (snag_binary_record_next(&batch, &cursor, &record, &sequence) != 0) {
                 snag_fail(error, error_size, EINVAL, "invalid verified native record");
                 goto done;
+            }
+            if (record.kind == SNAG_BINARY_CONTEXT_RECOVERY_BOUNDARY) {
+                recovery->crossed_recovery_boundary = true;
+                if (batch.count != 1u || next.turns != anchor.turns) {
+                    snag_fail(error, error_size, ENOTSUP, "recovery boundary must stand alone");
+                    goto done;
+                }
             }
             if (sequence == 1u && (record.kind != SNAG_BINARY_SESSION_CREATED || record.flags ||
                 record.timestamp_ms != identity->created_ms)) {
@@ -1231,4 +1287,321 @@ snag_store_reduce_binary_suffix_prefix(struct snag_session *source, struct snag_
     }
     return reduce_binary_suffix(source, state, start, stop, access, fn, opaque, cancelled,
         cancel_opaque, recovery, sources, error, error_size);
+}
+
+struct recovery_origin {
+    uint64_t initial_seq;
+    const char *request;
+    const char *session;
+    const char *predecessor;
+    const json_t *startup;
+    uint16_t previous_kind;
+    bool first_input;
+    bool matched;
+};
+
+static bool
+recovery_origin_read(const json_t *event, const json_t *origin, struct recovery_origin *out)
+{
+    const char *role = snag_json_string(event, "role");
+    out->session = snag_json_string(event, "session");
+    out->predecessor = snag_json_string(event, "predecessor");
+    if (!strcmp(role, "lead")) {
+        out->request = snag_json_bounded_string(json_object_get(origin, "id"), SNAG_ID_HEX_LEN);
+        return snag_json_exact_keys(origin, "seq id") && out->request &&
+            snag_hex_is_lower(out->request, SNAG_ID_HEX_LEN) &&
+            snag_json_integer_u64(origin, "seq", &out->initial_seq) == 0 && out->initial_seq > 1u;
+    }
+    const char *context = snag_json_bounded_string(json_object_get(origin, "context_sha256"),
+        SNAG_SHA256_HEX_LEN);
+    out->startup = origin;
+    return snag_json_exact_keys(origin, "seq end sha256 context_sha256") && context &&
+        snag_hex_is_lower(context, SNAG_SHA256_HEX_LEN);
+}
+
+static bool
+recovery_same_string(const json_t *object, const char *key, const char *expected)
+{
+    const json_t *value = json_object_get(object, key);
+    const char *text = json_string_value(value);
+    return text && json_string_length(value) == strlen(expected) && !strcmp(text, expected);
+}
+
+static bool
+recovery_anchor_at(const struct snag_binary_anchor *anchor, const json_t *cut)
+{
+    char digest[SNAG_SHA256_HEX_LEN + 1u];
+    bytes_hex(digest, anchor->digest, sizeof(anchor->digest));
+    return recovery_cut_matches(cut, anchor->next_seq - 1u, (int64_t)anchor->end, digest);
+}
+
+static int
+recovery_lead_origin(struct recovery_origin *origin, const struct snag_binary_record *record,
+    uint64_t sequence, const struct snag_binary_anchor *before, uint32_t count)
+{
+    uint16_t previous = origin->previous_kind;
+    origin->previous_kind = record->kind;
+    if (!origin->first_input && (record->kind == SNAG_BINARY_INPUT_RECEIVED ||
+        record->kind == SNAG_BINARY_IRC_ADMITTED || record->kind == SNAG_BINARY_TURN_STARTED ||
+        record->kind == SNAG_BINARY_INPUT_TIMER_RECEIVED)) {
+        if (record->kind != SNAG_BINARY_INPUT_RECEIVED || sequence != origin->initial_seq)
+            return snag_errno(ESTALE);
+        origin->first_input = true;
+    }
+    if (!origin->first_input || origin->matched || record->kind != SNAG_BINARY_PUBLIC_PROJECTION ||
+        record->flags != SNAG_BINARY_RECORD_OPTIONAL) return 0;
+    json_t *receipt = json_loadb((const char *)record->payload, record->size,
+        JSON_REJECT_DUPLICATES, NULL);
+    const json_t *input = json_object_get(receipt, "input");
+    uint64_t input_seq;
+    bool for_origin = snag_json_integer_u64(input, "seq", &input_seq) == 0 &&
+        input_seq == origin->initial_seq;
+    if (for_origin) {
+        bool v4 = record->version == SNAG_BINARY_TURN_PROJECTION_VERSION;
+        bool initial = record->version == SNAG_BINARY_INITIAL_PROJECTION_VERSION;
+        const json_t *terminal = json_object_get(receipt, v4 ? "close" : "terminal");
+        origin->matched = count == 1u &&
+            ((v4 && previous == SNAG_BINARY_TURN_COMPLETED) ||
+                (initial && previous == SNAG_BINARY_RESPONSE_COMPLETED)) &&
+            recovery_anchor_at(before, terminal) &&
+            recovery_same_string(input, "request", origin->request) &&
+            recovery_same_string(input, "source", "submit") &&
+            recovery_same_string(receipt, "session", origin->session) &&
+            recovery_same_string(receipt, "instance", origin->predecessor);
+    }
+    json_decref(receipt);
+    return for_origin && !origin->matched ? snag_errno(ESTALE) : 0;
+}
+
+static int
+recovery_index_bytes(int index, uint64_t count, const struct snag_buf *expected)
+{
+    int64_t offset;
+    if (snag_binary_index_end(count, &offset) < 0) return -1;
+    unsigned char bytes[4096];
+    for (size_t read = 0u; read < expected->len;) {
+        size_t remaining = expected->len - read;
+        size_t take = remaining < sizeof(bytes) ? remaining : sizeof(bytes);
+        ssize_t got = snag_pread(index, bytes, take, offset + (int64_t)read);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0 ||
+            memcmp(bytes, (const unsigned char *)expected->data + read, (size_t)got))
+            return snag_errno(ESTALE);
+        read += (size_t)got;
+    }
+    return 0;
+}
+
+static int
+recovery_index_extent(int directory, int index, uint64_t count)
+{
+    int64_t expected;
+    snag_file_info opened, named;
+    if (snag_binary_index_end(count, &expected) < 0 || snag_fstat(index, &opened) < 0 ||
+        snag_lstat_at(directory, "history.idx", &named) < 0 ||
+        !snag_file_unchanged(&opened, &named) || opened.st_nlink != 1u ||
+        opened.st_size != expected) return snag_errno(ESTALE);
+    return 0;
+}
+
+static int
+recovery_predecessor(int fd, int index, const json_t *cut, struct recovery_origin *origin,
+    struct snag_binary_identity *identity, struct snag_binary_anchor *anchor,
+    struct snag_binary_index_tree *tree)
+{
+    uint64_t end;
+    if (snag_json_integer_u64(cut, "end", &end) < 0 ||
+        read_identity(fd, end, identity, anchor) < 0) return -1;
+    if (snag_binary_index_header_read(index, identity) != 0) return snag_errno(ESTALE);
+    struct snag_buf scratch = {.max = SNAG_BINARY_BATCH_MAX};
+    struct snag_buf index_bytes = {.max = SNAG_BINARY_INDEX_TREE_BATCH_MAX};
+    int rc = -1;
+    while (anchor->end < end) {
+        struct snag_binary_batch batch;
+        struct snag_binary_anchor after;
+        snag_buf_reset(&index_bytes);
+        if (snag_binary_batch_read(fd, end, anchor, &scratch, &batch, &after) != 0 ||
+            snag_binary_index_tree_append_batch(&index_bytes, tree, identity, anchor, &after,
+                batch.data, batch.size) < 0 ||
+            recovery_index_bytes(index, anchor->next_seq - 1u, &index_bytes) < 0) goto done;
+        if (origin->startup && anchor->next_seq == 1u) {
+            if (after.next_seq != 2u || !recovery_anchor_at(&after, origin->startup)) {
+                snag_errno(ESTALE);
+                goto done;
+            }
+            origin->matched = true;
+        }
+        if (!origin->startup && !origin->matched) {
+            size_t offset = SNAG_BINARY_BATCH_HEADER_SIZE;
+            for (uint32_t i = 0u; i < batch.count; ++i) {
+                struct snag_binary_record record;
+                uint64_t sequence;
+                if (snag_binary_record_next(&batch, &offset, &record, &sequence) != 0 ||
+                    recovery_lead_origin(origin, &record, sequence, anchor, batch.count) < 0)
+                    goto done;
+            }
+        }
+        *anchor = after;
+    }
+    if (!origin->matched || !recovery_anchor_at(anchor, cut)) {
+        snag_errno(ESTALE);
+        goto done;
+    }
+    rc = 0;
+done:
+    snag_buf_free(&scratch);
+    snag_buf_free(&index_bytes);
+    return rc;
+}
+
+static int
+recovery_readback(int fd, int index, uint64_t end, const struct snag_binary_anchor *before,
+    const struct snag_buf *payload, struct snag_binary_anchor *boundary,
+    const struct snag_binary_identity *identity, struct snag_binary_index_tree *tree)
+{
+    struct snag_buf scratch = {.max = SNAG_BINARY_BATCH_MAX};
+    struct snag_buf index_bytes = {.max = SNAG_BINARY_INDEX_TREE_BATCH_MAX};
+    struct snag_binary_batch batch;
+    struct snag_binary_anchor after;
+    struct snag_binary_record record;
+    size_t cursor = SNAG_BINARY_BATCH_HEADER_SIZE;
+    uint64_t sequence;
+    int rc = -1;
+    if (snag_binary_batch_read(fd, end, before, &scratch, &batch, &after) != 0 ||
+        after.end != end || after.turns != before->turns || batch.count != 1u ||
+        snag_binary_record_next(&batch, &cursor, &record, &sequence) != 0 ||
+        sequence != before->next_seq || record.kind != SNAG_BINARY_CONTEXT_RECOVERY_BOUNDARY ||
+        record.version != 1u || record.flags || record.active_time ||
+        record.size != payload->len || memcmp(record.payload, payload->data, payload->len)) {
+        snag_errno(ESTALE);
+    } else if (!snag_binary_index_tree_append_batch(&index_bytes, tree, identity,
+            before, &after, batch.data, batch.size) &&
+        !recovery_index_bytes(index, before->next_seq - 1u, &index_bytes)) {
+        *boundary = after;
+        rc = 0;
+    }
+    snag_buf_free(&scratch);
+    snag_buf_free(&index_bytes);
+    return rc;
+}
+
+static int
+recovery_write(struct snag_session *source, int index,
+    const struct snag_binary_identity *identity,
+    const struct snag_binary_anchor *before, const struct snag_binary_index_tree *tree,
+    const struct snag_buf *payload, uint64_t *end)
+{
+    struct snag_binary_io *io = NULL;
+    int rc = -1;
+    if (recovery_index_extent(source->dir_fd, index, tree->count) < 0 ||
+        !(io = snag_binary_io_start(source->log_fd, before, NULL)) ||
+        snag_binary_io_index_setup(io, index, identity, tree) < 0) goto done;
+    struct snag_binary_record record = {.kind = SNAG_BINARY_CONTEXT_RECOVERY_BOUNDARY,
+        .version = 1u, .timestamp_ms = snag_time_ms(), .payload = payload->data,
+        .size = payload->len};
+    if (snag_binary_io_submit(io, &record, 1u, before->turns) < 0) goto done;
+    struct snag_binary_io_result result = {0};
+    do {
+        rc = snag_binary_io_take(io, &result);
+        if (rc == 1) (void)snag_wakeup_wait(snag_binary_io_wake(io), -1);
+    } while (rc == 1);
+    if (!rc && result.index_error) rc = snag_errno(result.index_error);
+    if (!rc) *end = result.durable.end;
+done: {
+    int saved = errno;
+    (void)snag_binary_io_close(io);
+    errno = saved;
+    return rc;
+}
+}
+
+static int
+sync_recovery_file(int fd)
+{
+#ifdef _WIN32
+    return snag_sync_file(fd);
+#else
+    /* Ordinary owner acknowledgements use asynchronous writeback. The held
+     * boundary must survive a lost reply and owner replacement. */
+    int rc;
+    do {
+        rc = fsync(fd);
+    } while (rc < 0 && errno == EINTR);
+    return rc;
+#endif
+}
+
+int
+snag_store_write_recovery_boundary(struct snag_store *store,
+    const struct snag_managed_resume_cut *pins, const json_t *event, const json_t *origin,
+    struct snag_journal_cursor *boundary, char *error, size_t error_size)
+{
+    struct snag_buf payload = {.max = SNAG_MAX_EVENT_LINE};
+    const json_t *cut = json_object_get(event, "cut");
+    struct recovery_origin witness = {0};
+    enum snag_binary_kind kind;
+    if (!store || !pins || !boundary || pins->end > INT64_MAX ||
+        !snag_hex_is_lower(pins->sha256, SNAG_SHA256_HEX_LEN) ||
+        !recovery_cut_matches(cut, pins->seq, (int64_t)pins->end, pins->sha256) ||
+        snag_binary_legacy_encode(&payload, "context_recovery_boundary", event, &kind) < 0 ||
+        !recovery_origin_read(event, origin, &witness)) {
+        snag_buf_free(&payload);
+        return snag_fail(error, error_size, EINVAL, "invalid managed recovery operation");
+    }
+    struct snag_session source, reduced;
+    snag_session_init(&source);
+    snag_session_init(&reduced);
+    struct snag_binary_recovery verified;
+    struct snag_binary_identity identity;
+    struct snag_binary_anchor before, after;
+    struct snag_binary_index_tree tree = {0};
+    int rc = -1, index = -1;
+    if (snag_store_open_recovery_files(store, &source, snag_json_string(event, "session"), pins,
+            error, error_size) < 0 ||
+        snag_store_reconcile_binary(&source, &reduced, NULL, NULL, &verified, NULL,
+            error, error_size) < 0) goto done;
+    index = snag_open_private_append_at(source.dir_fd, "history.idx", false);
+    if (index < 0 || verified.incomplete_tail_bytes ||
+        recovery_predecessor(source.log_fd, index, cut, &witness, &identity, &before, &tree) < 0) {
+        snag_fail(error, error_size, ESTALE, "managed recovery cut or original role changed");
+        goto done;
+    }
+    uint64_t end = verified.verified.end;
+    if (end == before.end) {
+        if (reduce_recovery_boundary(&reduced, event, before.next_seq, error, error_size) < 0)
+            goto done;
+        if (snag_store_recheck_recovery_files(store, &source, pins) < 0 ||
+            recovery_write(&source, index, &identity, &before, &tree, &payload, &end) < 0) {
+            snag_fail(error, error_size, errno, "managed recovery write was not acknowledged");
+            goto done;
+        }
+    } else if (reduced.context_recovery_seq != before.next_seq ||
+        verified.verified.next_seq != before.next_seq + 1u) {
+        snag_fail(error, error_size, ESTALE, "recovery operation no longer at the held frontier");
+        goto done;
+    }
+    snag_file_info journal;
+    if (recovery_readback(source.log_fd, index, end, &before, &payload, &after, &identity,
+            &tree) < 0 ||
+        recovery_index_extent(source.dir_fd, index, tree.count) < 0 ||
+        sync_recovery_file(source.log_fd) < 0 || sync_recovery_file(index) < 0 ||
+        recovery_index_extent(source.dir_fd, index, tree.count) < 0 ||
+        snag_store_recheck_recovery_files(store, &source, pins) < 0 ||
+        snag_fstat(source.log_fd, &journal) < 0 || (uint64_t)journal.st_size != end) {
+        snag_fail(error, error_size, errno, "cannot verify the exact managed recovery boundary");
+        goto done;
+    }
+    *boundary = (struct snag_journal_cursor){.offset = (int64_t)after.end,
+        .next_seq = after.next_seq};
+    bytes_hex(boundary->prev_sha256, after.digest, sizeof(after.digest));
+    rc = 0;
+done: {
+    int saved = errno;
+    snag_buf_free(&payload);
+    snag_session_close(&reduced);
+    if (index >= 0) (void)close(index);
+    snag_session_close(&source);
+    errno = saved;
+    return rc;
+}
 }

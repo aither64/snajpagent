@@ -1201,7 +1201,8 @@ snag_store_load_binary_session(struct snag_session *session, enum snag_tail_poli
         snag_session_close(candidate);
         snag_session_init(candidate);
         errno = cause;
-        if (!replay || (cause != EINVAL && cause != EPROTO) ||
+        if (!replay || prefix.crossed_recovery_boundary ||
+            (cause != EINVAL && cause != EPROTO) ||
             prefix.verified.next_seq <= 1u || prefix.verified.end >= (uint64_t)before.st_size)
             goto done;
         snag_file_info inspected;
