@@ -2785,9 +2785,6 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         journal = dotdir / "sessions" / sid / "journal.bin"
         goal_fixture = goals or bool(goal_failure)
         observer = self.managed_new_observer(journal.parent, front, goal_fixture=goal_fixture)
-        if goal_fixture:
-            self.addCleanup(self.close_new_frontend, front)
-            self.addCleanup(master.close)
         seen = observer.until("state")["state"]
         marker = "managed_new_select_v1" if selection else "managed_new_off_v1"
         self.assertEqual(seen[marker], 1)
