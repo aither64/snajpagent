@@ -188,7 +188,7 @@ test_direct_tail_revocation_fences_writes(void)
         .bound = bound, .submit = engine_submit, .control = control, .opaque = &engine,
     };
     struct snag_view_server *server = server_new(
-        "0123456789abcdef0123456789abcdef", callbacks);
+        "0123456789abcdef0123456789abcdef", NULL, callbacks);
     assert(server);
     struct snag_session_relay relay = {0};
     server->relay = &relay;
@@ -315,7 +315,7 @@ test_ungranted_hello_ignores_held_tail_mutex(void)
         .bound = bound, .submit = engine_submit, .control = control, .opaque = &engine,
     };
     struct snag_view_server *server = server_new(
-        "0123456789abcdef0123456789abcdef", callbacks);
+        "0123456789abcdef0123456789abcdef", NULL, callbacks);
     assert(server);
     struct snag_session_relay relay = {0};
     server->relay = &relay;
