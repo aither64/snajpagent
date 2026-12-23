@@ -892,6 +892,15 @@ goal policy. Held and joining owners return a typed refusal. The supervisor
 still verifies every outgoing seat, its protected history, and custody before
 Stop. The capability grants no control rights.
 
+A protected fixed Full recovery lead also advertises `snapshot_ready` at
+listener creation, both on first ownership and after a supported reopen.
+Readiness requires released ownership on the current live Room RUN, a
+settled binary journal, protected coverage of every turn since the recovery
+boundary, and the pinned configuration. The owner checks the named journal
+against its open file and verifies that `lock` and `lock.recovery` name the
+same private file with exactly two links. The existing idle, timer, Goal
+and exact cut checks apply. Update access is evaluated separately.
+
 ### Managed fork snapshot
 
 A fresh managed owner with a supervised initial input advertises the optional
