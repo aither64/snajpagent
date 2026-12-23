@@ -336,19 +336,21 @@ previewing never refreshes credentials or contacts the provider.
 Anchor display estimates in completed input usage, or that response's exact
 preflight when input usage is absent, with matching provider,
 model, effort, source, compaction lineage and recorded continuation binding.
-Known output usage joins the anchor. When input usage and exact preflight are
-both absent, a completed response may still contribute known output or reasoning
-usage to an estimated display; it does not become an exact input measurement.
+The idle builder adds a completed response's measured-output floor to the
+anchor when the completion appends items to the reconstructed request. The
+floor uses reported aggregate output when available, known reasoning
+otherwise, and zero when both are absent. An estimated display can use
+that output floor even when input usage and exact preflight are absent.
 For missing aggregate output, retain the known input boundary before that
 response's output items and estimate their visible bytes, excluding encrypted
 payloads, alongside any known reasoning usage. With output-only usage, estimate
 the request prefix separately and apply the same encrypted-byte exclusion. If
 later user or tool items follow that response, the aggregate replaces only the
 completed response span; those later items remain byte-estimated.
-The live meter and idle builder share the same measured-output floor: use the
-reported aggregate, otherwise its known reasoning component, otherwise zero.
-Reload and resume preserve this
-input-only or exact-preflight anchor under the same binding.
+The live meter uses the measured floor even for a completion with no
+reconstructed items. The journal retains the recorded usage. Reload and
+resume preserve the input-usage or exact-preflight anchor under the same
+binding.
 An interrupted or failed response does not supply a new completed display anchor.
 A changed account or API key falls back to the rebuilt request's visible-byte
 estimate. The builder retains compatible usage and
