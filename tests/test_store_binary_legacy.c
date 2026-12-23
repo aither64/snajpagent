@@ -4149,9 +4149,51 @@ unsupported_and_null(void)
     snag_buf_free(&bytes);
 }
 
+static void
+recovery_boundary(void)
+{
+    struct snag_buf bytes = {.max = SNAG_MAX_EVENT_LINE};
+    const char *name = "context_recovery_boundary";
+    json_t *data = json_pack("{s:s,s:s,s:s,s:s,s:s,s:s,s:{s:i,s:i,s:s}}",
+        "operation", ID, "session", ID, "predecessor", ID, "successor", NEW_ID,
+        "config_sha256", HASH0, "role", "lead", "cut", "seq", 7, "end", 4096,
+        "sha256", HASHF);
+    assert(data);
+    enum snag_binary_kind kind;
+    assert(!snag_binary_legacy_encode(&bytes, name, data, &kind));
+    assert(kind == 228 && snag_binary_event_version(kind) == 1u && bytes.len == 145u);
+    struct snag_binary_record record = {.kind = kind, .version = 1u,
+        .payload = bytes.data, .size = bytes.len};
+    const char *decoded_name;
+    json_t *decoded = NULL;
+    assert(!snag_binary_legacy_decode(&record, &decoded_name, &decoded));
+    assert(!strcmp(decoded_name, name) && json_equal(data, decoded));
+    json_decref(decoded);
+    record.flags = SNAG_BINARY_RECORD_OPTIONAL;
+    assert(snag_binary_legacy_decode(&record, &decoded_name, &decoded) < 0);
+    record.flags = 0u;
+    record.version = 2u;
+    assert(snag_binary_legacy_decode(&record, &decoded_name, &decoded) < 0);
+    record.version = 1u;
+    --record.size;
+    assert(snag_binary_legacy_decode(&record, &decoded_name, &decoded) < 0);
+    assert(!json_object_set_new(data, "successor", json_string(ID)));
+    assert(snag_binary_legacy_encode(&bytes, name, data, &kind) < 0);
+    assert(!json_object_set_new(data, "successor", json_string(NEW_ID)));
+    assert(!json_object_set_new(data, "role", json_string("peer")));
+    assert(snag_binary_legacy_encode(&bytes, name, data, &kind) < 0);
+    assert(!json_object_set_new(data, "role", json_string("startup")));
+    assert(!snag_binary_legacy_encode(&bytes, name, data, &kind));
+    assert(!json_object_set_new(json_object_get(data, "cut"), "spare", json_integer(0)));
+    assert(snag_binary_legacy_encode(&bytes, name, data, &kind) < 0);
+    json_decref(data);
+    snag_buf_free(&bytes);
+}
+
 void
 test_store_binary_legacy(void)
 {
+    recovery_boundary();
     tool_result_text_sharing();
     samples_and_shapes();
     archive_variants();

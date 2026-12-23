@@ -4684,6 +4684,49 @@ decode_capacity_rejection(struct fields *fields, struct snag_binary_capacity_rej
     return capacity_rejection_valid(out);
 }
 
+static bool
+recovery_boundary_valid(const struct snag_binary_recovery_boundary *value)
+{
+    return (value->role == SNAG_BINARY_RECOVERY_LEAD ||
+            value->role == SNAG_BINARY_RECOVERY_STARTUP) &&
+        memcmp(value->predecessor, value->successor, sizeof(value->successor)) &&
+        value->cut_seq > 0u && value->cut_seq < INT64_MAX &&
+        value->cut_end > SNAG_BINARY_HEADER_SIZE && value->cut_end <= INT64_MAX;
+}
+
+static int
+encode_recovery_boundary(struct snag_buf *out, const struct snag_binary_recovery_boundary *value)
+{
+    if (!recovery_boundary_valid(value)) return invalid();
+    if (snag_buf_append(out, value->operation, sizeof(value->operation)) < 0 ||
+        snag_buf_append(out, value->session, sizeof(value->session)) < 0 ||
+        snag_buf_append(out, value->predecessor, sizeof(value->predecessor)) < 0 ||
+        snag_buf_append(out, value->successor, sizeof(value->successor)) < 0 ||
+        snag_buf_append(out, value->config_sha256, sizeof(value->config_sha256)) < 0 ||
+        write_uint(out, value->role, 1u) < 0 ||
+        write_uint(out, value->cut_seq, 8u) < 0 ||
+        write_uint(out, value->cut_end, 8u) < 0 ||
+        snag_buf_append(out, value->cut_sha256, sizeof(value->cut_sha256)) < 0) return -1;
+    return 0;
+}
+
+static bool
+decode_recovery_boundary(struct fields *fields, struct snag_binary_recovery_boundary *value)
+{
+    uint64_t role;
+    if (!read_id(fields, value->operation) ||
+        !read_id(fields, value->session) ||
+        !read_id(fields, value->predecessor) ||
+        !read_id(fields, value->successor) ||
+        !read_bytes(fields, value->config_sha256, sizeof(value->config_sha256)) ||
+        !read_uint(fields, 1u, &role) ||
+        !read_uint(fields, 8u, &value->cut_seq) ||
+        !read_uint(fields, 8u, &value->cut_end) ||
+        !read_bytes(fields, value->cut_sha256, sizeof(value->cut_sha256))) return false;
+    value->role = (enum snag_binary_recovery_role)role;
+    return recovery_boundary_valid(value);
+}
+
 static int
 encode_fields(struct snag_buf *out, const struct snag_binary_event *event)
 {
@@ -4760,6 +4803,9 @@ encode_fields(struct snag_buf *out, const struct snag_binary_event *event)
     }
     if (event->kind == SNAG_BINARY_CONTEXT_REBASED) {
         return encode_context_rebase(out, &event->data.context_rebased);
+    }
+    if (event->kind == SNAG_BINARY_CONTEXT_RECOVERY_BOUNDARY) {
+        return encode_recovery_boundary(out, &event->data.recovery_boundary);
     }
     if (event->kind == SNAG_BINARY_RESPONSE_CAPACITY_REJECTED) {
         return encode_capacity_rejection(out, &event->data.capacity_rejected);
@@ -4967,6 +5013,7 @@ static const struct {
     {SNAG_BINARY_COMPACTION_INTERRUPTED, "compaction_interrupted"},
     {SNAG_BINARY_COMPACTION_COMPLETED, "compaction_completed"},
     {SNAG_BINARY_CONTEXT_REBASED, "context_rebased"},
+    {SNAG_BINARY_CONTEXT_RECOVERY_BOUNDARY, "context_recovery_boundary"},
     {SNAG_BINARY_DOWNLOAD_QUEUED, "download_queued"},
     {SNAG_BINARY_DOWNLOAD_REMOVED, "download_removed"},
     {SNAG_BINARY_DOWNLOADS_CLEARED, "downloads_cleared"},
@@ -5013,7 +5060,7 @@ snag_binary_event_version(enum snag_binary_kind kind)
         kind == SNAG_BINARY_RULE_LOG || kind == SNAG_BINARY_RULE_TRANSFORM ||
         kind == SNAG_BINARY_AUDIO_USAGE || kind == SNAG_BINARY_VOICE_EVENT ||
         kind == SNAG_BINARY_VOICE_TRANSFER_RECORD || kind == SNAG_BINARY_VOICE_TRANSFER_SEALED ||
-        (kind >= SNAG_BINARY_COMPACTION_STARTED && kind <= SNAG_BINARY_CONTEXT_REBASED) ||
+        (kind >= SNAG_BINARY_COMPACTION_STARTED && kind <= SNAG_BINARY_CONTEXT_RECOVERY_BOUNDARY) ||
         (kind >= SNAG_BINARY_DOWNLOAD_QUEUED && kind <= SNAG_BINARY_DOWNLOADS_CLEARED) ||
         kind == SNAG_BINARY_RESPONSE_CAPACITY_REJECTED) {
         return 1u;
@@ -5128,6 +5175,9 @@ decode_fields(struct fields *fields, struct snag_binary_event *event)
     }
     if (event->kind == SNAG_BINARY_CONTEXT_REBASED) {
         return decode_context_rebase(fields, &event->data.context_rebased);
+    }
+    if (event->kind == SNAG_BINARY_CONTEXT_RECOVERY_BOUNDARY) {
+        return decode_recovery_boundary(fields, &event->data.recovery_boundary);
     }
     if (event->kind == SNAG_BINARY_RESPONSE_CAPACITY_REJECTED) {
         return decode_capacity_rejection(fields, &event->data.capacity_rejected);

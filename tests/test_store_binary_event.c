@@ -6123,6 +6123,7 @@ test_event_names(void)
         {211u, "irc_sleep_set"}, {212u, "irc_sleep_woke"},
         {213u, "irc_compact_configured"}, {214u, "irc_compacted"}, {215u, "irc_event_v2"},
         {225u, "compaction_interrupted"}, {226u, "compaction_completed"}, {227u, "context_rebased"},
+        {228u, "context_recovery_boundary"},
         {240u, "download_queued"}, {241u, "download_removed"}, {242u, "downloads_cleared"},
         {248u, "rule_log"}, {249u, "rule_transform"}, {256u, "audio_usage"}, {257u, "voice_event"},
         {264u, "voice_transfer_record"}, {265u, "voice_transfer_sealed"},
