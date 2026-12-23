@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Let an idle selectable gateway session prepare to stop after same-account
+  subscription renewal when its original protected history verifies.
+
 - Support whole-room reconnect with a compatible managed Team supervisor.
   The same sessions keep their drafts, goals and saved history.
 
