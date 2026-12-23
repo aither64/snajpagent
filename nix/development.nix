@@ -34,7 +34,8 @@ let
   });
   speech = import ./development-speech.nix { inherit pkgs source; };
   libraries = [
-    pkgs.jansson pkgs.libyaml pkgs.zlib pkgs.zstd pkgs.curl
+    pkgs.jansson pkgs.libyaml pkgs.zlib pkgs.zstd
+    (pkgs.curl.override { websocketSupport = true; })
     pkgs.ffmpeg-headless pkgs.poppler pkgs.libpng pkgs.libarchive pkgs.libxml2
     terminal voice.rtc voice.juice voice.tls voice.srtp voice.speex voice.opus pkgs.usrsctp
   ] ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.alsa-lib pkgs.libpulseaudio ];
