@@ -1143,6 +1143,9 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         self.terminate_fixture_owner(control_owner.fixture_pidfd)
         self.assertEqual(calls, [])
 
+        def tag_synthetic_login(path):
+            os.setxattr(path, "user.snajpagent.auth-revision", uuid.uuid4().hex.encode())
+
         directory = tempfile.TemporaryDirectory(prefix="snag-managed-subscription-")
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
@@ -1162,6 +1165,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             "expires_at_ms": int(time.time() * 1000) + 3600000,
         }))
         auth.chmod(0o600)
+        tag_synthetic_login(auth)
         config = f"""[agent]
 provider = gateway
 model = host-model
@@ -1231,6 +1235,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
                 refused_credential = refused_auth / "codex.chatgpt.json"
                 refused_credential.write_text(json.dumps(credential))
                 refused_credential.chmod(0o600)
+                tag_synthetic_login(refused_credential)
             refused_digest = hashlib.sha256(refused_text.encode()).hexdigest()
             refused_id = uuid.uuid4().hex
             refused_initial = hashlib.sha256((refused_id + hashlib.sha256(
@@ -1276,6 +1281,8 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             variant_credential = variant_auth / "codex.chatgpt.json"
             variant_credential.write_text(json.dumps(valid_credential))
             variant_credential.chmod(0o600)
+            if not ordinary:
+                tag_synthetic_login(variant_credential)
             if agents is not None:
                 (variant_root / "AGENTS.md").write_text(agents)
             if ordinary:
@@ -1584,7 +1591,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         self.wait_event(journal, "turn_failed", policy_failed["seq"])
         self.assertEqual(policy_failed["data"]["policy"], {
             "code": "provider_policy", "type": "policy",
-            "clarification_skipped": "policy_type",
+            "clarification_skipped": "terminal_policy",
         })
         policy_diagnostics = json.dumps(policy_failed)
         for value in (old_access, new_access, diagnostic_reason,
@@ -1674,10 +1681,17 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         self.stop_managed(instructions_owner)
 
         def retry_scenario(prompt, attempts, *, ordinary=False):
+            def retry_config(text):
+                text = text.replace("retry_auto = false", "retry_auto = true")
+                if not ordinary:
+                    # The selectable Gateway profile uses ordinary retry without fixed fallback.
+                    text = text.replace("fallback_model = codex/host-model/medium\n", "")
+                    text = text.replace("fallback_daybreak = true\n", "")
+                return text
+
             (_, _, _, retry_journal, retry_observer, retry_owner, retry_id) = launch_variant(
                 "snag-managed-retry-", "Synthetic Subscription Retry", prompt,
-                lambda text: text.replace("retry_auto = false", "retry_auto = true"),
-                ordinary=ordinary)
+                retry_config, ordinary=ordinary)
             retry_receipt = retry_owner.result(retry_owner.submit(prompt, request=retry_id))
             self.assertEqual(retry_receipt["status"], "committed")
             retry_failed = self.wait_event(retry_journal, "turn_failed")
@@ -1902,6 +1916,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         retention_credential = retention_auth / "codex.chatgpt.json"
         retention_credential.write_text(json.dumps(valid_credential))
         retention_credential.chmod(0o600)
+        tag_synthetic_login(retention_credential)
         retention_secrets = []
         for index in range(127):
             secret = retention_root / f"secret-{index:03d}"
