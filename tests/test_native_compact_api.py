@@ -447,20 +447,20 @@ def check_usage_limit_with_goal(binary, *, goal=True, exit_during_next_compactio
                 "quota reissued the compact request without backing off", len(server.requests))
             server.failure = 0
             child.until_after(b"Compacted", b"once", timeout=30)
+            # The terminal can render the answer before its recovered turn commits.
+            events = read_events(journal)
+            interrupted, = [e for e in events if e["type"] == "compaction_interrupted"]
+            assert interrupted["data"]["reason"] == "error"
+            turn_start = next(e for e in reversed(events)
+                              if e["seq"] < interrupted["seq"] and e["type"] == "turn_started")
+            turn_id = turn_start["data"]["turn_id"]
+            previous = sum(e["seq"] < interrupted["seq"] and e["type"] == "turn_completed"
+                           for e in events)
+            settled = wait_event_count(state, "turn_completed", previous + 1)
+            assert any(e["seq"] > interrupted["seq"] and e["type"] == "turn_completed" and
+                       e["data"]["turn_id"] == turn_id for e in settled), (
+                "compaction recovery did not complete its original turn", turn_id)
             if goal:
-                # Stop the next goal turn only after proving this one recovered.
-                events = read_events(journal)
-                interrupted, = [e for e in events if e["type"] == "compaction_interrupted"]
-                assert interrupted["data"]["reason"] == "error"
-                turn_start = next(e for e in reversed(events)
-                                  if e["seq"] < interrupted["seq"] and e["type"] == "turn_started")
-                turn_id = turn_start["data"]["turn_id"]
-                previous = sum(e["seq"] < interrupted["seq"] and e["type"] == "turn_completed"
-                               for e in events)
-                settled = wait_event_count(state, "turn_completed", previous + 1)
-                assert any(e["seq"] > interrupted["seq"] and e["type"] == "turn_completed" and
-                           e["data"]["turn_id"] == turn_id for e in settled), (
-                    "compaction recovery did not complete its original turn", turn_id)
                 if exit_during_next_compaction:
                     assert server.compact_entered.wait(5), "next goal did not start compaction before exit"
                 else:
@@ -502,7 +502,7 @@ def check_usage_limit_with_goal(binary, *, goal=True, exit_during_next_compactio
             else:
                 interrupted, = [e for e in events if e["type"] == "compaction_interrupted"]
                 recovered = next(e for e in events if e["seq"] > interrupted["seq"] and
-                                 e["type"] == "turn_completed")
+                                 e["type"] == "turn_completed" and e["data"]["turn_id"] == turn_id)
                 pending = [e for e in events if interrupted["seq"] <= e["seq"] <= recovered["seq"]]
                 assert any(e["type"] == "turn_recovery" for e in pending)
                 assert not any(e["type"] in ("goal_paused", "goal_blocked", "turn_failed")
