@@ -24,7 +24,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from store_history import READER, read_boundary, read_events
+from store_history import READER, journal_frames, read_boundary, read_events
 from test_provider_https import event
 from test_remote_terminal import RemoteProcess
 from test_session_view import BINARY, View, exact
@@ -2482,12 +2482,32 @@ base_url = https://chatgpt.com/backend-api/codex
         self.assertEqual((outcome["status"], outcome["event"]), ("committed", "turn_cancel_requested"))
         ended = self.wait_event(journal, "turn_interrupted", outcome["seq"])
         self.assertEqual((ended["data"]["origin"], ended["data"]["reason"]), ("user", "cancelled"))
-        end = read_boundary(journal)
         fresh = View(journal.parent)
         self.addCleanup(fresh.close)
-        self.wait_tail_state(fresh, end)
+        settled = fresh.until("state", lambda message: not message["state"]["active"] and
+                              message["state"]["seq"] > ended["seq"])["state"]
+        end = {key: settled[key] for key in ("seq", "end", "sha256")}
+        self.assertEqual(read_boundary(journal), end)
+
+        start, physical_end, batch = list(journal_frames(journal))[-1]
+        self.assertEqual((end["seq"], end["end"]), (ended["seq"] + 1, physical_end))
+        self.assertEqual(int.from_bytes(batch[16:20], "little"), 1)
+        self.assertEqual(int.from_bytes(batch[24:32], "little"), end["seq"])
+        record = int.from_bytes(batch[20:24], "little")
+        self.assertEqual(batch[record + 24:record + 28], b"\x02\x80\x04\x00")
+        size = int.from_bytes(batch[record:record + 8], "little")
+        proof = json.loads(batch[record + 32:record + size])
+        close = dict(seq=ended["seq"], end=start, sha256=batch[40:72].hex())
+        self.assertEqual(proof["close"], close)
+        self.assertEqual((proof["turn"], proof["outcome"], proof["instance"]),
+                         (tail["turn_id"], ended["type"], fresh.capabilities["instance"]))
+        self.assertNotEqual(end["sha256"], close["sha256"])
+
         expected = tail | {"phase": "interrupted", "end_seq": ended["seq"]}
-        self.assertEqual(self.live_tail(fresh, end)["tail"], expected)
+        reply = self.live_tail(fresh, end)
+        self.assertEqual(reply["status"], "ok")
+        self.assertEqual(reply["tail"], expected)
+        self.assertEqual(self.live_tail(fresh, close)["status"], "conflict")
         self.assertEqual(self.live_tail(fresh, disqualified)["status"], "conflict")
         self.assertEqual(owner.receipt(cancel_id), outcome)
         gates[2].set()

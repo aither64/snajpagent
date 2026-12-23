@@ -1686,6 +1686,11 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
     }
     json_decref(turn_data);
     if (!committed && turn_close && app->protected_turn.enabled) {
+        /* The adjacent v4 receipt advances the cut for the same interrupted prompt. */
+        bool interrupted_tail = turn_receipt && !app->peer_direct_tail &&
+            tail_event == DIRECT_TAIL_INTERRUPTED && app->direct_tail.input_seq &&
+            app->direct_tail.end_seq == seq &&
+            direct_tail_current(&app->direct_tail, &app->session);
         int projection = turn_receipt ?
             snag_session_append_public_turn(
                 &app->session, seq, app->ui.view_instance, turn_receipt) :
@@ -1699,6 +1704,9 @@ commit_event_with_request(struct app_state *app, const char *type, json_t *data,
                     error, error_size, "turn projection durability is uncertain");
             }
         } else {
+            if (interrupted_tail) {
+                app->direct_tail.bound = direct_tail_bound(&app->session);
+            }
             app->protected_turn.rich |= turn_receipt != NULL;
             protected_turn_next(app);
         }
