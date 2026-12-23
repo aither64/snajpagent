@@ -176,7 +176,8 @@ hosted_search_kind(enum snag_binary_kind kind)
 static bool
 legacy_kind(enum snag_binary_kind kind)
 {
-    return kind == SNAG_BINARY_PINNED_COMMANDS_UPDATED ||
+    return kind == SNAG_BINARY_CONTEXT_RECOVERY_BOUNDARY ||
+        kind == SNAG_BINARY_PINNED_COMMANDS_UPDATED ||
         kind == SNAG_BINARY_SKILLS_UPDATED || kind == SNAG_BINARY_WORK_CONTEXT_CHANGED ||
         hosted_search_kind(kind) ||
         metadata_kind(kind) || timer_kind(kind) ||
@@ -2296,6 +2297,29 @@ read_compact(const json_t *data, struct snag_binary_event *event, struct snag_bu
     return 0;
 }
 
+static const char *const recovery_roles[] = {NULL, "lead", "startup"};
+
+static int
+read_recovery_boundary(const json_t *data, struct snag_binary_recovery_boundary *value)
+{
+    const json_t *cut = json_object_get(data, "cut");
+    int role = read_name(data, "role", recovery_roles,
+        sizeof(recovery_roles) / sizeof(recovery_roles[0]));
+    if (!snag_json_exact_keys(data,
+            "operation session predecessor successor config_sha256 role cut") ||
+        !snag_json_exact_keys(cut, "seq end sha256") || role < 1 ||
+        read_id(data, "operation", value->operation) < 0 ||
+        read_id(data, "session", value->session) < 0 ||
+        read_id(data, "predecessor", value->predecessor) < 0 ||
+        read_id(data, "successor", value->successor) < 0 ||
+        read_digest(data, "config_sha256", value->config_sha256) < 0 ||
+        snag_json_integer_u64(cut, "seq", &value->cut_seq) < 0 ||
+        snag_json_integer_u64(cut, "end", &value->cut_end) < 0 ||
+        read_digest(cut, "sha256", value->cut_sha256) < 0) return invalid();
+    value->role = (enum snag_binary_recovery_role)role;
+    return 0;
+}
+
 int
 snag_binary_legacy_encode(struct snag_buf *out, const char *type, const json_t *data,
                           enum snag_binary_kind *kind)
@@ -2318,6 +2342,8 @@ snag_binary_legacy_encode(struct snag_buf *out, const char *type, const json_t *
         rc = snag_binary_rule_value_encode(&scratch, data);
         if (rc == 0) rc = snag_binary_rule_value_decode(scratch.data, scratch.len,
             &event.data.skills_updated);
+    } else if (event.kind == SNAG_BINARY_CONTEXT_RECOVERY_BOUNDARY) {
+        rc = read_recovery_boundary(data, &event.data.recovery_boundary);
     } else if (metadata_kind(event.kind)) rc = read_metadata(data, &event, &scratch);
     else if (timer_kind(event.kind)) rc = read_timer(data, &event);
     else if (goal_kind(event.kind)) rc = read_goal(data, &event);
@@ -3942,6 +3968,27 @@ put_compact(json_t *data, const struct snag_binary_event *event)
     return snag_json_set_new(data, "output", output);
 }
 
+static int
+put_recovery_boundary(json_t *data, const struct snag_binary_recovery_boundary *value)
+{
+    json_t *cut = json_pack("{s:I,s:I}", "seq", (json_int_t)value->cut_seq,
+        "end", (json_int_t)value->cut_end);
+    if (!cut) return -1;
+    if (put_digest(cut, "sha256", value->cut_sha256) < 0) {
+        json_decref(cut);
+        return -1;
+    }
+    if (snag_json_set_new(data, "cut", cut) < 0 ||
+        put_id(data, "operation", value->operation) < 0 ||
+        put_id(data, "session", value->session) < 0 ||
+        put_id(data, "predecessor", value->predecessor) < 0 ||
+        put_id(data, "successor", value->successor) < 0 ||
+        put_digest(data, "config_sha256", value->config_sha256) < 0 ||
+        snag_json_set_new(data, "role", json_string(recovery_roles[value->role])) < 0)
+        return -1;
+    return 0;
+}
+
 int
 snag_binary_legacy_decode(const struct snag_binary_record *record, const char **type,
                           json_t **data)
@@ -3975,7 +4022,9 @@ snag_binary_legacy_decode(const struct snag_binary_record *record, const char **
         errno = ENOMEM;
         return -1;
     }
-    if (metadata_kind(event.kind)) rc = put_metadata(result, &event);
+    if (event.kind == SNAG_BINARY_CONTEXT_RECOVERY_BOUNDARY) {
+        rc = put_recovery_boundary(result, &event.data.recovery_boundary);
+    } else if (metadata_kind(event.kind)) rc = put_metadata(result, &event);
     else if (timer_kind(event.kind)) rc = put_timer(result, &event);
     else if (goal_kind(event.kind)) rc = put_goal(result, &event);
     else if (control_kind(event.kind)) rc = put_control(result, &event);

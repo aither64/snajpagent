@@ -95,6 +95,7 @@ enum snag_binary_kind {
     SNAG_BINARY_COMPACTION_INTERRUPTED = 225,
     SNAG_BINARY_COMPACTION_COMPLETED = 226,
     SNAG_BINARY_CONTEXT_REBASED = 227,
+    SNAG_BINARY_CONTEXT_RECOVERY_BOUNDARY = 228,
     SNAG_BINARY_DOWNLOAD_QUEUED = 240,
     SNAG_BINARY_DOWNLOAD_REMOVED = 241,
     SNAG_BINARY_DOWNLOADS_CLEARED = 242,
@@ -933,9 +934,22 @@ struct snag_binary_irc_admission {
     struct snag_binary_record input;
 };
 
+enum snag_binary_recovery_role {
+    SNAG_BINARY_RECOVERY_LEAD = 1,
+    SNAG_BINARY_RECOVERY_STARTUP = 2
+};
+
+struct snag_binary_recovery_boundary {
+    unsigned char operation[16], session[16], predecessor[16], successor[16];
+    unsigned char config_sha256[32], cut_sha256[32];
+    uint64_t cut_seq, cut_end;
+    enum snag_binary_recovery_role role;
+};
+
 struct snag_binary_event {
     enum snag_binary_kind kind;
     union {
+        struct snag_binary_recovery_boundary recovery_boundary;
         struct {
             uint16_t source_format; /* Legacy semantic revision 2/3/4, separate from framing. */
             enum snag_binary_protocol protocol;
