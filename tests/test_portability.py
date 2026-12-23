@@ -165,8 +165,10 @@ class PortabilityTests(unittest.TestCase):
                 environment.pop(name, None)
             for target in ('check', 'tests'):
                 with self.subTest(target=target):
-                    result = subprocess.run(['make', '-f', '-', target], input=fixture,
-                        cwd=root, env=environment, capture_output=True, text=True, timeout=30)
+                    result = subprocess.run(
+                        ['make', '--no-print-directory', '-f', '-', target],
+                        input=fixture, cwd=root, env=environment, capture_output=True,
+                        text=True, timeout=30)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout.strip(), str(physical))
 
