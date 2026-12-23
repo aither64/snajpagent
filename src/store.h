@@ -297,6 +297,8 @@ struct snag_session {
     /* Events at or below this durable recovery boundary are available through
      * read_session_history but never re-enter automatic provider context. */
     uint64_t context_rebase_seq;
+    /* Set only by strict native reduction of a negotiated idle boundary. */
+    uint64_t context_recovery_seq;
     char context_rebase_turn_id[SNAG_ID_HEX_LEN + 1u];
     bool context_rebase_has_new_results;
     /* Set while replaying a format-2 journal (the workspace-era schema): such

@@ -369,6 +369,8 @@ snag_context_capture_event(void *opaque, const struct snag_session *state, uint6
     struct snag_context_capture *cache = opaque;
     if (!cache || !state || !type || !json_is_object(data))
         return snag_fail(error, error_size, EINVAL, "invalid provider capture event");
+    if (state->context_recovery_seq)
+        return snag_fail(error, error_size, ENOTSUP, "managed recovery context requires admission");
     if (seq > INT64_MAX || state->last_time_ms > INT64_MAX) {
         return snag_fail(error, error_size, EOVERFLOW,
             "provider capture position exceeds its JSON projection domain");

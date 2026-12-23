@@ -5889,9 +5889,175 @@ test_skill_checkpoint(struct snag_store *store, const char *cwd)
     snag_session_close(&session);
 }
 
+#ifdef __linux__
+static void
+recovery_fixture_turn(struct snag_session *session, const char *turn, const char *response)
+{
+    const char *prompt = "Disposable Startup prompt.";
+    json_t *paths = checked_json(json_array());
+    commit_data(session, "input_received", input_data(prompt, false, paths));
+    commit_data(session, "turn_started",
+        direct_turn_data(session->cwd, prompt, turn, (int)session->turn_count + 1,
+            false, paths));
+    json_decref(paths);
+    json_t *started = response_data();
+    assert(!json_object_set_new(started, "turn_id", json_string(turn)));
+    assert(!json_object_set_new(started, "response_id", json_string(response)));
+    commit_data(session, "response_started", started);
+
+    struct snag_response_graph graph = {0};
+    assert(!snag_response_graph_add_public(&graph, SNAG_ITEM_ASSISTANT,
+        SNAG_PHASE_FINAL_ANSWER, "fixture-final", "Disposable Startup answer."));
+    commit_data(session, "response_completed", json_pack(
+        "{s:s,s:s,s:i,s:s,s:s,s:O,s:{s:i,s:i,s:i,s:i}}", "turn_id", turn,
+        "response_id", response, "cycle", 1, "status", "completed",
+        "provider_response_id", "fixture", "items", graph.items, "usage",
+        "input_tokens", 17, "output_tokens", 7, "reasoning_tokens", 3, "total_tokens", 24));
+    snag_response_graph_free(&graph);
+    commit_data(session, "turn_completed", json_pack("{s:s,s:s,s:s}", "turn_id", turn,
+        "final_item_id", session->final_item_id, "final_response_id", session->final_response_id));
+}
+
+static int
+recovery_fixture_attempt(struct snag_store *store, const struct snag_managed_resume_cut *cut,
+    const json_t *data, const json_t *startup, struct snag_journal_cursor *boundary)
+{
+    char error[256];
+    return snag_store_write_recovery_boundary(store, cut, data, startup, boundary,
+        error, sizeof(error));
+}
+
+static void
+test_startup_recovery_boundary(struct snag_store *store, const char *cwd, bool occupied,
+    int index_failure)
+{
+    struct snag_session owner;
+    snag_session_init(&owner);
+    char error[256];
+    assert(!snag_session_create(store, &owner, cwd, "default", "fixture", "default",
+        error, sizeof(error)));
+    struct snag_journal_cursor creation;
+    assert(!snag_session_history_cursor_before(&owner, 2u, &creation, error, sizeof(error)));
+    json_t *startup = checked_json(json_pack("{s:i,s:I,s:s,s:s}", "seq", 1,
+        "end", (json_int_t)creation.offset, "sha256", creation.prev_sha256,
+        "context_sha256", ZERO_HASH));
+    recovery_fixture_turn(&owner, GOAL_ID, OTHER_ID);
+    if (occupied) recovery_fixture_turn(&owner, OTHER_ID, GOAL_ID);
+
+    snag_file_info directory, lock, journal;
+    assert(!snag_fstat(owner.dir_fd, &directory) && !snag_fstat(owner.lock_fd, &lock) &&
+        !snag_fstat(owner.log_fd, &journal));
+    struct snag_managed_resume_cut cut = {
+        .directory_dev = (uint64_t)directory.st_dev, .directory_ino = (uint64_t)directory.st_ino,
+        .lock_dev = (uint64_t)lock.st_dev, .lock_ino = (uint64_t)lock.st_ino,
+        .journal_dev = (uint64_t)journal.st_dev, .journal_ino = (uint64_t)journal.st_ino,
+        .seq = owner.next_seq - 1u, .end = (uint64_t)owner.log_end,
+    };
+    memcpy(cut.sha256, owner.prev_sha256, sizeof(cut.sha256));
+    char id[sizeof(owner.id)];
+    memcpy(id, owner.id, sizeof(id));
+    json_t *event = checked_json(json_pack("{s:s,s:s,s:s,s:s,s:s,s:s,s:{s:I,s:I,s:s}}",
+        "session", id, "role", "startup", "operation", GOAL_ID,
+        "predecessor", GOAL_ID, "successor", OTHER_ID, "config_sha256", ZERO_HASH, "cut",
+        "seq", (json_int_t)cut.seq, "end", (json_int_t)cut.end, "sha256", cut.sha256));
+    struct snag_journal_cursor boundary;
+    assert(recovery_fixture_attempt(store, &cut, event, startup, &boundary) < 0);
+    unsigned char *prefix = malloc(cut.end);
+    assert(prefix && snag_pread(owner.log_fd, prefix, cut.end, 0) == (ssize_t)cut.end);
+    snag_session_close(&owner);
+    assert(recovery_fixture_attempt(store, &cut, event, startup, &boundary) < 0);
+    int directory_fd = snag_open_read_security_at(store->sessions_fd, id, true);
+    assert(directory_fd >= 0);
+    assert(!snag_link_at(directory_fd, "lock", directory_fd, SNAG_RECOVERY_LOCK_NAME));
+#if defined(__linux__) && defined(__x86_64__)
+    void fixture_recovery_index_failure(int fd, int failure);
+    if (index_failure) {
+        int index = snag_open_read_security_at(directory_fd, "history.idx", false);
+        assert(index >= 0);
+        fixture_recovery_index_failure(index, index_failure);
+        boundary.next_seq = 0u;
+        assert(recovery_fixture_attempt(store, &cut, event, startup, &boundary) < 0);
+        assert(!boundary.next_seq);
+        fixture_recovery_index_failure(index, 0);
+        assert(!close(index));
+        assert(!snag_lstat_at(directory_fd, "journal.bin", &journal));
+        assert(journal.st_size > (int64_t)cut.end);
+        if (index_failure == 1) {
+            snag_file_info after;
+            assert(recovery_fixture_attempt(store, &cut, event, startup, &boundary) < 0);
+            assert(!boundary.next_seq);
+            assert(!snag_lstat_at(directory_fd, "journal.bin", &after));
+            assert(snag_file_unchanged(&journal, &after));
+            assert(!close(directory_fd));
+            free(prefix);
+            json_decref(event);
+            json_decref(startup);
+            return;
+        }
+    }
+#else
+    (void)index_failure;
+#endif
+    assert(!close(directory_fd));
+
+    json_t *wrong = checked_json(json_deep_copy(startup));
+    assert(!json_object_set_new(wrong, "end", json_integer(creation.offset + 1)));
+    assert(recovery_fixture_attempt(store, &cut, event, wrong, &boundary) < 0);
+    json_decref(wrong);
+    assert(!recovery_fixture_attempt(store, &cut, event, startup, &boundary));
+    assert(boundary.next_seq == cut.seq + 2u && boundary.offset > (int64_t)cut.end);
+    struct snag_journal_cursor repeat;
+    assert(!recovery_fixture_attempt(store, &cut, event, startup, &repeat) &&
+        repeat.next_seq == boundary.next_seq && repeat.offset == boundary.offset &&
+        !strcmp(repeat.prev_sha256, boundary.prev_sha256));
+
+    snag_session_init(&owner);
+    assert(snag_session_open(store, &owner, id, error, sizeof(error)) < 0);
+    snag_session_close(&owner);
+    assert(!snag_store_open_recovery_files(store, &owner, id, &cut, error, sizeof(error)));
+    struct snag_session passive;
+    snag_session_init(&passive);
+    assert(!snag_session_locate(store, &passive, id, NULL, NULL, error, sizeof(error)));
+    assert(snag_session_is_live(store, &passive));
+    assert(snag_session_is_live(store, &passive));
+    /* Even with locked access, the predecessor checkpoint cannot restore context. */
+    assert(snag_store_load_binary_session(&owner, SNAG_TAIL_TRUNCATE, error, sizeof(error)) < 0 &&
+        errno == ENOTSUP);
+    unsigned char *preserved = malloc(cut.end);
+    assert(preserved && snag_pread(owner.log_fd, preserved, cut.end, 0) == (ssize_t)cut.end &&
+        !memcmp(prefix, preserved, cut.end));
+    assert(!snag_fstat(owner.log_fd, &journal) && journal.st_size == boundary.offset);
+    snag_session_close(&owner);
+    assert(!snag_session_is_live(store, &passive));
+    snag_session_close(&passive);
+    free(prefix);
+    free(preserved);
+    json_decref(event);
+    json_decref(startup);
+}
+
+#endif /* __linux__ */
+
+void
+test_store_recovery_boundary(struct snag_store *store, const char *cwd)
+{
+#ifdef __linux__
+    test_startup_recovery_boundary(store, cwd, false, 0);
+    test_startup_recovery_boundary(store, cwd, true, 0);
+#if defined(__linux__) && defined(__x86_64__)
+    test_startup_recovery_boundary(store, cwd, false, 1);
+    test_startup_recovery_boundary(store, cwd, true, 3);
+#endif
+#else
+    (void)store;
+    (void)cwd;
+#endif
+}
+
 void
 test_store_binary_replay(struct snag_store *store, const char *cwd)
 {
+    test_store_recovery_boundary(store, cwd);
     test_host_snapshot_references(store, cwd);
     test_host_literal_candidates();
     test_work_context_checkpoint(store, cwd);

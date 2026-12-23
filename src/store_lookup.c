@@ -11,10 +11,14 @@
 #include "turn.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/wait.h>
+#endif
 
 struct resolved_session {
     char id[SNAG_ID_HEX_LEN + 1u];
@@ -207,9 +211,114 @@ snag_session_open(struct snag_store *store, struct snag_session *session, const 
     return open_full_id(store, session, target.id, error, error_size);
 }
 
+#ifdef __linux__
+static bool
+recovery_lock_inode(const snag_file_info *lock)
+{
+    return S_ISREG(lock->st_mode) && lock->st_uid == getuid() &&
+        !(lock->st_mode & 077u) && lock->st_nlink == 2u && !lock->st_size;
+}
+
+static int
+recovery_lock_names(int directory, const snag_file_info *lock)
+{
+    snag_file_info original, guard;
+    if (!recovery_lock_inode(lock) ||
+        snag_lstat_at(directory, "lock", &original) < 0 ||
+        snag_lstat_at(directory, SNAG_RECOVERY_LOCK_NAME, &guard) < 0 ||
+        !snag_file_unchanged(lock, &original) || !snag_file_unchanged(lock, &guard))
+        return snag_errno(ESTALE);
+    return 0;
+}
+
+static int
+open_recovery_lock(int directory, int flags, const struct snag_managed_resume_cut *cut)
+{
+    snag_file_info lock;
+    if (snag_lstat_at(directory, "lock", &lock) < 0 ||
+        recovery_lock_names(directory, &lock) < 0 ||
+        (cut && ((uint64_t)lock.st_dev != cut->lock_dev || (uint64_t)lock.st_ino != cut->lock_ino)))
+        return snag_errno(ESTALE);
+    int fd = openat(directory, "lock", flags | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return -1;
+    snag_file_info opened;
+    if (snag_fstat(fd, &opened) < 0 || !snag_file_unchanged(&lock, &opened) ||
+        recovery_lock_names(directory, &opened) < 0) {
+        (void)close(fd);
+        return snag_errno(ESTALE);
+    }
+    return fd;
+}
+
+static bool
+recovery_lock_is_live(int directory)
+{
+    /* A second descriptor closed in the owner process would release its
+     * POSIX lock. Probe from a child, which does not inherit record locks. */
+    pid_t child = fork();
+    if (child < 0) return false;
+    if (!child) {
+        int fd = open_recovery_lock(directory, O_RDONLY, NULL);
+        struct flock writer = {.l_type = F_RDLCK, .l_whence = SEEK_SET};
+        bool live = fd >= 0 && fcntl(fd, F_GETLK, &writer) == 0 && writer.l_type == F_WRLCK;
+        _exit(live ? 0 : 1);
+    }
+    int status;
+    pid_t joined;
+    do {
+        joined = waitpid(child, &status, 0);
+    } while (joined < 0 && errno == EINTR);
+    return joined == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static int
+open_recovery_files(struct snag_session *session, const struct snag_managed_resume_cut *cut)
+{
+    session->lock_fd = open_recovery_lock(session->dir_fd, O_RDWR, cut);
+    if (session->lock_fd < 0 || snag_lock_file(session->lock_fd, false) < 0) return -1;
+    session->log_fd = snag_open_private_append_at(session->dir_fd, "journal.bin", false);
+    if (session->log_fd < 0) return -1;
+    session->log_end = snag_seek(session->log_fd, 0, SEEK_END);
+    return session->log_end < 0 ? -1 : 0;
+}
+
 int
-snag_session_open_managed_resume(struct snag_store *store, struct snag_session *session,
-    const char *id, const struct snag_managed_resume_cut *cut, char *error, size_t error_size)
+snag_store_recheck_recovery_files(const struct snag_store *store,
+    const struct snag_session *session, const struct snag_managed_resume_cut *cut)
+{
+    snag_file_info directory, lock, journal, name;
+    if (snag_fstat(session->dir_fd, &directory) < 0 ||
+        snag_lstat_at(store->sessions_fd, session->id, &name) < 0 ||
+        !snag_file_unchanged(&directory, &name) ||
+        (uint64_t)directory.st_dev != cut->directory_dev ||
+        (uint64_t)directory.st_ino != cut->directory_ino ||
+        snag_fstat(session->lock_fd, &lock) < 0 ||
+        (uint64_t)lock.st_dev != cut->lock_dev || (uint64_t)lock.st_ino != cut->lock_ino ||
+        recovery_lock_names(session->dir_fd, &lock) < 0 ||
+        snag_fstat(session->log_fd, &journal) < 0 || journal.st_nlink != 1u ||
+        snag_lstat_at(session->dir_fd, "journal.bin", &name) < 0 ||
+        !snag_file_unchanged(&journal, &name) ||
+        (uint64_t)journal.st_dev != cut->journal_dev ||
+        (uint64_t)journal.st_ino != cut->journal_ino)
+        return snag_errno(ESTALE);
+    return 0;
+}
+#else
+int
+snag_store_recheck_recovery_files(const struct snag_store *store,
+    const struct snag_session *session, const struct snag_managed_resume_cut *cut)
+{
+    (void)store;
+    (void)session;
+    (void)cut;
+    return snag_errno(ENOTSUP);
+}
+#endif /* __linux__ */
+
+static int
+open_managed_files(struct snag_store *store, struct snag_session *session,
+    const char *id, const struct snag_managed_resume_cut *cut, bool recovery,
+    char *error, size_t error_size)
 {
     snag_file_info directory, lock, journal;
     if (!cut || !id || strlen(id) != SNAG_ID_HEX_LEN ||
@@ -221,12 +330,37 @@ snag_session_open_managed_resume(struct snag_store *store, struct snag_session *
         (uint64_t)directory.st_dev != cut->directory_dev ||
         (uint64_t)directory.st_ino != cut->directory_ino)
         return snag_fail(error, error_size, ESTALE, "managed resume directory changed");
+    if (recovery) {
+#ifdef __linux__
+        if (!open_recovery_files(session, cut) &&
+            !snag_store_recheck_recovery_files(store, session, cut)) return 0;
+        return snag_fail(error, error_size, errno, "managed recovery files changed or busy");
+#else
+        return snag_fail(error, error_size, ENOTSUP, "managed recovery lock unavailable");
+#endif
+    }
     if (snag_store_open_session_files_strict(session, error, error_size) < 0 ||
         snag_fstat(session->lock_fd, &lock) < 0 || snag_fstat(session->log_fd, &journal) < 0 ||
         (uint64_t)lock.st_dev != cut->lock_dev || (uint64_t)lock.st_ino != cut->lock_ino ||
         (uint64_t)journal.st_dev != cut->journal_dev ||
         (uint64_t)journal.st_ino != cut->journal_ino)
         return snag_fail(error, error_size, ESTALE, "managed resume files changed");
+    return 0;
+}
+
+int
+snag_store_open_recovery_files(struct snag_store *store, struct snag_session *session,
+    const char *id, const struct snag_managed_resume_cut *cut, char *error, size_t error_size)
+{
+    return open_managed_files(store, session, id, cut, true, error, error_size);
+}
+
+int
+snag_session_open_managed_resume(struct snag_store *store, struct snag_session *session,
+    const char *id, const struct snag_managed_resume_cut *cut, char *error, size_t error_size)
+{
+    if (open_managed_files(store, session, id, cut, false, error, error_size) < 0)
+        return -1;
     if (snag_store_load_binary_session(session, SNAG_TAIL_REJECT, error, error_size) < 0)
         return -1;
     if (session->next_seq != cut->seq + 1u || session->log_end < 0 ||
@@ -389,6 +523,11 @@ snag_session_is_live(const struct snag_store *store, const struct snag_session *
     if (snag_store_lock_session_names(store, &names, NULL, 0u) < 0) return false;
 #else
     (void)store;
+#endif
+#ifdef __linux__
+    snag_file_info lock;
+    if (!snag_lstat_at(session->dir_fd, "lock", &lock) && recovery_lock_inode(&lock))
+        return recovery_lock_is_live(session->dir_fd);
 #endif
     fd = snag_create_private_at(session->dir_fd, "lock", false);
     live = fd >= 0 && snag_lock_file(fd, false) < 0 && (errno == EAGAIN || errno == EACCES);

@@ -4149,8 +4149,8 @@ unsupported_and_null(void)
     snag_buf_free(&bytes);
 }
 
-static void
-recovery_boundary(void)
+void
+test_store_binary_recovery_codec(void)
 {
     struct snag_buf bytes = {.max = SNAG_MAX_EVENT_LINE};
     const char *name = "context_recovery_boundary";
@@ -4193,7 +4193,7 @@ recovery_boundary(void)
 void
 test_store_binary_legacy(void)
 {
-    recovery_boundary();
+    test_store_binary_recovery_codec();
     tool_result_text_sharing();
     samples_and_shapes();
     archive_variants();
