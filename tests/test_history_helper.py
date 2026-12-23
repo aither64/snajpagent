@@ -509,6 +509,109 @@ class HelperTests(unittest.TestCase):
                     self.assertEqual(refused.get("rows"), [])
                     self.assertEqual({name: (directory / name).read_bytes() for name in files}, files)
 
+    @unittest.skipUnless(os.environ.get("SNAG_TEST_STREAMED_INTERVAL_FIXTURES"),
+                         "requires multi-slice released interval codec fixtures")
+    def test_streamed_interval_keeps_complete_chain_through_older(self):
+        fixture = Path(os.environ["SNAG_TEST_STREAMED_INTERVAL_FIXTURES"])
+        cases = json.loads((fixture / "cases.json").read_bytes())
+        self.assertEqual({case["role"] for case in cases}, {"lead", "startup"})
+
+        def compact(value):
+            return json.dumps(value, separators=(",", ":")).encode() + b"\n"
+
+        for case in cases:
+            with self.subTest(role=case["role"]):
+                session = case["session"]
+                state = self.root / case["role"] / "state"
+                directory = state / "sessions" / session
+                directory.mkdir(mode=0o700, parents=True)
+                state.chmod(0o700)
+                directory.parent.chmod(0o700)
+                files = {}
+                for name in ("journal.bin", "history.idx"):
+                    path = directory / name
+                    files[path] = (fixture / case["role"] / name).read_bytes()
+                    path.write_bytes(files[path])
+                    path.chmod(0o600)
+                identify = ProtectedHistoryTests.file_identity
+                request = dict(case["request"], directory=identify(directory),
+                               journal=identify(directory / "journal.bin"))
+                interval = dict(request["interval"])
+                prior = interval.pop("prior")
+                prior = [dict(instance=row["instance"], through={
+                    key: row["through"][key] for key in ("seq", "end", "sha256")})
+                    for row in prior]
+
+                def read(*frames):
+                    result = subprocess.run(self.command("protected", session, state), cwd=self.root,
+                        env={"HOME": str(self.root)}, input=b"".join(map(compact, frames)),
+                        capture_output=True, timeout=15)
+                    self.assertEqual(result.returncode, 0)
+                    ready, *replies = map(json.loads, result.stdout.splitlines())
+                    self.assertEqual(ready, dict(type="protected_ready", session=session))
+                    return replies
+
+                length_for = lambda count: len(compact(dict(request, before=request["through"],
+                                                            interval=dict(interval, prior=prior[:count]))))
+                fitting = max(count for count in range(len(prior)) if length_for(count) <= 4096)
+                self.assertGreater(fitting, 2)
+                self.assertGreater(length_for(fitting + 1), 4096)
+                last_v2 = dict(request, interval=dict(interval, prior=prior[:fitting]))
+                v2_pages = read(*[last_v2] * 4)
+                self.assertEqual(v2_pages[0]["type"], "protected_progress")
+                v2_newest = v2_pages[-1]
+                self.assertEqual(v2_newest["type"], "protected_interval_page")
+                self.assertTrue(v2_newest["more"])
+
+                def streamed(chain):
+                    sha = hashlib.sha256(b"".join(map(compact, chain))).hexdigest()
+                    return dict(request, interval=dict(interval, version=3,
+                                                       prior_count=len(chain), prior_sha256=sha))
+
+                for chain in (prior[:fitting + 1], prior):
+                    header = streamed(chain)
+                    older = dict(header, before=v2_newest["next_before"])
+                    replies = read(header, *chain, *[header] * 4, older)
+                    self.assertEqual(replies[0], dict(type="protected_interval_prior_ready",
+                                                      session=session, request=header))
+                    self.assertEqual(replies[1:len(chain) + 1], [
+                        dict(type="protected_interval_prior_ack", session=session, index=i)
+                        for i in range(1, len(chain) + 1)])
+                    pages = replies[len(chain) + 1:]
+                    self.assertEqual(pages[0]["type"], "protected_progress")
+                    self.assertEqual(pages[0]["rows"], [])
+                    self.assertEqual(pages[0]["request"], header)
+                    self.assertEqual([len(page["rows"]) for page in pages[-2:]], [100, 2])
+                    self.assertEqual([page["request"] for page in pages[-2:]], [header, older])
+                    self.assertEqual(pages[-2]["rows"], v2_newest["rows"])
+                    issuer_order = [proof["instance"] for page in reversed(pages[-2:])
+                                    for proof in page["proofs"]]
+                    self.assertEqual(issuer_order, case["owners"])
+                    for page in pages[-2:]:
+                        self.assertEqual(page["type"], "protected_interval_page")
+                        self.assertIs(page["gap"], True)
+                        self.assertEqual(page["page_watermark"], request["watermark"])
+                        self.assertTrue(all(proof["start"] > interval["boundary"]["seq"]
+                                            for proof in page["proofs"]))
+
+                header = streamed(prior)
+                ready = read(header, *prior[:-1])
+                self.assertEqual(ready[-1], dict(type="error", code="invalid"))
+                swapped = [prior[0], prior[2], prior[1], *prior[3:]]
+                crossed = [dict(prior[0], instance="c" * 32), *prior[1:]]
+                duplicate = [prior[0], prior[0], *prior[2:]]
+                bad_digest = dict(header, interval=dict(header["interval"], prior_sha256="0" * 64))
+                for rejected in (read(header, *swapped), read(bad_digest, *prior),
+                                 read(streamed(duplicate), *duplicate),
+                                 read(header, *prior, last_v2),
+                                 read(header, *prior, dict(header, before=1))):
+                    self.assertEqual(rejected[-1], dict(type="error", code="invalid"))
+                    self.assertFalse(any(reply.get("rows") for reply in rejected))
+                forged = read(streamed(crossed), *crossed, streamed(crossed))
+                self.assertEqual(forged[-1].get("type"), "coverage_hold")
+                self.assertEqual(forged[-1].get("rows"), [])
+                self.assertEqual({path: path.read_bytes() for path in files}, files)
+
     def finish_helper(self, child):
         try:
             child.stdin.close()

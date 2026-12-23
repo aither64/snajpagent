@@ -539,6 +539,22 @@ idle transfers and must match exactly. A new cut or chain requires a new
 request and cursor scope. The caller retains independent live custody or
 stopped writer exclusion and admits each earlier transfer separately.
 
+When the full version 2 request cannot fit its frame at the largest valid
+Older position, use version 3 on a dedicated pinned helper. In the same
+interval header replace `prior` with `prior_count` and `prior_sha256`.
+The digest covers the complete oldest-first sequence of compact
+`{"instance":"…","through":{"seq":…,"end":…,"sha256":"…"}}` lines including
+each LF. Start with the Newest header and wait for an exact echo in
+`protected_interval_prior_ready`. Send one issuer line at a time and
+require `protected_interval_prior_ack` with the corresponding one-based
+`index` and session before sending the next. Each line including LF fits
+256 bytes. The last acknowledgement requires the full count and digest.
+Send the same Newest header again to start the physical scan. Progress
+and Older use the established header on the same helper, with only
+`before` changing for Older. A partial or refused sequence supplies no
+page or continuation. The helper still verifies every physical cut and
+each publisher still checks the exact active scope and pin.
+
 Read original material only on a separately authorized surface at its original
 proved cut. Interval pages carry no snapshot, Goal field, or whole-prefix
 coverage. Keep the recovered journal away from unaware writable open and repair
