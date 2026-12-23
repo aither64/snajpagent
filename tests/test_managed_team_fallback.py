@@ -1353,6 +1353,8 @@ operator_nick = operator_{name}
             self.assertEqual(view.result(view.submit("hold after RUN"))["status"], "rejected")
             changed = dict(args, boundary={**args["boundary"], "sha256": "0" * 64})
             self.recovery_release(view, journal, changed, "rejected")
+            if lasting and owner is lead:
+                self.assert_snapshot_ready(owner, "busy")
             draft = view.draft()
             view.replace_draft(draft["revision"], "Retained fixture draft")
             before = view.draft()
@@ -1374,6 +1376,7 @@ operator_nick = operator_{name}
         view = lead[0]
         prompt = "Explicit fresh context request."
         if lasting:
+            self.assert_recovery_send_ready(lead)
             self.check_recovery_turn(lead, prompt, old_lead[6])
             self.assertNotIn("fixture-opaque-summary", json.dumps(self.server.calls[calls:]))
         else:
@@ -1449,6 +1452,8 @@ operator_nick = operator_{name}
                 self.assertEqual(prepared["status"], "prepared", (side, prepared))
                 self.assertTrue(prepared["direct_covered"], prepared)
                 self.assertEqual(prepared["watermark"], bound)
+                if side == HOST:
+                    self.assert_snapshot_ready(owner, "unavailable")
                 if side == CLIENT:
                     self.assertEqual(prepared["startup"], view.states[-1]["startup"])
                     role = "peer:{end}:{sha256}:{context_sha256}".format(**prepared["startup"])
@@ -1500,6 +1505,10 @@ operator_nick = operator_{name}
                 self.assertIn("irc_room_reconnect_v1", current.capabilities["features"])
                 self.assertNotIn("update_resume_v1", current.capabilities["features"])
                 self.assertEqual(current.states[-1]["context_recovery_v1"]["status"], "held")
+                if side == HOST:
+                    self.assert_snapshot_ready(reopened, "busy")
+                else:
+                    self.assertNotIn("snapshot_ready", current.capabilities["features"])
                 new_witness = json.loads(journal.with_name(
                     f"managed-cold-recovery-v1.{new_instance}.json").read_bytes())
                 self.assertEqual(new_witness, {**witness, "instance": new_instance, "startup": bound})
@@ -1557,6 +1566,8 @@ operator_nick = operator_{name}
                             state = observer.until("state")["state"]
                             self.assertEqual(state["context_recovery_v1"]["status"], "joining")
                         self.assertEqual((reply["status"], reply["seq"]), ("rejected", 0))
+                        if side == HOST:
+                            self.assert_snapshot_ready(owner, "busy")
                         self.assertTrue(all(state["context_recovery_v1"]["status"] != "released"
                                             for state in view.states))
                 self.assertEqual(len(self.server.calls), calls)
@@ -1570,7 +1581,32 @@ operator_nick = operator_{name}
                 prompt = f"Later context {round_number} seat {side}."
                 previous = "Explicit fresh Startup work." if side == CLIENT else (
                     "fixture-opaque-summary")
+                if side == HOST:
+                    self.assert_recovery_send_ready(owner)
                 self.check_recovery_turn(owner, prompt, old_lead[6], previous)
+
+        self.server.timer_steps = [{"delay_ms": 60000, "text": "Retained fixture timer"}, None]
+        view, journal, *_ = lead
+        request = view.direct_request("Schedule the fixture timer.", read_boundary(journal))
+        view.send(**request)
+        receipt = view.result(request["id"])
+        self.assertEqual(receipt["status"], "committed", receipt)
+        self.idle_after_terminal(view, journal, receipt)
+        self.assertTrue(any(event["type"] == "timer_scheduled" and event["seq"] > receipt["seq"]
+                            for event in read_events(journal)))
+        self.assert_snapshot_ready(lead, "busy")
+
+    def assert_recovery_send_ready(self, owner):
+        view, *_ = owner
+        self.assertNotIn("update_drain_v1", view.capabilities["features"])
+        self.assertNotIn("update_goal_pause_v1", view.capabilities["features"])
+        state = view.states[-1]
+        self.assertGreater(state["goal_set_revision"], 0)
+        self.assert_snapshot_ready(owner, "conflict", goal_set_revision=state["goal_set_revision"])
+        self.assert_snapshot_ready(owner)
+        self.assert_snapshot_ready(owner, "conflict", instance="0" * 32)
+        stale = state["context_recovery_v1"]["boundary"]
+        self.assert_snapshot_ready(owner, "conflict", watermark=stale)
 
     def check_recovery_turn(self, owner, prompt, pre_boundary, previous=None):
         view, journal, *_ = owner

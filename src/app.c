@@ -11566,7 +11566,7 @@ static bool
 snapshot_ready_covered(const struct app_state *app)
 {
     return app->protected_turn.enabled && !app->managed_subscription_protection_failed &&
-        app->protected_turn.covered_turns == app->session.turn_count;
+        app->protected_turn.covered_turns == protected_interval_turns(app);
 }
 
 static bool
@@ -11797,6 +11797,14 @@ snapshot_ready_refusal(struct app_state *app)
         (!snapshot_ready_covered(app) || app->protected_turn.turn.compact[0] ||
             !prepare_shutdown_binary_settled(session)))
         return "unavailable";
+#if defined(__linux__)
+    snag_file_info config;
+    if (ui->context_recovery &&
+        (!managed_cold_files(session, (snag_file_info[3]){0}) ||
+            snag_lstat(app->config->source_path, &config) < 0 ||
+            !snag_file_unchanged(&app->update_resume_config, &config)))
+        return "unavailable";
+#endif
     if (strcmp(snag_json_string(request, "session"), session->id) ||
         strcmp(snag_json_string(request, "instance"), ui->view_instance) ||
         (uint64_t)json_integer_value(json_object_get(bound, "seq")) != session->next_seq - 1u ||
@@ -15420,6 +15428,11 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     app.ui.room_reconnect_access = app.ui.native && app.managed_irc_v2 &&
         app.managed_team_fallback && !app.managed_direct && !managed->fork &&
         (recovery_room || (!cli->resume && (app.managed_fixed_primary_selection || managed->peer)));
+    /* The released Full lead can prove a passive post-B cut for Send.
+     * Held and joining owners still refuse it, and gain no Update access. */
+    if (app.ui.room_reconnect_access && recovery_room && app.managed_fixed_primary_selection &&
+        !app.ui.managed_peer_startup && !app.session.fork && snapshot_ready_covered(&app))
+        app.ui.snapshot_ready_access = true;
 #endif
     app.peer_direct_tail = app.managed_irc_v2 && app.ui.managed_peer_startup &&
         app.managed_team_fallback && !app.managed_direct && !app.managed_primary_selection &&
