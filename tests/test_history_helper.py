@@ -279,6 +279,84 @@ class HelperTests(unittest.TestCase):
         return [str(BINARY), "--internal-history-v1", str(dotdir or self.dotdir),
                 session or self.session, mode]
 
+    def test_recovery_interval_requires_an_actual_boundary(self):
+        bound = self.bound
+        self.assertGreater(bound["seq"], 2)
+        identify = ProtectedHistoryTests.file_identity
+        interval = {"version": 1, "operation": "1" * 32, "predecessor": "2" * 32,
+                    "config_sha256": "3" * 64, "boundary": bound}
+        request = dict(watermark=bound, through=bound["seq"], before=0, turns=1,
+                       instance="4" * 32, initial=dict(seq=2, id="5" * 32),
+                       directory=identify(self.directory), journal=identify(self.journal),
+                       interval=interval)
+        invalid = (
+            dict(request, interval=dict(interval, version=2)),
+            dict(request, interval=dict(interval, extra=True)),
+            dict(request, interval=dict(interval, predecessor=request["instance"])),
+            dict(request, interval=dict(interval, config_sha256="A" * 64)),
+            dict(request, startup={}),
+            dict(request, before=bound["seq"] - 1),
+            dict(request, through=bound["seq"] - 1),
+            dict(request, live=1),
+            dict(request, snapshot=3),
+        )
+        duplicate = json.dumps(request).replace('"version": 1', '"version": 1, "version": 1')
+        frames = [json.dumps(frame) for frame in invalid] + [duplicate, json.dumps(request)]
+        inventory = self.file_inventory()
+        check = subprocess.run(
+            self.command("protected"), cwd=self.root, env={"HOME": str(self.root)},
+            input="\n".join(frames) + "\n", text=True, capture_output=True, timeout=15)
+        self.assertEqual(check.returncode, 0)
+        ready, *replies = map(json.loads, check.stdout.splitlines())
+        self.assertEqual(ready, {"type": "protected_ready", "session": self.session})
+        self.assertEqual(replies[:-1], [dict(type="error", code="invalid")] * (len(invalid) + 1))
+        self.assertEqual(replies[-1]["type"], "coverage_hold")
+        self.assertEqual(replies[-1]["rows"], [])
+        self.assertEqual(self.file_inventory(), inventory)
+
+    @unittest.skipUnless(os.environ.get("SNAG_TEST_RECOVERY_INTERVAL_FIXTURES"),
+                         "requires the paired recovery codec fixture")
+    def test_recovery_interval_requires_the_predecessors_closed_lead_receipt(self):
+        fixture = Path(os.environ["SNAG_TEST_RECOVERY_INTERVAL_FIXTURES"])
+        cases = json.loads((fixture / "cases.json").read_bytes())
+        self.assertEqual({case["case"] for case in cases}, {
+            "exact", "crossed-instance", "crossed-close", "intervening-record"})
+        for case in cases:
+            with self.subTest(case=case["case"]):
+                state = self.root / case["case"] / "state"
+                session = case["session"]
+                directory = state / "sessions" / session
+                directory.mkdir(mode=0o700, parents=True)
+                state.chmod(0o700)
+                directory.parent.chmod(0o700)
+                original = fixture / case["case"] / "state" / "sessions" / session
+                names = ("journal.bin", "history.idx")
+                contents = [(original / name).read_bytes() for name in names]
+                for name, content in zip(names, contents):
+                    path = directory / name
+                    path.write_bytes(content)
+                    path.chmod(0o600)
+                identify = ProtectedHistoryTests.file_identity
+                bound = case["interval"]["boundary"]
+                request = dict(turns=1, instance=case["instance"], initial=case["origin"],
+                               watermark=bound, through=bound["seq"], before=0,
+                               directory=identify(directory), journal=identify(directory / names[0]),
+                               interval=case["interval"])
+                result = subprocess.run(self.command("protected", session, state), cwd=self.root,
+                    env={"HOME": str(self.root)}, input=json.dumps(request) + "\n",
+                    text=True, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 0)
+                ready, reply = map(json.loads, result.stdout.splitlines())
+                self.assertEqual(ready, dict(type="protected_ready", session=session))
+                if case["case"] == "exact":
+                    self.assertEqual(reply, dict(type="protected_interval_page", session=session,
+                        request=request, page_watermark=bound, rows=[], proofs=[], gap=True,
+                        next_before=0, more=False))
+                else:
+                    self.assertEqual(reply.get("type"), "coverage_hold")
+                    self.assertEqual(reply.get("rows"), [])
+                self.assertEqual([(directory / name).read_bytes() for name in names], contents)
+
     def finish_helper(self, child):
         try:
             child.stdin.close()
