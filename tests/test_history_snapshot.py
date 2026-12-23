@@ -42,6 +42,13 @@ def private_digest(annotation):
     return digest("\0".join([str(annotation["visible_bytes"]), *annotation["literals"], ""]))
 
 
+def dated_pair_rows(journal, proof, rows):
+    events = {event["seq"]: event for event in read_events(journal)}
+    positions = proof["input"]["seq"], proof["terminal"]["seq"]
+    return [dict(row, timestamp=history.event_timestamp(events[seq]))
+            for row, seq in zip(rows, positions, strict=True)]
+
+
 @unittest.skipUnless(sys.platform == "linux", "private managed startup requires Linux")
 class SnapshotTests(unittest.TestCase):
     managed_new_frontend = history.ProtectedHistoryTests.managed_new_frontend
@@ -471,7 +478,8 @@ exact_token_count = false
         self.assertEqual(direct_page["type"], "protected_direct_page")
         self.assertEqual(pairs_page["type"], "protected_pairs_page")
         self.assertEqual(direct_page["rows"], rows)
-        self.assertEqual(pairs_page["rows"], rows)
+        self.assertEqual(pairs_page["rows"],
+                         dated_pair_rows(self.journal, pairs_page["proofs"][0], rows))
 
         receipt = proof["receipt"]
         bound = self.scope["watermark"]
@@ -870,12 +878,14 @@ exact_token_count = false
         self.assertEqual(page["type"], "protected_pairs_page", page.get("reason"))
         self.assertEqual(page["rows"][:2], seed_page["rows"])
         self.assertEqual(page["proofs"][:1], seed_page["proofs"])
-        self.assertEqual(page["rows"][2:], [
+        follow_rows = [
             {"id": f"event/{result['seq']}/input_received", "role": "user",
              "text": follow_prompt},
             {"id": page["proofs"][1]["response"] + "/0", "role": "assistant",
              "text": follow_answer},
-        ])
+        ]
+        self.assertEqual(page["rows"][2:],
+                         dated_pair_rows(journal, page["proofs"][1], follow_rows))
         self.assertFalse(page["more"])
         self.assertEqual(page["next_before"], 0)
         self.assertEqual(len(self.provider.requests), 2)
