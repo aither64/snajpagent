@@ -525,7 +525,7 @@ private_answer(struct app_state *app, struct app_irc_job *job)
     json_t *result = json_pack("{s:s}", "model_text", text);
     if (result && !snag_secret_set_merge(&job->secrets, &job->transport_secrets, NULL, 0u) &&
         !snag_secret_result(&job->secrets, result, NULL, 0u) &&
-        private_available(app, &job->reply, job->endpoint)) {
+        !snag_app_room_work_held(app) && private_available(app, &job->reply, job->endpoint)) {
         text = snag_json_string(result, "model_text");
         if (snag_text_valid(text, 1u, SNAG_IRC_TEXT_MAX))
             (void)snag_irc_query_send(app->irc, &job->reply, SNAG_IRC_NOTICE, text, false,
@@ -547,7 +547,8 @@ snag_app_irc_private_service(struct app_state *app, const struct snag_provider_c
         app->session.response_open || app->pager || app->input_closed || snag_ui_leaving(&app->ui))
         return;
     struct snag_buf *pending = &app->irc_private_pending;
-    if (!pending->len || !snag_ui_update_admit(&app->ui)) return;
+    if (!pending->len || snag_app_room_work_held(app) || !snag_ui_update_admit(&app->ui))
+        return;
     const struct private_source *sources = (const struct private_source *)pending->data;
     size_t count = 1u;
     while (count < pending->len / sizeof(*sources) && count < PRIVATE_BATCH_MAX) {
@@ -587,7 +588,8 @@ snag_app_irc_summary_start(struct app_state *app, const struct snag_context_proj
     uint64_t count = projection->irc_count;
     const char *extra = snag_json_string(s->strings, "irc_compact_instruction");
 
-    if (!snag_app_model_enabled(app) || app->irc_summary || !s->irc_compact_updates ||
+    if (!snag_app_model_enabled(app) || snag_app_room_work_held(app) ||
+        app->irc_summary || !s->irc_compact_updates ||
         s->active_read_only ||
         count < s->irc_compact_count || count - s->irc_compact_count < s->irc_compact_updates ||
         count <= app->irc_summary_attempt_count) return;

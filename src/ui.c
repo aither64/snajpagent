@@ -2122,7 +2122,8 @@ apply_session(struct snag_ui_display *display, const struct snag_ui_command *com
             command->data.listen.snapshot_ready, command->data.listen.goal_policy,
             command->data.listen.queue_access, command->data.listen.update_resume,
             command->data.listen.update_drain ? view_update_drain : NULL,
-            command->data.listen.update_goal_pause, command->data.listen.update_goal_resume};
+            command->data.listen.update_goal_pause, command->data.listen.update_goal_resume,
+            command->data.listen.room_reconnect};
         display->view =
             display->direct
                 ? snag_view_server_direct(display->direct_channel, session->id, callbacks)
@@ -3952,7 +3953,8 @@ snag_ui_session_listen(struct snag_ui *ui, const struct snag_session *session)
             ui->goal_access, ui->direct_tail_access, prepare_shutdown, snapshot_ready, irc_read,
             goal_policy, ui->queue_access, irc_contact, ui->update_resume.operation != NULL,
             ui->update_drain_access, ui->update_goal_pause_access,
-            ui->update_goal_pause_access && ui->update_resume.operation}});
+            ui->update_goal_pause_access && ui->update_resume.operation,
+            ui->room_reconnect_access}});
     if (!rc) {
         ui->view_listening = SNAJPAGENT_VM && session != NULL;
         ui->view_goal_directory = ui->view_listening && goal_directory;

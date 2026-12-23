@@ -172,6 +172,8 @@ snag_app_irc_conversation_send(struct app_state *app,
     const struct snag_irc_conversation_target *target, enum snag_irc_event_kind kind,
     const char *text, bool action, struct snag_buf *report, char *error, size_t error_size)
 {
+    if (snag_app_room_work_held(app))
+        return snag_fail(error, error_size, EBUSY, "room is held");
     if (target->identity != SNAG_IRC_OPERATOR)
         return snag_fail(error, error_size, EACCES,
             "Viewing the model's chat; open your own conversation to reply");

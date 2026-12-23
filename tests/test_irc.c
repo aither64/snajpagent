@@ -3581,6 +3581,121 @@ test_managed_v2_fanout(bool stale_release)
 }
 
 static void
+room_test_command(struct snag_irc_custody *custody, struct snag_irc *host,
+    const struct snag_config *config, int control, struct snag_irc_custody_record request,
+    int latch, unsigned char reply, bool idle, bool ready)
+{
+    size_t count = latch >= 0 ? 1u : 0u;
+    custody_test_send(control, &request, count ? &latch : NULL, count);
+    int rc = snag_irc_custody_service_contact(custody, host, config, "/fixture", idle, ready, false,
+        request.operation == SNAG_IRC_ROOM_RUN ? ready : idle);
+    if (!reply) {
+        assert(rc < 0);
+        custody_test_empty(control, true);
+        return;
+    }
+    assert(rc == 1);
+    struct snag_irc_custody_record actual = custody_test_reply(control, getpid());
+    request.operation = reply;
+    assert(!memcmp(&request, &actual, sizeof(actual)));
+}
+
+static void
+test_managed_whole_room(void)
+{
+    size_t before = test_socket_count();
+    int control[2u], peers[2u], passcred = 1;
+    char path[] = "/tmp/snag-irc-lock-XXXXXX";
+    int lock = mkstemp(path);
+    assert(lock >= 0 && unlink(path) == 0 && snag_lock_file(lock, false) == 0);
+    assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, control) == 0);
+    for (size_t i = 0u; i < 2u; ++i) {
+        assert(setsockopt(control[i], SOL_SOCKET, SO_PASSCRED, &passcred, sizeof(passcred)) == 0);
+    }
+    struct snag_config config;
+    init_server_config(&config, 1u);
+    struct capture capture = {0};
+    struct snag_irc *host = open_managed(&config, &capture);
+    struct snag_irc_custody *custody = NULL;
+    assert(snag_irc_custody_open_version(
+        &custody, control[1], lock, custody_session, custody_instance,
+        SNAG_IRC_CUSTODY_VERSION_2) == 0);
+    assert(custody_test_reply(control[0], getpid()).operation == SNAG_IRC_CUSTODY_REGISTER);
+    snag_irc_custody_enable_room_reconnect(custody);
+
+    struct snag_irc_event original = {0};
+    /* This owner never consumed PREPARE for the supervisor's third epoch. */
+    const uint64_t epochs[] = {1u, 2u, 4u};
+    for (size_t i = 0u; i < sizeof(epochs) / sizeof(*epochs); ++i) {
+        uint64_t epoch = epochs[i];
+        int latch[2u];
+        assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, latch) == 0);
+        struct snag_irc_custody_record command = custody_test_record(SNAG_IRC_STREAM_HOST, epoch);
+        command.version = SNAG_IRC_CUSTODY_VERSION_2;
+        command.streams[0] = custody_test_identity(latch[1]);
+        command.operation = SNAG_IRC_ROOM_PREPARE;
+        room_test_command(custody, host, &config, control[0], command, latch[1],
+            SNAG_IRC_ROOM_PREPARE_BUSY, false, false);
+        room_test_command(custody, host, &config, control[0], command, latch[1],
+            SNAG_IRC_ROOM_PREPARED, true, true);
+        assert(close(latch[1]) == 0);
+        assert(snag_irc_custody_room_held(custody));
+
+        char wire[8192u];
+        if (epoch != 2u) {
+            attach_v2_test_pair(custody, host, &config, control[0], epoch, peers);
+            register_peer(host, peers[0], "first", true, wire, sizeof(wire));
+            if (epoch == 4u) assert(!strstr(wire, "original room marker"));
+            register_peer(host, peers[1], "operator_first", false, wire, sizeof(wire));
+            command.operation = SNAG_IRC_ROOM_RUN;
+            room_test_command(custody, host, &config, control[0], command, -1,
+                SNAG_IRC_ROOM_RUN_BUSY, true, false);
+            room_test_command(custody, host, &config, control[0], command, -1,
+                SNAG_IRC_ROOM_RUNNING, true, true);
+            assert(snag_irc_custody_room_held(custody));
+            assert(!snag_irc_custody_run_current(custody, host));
+            const unsigned char enable = 1u;
+            assert(send(latch[0], &enable, sizeof(enable), 0) == 1);
+            assert(snag_irc_custody_live(custody, host));
+            assert(snag_irc_custody_run_current(custody, host));
+            send_text(peers[0], "PRIVMSG #lab :original room marker\r\n");
+            wait_wire(host, peers[1], wire, sizeof(wire), "original room marker");
+            if (epoch == 1u) original = capture.last_message;
+            if (epoch == 4u) assert(strcmp(original.stream, capture.last_message.stream));
+        }
+
+        /* The host still has a core and the enable byte remains queued. */
+        assert(shutdown(latch[0], SHUT_RDWR) == 0);
+        assert(snag_irc_custody_room_held(custody));
+        assert(!snag_irc_custody_live(custody, host));
+        if (epoch != 2u) assert(snag_irc_custody_attached(custody, host));
+        command.operation = SNAG_IRC_ROOM_HOLD;
+        room_test_command(custody, host, &config, control[0], command, -1,
+            SNAG_IRC_ROOM_HELD, false, false);
+        command.operation = SNAG_IRC_ROOM_RELEASE;
+        room_test_command(custody, host, &config, control[0], command, -1,
+            SNAG_IRC_ROOM_RELEASE_BUSY, false, false);
+        room_test_command(custody, host, &config, control[0], command, -1,
+            SNAG_IRC_ROOM_RELEASED, true, false);
+        assert(snag_irc_custody_room_held(custody));
+        assert(!snag_irc_custody_attached(custody, host));
+        if (epoch != 2u) assert(close(peers[0]) == 0 && close(peers[1]) == 0);
+        assert(close(latch[0]) == 0);
+
+        if (epoch == 4u) {
+            command.operation = SNAG_IRC_ROOM_RUN;
+            room_test_command(custody, host, &config, control[0], command, -1, 0u, true, true);
+        }
+    }
+
+    assert(close(control[0]) == 0 && close(lock) == 0);
+    snag_irc_close(host);
+    snag_irc_custody_free_after_unlock(custody);
+    snag_config_free(&config);
+    assert(test_socket_count() == before);
+}
+
+static void
 test_managed_irc(const char *stream_endpoint)
 {
     struct snag_config host_config, client_config;
@@ -3990,6 +4105,12 @@ main(int argc, char **argv)
         return 0;
     }
 #ifdef __linux__
+    if (argc == 2 && !strcmp(argv[1], "--managed-whole-room")) {
+        test_managed_whole_room();
+        snag_network_free();
+        puts("test_irc managed whole Room: ok");
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--managed-v2")) {
         test_managed_v2_fanout(false);
         test_managed_v2_fanout(true);
@@ -4019,6 +4140,7 @@ main(int argc, char **argv)
     test_managed_control_priority();
     test_managed_v2_fanout(false);
     test_managed_v2_fanout(true);
+    test_managed_whole_room();
     test_managed_irc(managed_endpoint);
     test_managed_irc_rejection();
     test_managed_irc_host_roles();

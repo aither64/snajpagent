@@ -577,6 +577,17 @@ snag_app_model_enabled(const struct app_state *app)
     return strcmp(app->session.default_model, "none") != 0;
 }
 
+bool
+snag_app_room_work_held(const struct app_state *app)
+{
+#if defined(__linux__) && SNAJPAGENT_VM
+    return snag_irc_custody_room_held(app->irc_custody);
+#else
+    (void)app;
+    return false;
+#endif
+}
+
 static const struct snag_provider_config *
 next_provider(const struct app_state *app)
 {
@@ -5019,6 +5030,12 @@ send_operator_routed(
 {
     char error[256] = {0};
     int rc;
+    if (snag_app_room_work_held(app)) {
+        if (app->ui.view_request[0])
+            return snag_ui_view_result(&app->ui, app->ui.view_request, "rejected", 0u,
+                "room is held");
+        return terminal_composer_input(&app->ui) ? snag_ui_restore_input(&app->ui, line) : 0;
+    }
     bool show = app->ui.input_route.count > 1u;
     uint32_t destination;
     size_t body;
@@ -6267,7 +6284,8 @@ exact_turn_input(struct app_state *app, enum snag_term_action action, const char
         refusal = "cancellation would pause an active goal";
     else if (app->session.cancel_requested)
         refusal = "target turn is already being cancelled";
-    else if (!cancel && (app->session.policy_stopped || !snag_app_model_enabled(app)))
+    else if (!cancel && (app->session.policy_stopped || !snag_app_model_enabled(app) ||
+                 snag_app_room_work_held(app)))
         refusal = "target turn cannot accept steering";
     if (refusal) return snag_ui_view_result(&app->ui, id, "rejected", 0u, refusal);
 
@@ -6303,6 +6321,30 @@ snag_app_update_resume_held(const struct app_state *app)
     return app->ui.update_resume.operation && !app->ui.update_resume.released;
 }
 
+static bool
+room_input_exempt(enum snag_term_action action)
+{
+    switch (action) {
+    case SNAG_TERM_NONE:
+    case SNAG_TERM_VIEW:
+    case SNAG_TERM_EXIT:
+    case SNAG_TERM_CANCEL:
+    case SNAG_TERM_INTERRUPT:
+    case SNAG_TERM_CANCEL_TURN:
+    case SNAG_TERM_PAUSE_ACTIVE_GOALS:
+    case SNAG_TERM_GOAL_FIELD:
+    case SNAG_TERM_GOAL_POLICY:
+    case SNAG_TERM_QUEUE_READ:
+    case SNAG_TERM_DICTATE_CANCEL:
+    case SNAG_TERM_UPDATE_INTERRUPT:
+    case SNAG_TERM_SNAPSHOT_READY:
+    case SNAG_TERM_PREPARE_SHUTDOWN:
+        return true;
+    default:
+        return false;
+    }
+}
+
 /* Local UI commands can finish in the worker without a submitted command line. */
 static int
 poll_input(struct app_state *app, int timeout_ms, enum snag_term_action *action, char **line,
@@ -6310,6 +6352,18 @@ poll_input(struct app_state *app, int timeout_ms, enum snag_term_action *action,
 {
     int rc = idle_loop ? snag_ui_poll_owner(&app->ui, timeout_ms, action, line) :
         snag_ui_poll(&app->ui, timeout_ms, action, line);
+    if (rc >= 0 && !room_input_exempt(*action) && snag_app_room_work_held(app)) {
+        int held = app->ui.view_request[0] ?
+            snag_ui_view_result(&app->ui, app->ui.view_request, "rejected", 0u,
+                "room is held") : 0;
+        if (!held && *line && (*action == SNAG_TERM_SUBMIT || *action == SNAG_TERM_QUEUE) &&
+            terminal_composer_input(&app->ui))
+            held = snag_ui_restore_input(&app->ui, *line);
+        free(*line);
+        *line = NULL;
+        *action = SNAG_TERM_NONE;
+        return held < 0 ? -1 : 0;
+    }
     char error[256] = {0};
     if (rc >= 0 && *action != SNAG_TERM_SUBMIT_DIRECT && *action != SNAG_TERM_GOAL_REPLACE &&
         *action != SNAG_TERM_GOAL_POLICY && *action != SNAG_TERM_GOAL_MUTATE &&
@@ -10678,7 +10732,8 @@ run_queued_chain(struct app_state *app)
 {
     while (
         !app->input_closed && app->session.queue_armed && app->session.pending_queue_count != 0u) {
-        if (atomic_load(&pending_shutdown_signal) || !snag_ui_update_admit(&app->ui)) return 0;
+        if (atomic_load(&pending_shutdown_signal) || snag_app_room_work_held(app) ||
+            !snag_ui_update_admit(&app->ui)) return 0;
         const struct snag_queued_turn *queued = &app->session.pending_queue[0];
         int turn_rc = run_tracked_turn(
             app, queued->text, queued, false, queued->read_only, queued->content, false);
@@ -10696,7 +10751,7 @@ static bool
 timer_due(const struct app_state *app)
 {
     return app && !app->automatic_work_held && !app->interrupt_requested &&
-           !snag_ui_update_draining(&app->ui) &&
+           !snag_ui_update_draining(&app->ui) && !snag_app_room_work_held(app) &&
            !snag_app_goal_policy_pending(app) && snag_app_model_enabled(app) &&
            app->session.timer_id[0] &&
            app->session.timer_due_ms &&
@@ -10723,6 +10778,10 @@ run_due_timer(struct app_state *app)
         json_decref(input);
         return 3;
     }
+    if (snag_app_room_work_held(app)) {
+        json_decref(input);
+        return 0;
+    }
     /* Admission and consume/rearm share one durable event. Recovery sees either
      * the armed timer or its accepted input, never an unrecorded wakeup gap. */
     if (commit_input(app, "input_received", input, NULL, error, sizeof(error)) < 0) {
@@ -10746,7 +10805,7 @@ idle_poll_timeout(const struct app_state *app)
     if (json_array_size(app->session.download_queue) && (timeout < 0 || timeout > 250))
         timeout = 250;
     if (!app->automatic_work_held && !app->interrupt_requested &&
-        !snag_ui_update_draining(&app->ui) &&
+        !snag_ui_update_draining(&app->ui) && !snag_app_room_work_held(app) &&
         !snag_app_goal_policy_pending(app) &&
         snag_app_model_enabled(app) && app->session.timer_id[0] && app->session.timer_due_ms) {
         uint64_t now = snag_time_ms();
@@ -10765,7 +10824,7 @@ run_ready_chains(struct app_state *app)
     for (;;) {
         int turn_rc;
 
-        if (atomic_load(&pending_shutdown_signal)) return 0;
+        if (atomic_load(&pending_shutdown_signal) || snag_app_room_work_held(app)) return 0;
         if (app->input_closed || snag_ui_leaving(&app->ui)) {
             app->goal_armed = false;
             return 0;
@@ -11090,24 +11149,32 @@ snag_app_hold_work(struct app_state *app)
 }
 
 static bool
-owner_idle(const struct app_state *app, bool allow_automatic_hold)
+owner_idle_except(const struct app_state *app, bool allow_automatic_hold,
+    bool defer_armed_work, bool allow_initial_input)
 {
     const struct snag_session *session = &app->session;
     enum snag_goal_status goal = snag_goals_status(session);
-    return !session->active_turn && !session->pending_input &&
+    return !session->active_turn && (!session->pending_input || allow_initial_input) &&
         !session->pending_log && !session->snapshot_read_only &&
         !session->append_rollback_pending &&
         (!app->automatic_work_held || allow_automatic_hold) &&
         !app->input_closed && !snag_ui_leaving(&app->ui) &&
         !session->pending_controls && !app->control_requested && !app->applying_controls &&
         !app->provider_active && !app->pager && !app->tool_waiting && !app->transfer &&
-        !(session->queue_armed && session->pending_queue_count) &&
-        !(app->goal_armed && goal == SNAG_GOAL_ACTIVE && !session->last_turn_failed &&
-            !session->pending_queue_count && !app->interrupt_requested) &&
-        !(session->timer_id[0] && session->timer_due_ms &&
-            snag_time_ms() >= session->timer_due_ms && !app->interrupt_requested) &&
+        (defer_armed_work ||
+            (!(session->queue_armed && session->pending_queue_count) &&
+                !(app->goal_armed && goal == SNAG_GOAL_ACTIVE && !session->last_turn_failed &&
+                    !session->pending_queue_count && !app->interrupt_requested) &&
+                !(session->timer_id[0] && session->timer_due_ms &&
+                    snag_time_ms() >= session->timer_due_ms && !app->interrupt_requested))) &&
         !app->irc_urgent.len && !snag_app_irc_private_busy(app) &&
         !(app->irc_background.len && goal != SNAG_GOAL_PAUSED && goal != SNAG_GOAL_BLOCKED);
+}
+
+static bool
+owner_idle(const struct app_state *app, bool allow_automatic_hold)
+{
+    return owner_idle_except(app, allow_automatic_hold, false, false);
 }
 
 #if defined(__linux__) && SNAJPAGENT_VM
@@ -11130,6 +11197,11 @@ service_managed_irc(void *opaque, bool idle)
     if (snag_irc_custody_fd(custody) < 0) return 0;
 
     bool previously_attached = app->networked;
+    bool previously_held = snag_app_room_work_held(app);
+    if (previously_held && !app->room_hold_observed) {
+        snag_app_irc_fence(app);
+        app->room_hold_observed = true;
+    }
     if (!app->managed_irc_v2 && previously_attached && !snag_irc_custody_live(custody, app->irc))
         snag_app_irc_fence(app);
     bool startup_ready = idle && app->managed_startup_held && !app->managed_initial_sha256 &&
@@ -11151,15 +11223,36 @@ service_managed_irc(void *opaque, bool idle)
         !app->automatic_work_held && !app->shutdown_prepared && !app->input_closed &&
         !atomic_load(&pending_shutdown_signal) && !snag_ui_leaving(&app->ui) &&
         !snag_app_goal_policy_pending(app) && snag_app_model_enabled(app);
+    /* A paired hold freezes scheduler work without clearing its durable state.
+     * The unissued, committed startup seed is the only permitted pending input. */
+    bool startup_seed = (startup_ready || app->managed_startup_dispatch) &&
+        app->initial_input.sequence &&
+        app->initial_input.sequence == app->managed_original_input_sequence &&
+        !app->initial_input.turn[0];
+    bool room_idle = idle && (startup_ready || previously_held) &&
+        !app->managed_initial_sha256 &&
+        !app->shutdown_prepared && !app->session.cancel_requested && !app->interrupt_requested &&
+        !snag_ui_interrupt_pending(&app->ui) && !atomic_load(&pending_shutdown_signal) &&
+        !snag_app_goal_policy_pending(app) && !app->managed_subscription_protection_failed &&
+        !snag_app_update_resume_held(app) && !snag_ui_update_draining(&app->ui) &&
+        !app->irc_summary && !app->irc_background.len &&
+        owner_idle_except(app, false, previously_held, startup_seed);
     int rc = snag_irc_custody_service_contact(custody, app->irc, app->config, app->session.cwd,
-        startup_ready || settled, startup_ready, contact_ready);
+        startup_ready || settled, startup_ready, contact_ready, room_idle);
     if (rc < 0 && snag_irc_custody_fd(custody) >= 0) retire_managed_irc(app);
     app->ui.irc_control_fd = snag_irc_custody_fd(custody);
+    bool room_held = snag_app_room_work_held(app);
+    bool room_opened = app->room_hold_observed && !room_held;
+    if (room_held && !app->room_hold_observed) snag_app_irc_fence(app);
+    app->room_hold_observed = room_held;
+    if (room_opened && !app->managed_startup_held && !app->managed_startup_dispatch)
+        app->room_scheduler_ready = true;
     app->networked = app->managed_irc_v2 ? snag_irc_custody_attached(custody, app->irc) :
         snag_irc_custody_live(custody, app->irc);
     if (previously_attached && !app->networked) {
         snag_app_irc_fence(app);
-        if (app->managed_irc_v2 && app->ui.goal_policy.phase != SNAG_GOAL_POLICY_ABSENT) {
+        if (app->managed_irc_v2 && !snag_irc_custody_room_selected(custody) &&
+            app->ui.goal_policy.phase != SNAG_GOAL_POLICY_ABSENT) {
             app->goal_armed = false;
             app->managed_scoped_goal_arm = false;
             app->managed_goal_generation = 0u;
@@ -11177,7 +11270,7 @@ service_managed_irc(void *opaque, bool idle)
         app->managed_startup_dispatch = first_submit;
         return 1;
     }
-    if (previously_attached == app->networked) return 0;
+    if (previously_attached == app->networked) return room_opened;
     if (snag_app_sync_destinations(app) < 0 || set_input_prompt(app, app->ui.active) < 0)
         return -1;
     return 1;
@@ -11936,7 +12029,7 @@ direct_input_refusal(struct app_state *app, bool submit_origin)
     const char *hash = snag_json_string(bound, "sha256");
     const char *protected_revision =
         snag_json_string(request, "protected_direct_revision");
-    if (!ui->submit_direct || app->managed_initial_sha256 ||
+    if (!ui->submit_direct || app->managed_initial_sha256 || snag_app_room_work_held(app) ||
         snag_ui_update_draining(ui) || snag_app_goal_policy_pending(app) ||
         !snag_app_model_enabled(app))
         return "direct submission unavailable";
@@ -12980,8 +13073,8 @@ interactive_loop(struct app_state *app, const char *initial)
             if (rc == 3 || rc == 6) goto operation_failed;
         }
         if (app->managed_startup_dispatch && app->session.pending_input &&
-            !app->automatic_work_held && !app->interrupt_requested &&
-            !app->session.cancel_requested &&
+            !snag_app_room_work_held(app) && !app->automatic_work_held &&
+            !app->interrupt_requested && !app->session.cancel_requested &&
             !snag_ui_interrupt_pending(&app->ui) && !snag_ui_leaving(&app->ui) &&
             !snag_app_goal_policy_pending(app) && !app->session.policy_stopped) {
             /* A successful RUN has already authorized this committed user input. */
@@ -12995,6 +13088,11 @@ interactive_loop(struct app_state *app, const char *initial)
             }
             continue;
         }
+        if (app->room_scheduler_ready) {
+            app->room_scheduler_ready = false;
+            rc = run_ready_chains(app);
+            if (rc == 3 || rc == 6) goto operation_failed;
+        }
         if (!app->automatic_work_held && snag_app_irc_summary_take(app, NULL, 0) < 0)
             goto ui_failed;
         if (!app->automatic_work_held &&
@@ -13006,8 +13104,8 @@ interactive_loop(struct app_state *app, const char *initial)
          * Service that user input like a typed submission; the goal itself
          * stays paused and its automatic continuation remains unarmed. */
         if (!prompt && !app->automatic_work_held && !snag_app_goal_policy_pending(app) &&
-            snag_app_model_enabled(app) && app->session.active_turn &&
-            !app->session.policy_stopped &&
+            !snag_app_room_work_held(app) && snag_app_model_enabled(app) &&
+            app->session.active_turn && !app->session.policy_stopped &&
             app->session.pending_steering_count &&
             !app->session.steering_deferred && !app->session.active_compact_id[0]) {
             bool fresh = app->steering_requested;
@@ -13023,7 +13121,8 @@ interactive_loop(struct app_state *app, const char *initial)
             }
         }
         if (!prompt && !app->automatic_work_held && !snag_app_goal_policy_pending(app) &&
-            !snag_ui_update_draining(&app->ui) && snag_app_model_enabled(app) &&
+            !snag_ui_update_draining(&app->ui) && !snag_app_room_work_held(app) &&
+            snag_app_model_enabled(app) &&
             !snag_ui_leaving(&app->ui) &&
             !app->session.active_turn &&
             app->session.queue_armed &&
@@ -13321,10 +13420,11 @@ interactive_loop(struct app_state *app, const char *initial)
                 app->ui.input_view == SNAG_RENDER_CHAT)
                 remember_input(app, prompt);
         }
-        if (!snag_ui_update_admit(&app->ui)) {
+        bool room_held = snag_app_room_work_held(app);
+        if (room_held || !snag_ui_update_admit(&app->ui)) {
             if (app->ui.view_request[0] &&
                 snag_ui_view_result(&app->ui, app->ui.view_request, "rejected", 0u,
-                    "update is draining") < 0)
+                    room_held ? "room is held" : "update is draining") < 0)
                 goto ui_failed;
             if (owned && terminal_composer_input(&app->ui))
                 (void)snag_ui_restore_input(&app->ui, owned);
@@ -14850,6 +14950,11 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         !app.ui.managed_peer_startup;
 #endif
     app.ui.queue_access = app.ui.native && managed && app.session.binary;
+#if defined(__linux__)
+    app.ui.room_reconnect_access = app.ui.native && app.managed_irc_v2 &&
+        (app.managed_fixed_primary_selection || managed->peer) &&
+        app.managed_team_fallback && !app.managed_direct && !cli->resume && !managed->fork;
+#endif
     app.peer_direct_tail = app.managed_irc_v2 && app.ui.managed_peer_startup &&
         app.managed_team_fallback && !app.managed_direct && !app.managed_primary_selection &&
         !strcmp(config.provider, config.providers[0].name) && !app.session.fork;
@@ -14903,6 +15008,9 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         if (snag_irc_custody_open_version(&app.irc_custody, fd, app.session.lock_fd,
                 app.session.id, app.ui.view_instance, managed->irc_v2 ? 2u : 1u) == 0) {
             *managed->irc_control = -1;
+            if (app.ui.room_reconnect_access) {
+                snag_irc_custody_enable_room_reconnect(app.irc_custody);
+            }
             app.ui.irc_control_fd = fd;
             app.ui.irc_control_service = service_managed_irc;
             app.ui.irc_control_opaque = &app;

@@ -2137,6 +2137,11 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             json_decref(capabilities);
             return -1;
         }
+        if (server->relay && server->callbacks.room_reconnect &&
+            json_array_append_new(features, json_string("irc_room_reconnect_v1")) < 0) {
+            json_decref(capabilities);
+            return -1;
+        }
         if (server->callbacks.snapshot_ready &&
             json_array_append_new(features, json_string("snapshot_ready")) < 0) {
             json_decref(capabilities);

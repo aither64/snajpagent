@@ -313,7 +313,18 @@ enum snag_irc_custody_operation {
     SNAG_IRC_CONTACT_RELEASED,
     SNAG_IRC_CONTACT_PROBE,
     SNAG_IRC_CONTACT_READY,
-    SNAG_IRC_CONTACT_PENDING
+    SNAG_IRC_CONTACT_PENDING,
+    SNAG_IRC_ROOM_PREPARE,
+    SNAG_IRC_ROOM_PREPARED,
+    SNAG_IRC_ROOM_RUN,
+    SNAG_IRC_ROOM_RUNNING,
+    SNAG_IRC_ROOM_RELEASE,
+    SNAG_IRC_ROOM_RELEASED,
+    SNAG_IRC_ROOM_HOLD,
+    SNAG_IRC_ROOM_HELD,
+    SNAG_IRC_ROOM_PREPARE_BUSY,
+    SNAG_IRC_ROOM_RUN_BUSY,
+    SNAG_IRC_ROOM_RELEASE_BUSY
 };
 
 struct snag_irc_custody_identity {
@@ -345,18 +356,22 @@ int snag_irc_custody_open_version(struct snag_irc_custody **, int control_fd,
 /* One nonblocking dispatch. Returns 1 on receipt, 0 when idle, -1 on retirement. */
 int snag_irc_custody_dispatch(struct snag_irc_custody *);
 int snag_irc_custody_fd(const struct snag_irc_custody *);
-bool snag_irc_custody_live(const struct snag_irc_custody *, const struct snag_irc *);
+bool snag_irc_custody_live(struct snag_irc_custody *, const struct snag_irc *);
+bool snag_irc_custody_room_held(struct snag_irc_custody *);
+bool snag_irc_custody_room_selected(const struct snag_irc_custody *);
+void snag_irc_custody_enable_room_reconnect(struct snag_irc_custody *);
 bool snag_irc_custody_attached(const struct snag_irc_custody *, const struct snag_irc *);
 bool snag_irc_custody_matches_room(const struct snag_irc_custody *, const struct snag_irc *,
     const char *endpoint, const char *connection, uint64_t generation);
-bool snag_irc_custody_running(const struct snag_irc_custody *);
-bool snag_irc_custody_run_current(const struct snag_irc_custody *, const struct snag_irc *);
+bool snag_irc_custody_running(struct snag_irc_custody *);
+bool snag_irc_custody_run_current(struct snag_irc_custody *, const struct snag_irc *);
 int snag_irc_custody_service(struct snag_irc_custody *, struct snag_irc *,
     const struct snag_config *, const char *cwd, bool idle);
 int snag_irc_custody_service_ready(struct snag_irc_custody *, struct snag_irc *,
     const struct snag_config *, const char *cwd, bool idle, bool run_ready);
 int snag_irc_custody_service_contact(struct snag_irc_custody *, struct snag_irc *,
-    const struct snag_config *, const char *cwd, bool idle, bool run_ready, bool contact_ready);
+    const struct snag_config *, const char *cwd, bool idle, bool run_ready, bool contact_ready,
+    bool room_idle);
 /* Shut down the control and inert streams. Call after_unlock to finish. */
 void snag_irc_custody_retire(struct snag_irc_custody *);
 /* Dispose of any deferred descriptors only after releasing the writer lock. */

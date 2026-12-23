@@ -692,6 +692,7 @@ ifeq ($(WITH_VM),1)
 	python3 tests/test_managed_irc.py ./$(BIN)
 	python3 tests/test_managed_startup.py ./$(BIN)
 	python3 tests/test_managed_contact_irc.py ./$(BIN)
+	python3 tests/test_managed_room_hold.py ./$(BIN)
 endif
 	./tests/test_write
 	$(MAKE) rulescheck
