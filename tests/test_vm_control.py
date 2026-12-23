@@ -2120,23 +2120,29 @@ class ControlTests(unittest.TestCase):
         resumed.finish('close')
 
     def test_workspace_detach_waits_for_owner_and_preserves_splits(self):
-        child = self.start('-N', 'detach-workspace', columns=180)
+        # Use a narrow viewport where the split prompts can wrap.
+        child = self.start('-N', 'detach-workspace', columns=60)
         child.command('attach ' + self.owner.sid)
         child.attached()
         child.command('vsp')
         child.command('sp')
-        from test_vm_mouse import current_rows
+        child.command('workspace save')
+        saved = self.wait_snapshot(lambda rows: rows and
+            len(next(iter(rows.values()))['state']['windows']) == 3)
+        sid, = saved
+        windows = saved[sid]['state']['windows']
+        self.assertTrue(all(pane['native'] and pane['history']['session'] == self.owner.sid
+                            for pane in windows))
 
-        # This case holds the owner's draft acknowledgement after all editors
-        # are open. Pending startup input has separate recovery coverage.
-        # Retained command echoes include earlier prompt labels. Count the
-        # three empty live editors, not those historical submitted prompts.
-        self.wait_for(lambda: len(re.findall(
-            r'fake/host-model/medium +0% › *(?=│|$)',
-            '\n'.join(current_rows(child).values()), re.MULTILINE)) == 3)
+        # Prove the focused pane is exchanging drafts, then start the held
+        # edit from an acknowledged empty draft.
+        child.write(b'ix')
+        self.wait_synced('x')
+        child.write(b'\x7f')
+        self.wait_synced('')
         os.kill(self.owner.owner, signal.SIGSTOP)
         try:
-            child.write(b'ipreserve workspace draft')
+            child.write(b'preserve workspace draft')
             self.escape(child)
             child.write(b':workspace d\t\r')
             child.read(.25)
@@ -2149,9 +2155,10 @@ class ControlTests(unittest.TestCase):
         self.owner.status('detached')
         self.assertEqual(self.owner_draft()['text'], 'preserve workspace draft')
         rows = self.snapshots()
-        sid, = rows
+        self.assertEqual(list(rows), [sid])
         frontend.WorkspaceTests.resume_hint(self, child, sid)
         self.assertEqual(len(rows[sid]['state']['windows']), 3)
+        self.assertEqual(rows[sid]['state']['layout'], saved[sid]['state']['layout'])
         resumed = self.start('--resume', sid, expect=b'Workspace restored')
         resumed.attached()
         resumed.repaint_until(b'preserve workspace draft')
