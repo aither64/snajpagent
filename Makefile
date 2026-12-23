@@ -460,12 +460,12 @@ tests/test_vm_public: $(PLATFORM_SRC) src/json.c src/wire.c src/secret_source.c 
 
 tests/test_vm_workspace: $(PLATFORM_SRC) src/json.c src/instructions.c src/media.c src/turn.c src/store.c src/store_record.c src/store_checkpoint.c src/irc_event.c src/store_lookup.c src/store_lifecycle.c src/vm_workspace.c tests/test_vm_workspace.c $(HEADERS)
 
-tests/test_session_draft: $(PLATFORM_SRC) src/json.c src/media.c src/turn.c src/session_view.c src/vm_text.c src/unicode.c tests/test_session_draft.c $(HEADERS)
-	$(CC) $(CPPFLAGS) $(JANSSON_CFLAGS) $(CFLAGS) $(LDFLAGS) -Isrc \
-		-o $@ $(filter-out src/session_view.c,$(filter %.c,$^)) $(LDLIBS)
+tests/test_session_draft: $(filter-out src/session_view.o,$(COMMON_OBJ)) src/session_view.c tests/test_session_draft.c $(HEADERS)
+tests/test_session_direct: $(COMMON_OBJ) tests/test_session_direct.c $(HEADERS)
 
-tests/test_session_direct: $(PLATFORM_SRC) src/json.c src/media.c src/turn.c src/session_view.c src/vm_text.c src/unicode.c tests/test_session_direct.c $(HEADERS)
-tests/test_session_draft tests/test_session_direct: src/irc_event.c
+tests/test_session_draft tests/test_session_direct:
+	$(CC) $(CPPFLAGS) $(JANSSON_CFLAGS) $(CFLAGS) $(LDFLAGS) -Isrc \
+		-o $@ $(filter-out src/session_view.c,$(filter %.c %.o,$^)) $(LDLIBS) $(CURL_LIBS)
 
 tests/snajpagent-direct: $(COMMON_OBJ) tests/direct_session.c $(HEADERS)
 	$(CC) $(CPPFLAGS) $(JANSSON_CFLAGS) $(CFLAGS) -Isrc \
@@ -493,7 +493,7 @@ tests/test_base tests/test_sse tests/test_upload_wire:
 tests/test_metrics:
 	$(CC) $(CPPFLAGS) $(JANSSON_CFLAGS) $(CFLAGS) $(LDFLAGS) -Isrc -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/test_irc tests/test_credential tests/test_instructions tests/test_skills tests/test_store_record $(filter-out tests/test_session_draft tests/test_vm_terminal_wire tests/test_vm_classic_state,$(VM_TEST_BIN)) tests/test_rules tests/test_wire tests/test_context tests/test_model_cache tests/test_render tests/test_turn tests/test_write:
+tests/test_irc tests/test_credential tests/test_instructions tests/test_skills tests/test_store_record $(filter-out tests/test_session_draft tests/test_session_direct tests/test_vm_terminal_wire tests/test_vm_classic_state,$(VM_TEST_BIN)) tests/test_rules tests/test_wire tests/test_context tests/test_model_cache tests/test_render tests/test_turn tests/test_write:
 	$(CC) $(CPPFLAGS) $(JANSSON_CFLAGS) $(CFLAGS) $(LDFLAGS) -Isrc \
 		-o $@ $(filter %.c %.o,$^) $(LDLIBS)
 
