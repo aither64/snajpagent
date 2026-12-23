@@ -543,9 +543,32 @@ test_ascii_json_uses_the_existing_output_buffer(void)
     json_decref(value);
 }
 
+static void
+test_array_front_insertion_and_iteration(void)
+{
+    json_t *rows = json_pack("[i,i]", 2, 3);
+    json_t *front = json_integer(1);
+    assert(rows && front);
+    assert(json_array_insert_new(rows, 0u, json_incref(front)) == 0);
+
+    size_t i;
+    json_t *row;
+    json_array_foreach(rows, i, row) {
+        assert(json_integer_value(row) == (json_int_t)i + 1);
+    }
+    assert(i == 3u && json_array_get(rows, 0u) == front && front->refcount == 2u);
+
+    assert(json_array_insert_new(rows, i + 1u, json_incref(front)) == -1);
+    assert(json_array_size(rows) == i && front->refcount == 2u);
+    json_decref(rows);
+    assert(front->refcount == 1u);
+    json_decref(front);
+}
+
 int
 main(void)
 {
+    test_array_front_insertion_and_iteration();
     test_large_object_sort_preserves_allocation_failure();
     test_tool_argument_diagnostics();
     test_long_canonical_string();

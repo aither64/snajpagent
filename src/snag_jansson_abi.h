@@ -112,9 +112,15 @@ static inline int json_object_set(json_t *object, const char *key, json_t *value
 size_t json_array_size(const json_t *array);
 json_t *json_array_get(const json_t *array, size_t index);
 int json_array_append_new(json_t *array, json_t *value);
+int json_array_insert_new(json_t *array, size_t index, json_t *value);
 int json_array_set_new(json_t *array, size_t index, json_t *value);
 int json_array_remove(json_t *array, size_t index);
 int json_array_clear(json_t *array);
+
+#define json_array_foreach(array, index, value) \
+    for ((index) = 0u; (index) < json_array_size((array)) && \
+        ((value) = json_array_get((array), (index))) != NULL; ++(index))
+
 static inline int json_array_append(json_t *array, json_t *value)
 {
     return json_array_append_new(array, json_incref(value));
