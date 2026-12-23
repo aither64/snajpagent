@@ -59,6 +59,27 @@ class TmuxTransfers(unittest.TestCase):
             child.output.clear()
         self.fail("transfer did not start")
 
+    def wait_mosh_download_receipt(self, child, sock, receipt):
+        # Mosh can leave unchanged cells out of its redraw. Keep the raw stream
+        # for protocol checks and accept the complete receipt in the files pane.
+        deadline = time.monotonic() + 40
+        pane = b""
+        while time.monotonic() < deadline:
+            child.remember_children()
+            remaining = max(0, deadline - time.monotonic())
+            if select.select([child.master], [], [], min(.1, remaining))[0]:
+                child.output.extend(os.read(child.master, 65536))
+            if receipt in child.output:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            pane = subprocess.check_output(
+                ["tmux", "-S", str(sock), "capture-pane", "-p", "-t", "files"], timeout=remaining)
+            if receipt in pane.splitlines():
+                return
+        self.fail(f"missing {receipt!r}: client={bytes(child.output)!r}, pane={pane!r}")
+
     def round_trip(self, noisy=False, cancel=False, mosh=False, model=False,
                    ambiguous=False, reattach=False, local=False, drop=False):
         with tempfile.TemporaryDirectory(prefix="snag-tmux-files-") as tmp:
@@ -146,7 +167,11 @@ class TmuxTransfers(unittest.TestCase):
                 started = time.monotonic()
                 os.write(child.master, f"/send {source}\r".encode())
                 target = client / "Downloads" / source.name
-                child.until(b"Client acknowledged the file digest and final EXIT.", 40)
+                download_receipt = b"Client acknowledged the file digest and final EXIT."
+                if mosh:
+                    self.wait_mosh_download_receipt(child, sock, download_receipt)
+                else:
+                    child.until(download_receipt, 40)
                 self.assertEqual(target.read_bytes(), source.read_bytes())
                 print(f"download: {time.monotonic() - started:.3f}s", flush=True)
                 started = time.monotonic()
