@@ -6,10 +6,12 @@
 #include "base.h"
 #include "fs.h"
 #include "json.h"
+#include "managed_cold.h"
 #include "store.h"
 #include "store_binary.h"
 #include "store_binary_event.h"
 #include "store_binary_legacy.h"
+#include "store_binary_replay.h"
 #include "store_internal.h"
 #include "ui.h"
 
@@ -393,6 +395,16 @@ named_stamp(int dir, const char *name, const snag_file_info *stamp)
 }
 
 static bool
+stopped_lock_names(int dir, const snag_file_info *lock, bool *recovery)
+{
+    if (!named_stamp(dir, "lock", lock)) return false;
+    snag_file_info alternate;
+    *recovery = snag_lstat_at(dir, SNAG_RECOVERY_LOCK_NAME, &alternate) == 0;
+    if (!*recovery) return errno == ENOENT && lock->st_nlink == 1u;
+    return lock->st_nlink == 2u && !lock->st_size && snag_file_unchanged(lock, &alternate);
+}
+
+static bool
 witness_number(const json_t *value, const char *key, uint64_t expected)
 {
     char number[32];
@@ -415,7 +427,7 @@ read_witness(int fd, const snag_file_info *stamp)
 
 static bool
 matches_witness(const json_t *witness, const char *id, const char *instance,
-    const char *const names[3], const struct file_identity files[3],
+    const char *const names[3], const struct file_identity files[3], bool recovery,
     struct snag_journal_cursor *startup, const char **revision)
 {
     const json_t *auth = json_object_get(witness, "auth_revision");
@@ -423,9 +435,13 @@ matches_witness(const json_t *witness, const char *id, const char *instance,
         json_object_get(witness, "session"), SNAG_ID_HEX_LEN);
     const char *instance_id = snag_json_bounded_string(
         json_object_get(witness, "instance"), SNAG_ID_HEX_LEN);
-    if (!snag_json_exact_keys(witness, auth ?
-            "schema session instance directory lock journal startup auth_revision" :
-            "schema session instance directory lock journal startup") ||
+    const char *keys = recovery ?
+        (auth ? "schema session instance directory lock journal startup auth_revision "
+            "context_recovery_v1" :
+            "schema session instance directory lock journal startup context_recovery_v1") :
+        (auth ? "schema session instance directory lock journal startup auth_revision" :
+            "schema session instance directory lock journal startup");
+    if (!snag_json_exact_keys(witness, keys) ||
         json_integer_value(json_object_get(witness, "schema")) != 1 ||
         !session_id || strcmp(session_id, id) || !instance_id || strcmp(instance_id, instance) ||
         !read_bound(json_object_get(witness, "startup"), startup)) return false;
@@ -443,26 +459,127 @@ matches_witness(const json_t *witness, const char *id, const char *instance,
 }
 
 static bool
+anchor_matches_bound(const struct snag_binary_anchor *anchor,
+    const struct snag_journal_cursor *bound)
+{
+    if (anchor->end != (uint64_t)bound->offset || anchor->next_seq != bound->next_seq)
+        return false;
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0u; i < sizeof(anchor->digest); ++i) {
+        unsigned char byte = anchor->digest[i];
+        if (bound->prev_sha256[2u * i] != hex[byte >> 4u] ||
+            bound->prev_sha256[2u * i + 1u] != hex[byte & 15u]) return false;
+    }
+    return true;
+}
+
+static bool
+read_recovery_boundary(int journal, const struct snag_session *state, const char *instance,
+    const json_t *proof, const struct snag_journal_cursor *startup,
+    const struct snag_binary_anchor *end, struct snag_buf *scratch, struct snag_binary_anchor *at)
+{
+    struct snag_journal_cursor boundary;
+    const char *status = snag_json_bounded_string(json_object_get(proof, "status"), 4u);
+    if (!snag_json_exact_keys(proof,
+            "status operation predecessor config_sha256 role cut boundary") ||
+        !status || strcmp(status, "held") ||
+        !read_bound(json_object_get(proof, "boundary"), &boundary) ||
+        boundary.next_seq != at->next_seq + 1u || boundary.next_seq > startup->next_seq ||
+        boundary.offset > startup->offset || state->context_recovery_seq != at->next_seq)
+        return false;
+
+    struct snag_binary_batch batch;
+    struct snag_binary_anchor next;
+    struct snag_binary_record record;
+    size_t position = SNAG_BINARY_BATCH_HEADER_SIZE;
+    uint64_t seq;
+    if (snag_binary_batch_read(journal, end->end, at, scratch, &batch, &next) ||
+        batch.count != 1u || next.turns != at->turns || !anchor_matches_bound(&next, &boundary) ||
+        snag_binary_record_next(&batch, &position, &record, &seq) || seq != at->next_seq ||
+        record.kind != SNAG_BINARY_CONTEXT_RECOVERY_BOUNDARY || record.version != 1u ||
+        record.flags || record.active_time) return false;
+
+    const char *type;
+    json_t *event = NULL;
+    if (snag_binary_legacy_decode(&record, &type, &event) != 0) return false;
+    const char *successor = snag_json_string(event, "successor");
+    const char *predecessor = snag_json_string(event, "predecessor");
+    const char *id = snag_json_string(event, "session");
+    /* A later witness may start at the same idle cut. The caller verifies
+     * the intervening owner cuts and release independently. */
+    bool matched = id && !strcmp(id, state->id) && predecessor && strcmp(instance, predecessor) &&
+        successor && (strcmp(instance, successor) || same_bound(startup, &boundary));
+    static const char *const fields[] = {
+        "operation", "predecessor", "config_sha256", "role", "cut"};
+    for (size_t i = 0u; matched && i < sizeof(fields) / sizeof(*fields); ++i)
+        matched = json_equal(json_object_get(event, fields[i]), json_object_get(proof, fields[i]));
+    json_decref(event);
+    if (matched) *at = next;
+    return matched;
+}
+
+static bool
+read_anchor(int fd, const struct snag_journal_cursor *bound, struct snag_buf *scratch,
+    struct snag_binary_anchor *anchor)
+{
+    struct snag_binary_identity identity;
+    uint64_t incomplete;
+    return snag_binary_journal_tail(fd, (uint64_t)bound->offset, scratch,
+               &identity, anchor, &incomplete) == 0 && !incomplete &&
+        anchor_matches_bound(anchor, bound);
+}
+
+static int
+check_replay_deadline(void *scan, const struct snag_session *state, uint64_t seq,
+    const char *type, const json_t *data, char *error, size_t error_size)
+{
+    (void)state;
+    (void)seq;
+    (void)type;
+    (void)data;
+    (void)error;
+    (void)error_size;
+    return stop_expired(scan) ? snag_errno(ECANCELED) : 0;
+}
+
+static bool
+recover_stopped_state(struct snag_session *source, struct snag_session *state, int64_t eof,
+    const char *instance, const json_t *proof, const struct snag_journal_cursor *startup,
+    struct stop_scan *scan)
+{
+    struct snag_journal_cursor cut;
+    if (!read_bound(json_object_get(proof, "cut"), &cut) || cut.offset > startup->offset ||
+        startup->offset > eof || stop_expired(scan)) return false;
+
+    /* The ordinary loader refuses a recovery boundary. The read-only replay
+     * verifies every record, including uniqueness of B, without adopting an owner. */
+    struct snag_binary_recovery replay;
+    if (snag_store_reconcile_binary(source, state, check_replay_deadline, scan, &replay,
+            NULL, NULL, 0u) < 0 || replay.incomplete_tail_bytes || state->log_end != eof ||
+        replay.verified.end != (uint64_t)eof || stop_expired(scan)) return false;
+
+    struct snag_binary_anchor anchor;
+    struct snag_buf scratch = {.max = SNAG_BINARY_BATCH_MAX};
+    bool matched = read_anchor(source->log_fd, &cut, &scratch, &anchor) &&
+        read_recovery_boundary(source->log_fd, state, instance, proof, startup,
+            &replay.verified, &scratch, &anchor) &&
+        (anchor_matches_bound(&anchor, startup) ||
+            read_anchor(source->log_fd, startup, &scratch, &anchor));
+    snag_buf_free(&scratch);
+    return matched;
+}
+
+static bool
 startup_reaches_eof(const struct snag_session *session, const struct snag_journal_cursor *startup,
     struct stop_scan *scan)
 {
     struct snag_binary_anchor end, cursor;
-    struct snag_binary_identity identity;
-    uint64_t incomplete;
     struct snag_buf scratch = {.max = SNAG_BINARY_BATCH_MAX};
     bool matched = false;
     if (snag_session_binary_checkpoint_capture(session, &end, NULL, NULL, NULL, 0u) < 0 ||
         (uint64_t)startup->offset > end.end || stop_expired(scan) ||
-        snag_binary_journal_tail(session->log_fd, (uint64_t)startup->offset, &scratch,
-            &identity, &cursor, &incomplete) < 0 || incomplete ||
-        cursor.next_seq != startup->next_seq) goto done;
-
-    static const char hex[] = "0123456789abcdef";
-    for (size_t i = 0u; i < sizeof(cursor.digest); ++i) {
-        unsigned char byte = cursor.digest[i];
-        if (startup->prev_sha256[2u * i] != hex[byte >> 4u] ||
-            startup->prev_sha256[2u * i + 1u] != hex[byte & 15u]) goto done;
-    }
+        !read_anchor(session->log_fd, startup, &scratch, &cursor))
+        goto done;
 
     while (cursor.end < end.end && !stop_expired(scan)) {
         struct snag_binary_anchor next;
@@ -504,9 +621,10 @@ settled_eof(const char *dotdir, const char *id, const json_t *request, struct st
         if (!read_identity(json_object_get(request, names[i]), &files[i])) return "unsupported";
 
     struct snag_store store;
-    struct snag_session session;
+    struct snag_session session, reduced;
     snag_store_init(&store);
     snag_session_init(&session);
+    snag_session_init(&reduced);
     session.snapshot_read_only = true;
     session.history_cancel = stop_expired;
     session.history_cancel_opaque = scan;
@@ -522,37 +640,60 @@ settled_eof(const char *dotdir, const char *id, const json_t *request, struct st
 
     session.lock_fd = snag_open_read_security_at(session.dir_fd, "lock", false);
     struct flock lock = {.l_type = F_RDLCK, .l_whence = SEEK_SET};
+    bool recovery;
     if (!private_stamp(session.lock_fd, false, &stamps[1]) ||
         !matches_identity(&stamps[1], &files[1]) ||
-        fcntl(session.lock_fd, F_SETLK, &lock) < 0) goto done;
+        fcntl(session.lock_fd, F_SETLK, &lock) < 0 ||
+        !stopped_lock_names(session.dir_fd, &stamps[1], &recovery)) goto done;
+    if (update && recovery) {
+        failure = "unsupported";
+        goto done;
+    }
     session.log_fd = snag_open_read_security_at(session.dir_fd, "journal.bin", false);
     if (!private_stamp(session.log_fd, false, &stamps[2]) ||
-        !matches_identity(&stamps[2], &files[2])) goto done;
+        !matches_identity(&stamps[2], &files[2]) || (recovery && stamps[2].st_nlink != 1u))
+        goto done;
 
-    const char *witness_name = ".managed-cold.json";
+    char recovery_name[sizeof(SNAG_MANAGED_RECOVERY_WITNESS_PREFIX ".json") + SNAG_ID_HEX_LEN];
+    const char *witness_name = SNAG_MANAGED_COLD_FILE;
+    if (recovery) {
+        (void)snprintf(recovery_name, sizeof(recovery_name),
+            SNAG_MANAGED_RECOVERY_WITNESS_PREFIX "%s.json", instance);
+        witness_name = recovery_name;
+    }
     witness_fd = snag_open_read_security_at(session.dir_fd, witness_name, false);
     if (!private_stamp(witness_fd, false, &witness_stamp)) goto done;
     witness = read_witness(witness_fd, &witness_stamp);
     struct snag_journal_cursor startup;
     const char *revision = NULL;
-    if (!matches_witness(witness, id, instance, names, files, &startup, &revision)) goto done;
+    if (!matches_witness(witness, id, instance, names, files, recovery, &startup, &revision))
+        goto done;
 
-    /* The snapshot loader can report an earlier verified prefix. Discovery
-     * requires it to end at the captured physical EOF. */
     failure = "invalid_chain";
-    if (snag_store_load_binary_session(&session, SNAG_TAIL_IGNORE, NULL, 0u) < 0 ||
-        strcmp(session.id, id) || session.log_end != stamps[2].st_size ||
-        session.next_seq < 2u || session.next_seq - 1u > INT64_MAX ||
-        !startup_reaches_eof(&session, &startup, scan)) goto done;
-    if (!(update ? snag_session_update_cut_eligible(&session) : settled_state(&session))) {
+    const struct snag_session *state = &session;
+    if (recovery) {
+        if (!recover_stopped_state(&session, &reduced, stamps[2].st_size, instance,
+                json_object_get(witness, "context_recovery_v1"), &startup, scan)) goto done;
+        state = &reduced;
+    } else {
+        /* Discovery cannot return an earlier verified snapshot prefix. */
+        if (snag_store_load_binary_session(&session, SNAG_TAIL_IGNORE, NULL, 0u) < 0 ||
+            session.log_end != stamps[2].st_size || session.context_recovery_seq ||
+            !startup_reaches_eof(&session, &startup, scan)) goto done;
+    }
+    if (strcmp(state->id, id) || state->next_seq < 2u || state->next_seq - 1u > INT64_MAX)
+        goto done;
+    if (!(update ? snag_session_update_cut_eligible(state) : settled_state(state))) {
         failure = "unsupported";
         goto done;
     }
 
     snag_file_info dir;
+    bool still_recovery;
     failure = "custody";
     if (snag_lstat(session.dir_path, &dir) < 0 || !snag_file_unchanged(&stamps[0], &dir) ||
-        !named_stamp(session.dir_fd, "lock", &stamps[1]) ||
+        !stopped_lock_names(session.dir_fd, &stamps[1], &still_recovery) ||
+        still_recovery != recovery ||
         !named_stamp(session.dir_fd, "journal.bin", &stamps[2]) ||
         !named_stamp(session.dir_fd, witness_name, &witness_stamp)) goto done;
 
@@ -560,14 +701,15 @@ settled_eof(const char *dotdir, const char *id, const json_t *request, struct st
         "type", update ? "update_eof" : "settled_eof", "session_id", id, "instance_id", instance,
         "directory", json_object_get(request, "directory"),
         "lock", json_object_get(request, "lock"), "journal", json_object_get(request, "journal"),
-        "through", "seq", (json_int_t)(session.next_seq - 1u),
-        "end", (json_int_t)session.log_end, "sha256", session.prev_sha256);
+        "through", "seq", (json_int_t)(state->next_seq - 1u),
+        "end", (json_int_t)state->log_end, "sha256", state->prev_sha256);
     if (*reply && (!revision || json_object_set_new(*reply, "auth_revision",
             json_string(revision)) == 0)) failure = NULL;
     else failure = "limit";
 done:
     json_decref(witness);
     if (witness_fd >= 0) (void)close(witness_fd);
+    snag_session_close(&reduced);
     snag_session_close(&session);
     snag_store_close(&store);
     return failure;

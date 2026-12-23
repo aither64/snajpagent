@@ -316,6 +316,97 @@ class StopEvidenceTests(unittest.TestCase):
             journal.write(b"uncommitted-tail")
         self.reply(source, request, error="invalid_chain")
 
+    def recovery_boundary(self, source, role, predecessor, successor):
+        cut = source.bound.copy()
+        operation, config = "5" * 32, "6" * 64
+        record = (bytes.fromhex(operation + source.session + predecessor + successor + config) +
+                  struct.pack("<BQQ", 1 if role == "lead" else 2, cut["seq"], cut["end"]) +
+                  bytes.fromhex(cut["sha256"]))
+        boundary = source.append_binary([(228, 0, record)])
+        return dict(status="held", operation=operation, predecessor=predecessor,
+                    config_sha256=config, role=role, cut=cut, boundary=boundary)
+
+    def recovery_source(self, role):
+        source = self.journal(True)
+        source.append(("turn_cancel_requested", {"turn_id": TURN}), ending("turn_interrupted"))
+        legacy, _, witness = self.cold_request(source, TURN)
+        proof = self.recovery_boundary(source, role, TURN, OTHER)
+        witness.update(instance=OTHER, startup=proof["boundary"], context_recovery_v1=proof)
+        lock = source.directory / "lock"
+        os.link(lock, source.directory / "lock.recovery")
+        return source, legacy, witness
+
+    def write_recovery_witness(self, source, request, witness):
+        path = source.directory / f"managed-cold-recovery-v1.{request['instance_id']}.json"
+        path.write_text(json.dumps(witness, separators=(",", ":")) + "\n")
+        path.chmod(0o600)
+
+    def test_settled_eof_binds_recovery_witness_to_one_boundary(self):
+        for role in ("lead", "startup"):
+            with self.subTest(role=role):
+                source, legacy, witness = self.recovery_source(role)
+                witness["auth_revision"] = "3" * 32 + ".1.2.3.4"
+                first = dict(legacy, instance_id=OTHER)
+                later = dict(first, instance_id=RESPONSE)
+                for request in (first, later):
+                    with self.subTest(instance=request["instance_id"]):
+                        current = dict(witness, instance=request["instance_id"])
+                        self.write_recovery_witness(source, request, current)
+                        expected = dict(request, type="settled_eof", session_id=source.session,
+                                        through=source.bound, auth_revision=witness["auth_revision"])
+                        del expected["operation"]
+                        self.reply(source, request, expected=expected, lock=fcntl.LOCK_SH)
+
+                source.append(("turn_started", source.start(RESPONSE, 2)),
+                              ending("turn_interrupted", RESPONSE))
+                current = dict(current, startup=source.bound)
+                self.write_recovery_witness(source, later, current)
+                source.append(("turn_started", source.start(ITEM, 3)),
+                              ending("turn_interrupted", ITEM))
+                self.reply(source, later, expected=dict(expected, through=source.bound))
+                self.write_recovery_witness(source, later,
+                                            dict(current, startup=dict(current["startup"], sha256="f" * 64)))
+                self.reply(source, later, error="invalid_chain")
+                self.write_recovery_witness(source, later, current)
+                self.write_recovery_witness(source, first, dict(witness, startup=source.bound))
+                self.reply(source, first, error="invalid_chain")
+                self.recovery_boundary(source, role, RESPONSE, ITEM)
+                self.reply(source, later, error="invalid_chain")
+
+    def test_settled_eof_refuses_crossed_recovery_and_unsettled_tail(self):
+        source, legacy, witness = self.recovery_source("lead")
+        request = dict(legacy, instance_id=OTHER)
+        guard = source.directory / "lock.recovery"
+        proof = witness["context_recovery_v1"]
+        self.write_recovery_witness(source, request, witness)
+        self.reply(source, legacy, error="custody")
+        self.reply(source, dict(request, operation="update_eof"), error="unsupported")
+        self.reply(source, request, error="custody", lock=fcntl.LOCK_EX)
+        for crossed in (dict(witness, instance=RESPONSE), dict(witness, directory=witness["lock"])):
+            self.write_recovery_witness(source, request, crossed)
+            self.reply(source, request, error="custody")
+        for change in (dict(status="released"), dict(operation=ITEM), dict(predecessor=ITEM),
+                       dict(role="startup"), dict(config_sha256="f" * 64),
+                       dict(cut=dict(proof["cut"], sha256="f" * 64)),
+                       dict(boundary=dict(proof["boundary"], sha256="f" * 64))):
+            self.write_recovery_witness(source, request,
+                                        dict(witness, context_recovery_v1=dict(proof, **change)))
+            self.reply(source, request, error="invalid_chain")
+        self.write_recovery_witness(source, request, witness)
+        guard.unlink()
+        self.reply(source, request, error="custody")
+        self.reply(source, legacy, error="invalid_chain")
+        guard.symlink_to("lock")
+        self.reply(source, request, error="custody")
+        guard.unlink()
+        os.link(source.directory / "lock", guard)
+
+        source.append(("turn_started", source.start(RESPONSE, 2)))
+        self.reply(source, request, error="unsupported")
+        with source.path.open("ab") as journal:
+            journal.write(b"uncommitted-tail")
+        self.reply(source, request, error="invalid_chain")
+
     def test_exact_terminal_kinds_and_later_turn(self):
         for native in (False, True):
             for kind, origin, reason in [
