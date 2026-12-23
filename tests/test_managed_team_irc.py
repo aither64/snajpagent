@@ -29,6 +29,13 @@ from test_session_view import View
 ENDPOINT = b"fixture/0123456789abcdef0123456789abcdef".ljust(256, b"\0")
 HOST, CLIENT = range(2)
 RUN, RUNNING = 8, 9
+GOAL_WORK_REMINDER = (
+    "Check the results you already have and finish any work you can do. "
+    "If you need a teammate's result, ask them to report back. "
+    "Block this goal only when no authorized step remains. "
+    "Say exactly what is missing and who can provide it. "
+    "Complete the goal when its work is done."
+)
 
 
 def send(test, owner, operation, side, transfer, sockets=()):
@@ -596,6 +603,72 @@ class ManagedTeamIRCTests(ManagedStartupTests):
         self.assertEqual((old["status"], new["status"], new["turns"]), ("blocked", "completed", 1))
         self.assertEqual(view.goal_field(scope, old["id"], "objective")["value"], original)
         self.assertEqual(view.goal_field(scope, new["id"], "objective")["value"], distinct)
+        self.assert_managed_goal_work(provider.requests[4]["body"], False)
+        self.assert_managed_goal_work(provider.requests[5]["body"], False)
+        self.assert_managed_goal_work(provider.requests[8]["body"], True)
+        self.assert_managed_goal_work(provider.requests[-1]["body"], False)
+
+    def assert_managed_goal_work(self, body, expected):
+        developer = [item.get("content") for item in body["input"]
+                     if item.get("role") == "developer"]
+        self.assertEqual(developer.count(GOAL_WORK_REMINDER), int(expected))
+
+    def test_managed_goal_work_reminder_stays_with_its_turn(self):
+        objective = "Verify the build configuration."
+        question = "What is the packaging status?"
+        solo = self.launch("solo", goal_policy=True, irc_v2=False, prompt=objective)
+        view, journal, _, _, _, request, _, provider = solo
+        self.enable_goal_policy(view)
+        asking, close_question = threading.Event(), threading.Event()
+        self.addCleanup(close_question.set)
+
+        def respond(handler, _body, sequence):
+            if sequence == 1:
+                reply = provider.function_body(sequence, "create", "create_goal", {
+                    "source": "current_request"})
+            elif sequence == 2:
+                reply = provider.function_body(sequence, "status", "timer", {
+                    "text": question, "delay_ms": 1})
+            elif sequence == 5:
+                reply = provider.function_body(sequence, "complete", "update_goal", {
+                    "action": "complete"})
+            else:
+                if sequence == 4:
+                    asking.set()
+                    if not close_question.wait(5):
+                        return
+                reply = provider.response_body(sequence, "Fixture response.")
+            provider.reply(handler, reply.encode(), close_header=True)
+
+        provider.runtime_handler = respond
+        self.assertEqual(view.result(view.submit(objective, request=request))["status"], "committed")
+        self.assertTrue(asking.wait(5))
+        try:
+            current = view.until("state", lambda message: message["state"]["active"] and
+                                 message["state"]["active_goal_count"] == 1)["state"]
+            goal, = view.goal_page(view.goal_scope(current))["goals"]
+            self.assertEqual((goal["status"], goal["turns"]), ("active", 0))
+        finally:
+            close_question.set()
+        final = view.until("state", lambda message: not message["state"]["active"] and
+                           not message["state"]["active_goal_count"] and
+                           message["state"]["goal_set_revision"] > current["goal_set_revision"]
+                           )["state"]
+        completed, = view.goal_page(view.goal_scope(final))["goals"]
+        self.assertEqual((completed["id"], completed["status"], completed["turns"]),
+                         (goal["id"], "completed", 1))
+        direct, after_create, _, unrelated, assigned, after_complete = [
+            observed["body"] for observed in provider.requests]
+        self.assertIn(question, json.dumps(unrelated["input"]))
+        self.assertIn(goal["id"], json.dumps(assigned["input"]))
+        events = read_events(journal)
+        self.assertEqual([row["data"]["input_kind"] for row in events
+                          if row["type"] == "turn_started"], ["direct", "timer", "goal"])
+        self.assert_managed_goal_work(direct, False)
+        self.assert_managed_goal_work(after_create, True)
+        self.assert_managed_goal_work(assigned, True)
+        self.assert_managed_goal_work(after_complete, False)
+        self.assert_managed_goal_work(unrelated, False)
 
     def assert_managed_goal_schema(self, body):
         create, = [tool for tool in body["tools"] if tool.get("name") == "create_goal"]
@@ -709,6 +782,11 @@ class ManagedTeamIRCTests(ManagedStartupTests):
         objective = "Have the peer check the test scripts and finish the review."
         delegation = "peer: Check the test scripts."
         report = "lead: The test scripts passed the review."
+        baseline = "The review checklist is ready."
+        (journal.parents[3] / "checklist.txt").write_text(baseline + "\n")
+        waits = {1: ("Need the operator's build decision", "operator"),
+                 5: ("Need the packaging report", "irc: fixture/peer")}
+        checked_results = threading.Event()
         received_report = threading.Event()
         self.addCleanup(received_report.set)
         goal_ids = {}
@@ -724,9 +802,10 @@ class ManagedTeamIRCTests(ManagedStartupTests):
                                                {"source": "current_request"})
             elif sequence in (3, 7):
                 prior = {3: 1, 7: 5}[sequence]
+                reason, destination = waits[prior]
                 reply = provider.function_body(sequence, f"block-{sequence}", "update_goal", {
                     "action": "block", "id": goal_ids[prior],
-                    "text": "wait for operator", "wait_for": "operator"})
+                    "text": reason, "wait_for": destination})
             elif sequence in (2, 6, 13):
                 result = result_of(body, f"create-{sequence - 1}")
                 matched = re.fullmatch(r"goal ([0-9a-f]{32}) started; .*", result)
@@ -741,13 +820,18 @@ class ManagedTeamIRCTests(ManagedStartupTests):
                 reply = provider.function_body(sequence, "duplicate", "create_goal",
                                                {"source": "current_request"})
             elif sequence == 14:
+                reply = provider.function_body(sequence, "available-work", "read_file",
+                                               {"path": "checklist.txt"})
+            elif sequence == 15:
+                self.assertIn(baseline, result_of(body, "available-work"))
+                checked_results.set()
                 self.assertTrue(received_report.wait(5), "addressed peer reply was not received")
                 reply = provider.response_body(sequence, "Delegation complete.")
-            elif sequence == 16:
+            elif sequence == 17:
                 reply = provider.function_body(sequence, "complete", "update_goal",
                                                {"action": "complete", "id": goal_ids[12]})
             else:
-                self.assertIn(sequence, (4, 8, 9, 11, 15, 17))
+                self.assertIn(sequence, (4, 8, 9, 11, 16, 18))
                 reply = provider.response_body(sequence, "Fixture turn returned.")
             reply = reply.replace('"input_tokens":1,',
                                   '"input_tokens":1,"input_tokens_details":{"cached_tokens":0},')
@@ -790,7 +874,7 @@ class ManagedTeamIRCTests(ManagedStartupTests):
                    for goal_id in blocked}
         self.assertEqual(set(wording.values()), {first, second})
 
-        idle = settled_after(submit_direct("What is the current review status?", idle))
+        idle = settled_after(submit_direct("What is the status of the same build script review?", idle))
         self.assertEqual(len(provider.requests), 9)
         self.assertEqual(view.goal_scope(idle), blocked_scope)
         idle = settled_after(submit_direct(first, idle))
@@ -798,15 +882,22 @@ class ManagedTeamIRCTests(ManagedStartupTests):
         self.assertEqual(view.goal_scope(idle), blocked_scope)
 
         direct_seq = submit_direct(objective, idle)
+        self.assertTrue(checked_results.wait(8), "lead did not check available work before the reply")
         self.room_message(peer, delegation)
         self.room_message(lead, report)
         received_report.set()
         final = settled_after(direct_seq)
         self.assert_role_context(peer_provider, "peer", count=2)
         self.assertIn(delegation, json.dumps(peer_provider.requests[0]["body"]["input"]))
-        self.assertEqual(len(provider.requests), 17)
-        self.assertIn(report, json.dumps(provider.requests[14]["body"]["input"]))
+        for observed in peer_provider.requests:
+            self.assert_managed_goal_work(observed["body"], False)
+        self.assertEqual(len(provider.requests), 18)
+        self.assertIn(report, json.dumps(provider.requests[15]["body"]["input"]))
         self.assert_managed_goal_schema(provider.requests[11]["body"])
+        for sequence in (1, 4, 5, 8, 9, 10, 11, 12, 18):
+            self.assert_managed_goal_work(provider.requests[sequence - 1]["body"], False)
+        for sequence in (2, 3, 6, 7, 13, 14, 15, 16, 17):
+            self.assert_managed_goal_work(provider.requests[sequence - 1]["body"], True)
         for observed in provider.requests[12:]:
             body = observed["body"]
             self.assertFalse(any("Automatic goals are enabled." in item.get("content", "")
@@ -821,6 +912,10 @@ class ManagedTeamIRCTests(ManagedStartupTests):
         for goal_id, old in blocked.items():
             self.assertEqual(goals[goal_id], old)
             self.assertEqual(view.goal_field(scope, goal_id, "objective")["value"], wording[goal_id])
+        for sequence, (reason, destination) in waits.items():
+            goal_id = goal_ids[sequence]
+            self.assertEqual(view.goal_field(scope, goal_id, "blocker")["value"], reason)
+            self.assertEqual(view.goal_field(scope, goal_id, "wait_for")["value"], destination)
         events = read_events(journal)
         start, = [event for event in events if event["type"] == "goal_started" and
                   event["data"]["goal_id"] == new_id]
@@ -839,6 +934,8 @@ class ManagedTeamIRCTests(ManagedStartupTests):
         self.assertIn("before delegating", instruction)
         self.assertIn("Check the tool result", instruction)
         self.assertIn("Blocked goals for other work", instruction)
+        self.assertIn("Compare the request with saved goal objectives", instruction)
+        self.assertIn("within the existing goal's scope", instruction)
 
     def test_managed_goal_holds_after_prior_protection_loss(self):
         lead = self.launch("lead", goal_policy=True)
@@ -960,6 +1057,10 @@ class ManagedTeamIRCTests(ManagedStartupTests):
         final = submit_direct(followup, after_question)
         self.assertEqual(len(provider.requests), 9)
         self.assert_managed_goal_schema(provider.requests[5]["body"])
+        for sequence in (1, 4, 5, 6, 9):
+            self.assert_managed_goal_work(provider.requests[sequence - 1]["body"], False)
+        for sequence in (2, 3, 7, 8):
+            self.assert_managed_goal_work(provider.requests[sequence - 1]["body"], True)
 
         scope = view.goal_scope(final)
         view.send(type="goal_read", after=None, accounting=True, **scope)
@@ -1190,6 +1291,7 @@ if __name__ == "__main__":
         "test_managed_lead_goal_policy", "test_managed_goal_requires_original_unsteered_request",
         "test_managed_goal_amendment_keeps_original_wording", "test_solo_v1_goals_from_direct_requests",
         "test_managed_goal_does_not_duplicate_blocked_objective",
+        "test_managed_goal_work_reminder_stays_with_its_turn",
         "test_managed_goal_onboards_distinct_direct_before_delegation",
         "test_managed_goal_holds_after_prior_protection_loss",
         "test_managed_checkpoint_after_input_admission",
