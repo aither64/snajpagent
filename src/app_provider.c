@@ -434,7 +434,16 @@ snag_app_provider_run(struct app_state *app, const char *prompt, const json_t *s
         .transport = &app->provider_transport,
     };
 #if SNAJPAGENT_VM && defined(SNAJPAGENT_TEST_TRANSPORT_ENDPOINTS)
-    if (!strcmp(prompt, "synthetic mixed instructions")) {
+    if (!strcmp(prompt, "synthetic retention seed")) {
+        struct snag_secret_set *retained = &app->managed_subscription_secrets;
+        /* Exhaust the budget only after the two original masks have passed admission. */
+        if (!app->managed_subscription_primary || app->managed_subscription_protection_failed ||
+            !retained->checked_config || retained->unresolved_sources ||
+            retained->wire.count != 2u || !retained->retained_bytes ||
+            snag_secret_set_limit(retained, retained->retained_bytes) < 0)
+            return snag_errorf(error, error_size, "fixture: retention seed lacks two masks");
+    } else if (!strcmp(prompt, "synthetic mixed instructions") ||
+        !strcmp(prompt, "clean after retention failure")) {
         const struct snag_secret_set *retained = &app->managed_subscription_secrets;
         if (!app->managed_subscription_primary ||
             !app->managed_subscription_protection_failed || retained->values ||

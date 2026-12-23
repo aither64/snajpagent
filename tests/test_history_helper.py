@@ -1917,23 +1917,13 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         retention_credential.write_text(json.dumps(valid_credential))
         retention_credential.chmod(0o600)
         tag_synthetic_login(retention_credential)
-        retention_secrets = []
-        for index in range(127):
-            secret = retention_root / f"secret-{index:03d}"
-            secret.write_text(f"{index:04d}" + "x" * 16380)
-            secret.chmod(0o600)
-            retention_secrets.append(f"secret = {secret}\n")
-        tail = retention_root / "secret-tail"
-        tail.write_text("tail" + "x" * (14029 - 4))
-        tail.chmod(0o600)
-        retention_secrets.append(f"secret = {tail}\n")
-        retention_text = config.replace(str(key), str(retention_key)) + \
-            "[tool]\n" + "".join(retention_secrets)
+        retention_text = config.replace(str(key), str(retention_key))
         retention_config = retention_root / "frozen.ini"
         retention_config.write_text(retention_text)
         retention_config.chmod(0o600)
         retention_digest = hashlib.sha256(retention_text.encode()).hexdigest()
         retention_id = uuid.uuid4().hex
+        # The test transport sets a limited budget after the real cold witness.
         retention_prompt = "synthetic retention seed"
         retention_initial = hashlib.sha256((retention_id + hashlib.sha256(
             retention_prompt.encode()).hexdigest()).encode()).hexdigest()
@@ -1955,6 +1945,7 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
         retention_owner.bind()
         retention_receipt = retention_owner.result(
             retention_owner.submit(retention_prompt, request=retention_id))
+        self.assertEqual(retention_receipt["status"], "committed")
         retention_terminal = self.wait_event(retention_journal, "response_completed")
         self.wait_event(retention_journal, "turn_completed", retention_terminal["seq"])
         retention_bound = read_boundary(retention_journal)
@@ -1967,6 +1958,14 @@ prompt = {{provider}}/{{model}}/{{effort}}{{chat: CHAT>}}{{rollout-idle: READY>}
             "directory": self.file_identity(retention_journal.parent),
             "journal": self.file_identity(retention_journal),
         }
+        retention_seed_pager = self.open_protected(
+            retention_root, retention_state, retention_sid, values + [overflow_access])
+        retention_page = self.protected_reply(retention_seed_pager, values + [overflow_access],
+            self.pair_request(retention_scope, retention_bound))
+        self.assertEqual(retention_page["type"], "protected_pairs_page")
+        self.assertEqual([row["text"] for row in retention_page["rows"]], [
+            retention_prompt, "answer <redacted:secret> then <redacted:secret>",
+        ])
         retention_state_row = retention_observer.until(
             "state", lambda row: not row["state"]["active"] and
             row["state"]["seq"] >= retention_bound["seq"])["state"]
