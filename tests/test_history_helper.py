@@ -357,6 +357,158 @@ class HelperTests(unittest.TestCase):
                     self.assertEqual(reply.get("rows"), [])
                 self.assertEqual([(directory / name).read_bytes() for name in names], contents)
 
+    @unittest.skipUnless(os.environ.get("SNAG_TEST_RELEASED_INTERVAL_FIXTURES"),
+                         "requires paired later-owner recovery codec fixtures")
+    def test_released_interval_verifies_each_owner_cut(self):
+        fixture = Path(os.environ["SNAG_TEST_RELEASED_INTERVAL_FIXTURES"])
+        cases = json.loads((fixture / "cases.json").read_bytes())
+        self.assertEqual({case["role"] for case in cases}, {"lead", "startup"})
+        for case in cases:
+            with self.subTest(role=case["role"]):
+                session = case["session"]
+                state = self.root / case["role"] / "state"
+                directory = state / "sessions" / session
+                directory.mkdir(mode=0o700, parents=True)
+                state.chmod(0o700)
+                directory.parent.chmod(0o700)
+                files = {}
+                for name in ("journal.bin", "history.idx"):
+                    data = (fixture / case["role"] / name).read_bytes()
+                    path = directory / name
+                    path.write_bytes(data)
+                    path.chmod(0o600)
+                    files[path] = data
+                identify = ProtectedHistoryTests.file_identity
+                request = dict(case["request"], directory=identify(directory),
+                               journal=identify(directory / "journal.bin"))
+                interval = request["interval"]
+                prior = interval["prior"]
+                self.assertGreater(len(prior), 2)
+                self.assertEqual(prior[0]["through"], prior[1]["through"])
+
+                def read(*frames):
+                    result = subprocess.run(self.command("protected", session, state), cwd=self.root,
+                        env={"HOME": str(self.root)}, input="".join(json.dumps(f) + "\n" for f in frames),
+                        text=True, capture_output=True, timeout=15)
+                    self.assertEqual(result.returncode, 0)
+                    ready, *replies = map(json.loads, result.stdout.splitlines())
+                    self.assertEqual(ready, dict(type="protected_ready", session=session))
+                    return replies
+
+                newest, = read(request)
+                self.assertEqual(newest.get("type"), "protected_interval_page")
+                self.assertTrue(newest.get("more"))
+                older_request = dict(request, before=newest["next_before"])
+                newest, older = read(request, older_request)
+                for page, offered in ((newest, request), (older, older_request)):
+                    self.assertEqual(page["type"], "protected_interval_page")
+                    self.assertEqual(page["request"], offered)
+                    self.assertEqual(page["page_watermark"], request["watermark"])
+                    self.assertIs(page["gap"], True)
+                self.assertEqual([len(page["rows"]) for page in (newest, older)], [100, 2])
+                owners = [proof["instance"] for proof in older["proofs"] + newest["proofs"]]
+                self.assertEqual(owners, case["owners"])
+                self.assertFalse(older["more"])
+                self.assertEqual(older["next_before"], 0)
+
+                wrong_first = [dict(prior[0], instance="c" * 32), *prior[1:]]
+                crossed = [*prior[:-1], dict(prior[-1], instance="d" * 32)]
+                broken_cut = [*prior[:-1], dict(prior[-1],
+                    through=dict(prior[-1]["through"], sha256="0" * 64))]
+                open_cut = [*prior[:-1], dict(prior[-1], through=case["open_cut"])]
+                for cuts in (wrong_first, crossed, broken_cut, open_cut):
+                    denied, = read(dict(request, interval=dict(interval, prior=cuts)))
+                    self.assertEqual(denied.get("type"), "coverage_hold")
+                    self.assertEqual(denied.get("rows"), [])
+                for cuts in ([prior[0], prior[0], *prior[2:]], []):
+                    self.assertEqual(read(dict(request, interval=dict(interval, prior=cuts))),
+                                     [dict(type="error", code="invalid")])
+                old = dict(interval, version=1)
+                del old["prior"]
+                denied, = read(dict(request, interval=old))
+                self.assertEqual(denied.get("type"), "coverage_hold")
+                denied, = read(dict(request, before=interval["boundary"]["seq"]))
+                self.assertEqual(denied, dict(type="error", code="invalid"))
+                self.assertEqual({path: path.read_bytes() for path in files}, files)
+
+    @unittest.skipUnless(os.environ.get("SNAG_TEST_RELEASED_COMPACTED_FIXTURES"),
+                         "requires the managed writer's stopped pre-B compaction fixture")
+    def test_released_interval_retains_pre_boundary_compaction_id(self):
+        fixtures = Path(os.environ["SNAG_TEST_RELEASED_COMPACTED_FIXTURES"])
+        for role in ("lead", "startup"):
+            prior = None
+            for version in (1, 2):
+                with self.subTest(role=role, version=version):
+                    source = fixtures / f"{role}-{version}"
+                    cut = json.loads((source / "cut.json").read_bytes())
+                    issuer = prior
+                    prior = dict(instance=cut["instance"], through=cut["watermark"])
+                    session = cut["session"]
+                    state = self.root / f"{role}-{version}" / "state"
+                    directory = state / "sessions" / session
+                    directory.mkdir(mode=0o700, parents=True)
+                    state.chmod(0o700)
+                    directory.parent.chmod(0o700)
+                    files = {name: (source / name).read_bytes() for name in ("journal.bin", "history.idx")}
+                    for name, data in files.items():
+                        path = directory / name
+                        path.write_bytes(data)
+                        path.chmod(0o600)
+
+                    context = cut["context"]
+                    boundary = context["boundary"]["seq"]
+                    begin = next(event for event in cut["proofs"]
+                                 if event["type"] == "response_started" and event["seq"] > boundary)
+                    if role == "lead":
+                        completed = [event for event in cut["proofs"]
+                                     if event["type"] == "compaction_completed" and event["seq"] < boundary]
+                        self.assertTrue(completed)
+                        self.assertIsNotNone(completed[-1]["id"])
+                        self.assertEqual(begin["id"], completed[-1]["id"])
+                    interval = {key: context[key] for key in ("operation", "predecessor", "config_sha256", "boundary")}
+                    interval["version"] = version
+                    if issuer is not None:
+                        interval["prior"] = [issuer]
+                        self.assertNotEqual(cut["instance"], issuer["instance"])
+                    identify = ProtectedHistoryTests.file_identity
+                    frame = dict(turns=1, instance=cut["instance"], directory=identify(directory),
+                                 journal=identify(directory / "journal.bin"), **cut["role"],
+                                 watermark=cut["watermark"], through=cut["watermark"]["seq"],
+                                 before=0, interval=interval)
+
+                    def read(request):
+                        result = subprocess.run(self.command("protected", session, state), cwd=self.root,
+                            env={"HOME": str(self.root)}, input=json.dumps(request) + "\n", text=True,
+                            capture_output=True, timeout=15)
+                        self.assertEqual(result.returncode, 0)
+                        ready, reply = map(json.loads, result.stdout.splitlines())
+                        self.assertEqual(ready, dict(type="protected_ready", session=session))
+                        return reply
+
+                    reply = read(frame)
+                    self.assertEqual(reply.get("type"), "protected_interval_page")
+                    self.assertEqual(reply["request"], frame)
+                    self.assertEqual(reply["page_watermark"], cut["watermark"])
+                    self.assertIs(reply["gap"], True)
+                    self.assertFalse(reply["more"])
+                    first = [row for row in reply["rows"] if row["id"] == begin["response"] + "/0"]
+                    self.assertEqual([(row["role"], row["text"]) for row in first],
+                                     [("assistant", "Fresh context completion.")])
+                    self.assertNotIn("fixture-opaque-summary", json.dumps(reply["rows"]))
+                    self.assertTrue(all(proof["start"] > boundary for proof in reply["proofs"]))
+                    owners = {cut["instance"]}
+                    if issuer is not None:
+                        owners.add(issuer["instance"])
+                        crossed = dict(interval, prior=[dict(issuer, instance="e" * 32)])
+                        refused_frame = dict(frame, interval=crossed)
+                    else:
+                        refused_frame = dict(frame, instance="e" * 32)
+                    self.assertEqual({proof["instance"] for proof in reply["proofs"]}, owners)
+                    refused = read(refused_frame)
+                    self.assertEqual(refused.get("type"), "coverage_hold")
+                    self.assertEqual(refused.get("rows"), [])
+                    self.assertEqual({name: (directory / name).read_bytes() for name in files}, files)
+
     def finish_helper(self, child):
         try:
             child.stdin.close()

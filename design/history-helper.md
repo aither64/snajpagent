@@ -515,8 +515,10 @@ identify the recovery and provide no authorization on their own.
 
 The helper verifies the original anchor, boundary record and both batch ends,
 the journal and index through the current head, and the successor's protected
-turns. For a lead, the original Submit receipt belongs to the predecessor. It
-occupies one standalone batch immediately after its exact native turn close
+turns. The last completed compaction ID before the boundary supplies only
+provenance for the first new response. Earlier summary and transcript content
+stay outside the interval. The lead's original Submit receipt belongs to the
+predecessor. It occupies one standalone batch immediately after its exact native turn close
 or response terminal, with the corresponding anchor. Coverage starts at zero
 after the boundary. An unproved turn or a
 pending adjacent receipt holds the interval. A verified empty interval is valid.
@@ -526,6 +528,16 @@ separate historical interval. Each returned Older position is exclusive,
 belongs to a proved new group, and stays above the boundary at the same head.
 The caller binds its cursor and each continuation to the authenticated
 operation, seat, owner and cut, and rechecks authorization through publication.
+
+For a verified later owner, use interval version 2 with the same fields and
+`prior`, an oldest-first array of objects with exactly `instance` and
+`through`. The latter is the outgoing writer's full watermark. The first
+instance issued B and the outer instance is current. The helper verifies each
+prior cut on the physical journal at a settled batch boundary. Each input and
+its adjacent receipt must belong to one writer interval. Equal cuts mark
+idle transfers and must match exactly. A new cut or chain requires a new
+request and cursor scope. The caller retains independent live custody or
+stopped writer exclusion and admits each earlier transfer separately.
 
 Read original material only on a separately authorized surface at its original
 proved cut. Interval pages carry no snapshot, Goal field, or whole-prefix
