@@ -112,13 +112,13 @@ struct app_state {
     char managed_direct_start_revision[SNAG_AUTH_REVISION_MAX + 1u];
     char managed_direct_dispatch_revision[SNAG_AUTH_REVISION_MAX + 1u];
     bool managed_subscription_transition, managed_subscription_gateway_covered;
-    uint64_t managed_resume_hold_seq;
+    uint64_t managed_resume_hold_seq, recovery_turn_base;
     snag_file_info update_resume_journal, update_resume_config;
     struct snag_binary_anchor update_resume_start, update_resume_head;
     char update_room_endpoint[SNAG_CONFIG_IRC_ENDPOINT_MAX + 1u];
     char update_room_connection[SNAG_ID_HEX_LEN + 1u];
     uint64_t update_room_generation;
-    bool update_membership_commit;
+    bool update_membership_commit, context_recovery_current_join;
     uint64_t managed_private_after;
     uint64_t managed_goal_intent_used;
     char managed_subscription_account[SNAG_ACCOUNT_ID_MAX + 1u];
@@ -688,7 +688,7 @@ bool snag_app_hold_lost_goal_lease(struct app_state *app);
 int snag_app_provider_activity(struct app_state *app, bool active);
 int snag_app_request_ready(void *opaque);
 int snag_app_irc_event(void *opaque, const struct snag_irc_event *event);
-bool snag_app_update_resume_held(const struct app_state *);
+bool snag_app_owner_activation_held(const struct app_state *);
 #if defined(__linux__) && SNAJPAGENT_VM
 int snag_app_update_membership(struct app_state *, const struct snag_irc_event *);
 #endif

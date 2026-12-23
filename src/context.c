@@ -197,6 +197,13 @@ context_cache_record(struct snag_context_capture *cache, const struct snag_sessi
     return rc;
 }
 
+static uint64_t
+context_rebase_floor(const struct snag_session *session)
+{
+    return session->context_recovery_seq > session->context_rebase_seq ?
+        session->context_recovery_seq : session->context_rebase_seq;
+}
+
 static void
 context_cache_commit(void *opaque, const struct snag_session *session, uint64_t seq,
     const char *type, const json_t *data)
@@ -206,8 +213,8 @@ context_cache_commit(void *opaque, const struct snag_session *session, uint64_t 
     if (context_cache_record(cache, session, seq, type, data) < 0 ||
         ((!strcmp(type, "compaction_completed") || !strcmp(type, "context_rebased")) &&
             context_cache_trim(cache, session,
-                session->context_rebase_seq > session->compact_seq
-                    ? session->context_rebase_seq : session->compact_seq) < 0))
+                context_rebase_floor(session) > session->compact_seq
+                    ? context_rebase_floor(session) : session->compact_seq) < 0))
         cache->invalid = true; /* A durable event is never retroactively failed. */
     if (!strcmp(type, "irc_compacted")) cache->rebuild_view = true;
 }
@@ -723,6 +730,9 @@ fail:
     return -1;
 }
 
+static int context_restore_event(void *, const struct snag_session *, uint64_t, const char *,
+    const json_t *, char *, size_t);
+
 static int
 context_cache_get(struct snag_session *session, struct snag_context_capture **out, char *error,
     size_t error_size, const struct snag_context_control *control)
@@ -746,7 +756,18 @@ context_cache_get(struct snag_session *session, struct snag_context_capture **ou
         session->checkpoint_context = context;
     }
     struct snag_context_capture *cache = NULL;
-    if (session->binary) {
+    if (session->context_recovery_seq) {
+        cache = context_cache_new();
+        if (!cache) return snag_fail(error, error_size, ENOMEM, "cannot capture recovery suffix");
+        cache->source_floor = session->context_recovery_seq;
+        cache->view.control = control;
+        if (snag_session_each_event(session, context_restore_event, cache, error, error_size) < 0) {
+            context_cache_free(cache);
+            return -1;
+        }
+        cache->view.control = NULL;
+        cache->rebuild_view = true;
+    } else if (session->binary) {
         if (snag_store_recover_binary_context(session, &cache, control, error, error_size) < 0) {
             return -1;
         }
@@ -800,6 +821,22 @@ snag_context_start_new(struct snag_session *session)
     session->on_commit_free = context_cache_free;
     session->on_commit_opaque = cache;
     session->on_checkpoint = context_cache_checkpoint;
+}
+
+int
+snag_context_start_recovered(struct snag_session *session)
+{
+    if (!session || !session->context_recovery_seq ||
+        session->next_seq != session->context_recovery_seq + 1u || session->on_commit)
+        return snag_errno(EINVAL);
+    struct snag_context_capture *cache = context_cache_new();
+    if (!cache) return -1;
+    cache->source_floor = session->context_recovery_seq;
+    session->on_commit = context_cache_commit;
+    session->on_commit_free = context_cache_free;
+    session->on_commit_opaque = cache;
+    session->on_checkpoint = context_cache_checkpoint;
+    return 0;
 }
 
 bool
@@ -1314,6 +1351,7 @@ append_goal_controller(struct context_builder *builder)
     const struct snag_session *s = builder->session;
     if (snag_goal_scope_active(s)) {
         const json_t *goal = snag_goal_find(s, s->active_goal_id);
+        if (!snag_goal_in_context_interval(s, goal)) return -1;
         const char *prompt = snag_json_string(goal, "prompt");
         if (!prompt) return -1;
         return append_messagef(builder, "user", SNAG_MAX_GOAL_PROMPT + 2048u,
@@ -1342,6 +1380,7 @@ append_goal_controller(struct context_builder *builder)
     const char *id;
     const json_t *goal;
     json_object_foreach(s->goals, id, goal) {
+        if (!snag_goal_in_context_interval(s, goal)) continue;
         if (snag_goal_policy_held(goal)) {
             if (append_messagef(builder, "user", 512u,
                     "Persistent goal %s is held after a provider policy stop. "
@@ -1360,7 +1399,10 @@ append_goal_controller(struct context_builder *builder)
             (unsigned long long)json_integer_value(json_object_get(goal, "revision")),
             json_is_true(json_object_get(goal, "locked")) ? "locked" : "unlocked",
             snag_json_string(goal, "parent"), snag_json_string(goal, "prompt"),
-            snag_json_string(goal, "blocker"), snag_json_string(goal, "wait_for"),
+            s->context_recovery_seq &&
+                json_integer_value(json_object_get(goal, "blocker_seq")) <=
+                    (json_int_t)s->context_recovery_seq ? "" : snag_json_string(goal, "blocker"),
+            snag_json_string(goal, "wait_for"),
             replacement ? "\nReplaced by: " : "", replacement ? replacement : "",
             status == SNAG_GOAL_ACTIVE ? "" : "\nautomatic continuation is stopped for this goal");
         if (rc < 0) return rc;
@@ -1646,7 +1688,7 @@ append_skills(struct context_builder *builder, bool *uncovered_auxiliary_input)
     const struct snag_session *session = builder->session;
     struct snag_buf text = {.max = SNAG_MAX_EVENT_LINE};
     int rc = 0;
-    if (session->cwd_recovery) {
+    if (!session->context_recovery_seq && session->cwd_recovery) {
         rc = append_messagef(builder, "system", SNAG_MAX_EVENT_LINE,
             "Working-directory recovery (current host state, not a new request): "
             "the previous working directory %s became unavailable (%s). "
@@ -1659,7 +1701,8 @@ append_skills(struct context_builder *builder, bool *uncovered_auxiliary_input)
             snag_json_string(session->cwd_recovery, "recovery_reason"), session->cwd);
         if (rc < 0) return rc;
     }
-    if (session->work_context && !snag_goal_scope_active(session)) {
+    if (!session->context_recovery_seq && session->work_context &&
+        !snag_goal_scope_active(session)) {
         if (json_is_null(session->work_context)) {
             rc = append_message(builder, "system", "No temporary work_context is active. "
                 "Earlier visits in history are historical; continue the broader session work.");
@@ -2154,7 +2197,7 @@ recovery_room_event(void *opaque, const struct snag_session *state, uint64_t seq
     char reference[SNAG_ID_HEX_LEN + 48u];
 
     (void)state;
-    (void)seq;
+    if (seq <= input->builder->session->context_recovery_seq) return 0;
     if (!snag_string_in(type, "irc_event irc_event_v2")) return 0;
     if (input->builder->control && input->builder->control->cancelled &&
         input->builder->control->cancelled(input->builder->control->opaque))
@@ -2397,6 +2440,7 @@ context_event(void *opaque, const struct snag_session *state, uint64_t seq, cons
     if (builder->control && builder->control->cancelled &&
         builder->control->cancelled(builder->control->opaque))
         return snag_fail(error, error_size, ECANCELED, "context preparation cancelled");
+    if (builder->session && seq <= builder->session->context_recovery_seq) return 0;
     const char *text = snag_json_string(data, "text");
     bool summarized = seq <= builder->compact_walk_seq;
     bool irc_covered = builder->session && seq <= builder->session->irc_compact_seq;
@@ -2584,7 +2628,7 @@ context_event(void *opaque, const struct snag_session *state, uint64_t seq, cons
          * The summarized turn_started still checks metadata, but is not a
          * second user request. */
         if (summarized && current && builder->session &&
-            builder->session->context_rebase_seq > builder->session->compact_seq)
+            context_rebase_floor(builder->session) > builder->session->compact_seq)
             return 0;
         const char *kind = snag_json_string(data, "input_kind");
         if (snag_string_in(kind, "goal timer"))
@@ -3759,7 +3803,7 @@ context_restore_event(void *opaque, const struct snag_session *state, uint64_t s
     const struct snag_context_control *control = cache->view.control;
     if (control && control->cancelled && control->cancelled(control->opaque))
         return snag_fail(error, error_size, ECANCELED, "context restoration cancelled");
-    if (!strcmp(type, "session_checkpoint")) return 0;
+    if (seq <= cache->source_floor || !strcmp(type, "session_checkpoint")) return 0;
     /* Historical compactions cannot trim the source needed by today's boundary. */
     if (context_cache_record(cache, state, seq, type, data) < 0)
         return snag_fail(error, error_size, ENOMEM, "cannot restore provider source events");
@@ -3770,12 +3814,13 @@ static int
 context_source_require(struct snag_context_capture *cache, struct snag_session *session,
     uint64_t floor, const struct snag_context_control *control, char *error, size_t error_size)
 {
+    if (floor < session->context_recovery_seq) floor = session->context_recovery_seq;
     if (cache->coverage_known && cache->source_floor <= floor) return 0;
     /* State-only consumers carry the current seam. A binding change that needs
      * older history still requires the owning journal reader. */
     if (!cache->coverage_known && !session->binary && session->log_fd < 0) {
-        uint64_t boundary = session->compact_seq > session->context_rebase_seq
-                                ? session->compact_seq : session->context_rebase_seq;
+        uint64_t boundary = session->compact_seq > context_rebase_floor(session)
+                                ? session->compact_seq : context_rebase_floor(session);
         if (floor < boundary && boundary - floor > SNAG_CONTEXT_COMPACT_OVERLAP_EVENTS)
             return snag_fail(error, error_size, ENOENT, "earlier context source unavailable");
         return 0;
@@ -3790,6 +3835,7 @@ context_source_require(struct snag_context_capture *cache, struct snag_session *
     }
     struct snag_context_capture *restored = context_cache_new();
     if (!restored) return snag_fail(error, error_size, ENOMEM, "cannot restore provider source");
+    restored->source_floor = session->context_recovery_seq;
     restored->view.control = control;
     int rc = snag_session_each_event(session, context_restore_event, restored, error, error_size);
     if (!rc) rc = context_cache_trim(restored, session, floor);
@@ -3921,7 +3967,7 @@ snag_context_compact_request_build(struct snag_session *session, const char *mod
         !session || !session->compact_scope[0] ||
         (continuation_scope && !strcmp(session->compact_scope, continuation_scope));
     uint64_t summary_seq = session ? session->compact_seq : 0u;
-    uint64_t rebase_seq = session ? session->context_rebase_seq : 0u;
+    uint64_t rebase_seq = session ? context_rebase_floor(session) : 0u;
     bool rebased_without_summary = rebase_seq > summary_seq;
     builder.compact_seq = rebased_without_summary ? rebase_seq : summary_seq;
     /* Try the seam on the first attempt only: once a rejection has forced a
@@ -4397,7 +4443,7 @@ snag_context_build(struct snag_session *session, const char *model, const char *
         !session || !session->compact_scope[0] ||
         (continuation_scope && !strcmp(session->compact_scope, continuation_scope));
     uint64_t summary_seq = session ? session->compact_seq : 0u;
-    uint64_t rebase_seq = session ? session->context_rebase_seq : 0u;
+    uint64_t rebase_seq = session ? context_rebase_floor(session) : 0u;
     bool rebased_without_summary = rebase_seq > summary_seq;
     builder.compact_seq = rebased_without_summary ? rebase_seq : summary_seq;
     builder.compact_walk_seq = builder.compact_seq;
@@ -4509,7 +4555,7 @@ snag_context_build(struct snag_session *session, const char *model, const char *
         }
         bool rebuild_cache = cache->rebuild_view || cache->compact_seq != session->compact_seq ||
                              cache->view.compact_seq != builder.compact_seq ||
-                             cache->rebase_seq != session->context_rebase_seq ||
+                             cache->rebase_seq != context_rebase_floor(session) ||
                              strcmp(cache->scope, continuation_scope ? continuation_scope : "");
         bool used_cache = false;
         if (!rebuild_cache) {
@@ -4553,7 +4599,7 @@ snag_context_build(struct snag_session *session, const char *model, const char *
             json_decref(cache->steering_snapshot);
             cache->steering_snapshot = json_deep_copy(steering);
             cache->compact_seq = session->compact_seq;
-            cache->rebase_seq = session->context_rebase_seq;
+            cache->rebase_seq = context_rebase_floor(session);
             cache->view.control = control;
             if (cache->steering_snapshot &&
                 snag_strcpy(cache->scope, sizeof(cache->scope),
@@ -4600,7 +4646,7 @@ snag_context_build(struct snag_session *session, const char *model, const char *
     }
     if (ensure_conversation_input(builder.request_input) < 0) goto out;
     controller_start = json_array_size(builder.request_input);
-    if (!snag_goal_scope_active(session) &&
+    if (!session->context_recovery_seq && !snag_goal_scope_active(session) &&
         append_worknote(&builder, session->cwd, &projection->uncovered_auxiliary_input) < 0) {
         snag_errorf(error, error_size, "cannot install the local work note");
         goto out;
@@ -4639,7 +4685,8 @@ snag_context_build(struct snag_session *session, const char *model, const char *
         "Host tool feedback for the latest batch: none.") < 0) goto out;
     if (append_goal_controller(&builder) < 0 || append_timer_controller(&builder) < 0 ||
         append_history_orientation(&builder) < 0 ||
-        (!snag_goal_scope_active(session) && append_banner(&builder) < 0) ||
+        (!session->context_recovery_seq && !snag_goal_scope_active(session) &&
+            append_banner(&builder) < 0) ||
         append_process_state(&builder) < 0) {
         snag_errorf(error, error_size, "cannot append active controller state");
         goto out;

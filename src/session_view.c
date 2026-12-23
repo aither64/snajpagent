@@ -276,6 +276,7 @@ struct view_peer {
 };
 
 struct snag_view_server {
+    bool context_recovery;
     struct snag_session_listener listener;
     struct snag_session_relay *relay;
     struct snag_view_callbacks callbacks;
@@ -397,7 +398,7 @@ snag_view_server_drafts(const struct snag_view_server *server)
 }
 
 static struct snag_view_server *
-server_new(const char *session, struct snag_view_callbacks callbacks)
+server_new(const char *session, const char *instance, struct snag_view_callbacks callbacks)
 {
     struct snag_view_server *server = calloc(1u, sizeof(*server));
     if (!server) return NULL;
@@ -408,18 +409,21 @@ server_new(const char *session, struct snag_view_callbacks callbacks)
     if (!server->empty_draft || !server->reports ||
         !callbacks.bound || !callbacks.submit || !callbacks.control ||
         !snag_strcpy(server->session, sizeof(server->session), session) ||
-        snag_random_id(server->instance) < 0) {
+        (instance ? (!snag_strcpy(server->instance, sizeof(server->instance), instance) ||
+            !snag_hex_is_lower(server->instance, SNAG_ID_HEX_LEN)) :
+            snag_random_id(server->instance) < 0)) {
         snag_view_server_close(server);
         return NULL;
     }
+    server->context_recovery = instance != NULL;
     return server;
 }
 
 struct snag_view_server *
-snag_view_server_open(int dir_fd, const char *path, int lock_fd, const char *session,
-    struct snag_session_relay *relay, struct snag_view_callbacks callbacks)
+snag_view_server_open_recovery(int dir_fd, const char *path, int lock_fd, const char *session,
+    const char *instance, struct snag_session_relay *relay, struct snag_view_callbacks callbacks)
 {
-    struct snag_view_server *server = server_new(session, callbacks);
+    struct snag_view_server *server = server_new(session, instance, callbacks);
     if (!server) return NULL;
     server->relay = relay;
     if (snag_session_view_listen(&server->listener, dir_fd, path, lock_fd) < 0) {
@@ -430,11 +434,18 @@ snag_view_server_open(int dir_fd, const char *path, int lock_fd, const char *ses
 }
 
 struct snag_view_server *
+snag_view_server_open(int dir_fd, const char *path, int lock_fd, const char *session,
+    struct snag_session_relay *relay, struct snag_view_callbacks callbacks)
+{
+    return snag_view_server_open_recovery(dir_fd, path, lock_fd, session, NULL, relay, callbacks);
+}
+
+struct snag_view_server *
 snag_view_server_direct(struct snag_view_channel *channel, const char *session,
     struct snag_view_callbacks callbacks)
 {
     if (!channel->local) { errno = EINVAL; return NULL; }
-    struct snag_view_server *server = server_new(session, callbacks);
+    struct snag_view_server *server = server_new(session, NULL, callbacks);
     if (!server) return NULL;
     struct view_peer *peer = calloc(1u, sizeof(*peer));
     if (!peer) {
@@ -892,7 +903,7 @@ refuse_request(struct view_peer *peer, const json_t *message, const char *error)
     const char *id = snag_json_string(message, "id");
     if (type && snag_string_in(type, "submit command queue send steer cancel_turn "
             "pause_active_goals select_primary submit_direct goal_replace prepare_shutdown "
-            "queue_mutate release_update") &&
+            "queue_mutate release_update release_context_recovery") &&
         request_id(id))
         return reply(peer, json_pack("{s:s,s:s,s:s}", "type", "error", "id", id, "message", error));
     uint64_t edit;
@@ -1277,17 +1288,19 @@ admit_scoped_action(struct snag_view_server *server, struct view_peer *peer,
     bool policy = action == SNAG_TERM_GOAL_POLICY || action == SNAG_TERM_GOAL_MUTATE;
     bool queue = action == SNAG_TERM_QUEUE_MUTATE;
     bool release = action == SNAG_TERM_RELEASE_UPDATE;
+    bool recovery = action == SNAG_TERM_RELEASE_CONTEXT_RECOVERY;
     if (!server->callbacks.turn_input || (direct && !direct_supported(server)) ||
         (goal && !server->goal_access) ||
         (policy && (!server->relay || !server->callbacks.goal_policy)) ||
         (queue && (!server->relay || !server->callbacks.queue_access)) ||
         (shutdown && (!server->relay || !server->callbacks.prepare_shutdown)) ||
-        (release && (!server->relay || !server->callbacks.update_resume))) {
+        (release && (!server->relay || !server->callbacks.update_resume)) ||
+        (recovery && (!server->relay || !server->context_recovery))) {
         return refuse_request(peer, message, direct ? "direct submission unavailable" :
             pause ? "goal pause unavailable" : goal ? "goal replacement unavailable" : shutdown ?
             "shutdown preparation unavailable" : policy ? "managed goal control unavailable" :
             queue ? "queue mutation unavailable" : release ? "update release unavailable" :
-            "primary selection unavailable");
+            recovery ? "context recovery release unavailable" : "primary selection unavailable");
     }
     if (strcmp(snag_json_string(expected, "session"), server->session) ||
         strcmp(snag_json_string(expected, "instance"), server->instance)) {
@@ -1465,6 +1478,29 @@ release_update(struct snag_view_server *server, struct view_peer *peer, const js
     if (!expected) return -1;
     int rc = admit_scoped_action(
         server, peer, message, generation, expected, SNAG_TERM_RELEASE_UPDATE);
+    json_decref(expected);
+    return rc;
+}
+
+static int
+release_context_recovery(struct snag_view_server *server, struct view_peer *peer,
+    const json_t *message)
+{
+    uint64_t generation;
+    const char *id = snag_json_bounded_string(json_object_get(message, "id"), SNAG_ID_HEX_LEN);
+    const char *session = snag_json_bounded_string(
+        json_object_get(message, "session"), SNAG_ID_HEX_LEN);
+    const char *instance = snag_json_bounded_string(
+        json_object_get(message, "instance"), SNAG_ID_HEX_LEN);
+    if (!request_id(id) || !request_id(session) || !request_id(instance) ||
+        snag_json_integer_u64(message, "generation", &generation) < 0 || !generation)
+        return refuse_request(peer, message, "invalid context recovery release");
+    json_t *expected = json_copy((json_t *)message);
+    if (!expected) return -1;
+    json_object_del(expected, "type");
+    json_object_del(expected, "id");
+    int rc = admit_scoped_action(server, peer, message, generation, expected,
+        SNAG_TERM_RELEASE_CONTEXT_RECOVERY);
     json_decref(expected);
     return rc;
 }
@@ -1980,6 +2016,9 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             "type generation id session instance goal_set_revision policy_generation "
             "action enabled" :
         !strcmp(type, "release_update") ? "type generation id session instance operation_id cut" :
+        !strcmp(type, "release_context_recovery") ?
+            "type generation id session instance operation predecessor config_sha256 role "
+            "cut boundary" :
         !strcmp(type, "drain_update") ? "type generation session instance operation_id" :
         !strcmp(type, "interrupt_update") ?
             "type generation session instance operation_id turn_id goal_set_revision" :
@@ -2113,6 +2152,11 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
             json_decref(capabilities);
             return -1;
         }
+        if (server->relay && server->context_recovery &&
+            json_array_append_new(features, json_string("context_recovery_v1")) < 0) {
+            json_decref(capabilities);
+            return -1;
+        }
         if (server->relay && server->callbacks.update_resume &&
             json_array_append_new(features, json_string("update_resume_v1")) < 0) {
             json_decref(capabilities);
@@ -2185,6 +2229,8 @@ dispatch(struct snag_view_server *server, struct view_peer *peer, const json_t *
     if (!strcmp(type, "goal_mutate")) return goal_mutate(server, peer, message);
     if (!strcmp(type, "prepare_shutdown")) return prepare_shutdown(server, peer, message);
     if (!strcmp(type, "release_update")) return release_update(server, peer, message);
+    if (!strcmp(type, "release_context_recovery"))
+        return release_context_recovery(server, peer, message);
     if (!strcmp(type, "drain_update")) return drain_update(server, peer, message);
     if (!strcmp(type, "interrupt_update")) return interrupt_update(server, peer, message);
     if (!strcmp(type, "submit_direct")) return submit_direct(server, peer, message);

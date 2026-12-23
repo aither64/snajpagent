@@ -447,7 +447,7 @@ private_start(struct app_state *app, const struct snag_provider_config *provider
         output = (unsigned int)limits->max_output_tokens;
     struct snag_buf chat = {.max = SNAG_MAX_STEERING_TEXT + 1u};
     json_t *message = NULL;
-    uint64_t after = 0u;
+    uint64_t after = app->session.context_recovery_seq;
     uint64_t deadline = snag_monotonic_ms() + 1000u;
     if (snag_random_id(job->session_id) < 0 ||
         snag_auth_read(app->store.root_fd, provider, false, NULL, &job->credential,
@@ -456,7 +456,7 @@ private_start(struct app_state *app, const struct snag_provider_config *provider
     }
 #if SNAJPAGENT_VM
     if (snag_app_typed_subscription(app)) {
-        after = app->managed_private_after;
+        if (after < app->managed_private_after) after = app->managed_private_after;
         if (strcmp(job->credential.value, provider->api_key.snapshot) ||
             !snag_app_managed_chat_masks(app, &job->secrets, deadline, NULL)) {
             goto out;

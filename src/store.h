@@ -362,6 +362,7 @@ const json_t *snag_goal_account(const struct snag_session *, const char *);
 const char *snag_goal_limit(const json_t *account);
 bool snag_goal_turn_budgeted(const struct snag_session *);
 const char *snag_goal_turn_limit(const struct snag_session *);
+bool snag_goal_in_context_interval(const struct snag_session *, const json_t *);
 enum snag_goal_status snag_goals_status(const struct snag_session *);
 const json_t *snag_goal_find(const struct snag_session *, const char *);
 const json_t *snag_goal_select(const struct snag_session *, const char *);

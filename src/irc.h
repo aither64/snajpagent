@@ -198,6 +198,8 @@ struct snag_irc_event {
     bool historical;
     bool local;
     bool routed;
+    /* Local stream teardown notification. This marker is never journaled. */
+    bool stream_retired;
     struct snag_irc_event_route route;
 };
 
@@ -360,18 +362,23 @@ bool snag_irc_custody_live(struct snag_irc_custody *, const struct snag_irc *);
 bool snag_irc_custody_room_held(struct snag_irc_custody *);
 bool snag_irc_custody_room_selected(const struct snag_irc_custody *);
 void snag_irc_custody_enable_room_reconnect(struct snag_irc_custody *);
+void snag_irc_custody_finish_recovery(struct snag_irc_custody *);
 bool snag_irc_custody_attached(const struct snag_irc_custody *, const struct snag_irc *);
 bool snag_irc_custody_matches_room(const struct snag_irc_custody *, const struct snag_irc *,
     const char *endpoint, const char *connection, uint64_t generation);
+bool snag_irc_custody_matches_room_retirement(const struct snag_irc_custody *,
+    const struct snag_irc *, const struct snag_irc_event *);
 bool snag_irc_custody_running(struct snag_irc_custody *);
 bool snag_irc_custody_run_current(struct snag_irc_custody *, const struct snag_irc *);
 int snag_irc_custody_service(struct snag_irc_custody *, struct snag_irc *,
     const struct snag_config *, const char *cwd, bool idle);
 int snag_irc_custody_service_ready(struct snag_irc_custody *, struct snag_irc *,
     const struct snag_config *, const char *cwd, bool idle, bool run_ready);
+/* A held recovery release verifies the retired segment with the IRC owner's
+ * opaque context after draining and before acknowledging the release. */
 int snag_irc_custody_service_contact(struct snag_irc_custody *, struct snag_irc *,
     const struct snag_config *, const char *cwd, bool idle, bool run_ready, bool contact_ready,
-    bool room_idle);
+    bool room_idle, bool recovery_held, int (*verify_retired_room)(void *));
 /* Shut down the control and inert streams. Call after_unlock to finish. */
 void snag_irc_custody_retire(struct snag_irc_custody *);
 /* Dispose of any deferred descriptors only after releasing the writer lock. */

@@ -1531,10 +1531,83 @@ sync_recovery_file(int fd)
 #endif
 }
 
+static bool
+recovery_at_predecessor(const struct snag_session *state, const struct snag_managed_resume_cut *cut,
+    const struct snag_binary_recovery *verified)
+{
+    return !verified->incomplete_tail_bytes && recovery_idle(state) &&
+        state->next_seq == cut->seq + 1u && state->log_end == (int64_t)cut->end &&
+        !strcmp(state->prev_sha256, cut->sha256);
+}
+
+static void
+recovery_adopt_reduction(struct snag_session *owner, struct snag_session *reduced)
+{
+    reduced->dir_fd = owner->dir_fd;
+    reduced->lock_fd = owner->lock_fd;
+    reduced->log_fd = owner->log_fd;
+    reduced->dir_path = owner->dir_path;
+    owner->dir_fd = owner->lock_fd = owner->log_fd = -1;
+    owner->dir_path = NULL;
+    snag_session_close(owner);
+    *owner = *reduced;
+    snag_session_init(reduced);
+}
+
 int
-snag_store_write_recovery_boundary(struct snag_store *store,
+snag_store_prepare_recovery_owner(struct snag_store *store, struct snag_session *owner,
+    const char *id, const struct snag_managed_resume_cut *pins, char *error, size_t error_size)
+{
+    if (snag_store_open_recovery_files(store, owner, id, pins, error, error_size) < 0)
+        return -1;
+    struct snag_session reduced;
+    struct snag_binary_recovery verified;
+    snag_session_init(&reduced);
+    int rc = snag_store_reconcile_binary(owner, &reduced, NULL, NULL, &verified, NULL,
+        error, error_size);
+    if (!rc && !recovery_at_predecessor(&reduced, pins, &verified))
+        rc = snag_fail(error, error_size, ESTALE, "recovery owner is not at its idle cut");
+    if (!rc) recovery_adopt_reduction(owner, &reduced);
+    snag_session_close(&reduced);
+    return rc;
+}
+
+static int
+recovery_adopt_owner(struct snag_session *owner, struct snag_session *reduced,
+    const struct snag_binary_identity *identity, const struct snag_binary_anchor *after,
+    const struct snag_binary_index_tree *tree, const struct snag_binary_checkpoint_sources *sources,
+    char *error, size_t error_size)
+{
+    reduced->next_seq = after->next_seq;
+    reduced->log_end = (int64_t)after->end;
+    bytes_hex(reduced->prev_sha256, after->digest, sizeof(after->digest));
+    recovery_adopt_reduction(owner, reduced);
+
+    struct snag_binary_producer producer = {0};
+    struct snag_binary_checkpoint_index access = {.identity = *identity,
+        .boundary = *after, .tree = *tree};
+    const uint64_t empty[2] = {0};
+    if (snag_session_bind_binary(owner, identity, after, tree, &producer, sources, NULL,
+            error, error_size) < 0 ||
+        snag_session_binary_checkpoint_setup(owner, owner->dir_fd, empty, empty, &access,
+            error, error_size) < 0) return -1;
+    int index = snag_open_private_append_at(owner->dir_fd, "history.idx", false);
+    if (index < 0) return -1;
+    unsigned char root[32];
+    struct snag_binary_index_tree cached;
+    if (snag_binary_index_tree_root(tree, root) < 0 ||
+        snag_binary_index_tree_load(index, identity, tree->count, root, &cached) != 0 ||
+        snag_session_binary_index_adopt(owner, index, error, error_size) < 0) {
+        (void)close(index);
+        return -1;
+    }
+    return 0;
+}
+
+static int
+write_recovery_boundary(struct snag_store *store, struct snag_session *source,
     const struct snag_managed_resume_cut *pins, const json_t *event, const json_t *origin,
-    struct snag_journal_cursor *boundary, char *error, size_t error_size)
+    struct snag_journal_cursor *boundary, bool activate, char *error, size_t error_size)
 {
     struct snag_buf payload = {.max = SNAG_MAX_EVENT_LINE};
     const json_t *cut = json_object_get(event, "cut");
@@ -1544,25 +1617,25 @@ snag_store_write_recovery_boundary(struct snag_store *store,
         !snag_hex_is_lower(pins->sha256, SNAG_SHA256_HEX_LEN) ||
         !recovery_cut_matches(cut, pins->seq, (int64_t)pins->end, pins->sha256) ||
         snag_binary_legacy_encode(&payload, "context_recovery_boundary", event, &kind) < 0 ||
-        !recovery_origin_read(event, origin, &witness)) {
+        !recovery_origin_read(event, origin, &witness) ||
+        strcmp(source->id, snag_json_string(event, "session"))) {
         snag_buf_free(&payload);
         return snag_fail(error, error_size, EINVAL, "invalid managed recovery operation");
     }
-    struct snag_session source, reduced;
-    snag_session_init(&source);
+    struct snag_session reduced;
     snag_session_init(&reduced);
     struct snag_binary_recovery verified;
     struct snag_binary_identity identity;
     struct snag_binary_anchor before, after;
     struct snag_binary_index_tree tree = {0};
+    struct snag_binary_checkpoint_sources sources = {0};
     int rc = -1, index = -1;
-    if (snag_store_open_recovery_files(store, &source, snag_json_string(event, "session"), pins,
-            error, error_size) < 0 ||
-        snag_store_reconcile_binary(&source, &reduced, NULL, NULL, &verified, NULL,
-            error, error_size) < 0) goto done;
-    index = snag_open_private_append_at(source.dir_fd, "history.idx", false);
+    if (snag_store_recheck_recovery_files(store, source, pins) < 0 ||
+        snag_store_reconcile_binary(source, &reduced, NULL, NULL, &verified,
+            activate ? &sources : NULL, error, error_size) < 0) goto done;
+    index = snag_open_private_append_at(source->dir_fd, "history.idx", false);
     if (index < 0 || verified.incomplete_tail_bytes ||
-        recovery_predecessor(source.log_fd, index, cut, &witness, &identity, &before, &tree) < 0) {
+        recovery_predecessor(source->log_fd, index, cut, &witness, &identity, &before, &tree) < 0) {
         snag_fail(error, error_size, ESTALE, "managed recovery cut or original role changed");
         goto done;
     }
@@ -1570,27 +1643,29 @@ snag_store_write_recovery_boundary(struct snag_store *store,
     if (end == before.end) {
         if (reduce_recovery_boundary(&reduced, event, before.next_seq, error, error_size) < 0)
             goto done;
-        if (snag_store_recheck_recovery_files(store, &source, pins) < 0 ||
-            recovery_write(&source, index, &identity, &before, &tree, &payload, &end) < 0) {
+        if (snag_store_recheck_recovery_files(store, source, pins) < 0 ||
+            recovery_write(source, index, &identity, &before, &tree, &payload, &end) < 0) {
             snag_fail(error, error_size, errno, "managed recovery write was not acknowledged");
             goto done;
         }
-    } else if (reduced.context_recovery_seq != before.next_seq ||
+    } else if (activate || reduced.context_recovery_seq != before.next_seq ||
         verified.verified.next_seq != before.next_seq + 1u) {
         snag_fail(error, error_size, ESTALE, "recovery operation no longer at the held frontier");
         goto done;
     }
     snag_file_info journal;
-    if (recovery_readback(source.log_fd, index, end, &before, &payload, &after, &identity,
+    if (recovery_readback(source->log_fd, index, end, &before, &payload, &after, &identity,
             &tree) < 0 ||
-        recovery_index_extent(source.dir_fd, index, tree.count) < 0 ||
-        sync_recovery_file(source.log_fd) < 0 || sync_recovery_file(index) < 0 ||
-        recovery_index_extent(source.dir_fd, index, tree.count) < 0 ||
-        snag_store_recheck_recovery_files(store, &source, pins) < 0 ||
-        snag_fstat(source.log_fd, &journal) < 0 || (uint64_t)journal.st_size != end) {
+        recovery_index_extent(source->dir_fd, index, tree.count) < 0 ||
+        sync_recovery_file(source->log_fd) < 0 || sync_recovery_file(index) < 0 ||
+        recovery_index_extent(source->dir_fd, index, tree.count) < 0 ||
+        snag_store_recheck_recovery_files(store, source, pins) < 0 ||
+        snag_fstat(source->log_fd, &journal) < 0 || (uint64_t)journal.st_size != end) {
         snag_fail(error, error_size, errno, "cannot verify the exact managed recovery boundary");
         goto done;
     }
+    if (activate && recovery_adopt_owner(source, &reduced, &identity, &after, &tree, &sources,
+            error, error_size) < 0) goto done;
     *boundary = (struct snag_journal_cursor){.offset = (int64_t)after.end,
         .next_seq = after.next_seq};
     bytes_hex(boundary->prev_sha256, after.digest, sizeof(after.digest));
@@ -1600,8 +1675,36 @@ done: {
     snag_buf_free(&payload);
     snag_session_close(&reduced);
     if (index >= 0) (void)close(index);
-    snag_session_close(&source);
+    snag_binary_checkpoint_sources_free(&sources);
     errno = saved;
     return rc;
 }
+}
+
+int
+snag_store_activate_recovery_owner(struct snag_store *store, struct snag_session *owner,
+    const struct snag_managed_resume_cut *pins, const json_t *event, const json_t *origin,
+    struct snag_journal_cursor *boundary, char *error, size_t error_size)
+{
+    return write_recovery_boundary(store, owner, pins, event, origin, boundary, true,
+        error, error_size);
+}
+
+int
+snag_store_write_recovery_boundary(struct snag_store *store,
+    const struct snag_managed_resume_cut *pins, const json_t *event, const json_t *origin,
+    struct snag_journal_cursor *boundary, char *error, size_t error_size)
+{
+    if (!store) return snag_fail(error, error_size, EINVAL, "invalid managed recovery store");
+    struct snag_session source;
+    snag_session_init(&source);
+    int rc = snag_store_open_recovery_files(store, &source, snag_json_string(event, "session"),
+        pins, error, error_size);
+    if (!rc)
+        rc = write_recovery_boundary(store, &source, pins, event, origin, boundary, false,
+            error, error_size);
+    int saved = errno;
+    snag_session_close(&source);
+    errno = saved;
+    return rc;
 }

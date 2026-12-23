@@ -29,6 +29,15 @@ int snag_store_write_recovery_boundary(struct snag_store *,
     const struct snag_managed_resume_cut *, const json_t *event, const json_t *origin,
     struct snag_journal_cursor *boundary, char *, size_t);
 
+/* Stage the exact original reduction for owner preflight without publishing.
+ * Activation borrows the same locked owner and adopts B only after readback.
+ * An existing marker needs external reconciliation, never a new owner. */
+int snag_store_prepare_recovery_owner(struct snag_store *, struct snag_session *, const char *,
+    const struct snag_managed_resume_cut *, char *, size_t);
+int snag_store_activate_recovery_owner(struct snag_store *, struct snag_session *,
+    const struct snag_managed_resume_cut *, const json_t *, const json_t *,
+    struct snag_journal_cursor *, char *, size_t);
+
 /* A verified prefix in an unlocked read-only snapshot tolerates later appends
  * to the same file. Locked recovery retains its whole-source stamp check. */
 bool snag_store_binary_prefix_stable(const struct snag_session *,

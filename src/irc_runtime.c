@@ -723,7 +723,7 @@ struct snag_irc_custody {
     bool room_latch_dead;
     bool room_reconnect;
     struct snag_irc_custody_identity room_latch_identity;
-    atomic_bool control_busy;
+    atomic_bool control_busy, recovery_held;
     struct snag_irc_streams held;
     int control;
     int deferred[CUSTODY_FD_MAX];
@@ -897,6 +897,7 @@ snag_irc_custody_open_version(struct snag_irc_custody **out, int control_fd, int
     custody->room_latch = -1;
     custody->held = (struct snag_irc_streams){-1, -1};
     atomic_init(&custody->control_busy, false);
+    atomic_init(&custody->recovery_held, false);
     custody->last_offer.version = (unsigned char)version;
     custody->last_offer.operation = SNAG_IRC_CUSTODY_REGISTER;
     memcpy(custody->last_offer.session, session, SNAG_ID_HEX_LEN);
@@ -1187,7 +1188,7 @@ contact_control(struct snag_irc_custody *custody, struct snag_irc_custody_record
             struct irc_owner *owner = contact_owner(irc, record->endpoint);
             if (!owner) return snag_errno(EPROTO);
             snag_irc_core_watch_streams(owner->core, custody->control, &owner->streams_retired,
-                &custody->control_busy);
+                &custody->control_busy, -1, NULL);
             contact->active = true;
             if (start_owners(irc) < 0) return -1;
             record->operation = SNAG_IRC_CONTACT_ACTIVATED;
@@ -1202,7 +1203,8 @@ contact_control(struct snag_irc_custody *custody, struct snag_irc_custody_record
     return custody_send(custody->control, record);
 }
 
-static int retire_custody_owner(struct snag_irc_custody *, struct snag_irc *);
+static int remove_owner(struct snag_irc *, bool, const char *, char *, size_t, bool);
+static int retire_custody_owner(struct snag_irc_custody *, struct snag_irc *, bool);
 
 static int
 accept_custody_release(struct snag_irc_custody *custody, struct snag_irc_custody_record *record,
@@ -1224,7 +1226,7 @@ accept_custody_release(struct snag_irc_custody *custody, struct snag_irc_custody
         custody->active = false;
     } else if (!transfer || (record->side == SNAG_IRC_STREAM_CLIENT && exact)) {
         if (release_contacts(custody, irc) < 0 ||
-            retire_custody_owner(custody, irc) < 0) return -1;
+            retire_custody_owner(custody, irc, false) < 0) return -1;
         release_custody_pair(custody);
         custody->active = false;
         custody->transfer_count = 0u;
@@ -1278,7 +1280,8 @@ activate_custody(struct snag_irc_custody *custody, struct snag_irc_custody_recor
             return -1;
         struct irc_owner *owner = irc->owners[0];
         snag_irc_core_watch_streams(owner->core, custody->control, &owner->streams_retired,
-            custody_v2(custody) ? &custody->control_busy : NULL);
+            custody_v2(custody) ? &custody->control_busy : NULL,
+            custody->room_latch, &custody->recovery_held);
         custody->active = true;
         if (custody_v2(custody) && start_owners(irc) < 0) return -1;
     }
@@ -1363,6 +1366,12 @@ snag_irc_custody_enable_room_reconnect(struct snag_irc_custody *custody)
     custody->room_reconnect = custody_v2(custody);
 }
 
+void
+snag_irc_custody_finish_recovery(struct snag_irc_custody *custody)
+{
+    if (custody) atomic_store(&custody->recovery_held, false);
+}
+
 bool
 snag_irc_custody_room_selected(const struct snag_irc_custody *custody)
 {
@@ -1383,16 +1392,39 @@ snag_irc_custody_live(struct snag_irc_custody *custody, const struct snag_irc *i
         !custody_pending(custody) && !snag_irc_custody_room_held(custody);
 }
 
-bool
-snag_irc_custody_matches_room(const struct snag_irc_custody *custody, const struct snag_irc *irc,
+static bool
+custody_matches_room_owner(const struct snag_irc_custody *custody, const struct snag_irc *irc,
     const char *endpoint, const char *connection, uint64_t generation)
 {
-    if (!snag_irc_custody_attached(custody, irc) || !custody_v2(custody) ||
+    if (!irc || !irc->owner_count || !custody_v2(custody) ||
         strcmp(endpoint, custody->last_offer.endpoint))
         return false;
     const struct irc_owner *owner = irc->owners[0];
     return !owner->contact && !strcmp(endpoint, owner->endpoint) &&
         !strcmp(connection, owner->view.connection) && generation == owner->view.generation;
+}
+
+bool
+snag_irc_custody_matches_room(const struct snag_irc_custody *custody, const struct snag_irc *irc,
+    const char *endpoint, const char *connection, uint64_t generation)
+{
+    return snag_irc_custody_attached(custody, irc) &&
+        custody_matches_room_owner(custody, irc, endpoint, connection, generation);
+}
+
+bool
+snag_irc_custody_matches_room_retirement(const struct snag_irc_custody *custody,
+    const struct snag_irc *irc, const struct snag_irc_event *event)
+{
+    return event->stream_retired && event->local && !event->historical && event->routed &&
+        event->kind == SNAG_IRC_DISCONNECTED && !event->route.joined &&
+        (event->route.kind == SNAG_IRC_CONNECTION_EVENTS ||
+            (event->route.kind == SNAG_IRC_CHANNEL && !strcmp(event->room, "#team") &&
+                !strcmp(event->route.target, "#team"))) &&
+        custody && custody->active && custody->room_epoch && custody->room_latch >= 0 &&
+        room_socket_live(custody->control) && room_latch_state(custody->room_latch) == LATCH_DEAD &&
+        custody_matches_room_owner(custody, irc, event->endpoint, event->route.connection,
+            event->route.generation) && atomic_load(&irc->owners[0]->streams_retired);
 }
 
 bool
@@ -1431,11 +1463,12 @@ accept_custody_run(struct snag_irc_custody *custody, struct snag_irc *irc,
 }
 
 static int
-retire_custody_owner(struct snag_irc_custody *custody, struct snag_irc *irc)
+retire_custody_owner(struct snag_irc_custody *custody, struct snag_irc *irc, bool recovery_release)
 {
     if (!irc || !irc->owner_count) return 0;
     const struct snag_irc_custody_record *last = &custody->last_offer;
-    return snag_irc_remove(irc, last->side == SNAG_IRC_STREAM_HOST, last->endpoint, NULL, 0u);
+    return remove_owner(irc, last->side == SNAG_IRC_STREAM_HOST, last->endpoint, NULL, 0u,
+        recovery_release);
 }
 
 static int
@@ -1497,7 +1530,8 @@ prepare_room(struct snag_irc_custody *custody, struct snag_irc_custody_record *r
 
 static int
 exchange_room(struct snag_irc_custody *custody, struct snag_irc_custody_record *record,
-    struct custody_rights *rights, struct snag_irc *irc, bool idle)
+    struct custody_rights *rights, struct snag_irc *irc, bool idle, bool recovery_held,
+    int (*verify_retired_room)(void *))
 {
     if (record->operation == SNAG_IRC_ROOM_PREPARE) {
         return prepare_room(custody, record, rights, idle);
@@ -1535,7 +1569,12 @@ exchange_room(struct snag_irc_custody *custody, struct snag_irc_custody_record *
     case SNAG_IRC_ROOM_RELEASE:
         if (custody->room_phase != ROOM_HELD) return snag_errno(EPROTO);
         if (!idle) return room_reply(custody, record, SNAG_IRC_ROOM_RELEASE_BUSY);
-        if (release_contacts(custody, irc) < 0 || retire_custody_owner(custody, irc) < 0) return -1;
+        if (recovery_held && (!verify_retired_room ||
+                room_latch_state(custody->room_latch) != LATCH_DEAD))
+            return snag_errno(EPROTO);
+        if (release_contacts(custody, irc) < 0 ||
+            retire_custody_owner(custody, irc, recovery_held) < 0) return -1;
+        if (recovery_held && verify_retired_room(irc->opaque) < 0) return -1;
         release_custody_pair(custody);
         custody->active = false;
         custody->transfer_count = 0u;
@@ -1551,21 +1590,25 @@ exchange_room(struct snag_irc_custody *custody, struct snag_irc_custody_record *
 int
 snag_irc_custody_service_contact(struct snag_irc_custody *custody, struct snag_irc *irc,
     const struct snag_config *config, const char *cwd, bool idle, bool run_ready,
-    bool contact_ready, bool room_idle)
+    bool contact_ready, bool room_idle, bool recovery_held, int (*verify_retired_room)(void *))
 {
     if (!custody || custody->control < 0) return snag_errno(EBADF);
+    atomic_store(&custody->recovery_held, recovery_held);
     bool pending = custody_pending(custody);
     contact_ready = contact_ready && custody->run_acknowledged &&
         snag_irc_custody_attached(custody, irc) && !snag_irc_custody_room_held(custody);
     if (!contact_ready && release_contacts(custody, irc) < 0) return -1;
     /* Keep unread control visible to the stream owner until its thread joins. */
-    if (custody->active &&
+    if (!recovery_held && custody->active &&
         (!snag_irc_custody_attached(custody, irc) || (pending && !custody_v2(custody))) &&
-        retire_custody_owner(custody, irc) < 0) {
+        retire_custody_owner(custody, irc, false) < 0) {
         return -1;
     }
     if (!pending) return 0;
     bool setup_idle = room_idle && custody->room_phase == ROOM_PREPARED;
+    bool pair_ready = (setup_idle &&
+        (!recovery_held || custody_room_latch(custody) == LATCH_BLANK)) || (!recovery_held &&
+        (idle || (custody_v2(custody) && custody->active)));
     if (custody_v2(custody)) atomic_store(&custody->control_busy, true);
     struct snag_irc_custody_record record;
     struct custody_rights rights = {0};
@@ -1588,23 +1631,23 @@ snag_irc_custody_service_contact(struct snag_irc_custody *custody, struct snag_i
             errno = EPROTO;
         else if (custody->room_reconnect && room_control(record.operation) && irc &&
             !snag_irc_contact_endpoint(record.endpoint))
-            rc = exchange_room(custody, &record, &rights, irc, room_idle);
-        else if (custody_v2(custody) && (record.operation == SNAG_IRC_CONTACT_OFFER ||
+            rc = exchange_room(custody, &record, &rights, irc, room_idle, recovery_held,
+                verify_retired_room);
+        else if (!recovery_held && custody_v2(custody) &&
+            (record.operation == SNAG_IRC_CONTACT_OFFER ||
                 record.operation == SNAG_IRC_CONTACT_RELEASE ||
                 record.operation == SNAG_IRC_CONTACT_ACTIVATE ||
                 record.operation == SNAG_IRC_CONTACT_PROBE))
             rc = contact_control(custody, &record, &rights, irc, config, cwd, contact_ready);
         else if (custody_v2(custody) && snag_irc_contact_endpoint(record.endpoint))
             errno = EPROTO;
-        else if (record.operation == SNAG_IRC_CUSTODY_OFFER &&
-            (idle || setup_idle || (custody_v2(custody) && custody->active)))
+        else if (record.operation == SNAG_IRC_CUSTODY_OFFER && pair_ready)
             rc = accept_custody_offer(custody, &record, &rights);
-        else if (record.operation == SNAG_IRC_CUSTODY_RELEASE)
+        else if (!recovery_held && record.operation == SNAG_IRC_CUSTODY_RELEASE)
             rc = accept_custody_release(custody, &record, &rights, irc);
-        else if (record.operation == SNAG_IRC_CUSTODY_ACTIVATE && irc &&
-            (idle || setup_idle || (custody_v2(custody) && custody->active)))
+        else if (record.operation == SNAG_IRC_CUSTODY_ACTIVATE && irc && pair_ready)
             rc = activate_custody(custody, &record, &rights, irc, config, cwd);
-        else if (record.operation == SNAG_IRC_CUSTODY_RUN && custody_v2(custody))
+        else if (!recovery_held && record.operation == SNAG_IRC_CUSTODY_RUN && custody_v2(custody))
             rc = accept_custody_run(custody, irc, &record, &rights, run_ready);
         else
             errno = EPROTO;
@@ -1621,7 +1664,7 @@ snag_irc_custody_service_contact(struct snag_irc_custody *custody, struct snag_i
     refuse_custody_rights(custody, &rights);
     (void)shutdown(custody->control, SHUT_RDWR);
     if (release_contacts(custody, irc) < 0 ||
-        retire_custody_owner(custody, irc) < 0) return -1;
+        retire_custody_owner(custody, irc, false) < 0) return -1;
     snag_irc_custody_retire(custody);
     return snag_errno(saved);
 }
@@ -1631,7 +1674,7 @@ snag_irc_custody_service_ready(struct snag_irc_custody *custody, struct snag_irc
     const struct snag_config *config, const char *cwd, bool idle, bool run_ready)
 {
     return snag_irc_custody_service_contact(custody, irc, config, cwd, idle, run_ready, false,
-        idle && run_ready);
+        idle && run_ready, false, NULL);
 }
 
 int
@@ -1693,9 +1736,9 @@ snag_irc_bind_conversations(struct snag_irc *irc, const json_t *conversations)
     return 0;
 }
 
-int
-snag_irc_remove(
-    struct snag_irc *irc, bool hosting, const char *endpoint, char *error, size_t error_size)
+static int
+remove_owner(struct snag_irc *irc, bool hosting, const char *endpoint, char *error,
+    size_t error_size, bool recovery_release)
 {
     struct irc_owner *owner = NULL;
     struct snag_irc_event event = {.kind = SNAG_IRC_DISCONNECTED};
@@ -1739,6 +1782,8 @@ snag_irc_remove(
         return snag_errorf(error, error_size, "cannot drain removed IRC endpoint");
     }
     pending = snag_irc_core_pending(owner->core);
+    if (recovery_release && !pending) pending = snag_irc_core_retired_pending(owner->core);
+    bool recovery_retired = recovery_release && !owner->contact && !pending;
     event.timestamp_ms = snag_time_ms();
     (void)snag_strcpy(event.endpoint, sizeof(event.endpoint), owner->endpoint);
     (void)snag_strcpy(event.room, sizeof(event.room), owner->view.room);
@@ -1753,8 +1798,16 @@ snag_irc_remove(
     ++irc->routing_revision;
     ++irc->destinations_generation;
     irc->identity_changed = true;
+    if (recovery_retired) return 0;
     if (!contact) snag_irc_core_remember(irc->history, &event);
     return irc->event_fn ? irc->event_fn(irc->opaque, &event) : 0;
+}
+
+int
+snag_irc_remove(
+    struct snag_irc *irc, bool hosting, const char *endpoint, char *error, size_t error_size)
+{
+    return remove_owner(irc, hosting, endpoint, error, error_size, false);
 }
 
 int

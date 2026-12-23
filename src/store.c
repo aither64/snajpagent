@@ -904,6 +904,15 @@ snag_goal_select(const struct snag_session *session, const char *id)
     return selected;
 }
 
+bool
+snag_goal_in_context_interval(const struct snag_session *session, const json_t *goal)
+{
+    uint64_t sequence;
+    return !session->context_recovery_seq ||
+        (snag_json_integer_u64(goal, "prompt_seq", &sequence) == 0 &&
+            sequence > session->context_recovery_seq);
+}
+
 enum snag_goal_status
 snag_goals_status(const struct snag_session *session)
 {
@@ -7725,7 +7734,8 @@ snag_session_checkpoint(struct snag_session *session, char *error, size_t error_
 static bool
 checkpoint_due(const struct snag_session *session)
 {
-    return session->next_seq - 1u - session->checkpoint_seq >= 128u;
+    return !session->context_recovery_seq &&
+        session->next_seq - 1u - session->checkpoint_seq >= 128u;
 }
 
 bool

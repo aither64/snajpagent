@@ -5891,15 +5891,19 @@ test_skill_checkpoint(struct snag_store *store, const char *cwd)
 
 #ifdef __linux__
 static void
-recovery_fixture_turn(struct snag_session *session, const char *turn, const char *response)
+recovery_fixture_input(struct snag_session *session, const char *turn, const char *prompt)
 {
-    const char *prompt = "Disposable Startup prompt.";
     json_t *paths = checked_json(json_array());
     commit_data(session, "input_received", input_data(prompt, false, paths));
     commit_data(session, "turn_started",
         direct_turn_data(session->cwd, prompt, turn, (int)session->turn_count + 1,
             false, paths));
     json_decref(paths);
+}
+
+static void
+recovery_fixture_close(struct snag_session *session, const char *turn, const char *response)
+{
     json_t *started = response_data();
     assert(!json_object_set_new(started, "turn_id", json_string(turn)));
     assert(!json_object_set_new(started, "response_id", json_string(response)));
@@ -5918,6 +5922,73 @@ recovery_fixture_turn(struct snag_session *session, const char *turn, const char
         "final_item_id", session->final_item_id, "final_response_id", session->final_response_id));
 }
 
+static void
+recovery_fixture_turn(struct snag_session *session, const char *turn, const char *response)
+{
+    recovery_fixture_input(session, turn, "Disposable Startup prompt.");
+    recovery_fixture_close(session, turn, response);
+}
+
+static void
+check_recovery_projection(struct snag_session *owner, const char *new_input, bool compact)
+{
+    struct snag_context_projection projection = {0};
+    char error[256] = {0};
+    json_t *steering = checked_json(json_array());
+    int rc = compact ?
+        snag_context_compact_request_build(owner, "fixture", "default", false,
+            SNAG_CONTEXT_COMPACT_FLOOR, false, ZERO_HASH, &projection, error, sizeof(error), NULL) :
+        snag_context_build(owner, "fixture", "default", 1u, steering, 0u, false, NULL,
+            ZERO_HASH, NULL, NULL, &projection, error, sizeof(error), NULL);
+    if (rc < 0) fprintf(stderr, "recovery context fixture: %s\n", error);
+    assert(!rc);
+    const json_t *request = projection.create_request.value;
+    char *wire = json_dumps(request, JSON_COMPACT);
+    assert(wire && strstr(wire, new_input) && !strstr(wire, "Disposable Startup prompt.") &&
+        !strstr(wire, "Saved recovery test objective") && !strstr(wire, "Saved recovery banner"));
+    assert(!json_object_get(request, "previous_response_id"));
+    free(wire);
+    json_decref(steering);
+    snag_context_projection_free(&projection);
+}
+
+static void
+test_recovered_context(struct snag_store *store, struct snag_session *owner,
+    const struct snag_managed_resume_cut *cut, const json_t *event, const json_t *startup)
+{
+    const char *id = snag_json_string(event, "session");
+    struct snag_journal_cursor boundary;
+    char error[256] = {0};
+    assert(!snag_store_prepare_recovery_owner(store, owner, id, cut, error, sizeof(error)));
+    assert(snag_goals_status(owner) == SNAG_GOAL_BLOCKED);
+    assert(!snag_store_activate_recovery_owner(store, owner, cut, event, startup, &boundary,
+        error, sizeof(error)));
+    assert(!snag_context_start_recovered(owner) && owner->context_recovery_seq == cut->seq + 1u);
+    const char *first = "New interval first prompt.";
+    recovery_fixture_input(owner, GOAL_ID, first);
+    check_recovery_projection(owner, first, false);
+    recovery_fixture_close(owner, GOAL_ID, OTHER_ID);
+
+    owner->on_commit_free(owner->on_commit_opaque);
+    owner->on_commit = NULL;
+    owner->on_commit_free = NULL;
+    owner->on_commit_opaque = NULL;
+    owner->on_checkpoint = NULL;
+    check_recovery_projection(owner, first, true);
+    start_compact_fixture(owner, OTHER_ID, ZERO_HASH);
+    finish_compact_fixture(owner, ZERO_HASH, "Fresh compaction");
+    recovery_fixture_input(owner, OTHER_ID, "New interval follow-up.");
+    check_recovery_projection(owner, "New interval follow-up.", false);
+    assert(snag_goals_status(owner) == SNAG_GOAL_BLOCKED);
+    snag_file_info journal;
+    assert(!snag_fstat(owner->log_fd, &journal));
+    snag_session_close(owner);
+    assert(snag_store_prepare_recovery_owner(store, owner, id, cut, error, sizeof(error)) < 0);
+    snag_file_info after;
+    assert(!snag_fstat(owner->log_fd, &after) && snag_file_unchanged(&journal, &after));
+    snag_session_close(owner);
+}
+
 static int
 recovery_fixture_attempt(struct snag_store *store, const struct snag_managed_resume_cut *cut,
     const json_t *data, const json_t *startup, struct snag_journal_cursor *boundary)
@@ -5929,7 +6000,7 @@ recovery_fixture_attempt(struct snag_store *store, const struct snag_managed_res
 
 static void
 test_startup_recovery_boundary(struct snag_store *store, const char *cwd, bool occupied,
-    int index_failure)
+    int index_failure, bool activate)
 {
     struct snag_session owner;
     snag_session_init(&owner);
@@ -5943,6 +6014,13 @@ test_startup_recovery_boundary(struct snag_store *store, const char *cwd, bool o
         "context_sha256", ZERO_HASH));
     recovery_fixture_turn(&owner, GOAL_ID, OTHER_ID);
     if (occupied) recovery_fixture_turn(&owner, OTHER_ID, GOAL_ID);
+    if (activate) {
+        commit_data(&owner, "banner_updated", json_pack("{s:s}", "text", "Saved recovery banner"));
+        commit_data(&owner, "goal_started", json_pack("{s:s,s:s}", "goal_id", GOAL_ID,
+            "prompt", "Saved recovery test objective"));
+        commit_data(&owner, "goal_blocked", json_pack("{s:s,s:s,s:s,s:s}", "goal_id", GOAL_ID,
+            "actor", "model", "reason", "Saved recovery blocker", "wait_for", "operator"));
+    }
 
     snag_file_info directory, lock, journal;
     assert(!snag_fstat(owner.dir_fd, &directory) && !snag_fstat(owner.lock_fd, &lock) &&
@@ -5999,6 +6077,13 @@ test_startup_recovery_boundary(struct snag_store *store, const char *cwd, bool o
     (void)index_failure;
 #endif
     assert(!close(directory_fd));
+    if (activate) {
+        test_recovered_context(store, &owner, &cut, event, startup);
+        free(prefix);
+        json_decref(event);
+        json_decref(startup);
+        return;
+    }
 
     json_t *wrong = checked_json(json_deep_copy(startup));
     assert(!json_object_set_new(wrong, "end", json_integer(creation.offset + 1)));
@@ -6042,11 +6127,12 @@ void
 test_store_recovery_boundary(struct snag_store *store, const char *cwd)
 {
 #ifdef __linux__
-    test_startup_recovery_boundary(store, cwd, false, 0);
-    test_startup_recovery_boundary(store, cwd, true, 0);
+    test_startup_recovery_boundary(store, cwd, false, 0, false);
+    test_startup_recovery_boundary(store, cwd, true, 0, false);
+    test_startup_recovery_boundary(store, cwd, true, 0, true);
 #if defined(__linux__) && defined(__x86_64__)
-    test_startup_recovery_boundary(store, cwd, false, 1);
-    test_startup_recovery_boundary(store, cwd, true, 3);
+    test_startup_recovery_boundary(store, cwd, false, 1, false);
+    test_startup_recovery_boundary(store, cwd, true, 3, false);
 #endif
 #else
     (void)store;
