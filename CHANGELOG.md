@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Support whole-room reconnect with a compatible managed Team supervisor.
+  The same sessions keep their drafts, goals and saved history.
+
 - Keep protected Team history available when an automatic checkpoint
   follows the start of compaction.
 

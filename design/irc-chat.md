@@ -929,6 +929,49 @@ existing transition. Defined journal records and SV/1 IRC read fields are
 shared with version 1. A version 1 supervisor or owner continues to use the
 original single-pair exchange.
 
+### Whole-Room reconnect
+
+New managed Full owners advertise `irc_room_reconnect_v1` in the session
+view. A supervisor selects it for the original cohort before offering
+streams. The existing REGISTER and peer transfer records are unchanged.
+
+| Command | Reply | No-effect reply |
+| --- | --- | --- |
+| PREPARE (19) | PREPARED (20) | BUSY (27) |
+| RUN (21) | RUNNING (22) | BUSY (28) |
+| RELEASE (23) | RELEASED (24) | BUSY (29) |
+| HOLD (25) | HELD (26) | |
+
+These records name the registered owner, endpoint and side. The
+little-endian transfer field carries the positive Room epoch. The first
+stream identity carries the latch device and inode. The second is zero.
+Only PREPARE carries a descriptor. The reply echoes the scope and latch
+identity. A native owner accepts a higher epoch after its previous one
+is released, or before its first offer. The supervisor advances the
+persisted Room epoch by one even if an individual owner missed an attempt.
+
+The supervisor creates one nonblocking Unix sequenced-packet pair per
+epoch and passes the same passive end to each owner. An empty latch holds
+work. RUN checks current readiness and both joined roles. After every RUN
+reply and a fresh joined status, the supervisor sends one byte with value
+1. Owners peek at the byte to admit work. A hangup, error or FD5 loss wins
+over a queued byte and keeps that epoch held.
+
+On whole-Room loss the supervisor shuts down the controller before stream
+teardown, then confirms HOLD for each prepared owner, lead first. HOLD
+does not require an idle owner. RELEASE confirms retirement after owner
+work settles, lead last. A queue, goal or timer deferred solely by the
+paired hold can remain armed while the transport changes. The scheduler
+checks it again after enable, in its usual order. An interrupted first
+join still admits the original committed startup input once after the
+first valid enable.
+
+A new epoch uses fresh streams and an empty transport. Previously
+recorded history retains its original scope. The session keeps its
+context, drafts, goals and timers. An old Room's queued traffic cannot
+wake a turn after rejoin. A peer-only disconnect continues to use the
+ordinary transfer exchange.
+
 ### Independent paired endpoints
 
 The `irc_contact_v1` session-view capability identifies support at a

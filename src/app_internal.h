@@ -104,6 +104,7 @@ struct app_state {
     bool managed_primary_selection, managed_fixed_primary_selection;
     bool managed_resume, member_resume_held;
     bool managed_startup_held, managed_startup_dispatch;
+    bool room_hold_observed, room_scheduler_ready;
     bool managed_scoped_goal_arm, managed_scoped_goal_work;
 #if SNAJPAGENT_VM
     bool managed_subscription_primary, managed_subscription_protection_failed;
@@ -692,6 +693,7 @@ bool snag_app_update_resume_held(const struct app_state *);
 int snag_app_update_membership(struct app_state *, const struct snag_irc_event *);
 #endif
 bool snag_app_irc_admitting(const struct app_state *);
+bool snag_app_room_work_held(const struct app_state *);
 bool snag_app_irc_key_only(const struct app_state *);
 #if SNAJPAGENT_VM
 /* Copy the original live writer's bounded masks and check its current sources.

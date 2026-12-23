@@ -841,6 +841,10 @@ With version 2 of the IRC control protocol, a supervisor can attach several
 managed sessions to one room. Releasing a member closes that member's two
 streams. Other members keep their routes and the room keeps its history.
 The supervisor can also release the whole room.
+When both sides support whole-room reconnect, fresh streams can reconnect
+the same running sessions. The sessions keep their drafts, goals and saved
+history. The supervisor holds new work until both roles have joined on
+every session and the new room is ready.
 .PP
 Use
 .B /query

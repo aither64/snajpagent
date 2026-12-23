@@ -64,7 +64,7 @@ struct snag_view_callbacks {
     int (*turn_input)(void *, enum snag_term_action, uint64_t generation, const json_t *request);
     bool submit_direct, prepare_shutdown, snapshot_ready, goal_policy, queue_access, update_resume;
     int (*update_drain)(void *, uint64_t generation, bool acquire);
-    bool update_goal_pause, update_goal_resume;
+    bool update_goal_pause, update_goal_resume, room_reconnect;
 };
 
 #if SNAJPAGENT_VM
