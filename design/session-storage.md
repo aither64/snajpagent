@@ -1330,13 +1330,29 @@ the same physical bytes. A crossed operation or an incomplete append holds.
 The original header and prefix stay byte-for-byte intact. No projection, v4
 receipt, prompt or goal transition is created by the append.
 
-Ordinary context reconstruction and checkpoint production refuse a journal at
-this marker. A prior checkpoint cannot carry the journal past the marker into
-ordinary Resume. Release requires a separate context owner that reconstructs
-only the new interval and independently authorizes reads and fresh masks. All
-unaware writers and repair paths, including restore and rollback tools, must be
-excluded before a real append. An old exclusive tail repair may discard an
-unknown required record.
+Ordinary Resume and checkpoint production refuse a journal at this marker.
+A staged recovery owner keeps its original writer lock from the idle cut
+through its lifetime. It exclusively publishes the synced
+`managed-cold-recovery-v1.<successor>.json` beside the predecessor witness
+before reporting the owner on the view or supervisor descriptors. The new
+owner starts with an empty provider context and a fresh Room route directory.
+Checked membership, RUN and transport enable leave model work held. If that
+Room is cut before owner release, the owner verifies the passive membership
+segment after draining the old transport and before acknowledging its
+scoped release. The dead latch revokes current JOIN eligibility
+while Session View keeps its last recovery phase. The scoped HOLD and RELEASE
+use the original FD5 custody. Local teardown notifications do not advance the
+journal. Unsettled traffic or a failed drain keeps the owner held. A fresh
+connection must prove its own membership and RUN before owner release. Both
+segments follow the same immutable recovery boundary. The matching scoped
+release admits later explicit work on this owner and creates no journal event.
+
+The recovery sequence remains the lower bound for provider context,
+compaction, cache rebuild and fallback in that owner. The old journal and
+settled goals remain durable. A dead owner requires a separate recovery
+decision even when B is present. All unaware writers and repair paths,
+including restore and rollback tools, must be excluded before a real append.
+An old exclusive tail repair may discard an unknown required record.
 
 ### Response-start accounting payload
 

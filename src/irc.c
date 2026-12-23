@@ -180,11 +180,14 @@ struct snag_irc_core {
     bool hosting;
     bool connected_streams;
     bool streams_closed;
+    size_t streams_retired_pending;
     bool contact;
     bool stream_host_fanout;
     int streams_control;
+    int recovery_room_latch;
+    bool recovery_room_retiring;
     atomic_bool *streams_retired;
-    const atomic_bool *streams_control_busy;
+    const atomic_bool *streams_control_busy, *recovery_room_held;
     char listen[SNAG_CONFIG_IRC_ENDPOINT_MAX + 1u];
     char server_name[SNAG_CONFIG_IRC_NICK_MAX + 1u];
     char room[SNAG_CONFIG_IRC_ROOM_MAX + 2u];
@@ -694,17 +697,38 @@ snag_irc_core_control_pending(const struct snag_irc_core *irc)
 
 void
 snag_irc_core_watch_streams(struct snag_irc_core *irc, int control, atomic_bool *retired,
-    const atomic_bool *busy)
+    const atomic_bool *busy, int recovery_latch, const atomic_bool *recovery_held)
 {
     irc->streams_control = control;
     irc->streams_retired = retired;
     irc->streams_control_busy = busy;
+    irc->recovery_room_latch = recovery_latch;
+    irc->recovery_room_held = recovery_held;
+}
+
+static bool
+recovery_room_cut(const struct snag_irc_core *irc)
+{
+#ifdef __linux__
+    if (irc->recovery_room_latch < 0 || !irc->recovery_room_held ||
+        !atomic_load(irc->recovery_room_held)) return false;
+    struct pollfd latch = {.fd = irc->recovery_room_latch, .events = POLLRDHUP};
+    int rc;
+    do {
+        rc = poll(&latch, 1u, 0);
+    } while (rc < 0 && errno == EINTR);
+    return rc > 0 && (latch.revents & (POLLHUP | POLLRDHUP));
+#else
+    (void)irc;
+    return false;
+#endif
 }
 
 bool
 snag_irc_core_stop_if_control_ready(struct snag_irc_core *irc)
 {
-    if (!irc->streams_control_busy && snag_irc_core_control_pending(irc))
+    if (recovery_room_cut(irc) ||
+        (!irc->streams_control_busy && snag_irc_core_control_pending(irc)))
         close_streams(irc, "The managed IRC connection is unavailable.");
     return irc->streams_closed;
 }
@@ -1051,6 +1075,7 @@ connection_event(struct snag_irc_core *irc, struct irc_conn *link, const char *r
         false, true);
     route_init(
         irc, &event, link->role, SNAG_IRC_CONNECTION_EVENTS, irc->connection_events[link->role]);
+    event.stream_retired = irc->recovery_room_retiring;
     return emit_event(irc, &event, false);
 }
 
@@ -1411,6 +1436,7 @@ channel_state(struct irc_conn *link, struct irc_channel *channel, const char *re
     memcpy(event.route.membership, channel->membership, sizeof(event.route.membership));
     event.route.joined = joined;
     event.route.rejoin = channel->wanted;
+    event.stream_retired = irc->recovery_room_retiring;
     int rc = emit_event(irc, &event, false);
     if (rc == 0) channel->published = true;
     return rc;
@@ -2551,7 +2577,8 @@ server_drop_one(struct snag_irc_core *irc, struct irc_conn *peer, const char *re
     conn_release(peer);
     while (irc->conn_count > 2u && !irc->conns[irc->conn_count - 1u].used)
         --irc->conn_count;
-    if (announced) (void)server_publish(irc, SNAG_IRC_QUIT, nick, user, reason, op, false);
+    if (announced && !irc->recovery_room_retiring)
+        (void)server_publish(irc, SNAG_IRC_QUIT, nick, user, reason, op, false);
 }
 
 static void
@@ -2582,7 +2609,9 @@ server_drop_pair(struct snag_irc_core *irc, uint64_t transfer, const char *reaso
 static void
 server_drop_peer(struct snag_irc_core *irc, struct irc_conn *peer, const char *reason)
 {
-    if (irc->stream_host_fanout && !irc->streams_closed) {
+    if (!irc->streams_closed && recovery_room_cut(irc)) {
+        close_streams(irc, reason);
+    } else if (irc->stream_host_fanout && !irc->streams_closed) {
         server_drop_pair(irc, peer->custody_transfer, reason);
     } else if (irc->connected_streams && !irc->streams_closed) {
         close_streams(irc, reason);
@@ -3565,6 +3594,9 @@ static void
 close_streams(struct snag_irc_core *irc, const char *reason)
 {
     if (irc->streams_closed) return;
+    /* A whole cut closes membership once. Do not synthesize per-peer departures. */
+    irc->recovery_room_retiring = recovery_room_cut(irc);
+    irc->streams_retired_pending = snag_irc_core_pending(irc);
     irc->streams_closed = true;
     if (irc->streams_retired) atomic_store(irc->streams_retired, true);
     ++irc->route_revision;
@@ -3877,6 +3909,7 @@ core_open(struct snag_irc_core **out, const struct snag_config *config, const ch
     irc->stream_host_fanout = irc->hosting && streams && transfer != 0u;
     irc->contact = contact;
     irc->streams_control = -1;
+    irc->recovery_room_latch = -1;
     irc->event_fn = event_fn;
     irc->trace_fn = trace_fn;
     irc->event_opaque = event_opaque;
@@ -4097,6 +4130,12 @@ snag_irc_core_restore_channels(struct snag_irc_core *irc, const json_t *director
         channel->restored_seq = seq;
     }
     return 0;
+}
+
+size_t
+snag_irc_core_retired_pending(const struct snag_irc_core *irc)
+{
+    return irc->streams_retired_pending;
 }
 
 size_t

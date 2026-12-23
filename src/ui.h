@@ -66,6 +66,9 @@ struct snag_ui {
         struct snag_journal_cursor cut;
         bool joining, released;
     } update_resume;
+    json_t *context_recovery;
+    bool context_recovery_joining, context_recovery_released;
+    uint64_t context_recovery_retired_through;
     /* Engine-only semantic output acknowledgement. Borrowed text, no terminal frames. */
     void (*observe)(void *, const char *, const char *, const char *);
     void *observe_opaque;
@@ -143,7 +146,8 @@ struct snag_ui_command {
             char *instance;
             bool submit_direct, goal_directory, goal_access, direct_tail_access,
                 prepare_shutdown, snapshot_ready, irc_read, goal_policy, queue_access, irc_contact,
-                update_resume, update_drain, update_goal_pause, update_goal_resume, room_reconnect;
+                update_resume, update_drain, update_goal_pause, update_goal_resume,
+                room_reconnect, context_recovery;
         } listen;
         struct { uint64_t serial; const json_t *result; } irc_read;
         struct {

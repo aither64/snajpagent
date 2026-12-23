@@ -37,9 +37,11 @@ bool snag_irc_core_contact_ready(const struct snag_irc_core *);
 bool snag_irc_core_streams_joined(const struct snag_irc_core *, size_t);
 void snag_irc_core_close(struct snag_irc_core *irc);
 int snag_irc_core_retire(struct snag_irc_core *irc);
-void snag_irc_core_watch_streams(struct snag_irc_core *, int, atomic_bool *, const atomic_bool *);
+void snag_irc_core_watch_streams(struct snag_irc_core *, int, atomic_bool *, const atomic_bool *,
+    int, const atomic_bool *);
 bool snag_irc_core_control_pending(const struct snag_irc_core *);
 bool snag_irc_core_stop_if_control_ready(struct snag_irc_core *);
+size_t snag_irc_core_retired_pending(const struct snag_irc_core *);
 int snag_irc_core_bind(
     struct snag_irc_core *, const char *connection, const char *endpoint, uint64_t generation);
 int snag_irc_core_restore_channels(struct snag_irc_core *, const json_t *);

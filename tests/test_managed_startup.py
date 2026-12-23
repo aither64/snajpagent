@@ -39,7 +39,7 @@ class ManagedStartupTests(unittest.TestCase):
     def launch(self, name, *, peer=False, root=None, resume=None, context=None, refused=False,
                provider_options="", prompt="actual fixture user task", environment=None,
                auth_dir=None, goal_policy=False, irc_v2=True, fixed_primary=False, fork=None,
-               update_operation=None):
+               update_operation=None, context_recovery=None):
         provider = None
         if root is None:
             temporary = tempfile.TemporaryDirectory(prefix="sjstartup-")
@@ -73,7 +73,12 @@ operator_nick = operator_{name}
         request = uuid.uuid4().hex
         session = ["--name", name]
         seed_fd = None
-        if resume:
+        if context_recovery:
+            sid, cut, operation, predecessor = context_recovery
+            session = ["--recover-context-v1", sid]
+            startup = ["--recovery-cut", cut, "--recovery-operation", operation,
+                       "--recovery-predecessor", predecessor]
+        elif resume:
             session = ["--resume", resume[0]]
             startup = ["--resume-cut", resume[1]]
             if update_operation is not None:

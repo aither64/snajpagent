@@ -485,6 +485,17 @@ snag_app_irc_history_read(void *opaque, const json_t *request)
             (!snag_app_irc_admitting(app) || !irc_history_route(app, &target)))) {
         return NULL;
     }
+    if (app->session.context_recovery_seq) {
+        const json_t *connection =
+            json_object_get(app->session.irc_conversations, target.connection);
+        const json_t *route =
+            json_object_get(json_object_get(connection, "conversations"), target.conversation);
+        uint64_t sequence;
+        if (snag_app_owner_activation_held(app) ||
+            snag_json_integer_u64(route, "seq", &sequence) < 0 ||
+            sequence <= app->session.context_recovery_seq)
+            return NULL;
+    }
     uint64_t deadline = snag_monotonic_ms() + 5000u;
     struct snag_secret_set secrets = {0};
     json_t *result = NULL;
@@ -665,7 +676,7 @@ snag_app_irc_event(void *opaque, const struct snag_irc_event *event)
 
     if (!app || !event) return -1;
 #if defined(__linux__) && SNAJPAGENT_VM
-    if (snag_app_update_resume_held(app)) return snag_app_update_membership(app, event);
+    if (snag_app_owner_activation_held(app)) return snag_app_update_membership(app, event);
 #endif
     if (snag_app_sync_destinations(app) < 0) return -1;
     if (snag_irc_event_private_query(event)) {
@@ -858,7 +869,7 @@ snag_app_irc_trace(void *opaque, unsigned int level, char direction, const char 
         return snag_errno(EINVAL);
 #if SNAJPAGENT_VM
     /* Transport diagnostics precede the managed journal's local masking. */
-    if (snag_app_typed_subscription(app) || snag_app_update_resume_held(app)) return 0;
+    if (snag_app_typed_subscription(app) || snag_app_owner_activation_held(app)) return 0;
 #endif
     if (!snag_ui_enabled(&app->ui, level == 6u ? SNAG_PRESENT_WIRE : SNAG_PRESENT_PROTOCOL))
         return 0;
@@ -1862,6 +1873,7 @@ history_event(void *opaque, const struct snag_session *state, uint64_t seq, cons
     (void)state;
     if (snag_app_context_cancelled(scan->app))
         return snag_fail(error, error_size, ECANCELED, "history scan cancelled");
+    if (seq <= scan->app->session.context_recovery_seq) return SNAG_JOURNAL_STOP_AFTER;
     if (scan->count == scan->limit) return 1;
     if (!scan->scanned++) scan->first_seq = seq;
     scan->last_seq = seq;
@@ -1935,10 +1947,13 @@ snag_app_history_page(struct app_state *app, const struct snag_response_item *ca
     scan.detail_bytes = (size_t)detail;
     scan.body.max =
         app->session.tool_output_bytes > 512u ? app->session.tool_output_bytes - 512u : 0u;
-    uint64_t next_before;
-    if (snag_session_each_event_reverse(&app->session, before, SNAG_JOURNAL_PAGE_BYTES,
+    uint64_t next_before = 0u;
+    uint64_t floor = app->session.context_recovery_seq;
+    if ((!floor || !before || before > floor + 1u) &&
+        snag_session_each_event_reverse(&app->session, before, SNAG_JOURNAL_PAGE_BYTES,
             history_event, &scan, &next_before, error, error_size) < 0)
         goto out;
+    if (floor && next_before <= floor + 1u) next_before = 0u;
     if (scan.budget_failed) {
         snag_errorf(error, error_size,
             "History output budget cannot fit one record. "
@@ -1983,7 +1998,7 @@ struct app_goal_record {
 
 struct app_goal_scan {
     struct app_goal_record records[APP_HISTORY_LIMIT_MAX];
-    uint64_t before_seq;
+    uint64_t before_seq, floor;
     size_t limit, count, total;
 };
 
@@ -2034,6 +2049,7 @@ goal_list_event(void *opaque, const struct snag_session *state, uint64_t seq, co
     const json_t *data, char *error, size_t error_size)
 {
     struct app_goal_scan *scan = opaque;
+    if (seq <= scan->floor) return 0;
     const char *id = snag_json_string(data, "goal_id");
     struct app_goal_record *record;
     (void)error;
@@ -2090,7 +2106,7 @@ snag_app_goal_list(struct app_state *app, const struct snag_response_item *call,
     char *error, size_t error_size)
 {
     uint64_t before = 0u, limit = 20u;
-    struct app_goal_scan scan = {0};
+    struct app_goal_scan scan = {.floor = app->session.context_recovery_seq};
     struct snag_buf text = {.max = app->session.tool_output_bytes + 1u};
     struct snag_buf body = {.max = app->session.tool_output_bytes};
     int rc = -1;
@@ -2147,13 +2163,16 @@ snag_app_goal_list(struct app_state *app, const struct snag_response_item *call,
         goto invalid;
     }
     uint64_t next_before = scan.total > returned ? oldest_returned : 0u;
+    const json_t *last = snag_goal_find(&app->session, app->session.goal_id);
+    bool visible = snag_goal_in_context_interval(&app->session, last);
     if (snag_buf_printf(&text,
             "[goals session=%s last_changed=%s status=%s matched=%zu returned=%zu "
             "order=newest-first "
             "next_before_seq=%llu]\n",
-            app->session.id, app->session.goal_id[0] ? app->session.goal_id : "none",
-            snag_goal_status_name(snag_goals_status(&app->session)), scan.total, returned,
-            (unsigned long long)next_before) < 0 ||
+            app->session.id,
+            visible && app->session.goal_id[0] ? app->session.goal_id : "none",
+            snag_goal_status_name(visible ? snag_goals_status(&app->session) : SNAG_GOAL_NONE),
+            scan.total, returned, (unsigned long long)next_before) < 0 ||
         snag_buf_append(&text, body.data, body.len) < 0)
         goto out;
     if (snag_buf_terminate(&text) < 0) goto out;

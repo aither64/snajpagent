@@ -23,7 +23,12 @@ class ManagedRoomHoldTests(full.ManagedTeamFallback):
         rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
                    array.array("i", [latch.fileno()]))] if offer else []
         self.assertEqual(control.sendmsg([room.RECORD.pack(*record)], rights), room.RECORD.size)
-        self.assertEqual(self.reply(control, credentials), (2, reply, *record[2:]))
+        if reply is None:
+            unexpected = control.recv(room.RECORD.size)
+            self.assertEqual(len(unexpected), 0,
+                             f"FD5 sent opcode {unexpected[1:2].hex()} before EOF")
+        else:
+            self.assertEqual(self.reply(control, credentials), (2, reply, *record[2:]))
 
     def test_whole_cut_holds_input_without_replaying_initial_or_moving_draft(self):
         self.server.fixed_primary = True

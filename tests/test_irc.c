@@ -3398,7 +3398,7 @@ test_managed_control_priority(void)
     assert(snag_irc_core_open_streams(&core, &config, "/fixture", &streams, 0u, false, NULL,
                NULL, NULL, error, sizeof(error)) == 0);
     atomic_bool retired = false;
-    snag_irc_core_watch_streams(core, control[0], &retired, NULL);
+    snag_irc_core_watch_streams(core, control[0], &retired, NULL, -1, NULL);
     assert(snag_irc_core_pending(core) > 0u);
     const char message[] = "PING :stale\r\n";
     assert(send(agent[1], message, sizeof(message) - 1u, 0) == (ssize_t)sizeof(message) - 1);
@@ -3588,7 +3588,7 @@ room_test_command(struct snag_irc_custody *custody, struct snag_irc *host,
     size_t count = latch >= 0 ? 1u : 0u;
     custody_test_send(control, &request, count ? &latch : NULL, count);
     int rc = snag_irc_custody_service_contact(custody, host, config, "/fixture", idle, ready, false,
-        request.operation == SNAG_IRC_ROOM_RUN ? ready : idle);
+        request.operation == SNAG_IRC_ROOM_RUN ? ready : idle, false, NULL);
     if (!reply) {
         assert(rc < 0);
         custody_test_empty(control, true);

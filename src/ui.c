@@ -1781,7 +1781,8 @@ view_turn_input(void *opaque, enum snag_term_action action, uint64_t generation,
         action == SNAG_TERM_SUBMIT_DIRECT || action == SNAG_TERM_GOAL_REPLACE ||
         action == SNAG_TERM_PREPARE_SHUTDOWN || passive ||
         action == SNAG_TERM_GOAL_POLICY || action == SNAG_TERM_GOAL_MUTATE ||
-        action == SNAG_TERM_QUEUE_MUTATE || action == SNAG_TERM_RELEASE_UPDATE)
+        action == SNAG_TERM_QUEUE_MUTATE || action == SNAG_TERM_RELEASE_UPDATE ||
+        action == SNAG_TERM_RELEASE_CONTEXT_RECOVERY)
         item->frontend_message = json_incref((json_t *)request);
     item->received_ms = snag_time_ms();
     item->attachment = generation;
@@ -2127,8 +2128,10 @@ apply_session(struct snag_ui_display *display, const struct snag_ui_command *com
         display->view =
             display->direct
                 ? snag_view_server_direct(display->direct_channel, session->id, callbacks)
-                : snag_view_server_open(session->dir_fd, session->dir_path, session->lock_fd,
-                      session->id, display->relay, callbacks);
+                : snag_view_server_open_recovery(session->dir_fd, session->dir_path,
+                      session->lock_fd, session->id,
+                      command->data.listen.context_recovery ? command->data.listen.instance : NULL,
+                      display->relay, callbacks);
         if (!display->view) {
             if (display->native) snag_session_listener_close(&display->listener);
             return -1;
@@ -3954,7 +3957,7 @@ snag_ui_session_listen(struct snag_ui *ui, const struct snag_session *session)
             goal_policy, ui->queue_access, irc_contact, ui->update_resume.operation != NULL,
             ui->update_drain_access, ui->update_goal_pause_access,
             ui->update_goal_pause_access && ui->update_resume.operation,
-            ui->room_reconnect_access}});
+            ui->room_reconnect_access, ui->context_recovery != NULL}});
     if (!rc) {
         ui->view_listening = SNAJPAGENT_VM && session != NULL;
         ui->view_goal_directory = ui->view_listening && goal_directory;
@@ -3998,7 +4001,8 @@ connection_activity(const struct snag_session *session, const json_t *connection
 }
 
 static json_t *
-view_conversations(const struct snag_session *session, enum snag_irc_conversation_kind wanted)
+view_conversations(const struct snag_session *session, enum snag_irc_conversation_kind wanted,
+    uint64_t retired_through)
 {
     json_t *queries = json_array();
     if (!queries) return NULL;
@@ -4010,6 +4014,10 @@ view_conversations(const struct snag_session *session, enum snag_irc_conversatio
         json_t *item;
         json_object_foreach(json_object_get(entry, "conversations"), conversation, item)
         {
+            uint64_t seq = (uint64_t)json_integer_value(json_object_get(item, "seq"));
+            if (session->context_recovery_seq && seq <= session->context_recovery_seq)
+                continue;
+            bool retired = retired_through && seq <= retired_through;
             const json_t *data = json_object_get(item, "data");
             const json_t *routing = json_object_get(data, "routing");
             const char *kind = snag_json_string(routing, "conversation_kind");
@@ -4042,21 +4050,21 @@ view_conversations(const struct snag_session *session, enum snag_irc_conversatio
             if (wanted == SNAG_IRC_CONNECTION_EVENTS && target.identity == SNAG_IRC_AGENT) continue;
             (void)snag_json_integer_u64(routing, "generation", &target.generation);
             json_t *route = snag_irc_conversation_route(&target);
-            uint64_t seq = (uint64_t)json_integer_value(json_object_get(item, "seq"));
             json_t *activity =
                 wanted == SNAG_IRC_CONNECTION_EVENTS
                     ? connection_activity(session, entry, &seq)
                     : json_incref(json_object_get(
                           json_object_get(session->irc_activity, "items"), conversation));
             if (!activity && wanted != SNAG_IRC_CONNECTION_EVENTS) activity = json_null();
+            json_t *connected = retired ? json_false() : json_object_get(entry, "connected");
+            json_t *joined = json_object_get(routing, "joined");
+            if (retired && joined) joined = json_false();
             json_t *query =
                 route && activity
                     ? json_pack("{s:O,s:O,s:O,s:I,s:O,s:O}", "route", route, "endpoint",
                           json_object_get(entry, "endpoint"), "connected",
-                          json_object_get(entry, "connected"), "seq", (json_int_t)seq, "activity",
-                          activity, "joined",
-                          json_object_get(routing, "joined") ? json_object_get(routing, "joined")
-                                                             : json_null())
+                          connected, "seq", (json_int_t)seq, "activity", activity, "joined",
+                          joined ? joined : json_null())
                     : NULL;
             json_decref(activity);
             json_decref(route);
@@ -4176,6 +4184,18 @@ snag_ui_view_state_tail(struct snag_ui *ui, const struct snag_session *session,
         json_decref(state);
         return -1;
     }
+    if (ui->context_recovery) {
+        json_t *recovery = json_copy(ui->context_recovery);
+        const char *status = ui->context_recovery_released ? "released" :
+            ui->context_recovery_joining ? "joining" : "held";
+        if (!recovery || json_object_set_new(recovery, "status", json_string(status)) < 0 ||
+            json_object_set(state, "context_recovery_v1", recovery) < 0) {
+            json_decref(recovery);
+            json_decref(state);
+            return -1;
+        }
+        json_decref(recovery);
+    }
     if (ui->view_listening) {
         if (ui->managed_peer_startup &&
             json_object_set(state, "startup", ui->managed_peer_startup) < 0) {
@@ -4237,17 +4257,18 @@ snag_ui_view_state_tail(struct snag_ui *ui, const struct snag_session *session,
         json_decref(state);
         return -1;
     }
-    json_t *queries = view_conversations(session, SNAG_IRC_QUERY);
+    uint64_t retired_through = ui->context_recovery_retired_through;
+    json_t *queries = view_conversations(session, SNAG_IRC_QUERY, retired_through);
     if (!queries || json_object_set_new(state, "queries", queries) < 0) {
         json_decref(state);
         return -1;
     }
-    json_t *channels = view_conversations(session, SNAG_IRC_CHANNEL);
+    json_t *channels = view_conversations(session, SNAG_IRC_CHANNEL, retired_through);
     if (!channels || json_object_set_new(state, "channels", channels) < 0) {
         json_decref(state);
         return -1;
     }
-    json_t *connections = view_conversations(session, SNAG_IRC_CONNECTION_EVENTS);
+    json_t *connections = view_conversations(session, SNAG_IRC_CONNECTION_EVENTS, retired_through);
     if (!connections || json_object_set_new(state, "connections", connections) < 0) {
         json_decref(state);
         return -1;
@@ -5005,6 +5026,7 @@ poll_action(struct snag_ui *ui, int timeout_ms, enum snag_term_action *action, c
         item->action == SNAG_TERM_SUBMIT_DIRECT || item->action == SNAG_TERM_GOAL_REPLACE ||
         item->action == SNAG_TERM_PREPARE_SHUTDOWN ||
         item->action == SNAG_TERM_SNAPSHOT_READY || item->action == SNAG_TERM_RELEASE_UPDATE ||
+        item->action == SNAG_TERM_RELEASE_CONTEXT_RECOVERY ||
         scoped_goal;
     if (idle_only && !owner_loop) {
         json_t *result = item->action == SNAG_TERM_SNAPSHOT_READY

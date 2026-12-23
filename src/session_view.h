@@ -70,6 +70,9 @@ struct snag_view_callbacks {
 #if SNAJPAGENT_VM
 struct snag_view_server *snag_view_server_open(int dir_fd, const char *path, int lock_fd,
     const char *session, struct snag_session_relay *, struct snag_view_callbacks);
+struct snag_view_server *snag_view_server_open_recovery(int dir_fd, const char *path, int lock_fd,
+    const char *session, const char *instance, struct snag_session_relay *,
+    struct snag_view_callbacks);
 /* Takes a private endpoint on success. Loss requests engine shutdown; detach
  * and whole-terminal takeover are unavailable for this workspace-owned engine. */
 struct snag_view_server *snag_view_server_direct(struct snag_view_channel *,

@@ -1182,6 +1182,271 @@ operator_nick = operator_{name}
             self.assertEqual(witness[field], ProtectedHistoryTests.file_identity(inode))
         return witness
 
+    def test_recovery_owner_holds_fresh_context_until_exact_release(self):
+        self.check_recovery_owner_recut()
+
+    def test_recovery_room_refuses_release_with_changed_retired_head(self):
+        self.check_recovery_owner_recut(change_retired_head=True)
+
+    def check_recovery_owner_recut(self, *, change_retired_head=False):
+        from test_managed_room_hold import ManagedRoomHoldTests
+
+        old_lead, old_peer, initial, _ = self.start_fixed_primary(None)
+        owners = (old_lead, old_peer)
+        originals = []
+        for owner in owners:
+            view, journal, *_ = owner
+            witness = self.cold_owner_witness(owner)
+            originals.append((witness, view.states[-1].get("startup"), journal.read_bytes()))
+            signal.pidfd_send_signal(view.fixture_pidfd, signal.SIGKILL)
+        for owner in owners:
+            self.assertTrue(select.select([owner[0].fixture_pidfd], [], [], 5)[0])
+        calls = len(self.server.calls)
+        successors = []
+        for number, (owner, original) in enumerate(zip(owners, originals)):
+            _, journal, *_ = owner
+            witness, startup, prefix = original
+            cut = read_boundary(journal)
+            file_pin = ":".join(witness[name][field] for name in ("directory", "lock", "journal")
+                                for field in ("dev", "ino"))
+            role = ("peer:{end}:{sha256}:{context_sha256}".format(**startup)
+                    if startup else f"{initial}:{old_lead[5]}")
+            pins = (file_pin + ":{seq}:{end}:{sha256}".format(**cut) +
+                    f":{role}:{witness['auth_revision']}")
+            predecessor = witness["instance"]
+            operation = uuid.uuid4().hex
+            launch = dict(root=journal.parents[3], auth_dir=self.auth,
+                          environment=self.environment, goal_policy=number == 0,
+                          fixed_primary=number == 0,
+                          context_recovery=(journal.parent.name, pins, operation, predecessor))
+            self.launch("lead" if not number else "peer", refused=True, **launch)
+            self.assertEqual(journal.read_bytes(), prefix)
+
+            self.guard_recovery_lock(journal)
+            restored = self.launch("lead" if not number else "peer", **launch)
+            view = restored[0]
+            self.assertIn("context_recovery_v1", view.capabilities["features"])
+            self.assertIn("irc_room_reconnect_v1", view.capabilities["features"])
+            self.assertNotIn("update_resume_v1", view.capabilities["features"])
+            state = view.states[-1]
+            context = state["context_recovery_v1"]
+            for catalog in ("channels", "queries", "connections"):
+                self.assertEqual(state[catalog], [])
+            self.assertEqual(context, dict(operation=operation, predecessor=predecessor,
+                config_sha256=self.config_hash(journal.parents[3]),
+                role="startup" if startup else "lead", cut=cut, boundary=self.watermark(state),
+                status="held"))
+            self.assertEqual(state["seq"], cut["seq"] + 1)
+            instance = view.capabilities["instance"]
+            self.assertNotEqual(instance, predecessor)
+            raw = journal.read_bytes()
+            self.assertTrue(raw.startswith(prefix))
+            last = read_events(journal)[-1]
+            self.assertEqual((last["type"], last["seq"]), ("context_recovery_boundary", state["seq"]))
+            self.assertEqual(last["data"]["successor"], instance)
+            self.assertEqual(self.cold_owner_witness(owner), witness)
+            proof = json.loads(journal.with_name(
+                f"managed-cold-recovery-v1.{instance}.json").read_bytes())
+            self.assertEqual(proof["instance"], instance)
+            self.assertEqual(proof["context_recovery_v1"], context)
+            self.assertEqual(view.result(view.submit("hold before RUN"))["status"], "rejected")
+            args = {k: val for k, val in context.items() if k != "status"}
+            self.recovery_release(view, journal, args, "rejected")
+            self.assertEqual(journal.read_bytes(), raw)
+            successors.append((restored, args, launch))
+        self.assertEqual(len(self.server.calls), calls)
+
+        lead, peer = (item[0] for item in successors)
+        seats = ((lead, HOST), (peer, CLIENT))
+        # Restore the lead's policy while the separate owner hold remains in force.
+        self.assertEqual(lead[0].states[-1]["managed_goal_policy_v1"]["phase"], "held")
+        self.enable_goal_policy(lead[0])
+
+        def epoch_command(owner, side, epoch, operation, reply, latch, offer=False):
+            ManagedRoomHoldTests.epoch_command(
+                self, owner, side, epoch, operation, reply, latch, offer)
+
+        def joined(state, connection):
+            return state["context_recovery_v1"]["status"] == "joining" and {
+                channel["route"]["identity"] for channel in state["channels"]
+                if channel["joined"] and channel["route"]["connection"] == connection
+            } == {"agent", "operator"}
+
+        retired_connections = {}
+        joining_frames = {}
+        for epoch in (1, 2):
+            controller, latch = self.pair(socket.SOCK_SEQPACKET)
+            latch.setblocking(False)
+            for owner, side in seats:
+                epoch_command(owner, side, epoch, 19, 20, latch, offer=True)
+            pairs = self.attach(lead, peer, epoch, epoch)
+            connections = [self.joined_room(owner)["connection"] for owner, _ in seats]
+            for owner, side in reversed(seats):
+                epoch_command(owner, side, epoch, 21, 22, latch)
+            for owner, args, _ in successors:
+                self.recovery_release(owner[0], owner[1], args, "rejected")
+            self.assertEqual(controller.send(b"\x01"), 1)
+            for (owner, _, _), connection in zip(successors, connections):
+                view = owner[0]
+                if epoch == 2:
+                    self.assertNotEqual(connection, retired_connections[view])
+                if not joined(view.states[-1], connection):
+                    view.until("state", lambda row: joined(row["state"], connection))
+                if epoch == 1:
+                    retired_connections[view] = connection
+                    joining_frames[view] = len(view.states) - 1
+                self.assertEqual(view.result(view.submit("hold after enable"))["status"],
+                                 "rejected")
+            if epoch == 1:
+                controller.shutdown(socket.SHUT_RDWR)
+                for pair in pairs:
+                    for stream in pair:
+                        stream.shutdown(socket.SHUT_RDWR)
+                for owner, args, _ in successors:
+                    self.recovery_release(owner[0], owner[1], args, "rejected")
+                for owner, side in seats:
+                    epoch_command(owner, side, epoch, 25, 26, latch)
+                if change_retired_head:
+                    journal = peer[1]
+                    prefix = journal.read_bytes()
+                    with journal.open("ab") as changed:
+                        changed.write(b"\0")
+                        changed.flush()
+                        os.fsync(changed.fileno())
+                    epoch_command(peer, CLIENT, epoch, 23, None, latch)
+                    self.assertEqual(journal.read_bytes(), prefix + b"\0")
+                    self.assertEqual(len(self.server.calls), calls)
+                    return
+                for owner, side in reversed(seats):
+                    epoch_command(owner, side, epoch, 23, 24, latch)
+                for owner, args, _ in successors:
+                    view = owner[0]
+                    self.recovery_release(view, owner[1], args, "rejected")
+                    if any(row["joined"] for row in view.states[-1]["channels"]):
+                        view.until("state", lambda row:
+                                   not any(channel["joined"] for channel in row["state"]["channels"]))
+        self.assertEqual(len(self.server.calls), calls)
+        for owner, args, _ in reversed(successors):
+            view, journal, *_ = owner
+            self.assertEqual({row["context_recovery_v1"]["status"]
+                              for row in view.states[joining_frames[view]:]}, {"joining"})
+            self.assertEqual(view.result(view.submit("hold after RUN"))["status"], "rejected")
+            changed = dict(args, boundary={**args["boundary"], "sha256": "0" * 64})
+            self.recovery_release(view, journal, changed, "rejected")
+            draft = view.draft()
+            view.replace_draft(draft["revision"], "Retained fixture draft")
+            before = view.draft()
+            receipt = self.recovery_release(view, journal, args, "committed")
+            self.assertEqual(receipt["seq"], 0)
+            self.assertEqual(receipt["expected"], {
+                **args, "generation": view.generation, "session": journal.parent.name,
+                "instance": view.capabilities["instance"],
+            })
+            with closing(View(journal.parent)) as observer:
+                observer.until("state", lambda row:
+                    row["state"]["context_recovery_v1"]["status"] == "released")
+                self.assertEqual(observer.receipt(receipt["id"]), receipt)
+            self.recovery_release(view, journal, args, "rejected")
+            self.assertEqual(view.draft(), before)
+        self.assertEqual(len(self.server.calls), calls)
+
+        self.server.runtime_response = lambda _: response(text="Fresh context completion.")
+        view = lead[0]
+        receipt = view.result(view.submit("Explicit fresh context request."))
+        self.assertEqual(receipt["status"], "committed")
+        self.completed(view, receipt["seq"])
+        receipt = view.result(view.submit("Explicit fresh follow-up."))
+        self.assertEqual(receipt["status"], "committed")
+        self.completed(view, receipt["seq"])
+        seen = json.dumps(self.server.calls[calls:])
+        self.assertIn("Explicit fresh context request.", seen)
+        self.assertIn("Explicit fresh follow-up.", seen)
+        self.assertNotIn(old_lead[6], seen)
+        self.assertNotIn("hold before RUN", seen)
+        self.assertNotIn("hold after RUN", seen)
+        events = read_events(lead[1])
+        self.assertEqual(sum(event["type"] == "context_recovery_boundary" for event in events), 1)
+        for owner, _, launch in successors:
+            signal.pidfd_send_signal(owner[0].fixture_pidfd, signal.SIGKILL)
+            self.assertTrue(select.select([owner[0].fixture_pidfd], [], [], 5)[0])
+            content = owner[1].read_bytes()
+            self.launch("reissue", refused=True, **launch)
+            self.assertEqual(owner[1].read_bytes(), content)
+
+    def test_recovery_owner_death_at_boundary_prevents_relaunch(self):
+        peer = self.owner("peer", peer=True)
+        view, journal, *_ = peer
+        witness = self.cold_owner_witness(peer)
+        startup = view.states[-1]["startup"]
+        signal.pidfd_send_signal(view.fixture_pidfd, signal.SIGKILL)
+        self.assertTrue(select.select([view.fixture_pidfd], [], [], 5)[0])
+        prefix = journal.read_bytes()
+        cut = read_boundary(journal)
+        self.guard_recovery_lock(journal)
+        pins = ":".join(witness[name][field] for name in ("directory", "lock", "journal")
+                        for field in ("dev", "ino"))
+        pins += ":{seq}:{end}:{sha256}".format(**cut)
+        pins += ":peer:{end}:{sha256}:{context_sha256}".format(**startup)
+        pins += ":" + witness["auth_revision"]
+        operation = uuid.uuid4().hex
+        launch = dict(root=journal.parents[3], auth_dir=self.auth,
+                      context_recovery=(journal.parent.name, pins, operation, witness["instance"]))
+        source = self.root / "death-before-witness.c"
+        source.write_text(r'''
+#include <dlfcn.h>
+#include <signal.h>
+#include <string.h>
+
+int linkat(int olddir, const char *old, int newdir, const char *name, int flags)
+{
+    const char prefix[] = "managed-cold-recovery-v1.";
+    if (!strncmp(name, prefix, sizeof(prefix) - 1))
+        raise(SIGKILL);
+    int (*actual)(int, const char *, int, const char *, int) = dlsym(RTLD_NEXT, "linkat");
+    return actual(olddir, old, newdir, name, flags);
+}
+''')
+        library = self.root / "death-before-witness.so"
+        subprocess.run([*shlex.split(os.environ.get("CC", "cc")), "-shared", "-fPIC",
+                        str(source), "-ldl", "-o", str(library)], check=True, timeout=15)
+        calls = len(self.server.calls)
+        self.launch("peer", refused=True, **launch,
+                    environment={**self.environment, "LD_PRELOAD": str(library)})
+        self.assertFalse(list(journal.parent.glob("managed-cold-recovery-v1.*.json")))
+        self.assertEqual(self.cold_owner_witness(peer), witness)
+        after = journal.read_bytes()
+        index = journal.with_name("history.idx")
+        index_after = index.read_bytes()
+        self.assertTrue(after.startswith(prefix))
+        suffix = [item for item in read_events(journal) if item["seq"] > cut["seq"]]
+        self.assertEqual([(item["seq"], item["type"], item["data"]["operation"]) for item in suffix],
+                         [(cut["seq"] + 1, "context_recovery_boundary", operation)])
+        self.launch("peer", refused=True, **launch, environment=self.environment)
+        self.assertEqual(journal.read_bytes(), after)
+        self.assertEqual(index.read_bytes(), index_after)
+        self.assertEqual(len(self.server.calls), calls)
+
+    @staticmethod
+    def guard_recovery_lock(journal):
+        os.link(journal.with_name("lock"), journal.with_name("lock.recovery"))
+        directory = os.open(journal.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+    @staticmethod
+    def config_hash(root):
+        return hashlib.sha256((root / "frozen.ini").read_bytes()).hexdigest()
+
+    def recovery_release(self, view, journal, fields, status):
+        request = uuid.uuid4().hex
+        view.send(type="release_context_recovery", id=request, generation=view.generation,
+                  session=journal.parent.name, instance=view.capabilities["instance"], **fields)
+        receipt = view.result(request)
+        self.assertEqual(receipt["status"], status, receipt)
+        return receipt
+
     def test_gateway_only_cold_witness_has_no_enrollment(self):
         peer = self.launch("gateway-peer", peer=True)
         witness = self.cold_owner_witness(peer, enrolled=False)

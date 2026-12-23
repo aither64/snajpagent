@@ -133,6 +133,7 @@ void snag_context_projection_free(struct snag_context_projection *projection);
 /* Start the live view after creating a new session; resumed sessions derive it
  * from the journal once on their first projection. */
 void snag_context_start_new(struct snag_session *session);
+int snag_context_start_recovered(struct snag_session *session);
 /* Verify the meter observation against its completed response continuation binding. */
 bool snag_context_input_scope_matches(struct snag_session *session, const char *scope);
 /* E2BIG means the projected request exceeds the wire bound; callers may compact. */
