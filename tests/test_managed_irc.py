@@ -398,7 +398,7 @@ exact_token_count = false
 
     def check_new_stream_history(self, member):
         # A fresh host knows nothing about the old member's retained stream.
-        host = self.launch("fresh", mixed=True)
+        host = self.launch("fresh", mixed=True, tagged_login=True)
         view, _, _, _, _, request, prompt, _, _ = host
         initial = view.result(view.submit(prompt, request=request))
         self.assertEqual(initial["status"], "committed")
