@@ -3860,10 +3860,32 @@ operator_nick = operator_{name}
                          "Public final <redacted:secret> then <redacted:secret>")
         self.assertEqual(closed["final_id"], closed["rows"][-1]["id"])
         self.assert_turn_timing(journal, closed, "turn_completed")
-        strict = self.protected(lead, latest, {"initial": {"seq": initial, "id": lead[5]}})
-        self.assertEqual(strict["type"], "coverage_hold")
-        snapshot = self.role_snapshot(lead, latest, {"initial": {"seq": initial, "id": lead[5]}},
-                                      setup=setup, inputs=inputs)
+        anchor = {"initial": {"seq": initial, "id": lead[5]}}
+        strict = self.protected(lead, latest, anchor)
+        self.assertEqual(strict["type"], "protected_turns_page", strict.get("reason"))
+        self.assertEqual(strict["page_watermark"], latest)
+        self.assertEqual(strict["request"]["initial"], anchor["initial"])
+
+        turn = start["data"]["turn_id"]
+        close, = (row for row in events if row["type"] == "turn_completed" and
+                  row["data"]["turn_id"] == turn)
+        proof, = strict["proofs"]
+        self.assertEqual((proof["v"], proof["turn"], proof["start"], proof["outcome"]),
+                         (4, turn, initial, close["type"]))
+        self.assertEqual(proof["instance"], view.capabilities["instance"])
+        self.assertEqual(proof["close"]["seq"], close["seq"])
+        receipt_seq = close["seq"] + 1
+        self.assertEqual(proof["receipt"]["seq"], receipt_seq)
+        receipt_batch, = (batch for _, _, batch in journal_frames(journal)
+                          if int.from_bytes(batch[24:32], "little") == receipt_seq)
+        record = int.from_bytes(receipt_batch[20:24], "little")
+        self.assertEqual(receipt_batch[record + 24:record + 28], b"\x02\x80\x04\x00")
+
+        self.assertEqual(strict["rows"][-1]["text"], closed["rows"][-1]["text"])
+        wire = json.dumps(strict)
+        self.assertNotIn(HOSTED_SEARCH_DETAIL, wire)
+        self.assertNotIn("private fixture steering marker", wire)
+        snapshot = self.role_snapshot(lead, latest, anchor, setup=setup, inputs=inputs)
         self.assertEqual(snapshot["type"], "coverage_hold")
         older = self.public_display(journal, setup, inputs, latest, frozen=cut, before=cut["seq"])
         self.assertEqual(older["rows"], page["rows"])
