@@ -3966,10 +3966,14 @@ snag_context_compact_request_build(struct snag_session *session, const char *mod
     bool compact_scope_portable =
         !session || !session->compact_scope[0] ||
         (continuation_scope && !strcmp(session->compact_scope, continuation_scope));
-    uint64_t summary_seq = session ? session->compact_seq : 0u;
+    uint64_t recovery_seq = session ? session->context_recovery_seq : 0u;
+    uint64_t summary_seq = session && session->compact_seq > recovery_seq ?
+        session->compact_seq : 0u;
     uint64_t rebase_seq = session ? context_rebase_floor(session) : 0u;
-    bool rebased_without_summary = rebase_seq > summary_seq;
-    builder.compact_seq = rebased_without_summary ? rebase_seq : summary_seq;
+    /* A committed recovery boundary limits the walk. It does not replace
+     * the input of the later turn or make that turn's projection synthetic. */
+    bool rebased_without_summary = rebase_seq > recovery_seq && rebase_seq > summary_seq;
+    builder.compact_seq = rebase_seq > summary_seq ? rebase_seq : summary_seq;
     /* Try the seam on the first attempt only: once a rejection has forced a
      * smaller source, re-adding already-covered events would keep the request
      * over the provider's limit and turn a compaction into a turn recovery. */
@@ -3977,6 +3981,7 @@ snag_context_compact_request_build(struct snag_session *session, const char *mod
                                        builder.compact_seq > SNAG_CONTEXT_COMPACT_OVERLAP_EVENTS
                                    ? builder.compact_seq - SNAG_CONTEXT_COMPACT_OVERLAP_EVENTS
                                    : builder.compact_seq;
+    if (builder.compact_walk_seq < recovery_seq) builder.compact_walk_seq = recovery_seq;
     builder.request_input = json_array();
     builder.deferred_input = json_array();
     builder.input_timing = json_array();
@@ -4006,8 +4011,13 @@ snag_context_compact_request_build(struct snag_session *session, const char *mod
                 : install_portable_text(&builder, session->compact_output, error, error_size);
         if (install_rc < 0) goto out;
         if (install_rc == 1) { /* no portable text: this attempt cannot claim coverage */
-            builder.compact_seq = 0u;
-            builder.compact_walk_seq = 0u;
+            builder.compact_seq = recovery_seq ? rebase_seq : 0u;
+            builder.compact_walk_seq = builder.compact_seq;
+            if (recovery_seq && rebase_seq > recovery_seq) {
+                rebased_without_summary = true;
+                builder.compact_current = active_prefix &&
+                    !strcmp(session->context_rebase_turn_id, builder.target_turn_id);
+            }
         }
     }
     {
@@ -4442,10 +4452,12 @@ snag_context_build(struct snag_session *session, const char *model, const char *
     bool compact_scope_portable =
         !session || !session->compact_scope[0] ||
         (continuation_scope && !strcmp(session->compact_scope, continuation_scope));
-    uint64_t summary_seq = session ? session->compact_seq : 0u;
+    uint64_t recovery_seq = session ? session->context_recovery_seq : 0u;
+    uint64_t summary_seq = session && session->compact_seq > recovery_seq ?
+        session->compact_seq : 0u;
     uint64_t rebase_seq = session ? context_rebase_floor(session) : 0u;
-    bool rebased_without_summary = rebase_seq > summary_seq;
-    builder.compact_seq = rebased_without_summary ? rebase_seq : summary_seq;
+    bool rebased_without_summary = rebase_seq > recovery_seq && rebase_seq > summary_seq;
+    builder.compact_seq = rebase_seq > summary_seq ? rebase_seq : summary_seq;
     builder.compact_walk_seq = builder.compact_seq;
     builder.networked = config && session && !session->active_read_only &&
                         (config->irc.listen_explicit || config->irc.client_count != 0u);
@@ -4529,8 +4541,14 @@ snag_context_build(struct snag_session *session, const char *model, const char *
                         "Inspect recorded results before repeating any action.") < 0)
                     goto out;
             } else if (install_rc == 1) {
-                builder.compact_seq = 0u;
-                builder.compact_walk_seq = 0u;
+                builder.compact_seq = recovery_seq ? rebase_seq : 0u;
+                builder.compact_walk_seq = builder.compact_seq;
+                if (recovery_seq && rebase_seq > recovery_seq) {
+                    rebased_without_summary = true;
+                    if (session->active_prompt &&
+                        append_host_input(builder.request_input, session->active_prompt) < 0)
+                        goto out;
+                }
                 if (append_host_input(builder.request_input,
                         "Earlier compacted context is unavailable under the selected provider "
                         "binding. Original archived conversation is restored in this request; "

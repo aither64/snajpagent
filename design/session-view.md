@@ -1356,14 +1356,28 @@ The caller proves the exact stopped owner on a changed boot and keeps
 writer exclusion through use of the result. The helper also holds a
 shared read lock on the named private lock file during discovery.
 
-The current native witness in `.managed-cold.json` binds the expected
-session and instance, file identities and startup frontier. The helper
-loads a read-only native snapshot, verifies the chain from the startup
-frontier through physical EOF and requires settled state. A `settled_eof`
-reply contains `session_id`, `instance_id`, the three identities and
-`through`. It includes the saved private `auth_revision` only when
-the witness includes it. The caller separately verifies the protected
-prefix and original input or peer startup proof before issuing a resume.
+For ordinary sessions with a single link to the lock file, the witness in
+`.managed-cold.json` binds the expected session and instance, file identities
+and startup frontier. The helper loads a read-only native snapshot, verifies
+the chain from the startup frontier through physical EOF and requires
+settled state. A `settled_eof` reply contains `session_id`, `instance_id`,
+the three identities and `through`. It includes the saved private
+`auth_revision` only when the witness includes it. The caller separately
+verifies the protected prefix and original input or peer startup proof
+before issuing a resume.
+
+For a stopped managed recovery owner, send the same `settled_eof` request
+with that owner's `instance_id`. While holding the shared lock, the reader
+checks that `lock` and `lock.recovery` are the only two names for the same
+empty, private file. It reads `managed-cold-recovery-v1.<instance>.json`
+and checks the session, file identities and startup frontier. The first
+recovery owner starts at the recovery boundary B. Each later owner starts
+at the previous owner's settled cut W and retains B.
+
+The reader verifies the original boundary and the settled journal through
+physical EOF. Before resuming, the caller must independently verify the
+terminal handback, the sequence of owner cuts, the required protected records
+and its current authority.
 
 ## Verification
 

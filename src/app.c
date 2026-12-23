@@ -70,6 +70,7 @@ static const char managed_provider_settings[] =
 static int service_managed_irc(void *, bool);
 static void retire_managed_irc(struct app_state *);
 static int retire_context_recovery_membership(void *);
+static bool reopened_context_ready(struct app_state *);
 static int managed_fork_direct_start(struct app_state *);
 #if defined(__linux__) && SNAJPAGENT_VM
 static bool managed_cold_files(const struct snag_session *, snag_file_info files[3]);
@@ -6340,10 +6341,16 @@ context_recovery_held(const struct app_state *app)
     return app->ui.context_recovery && !app->ui.context_recovery_released;
 }
 
+static bool
+recovery_startup_held(const struct app_state *app)
+{
+    return app->released_recovery && app->managed_startup_held;
+}
+
 bool
 snag_app_owner_activation_held(const struct app_state *app)
 {
-    return context_recovery_held(app) ||
+    return context_recovery_held(app) || recovery_startup_held(app) ||
         (app->ui.update_resume.operation && !app->ui.update_resume.released);
 }
 
@@ -7482,6 +7489,7 @@ next_ready_goal(const struct snag_session *session)
 
 struct managed_resume {
     struct snag_managed_resume_cut cut;
+    const char *released_instance;
     uint64_t initial_seq;
     char initial_request[SNAG_ID_HEX_LEN + 1u];
     char auth_revision[SNAG_AUTH_REVISION_MAX + 1u];
@@ -8173,12 +8181,20 @@ member_typed_prefix(struct app_state *app, const struct managed_resume *resume,
         .offset = (int64_t)resume->cut.end, .next_seq = resume->cut.seq + 1u,
     };
     memcpy(cut.prev_sha256, resume->cut.sha256, sizeof(cut.prev_sha256));
-    return snag_history_restore_protected_turns(&app->store, &app->session, &cut,
+    struct snag_history_recovery recovery = {.proof = app->ui.context_recovery,
+        .instance = resume->released_instance ? resume->released_instance : app->ui.view_instance,
+        .startup = &app->recovery_startup};
+    bool interval = app->session.context_recovery_seq != 0u;
+    if (interval && (!recovery.proof || !chat_masks)) return false;
+    if (snag_history_restore_protected_turns(&app->store, &app->session, &cut,
         resume->initial_seq, resume->initial_request, app->ui.managed_peer_startup,
+        interval ? &recovery : NULL,
         app->managed_team_fallback, app->managed_direct, chat_masks, base_masks,
         app->ui.managed_peer_startup ? NULL : file_masks,
         app->managed_fixed_primary_selection ? app->config : NULL, member_resume_scope,
-        app, restored) == 0;
+        app, restored) < 0) return false;
+    if (resume->released_instance) app->recovery_turn_base = recovery.turn_base;
+    return !interval || app->recovery_turn_base == recovery.turn_base;
 }
 
 static bool
@@ -8186,8 +8202,11 @@ member_resume_prefix(struct app_state *app, const struct managed_resume *resume,
     const struct snag_secret_set *masks, struct snag_secret_set *file_masks,
     struct snag_protected_turn *restored)
 {
+    const struct snag_wire_secrets *chat_masks = app->session.context_recovery_seq ?
+        snag_app_managed_chat_secrets(app,
+            snag_monotonic_ms() + MANAGED_SUBSCRIPTION_LOCAL_BUDGET_MS) : NULL;
     return member_resume_sources(app, masks) &&
-        member_typed_prefix(app, resume, NULL, masks, file_masks, restored) &&
+        member_typed_prefix(app, resume, chat_masks, masks, file_masks, restored) &&
         member_resume_sources(app, masks);
 }
 
@@ -8217,7 +8236,7 @@ member_resume_restore(struct app_state *app, const struct managed_resume *resume
     app->protected_turn.secrets = masks;
     app->protected_turn.enabled = true;
     app->protected_turn.rich = true;
-    app->protected_turn.covered_turns = app->session.turn_count;
+    app->protected_turn.covered_turns = protected_interval_turns(app);
     app->direct_history.ineligible = true;
     app->member_resume_held = true;
     if (snag_app_typed_subscription(app)) app->managed_private_after = resume->cut.seq;
@@ -11224,11 +11243,12 @@ service_managed_irc(void *opaque, bool idle)
 
     bool previously_attached = app->networked;
     bool previously_held = snag_app_room_work_held(app);
-    bool recovery_held = context_recovery_held(app);
+    bool reopening = recovery_startup_held(app);
+    bool recovery_held = context_recovery_held(app) || reopening;
     bool recovery_room = recovery_held && app->ui.room_reconnect_access &&
         app->automatic_work_held && app->protected_turn.enabled &&
         app->session.context_recovery_seq &&
-        app->managed_resume_hold_seq == app->session.context_recovery_seq + 1u;
+        app->managed_resume_hold_seq == app->recovery_startup.next_seq;
     if (previously_held && !app->room_hold_observed) {
         snag_app_irc_fence(app);
         app->room_hold_observed = true;
@@ -11301,12 +11321,19 @@ service_managed_irc(void *opaque, bool idle)
         !app->ui.managed_peer_startup && app->session.pending_input;
     if (startup_ready && snag_irc_custody_running(custody) &&
         (first_submit || (rc >= 0 && app->networked))) {
+        if (reopening) {
+            if (!reopened_context_ready(app)) return 0;
+            snag_irc_custody_finish_recovery(custody);
+            app->ui.context_recovery_released = true;
+            app->ui.view_state_seq = UINT64_MAX;
+        }
         app->managed_startup_held = false;
         if (snag_app_owner_activation_held(app)) return 1;
         app->automatic_work_held = false;
         app->member_resume_held = false;
         app->managed_resume_hold_seq = 0u;
         app->managed_startup_dispatch = first_submit;
+        if (reopening && snag_app_publish_view_state(app) < 0) return -1;
         return 1;
     }
     if (previously_attached == app->networked) return room_opened;
@@ -11349,7 +11376,8 @@ prepare_shutdown_refusal(struct app_state *app)
     const json_t *request = ui->frontend_message;
     const json_t *watermark = json_object_get(request, "watermark");
     const char *hash = snag_json_string(watermark, "sha256");
-    if (session->context_recovery_seq ||
+    if ((session->context_recovery_seq && (!ui->context_recovery_released ||
+            app->automatic_work_held || app->managed_startup_held || app->member_resume_held)) ||
         !app->managed_owner || (!ui->managed_new_off && !ui->managed_new_select) ||
         app->managed_initial_sha256 || (!ui->managed_peer_startup &&
             (!app->managed_original_input_sequence ||
@@ -11390,9 +11418,6 @@ static bool
 prepare_shutdown_prefix_covered(struct app_state *app, const struct snag_wire_secrets *chat_masks)
 {
     const struct snag_session *session = &app->session;
-    if (context_recovery_held(app))
-        return member_resume_sources(app, &app->protected_turn.secrets) &&
-            snag_irc_custody_live(app->irc_custody, app->irc);
     struct managed_resume resume = {
         .cut = {.seq = session->next_seq - 1u, .end = (uint64_t)session->log_end},
     };
@@ -11407,9 +11432,11 @@ prepare_shutdown_prefix_covered(struct app_state *app, const struct snag_wire_se
 
     if (managed_typed_resume_lane(app)) {
         bool rows = json_object_get(session->fork, "rows") != NULL;
+        bool interval = session->context_recovery_seq != 0u;
         if ((session->fork && !rows) || !app->protected_turn.enabled ||
-            (!rows && !app->protected_turn.covered_turns && !app->ui.managed_peer_startup) ||
-            app->protected_turn.covered_turns != session->turn_count ||
+            (!rows && !interval && !app->protected_turn.covered_turns &&
+                !app->ui.managed_peer_startup) ||
+            app->protected_turn.covered_turns != protected_interval_turns(app) ||
             app->protected_turn.turn.compact[0])
             return false;
         struct snag_protected_turn restored = {0};
@@ -11477,6 +11504,15 @@ prepare_shutdown_action(struct app_state *app)
             direct_covered = managed_subscription_auth_current(app, current) &&
                 !strcmp(auth_revision, current);
         }
+        if (app->session.context_recovery_seq && !direct_covered)
+            detail = "released recovery history is unavailable";
+#ifdef __linux__
+        if (!detail && app->session.context_recovery_seq &&
+            !managed_cold_files(&app->session, (snag_file_info[3]){0}))
+            detail = "released recovery files changed";
+#endif
+    }
+    if (!detail) {
         proof = json_pack("{s:s,s:s,s:O,s:b}", "id", ui->view_request,
             "status", "prepared", "watermark",
             json_object_get(ui->frontend_message, "watermark"), "direct_covered", direct_covered);
@@ -12919,7 +12955,8 @@ snag_app_update_membership(struct app_state *app, const struct snag_irc_event *e
 {
     snag_file_info files[3];
     struct snag_binary_anchor head;
-    if (context_recovery_held(app) && app->ui.room_reconnect_access &&
+    bool recovery_held = context_recovery_held(app) || recovery_startup_held(app);
+    if (recovery_held && app->ui.room_reconnect_access &&
         app->automatic_work_held && app->managed_resume_hold_seq && app->protected_turn.enabled &&
         app->update_room_generation &&
         event->route.generation == app->update_room_generation + 1u &&
@@ -12937,7 +12974,7 @@ snag_app_update_membership(struct app_state *app, const struct snag_irc_event *e
         !snag_file_unchanged(&app->update_resume_journal, &files[2]))
         goto refuse;
     if (!app->update_room_generation) {
-        if (context_recovery_held(app) && app->update_room_connection[0] &&
+        if (recovery_held && app->update_room_connection[0] &&
             (!strcmp(app->update_room_connection, event->route.connection) ||
                 strcmp(app->update_room_endpoint, event->endpoint)))
             goto refuse;
@@ -12976,7 +13013,7 @@ snag_app_update_membership(struct app_state *app, const struct snag_irc_event *e
 
     app->update_resume_head = head;
     app->update_resume_journal = files[2];
-    if (context_recovery_held(app)) {
+    if (recovery_held) {
         if (event->route.kind == SNAG_IRC_CHANNEL && event->route.joined) {
             /* Session View reports progress across epochs. Release needs this epoch's join. */
             app->context_recovery_current_join = true;
@@ -12999,7 +13036,7 @@ update_resume_join_current(struct app_state *app)
     const struct snag_binary_anchor *head = &app->update_resume_head;
     bool joining = context_recovery_held(app) ? app->context_recovery_current_join :
         app->ui.update_resume.joining;
-    if (!joining || app->managed_startup_held ||
+    if (!joining || (app->managed_startup_held && !recovery_startup_held(app)) ||
         !snag_irc_custody_run_current(app->irc_custody, app->irc) ||
         !snag_irc_custody_matches_room(app->irc_custody, app->irc, app->update_room_endpoint,
             app->update_room_connection, app->update_room_generation) ||
@@ -13022,6 +13059,24 @@ update_resume_join_current(struct app_state *app)
     return member_resume_restore(app, &resume, false) &&
         snag_irc_custody_run_current(app->irc_custody, app->irc) &&
         snag_irc_custody_live(app->irc_custody, app->irc);
+}
+
+static bool
+reopened_context_ready(struct app_state *app)
+{
+    const struct snag_session *session = &app->session;
+    snag_file_info files[3], config;
+
+    /* RUN authenticates the transport. Recheck the journal and the launch
+     * configuration while the new owner still holds all work. */
+    return app->automatic_work_held && app->protected_turn.enabled &&
+        app->managed_resume_hold_seq == app->recovery_startup.next_seq &&
+        prepare_shutdown_binary_settled(session) && update_resume_join_current(app) &&
+        managed_cold_files(session, files) &&
+        snag_file_unchanged(&app->update_resume_journal, &files[2]) &&
+        snag_lstat(app->config->source_path, &config) == 0 &&
+        snag_file_unchanged(&app->update_resume_config, &config) &&
+        !atomic_load(&pending_shutdown_signal) && !snag_ui_leaving(&app->ui);
 }
 
 static int
@@ -13105,7 +13160,7 @@ release_context_recovery_action(struct app_state *app)
     const json_t *request = ui->frontend_message;
     uint64_t generation;
     const char *reason = "context recovery owner changed";
-    if (!ui->context_recovery || ui->context_recovery_released ||
+    if (app->released_recovery || !ui->context_recovery || ui->context_recovery_released ||
         strcmp(snag_json_string(request, "session"), app->session.id) ||
         strcmp(snag_json_string(request, "instance"), ui->view_instance) ||
         snag_json_integer_u64(request, "generation", &generation) < 0 ||
@@ -13795,7 +13850,12 @@ managed_context_start(struct app_state *app, const struct managed_new *managed,
         "sha256", boundary.prev_sha256);
     if (!app->ui.context_recovery) goto done;
     if (resume->peer_end) app->ui.managed_peer_startup = json_incref(origin);
+    /* Native response and compaction records still bind the last durable
+     * compaction ID. Only its provenance crosses B, never its context. */
+    memcpy(app->protected_turn.turn.summary, session->compact_id,
+        sizeof(app->protected_turn.turn.summary));
     app->recovery_turn_base = session->turn_count;
+    app->recovery_startup = boundary;
     app->update_resume_head = app->update_resume_start;
     app->managed_resume_hold_seq = session->next_seq;
     rc = 0;
@@ -14428,6 +14488,130 @@ managed_cold_witness(struct app_state *app)
 }
 
 static bool
+read_recovery_startup(const json_t *value, struct snag_journal_cursor *startup)
+{
+    uint64_t seq, end;
+    const char *sha = snag_json_bounded_string(json_object_get(value, "sha256"),
+        SNAG_SHA256_HEX_LEN);
+    if (!snag_json_exact_keys(value, "seq end sha256") ||
+        snag_json_integer_u64(value, "seq", &seq) < 0 || !seq ||
+        snag_json_integer_u64(value, "end", &end) < 0 || end <= SNAG_BINARY_HEADER_SIZE ||
+        end > INT64_MAX || !snag_hex_is_lower(sha, SNAG_SHA256_HEX_LEN)) return false;
+    *startup = (struct snag_journal_cursor){.next_seq = seq + 1u, .offset = (int64_t)end};
+    memcpy(startup->prev_sha256, sha, sizeof(startup->prev_sha256));
+    return true;
+}
+
+static json_t *
+read_released_witness(const struct snag_session *session, const char *path, snag_file_info *stamp)
+{
+    int fd = snag_open_read_security_at(session->dir_fd, path, false);
+    if (fd < 0) return NULL;
+    snag_file_info named;
+    char bytes[SNAG_MANAGED_COLD_WITNESS_BYTES];
+    bool valid = snag_lstat_at(session->dir_fd, path, &named) == 0 &&
+        managed_cold_identity(fd, &named, false, stamp) && stamp->st_nlink == 1u &&
+        (stamp->st_mode & 0777u) == 0600u && stamp->st_size > 1 &&
+        stamp->st_size <= (int64_t)sizeof(bytes) &&
+        snag_pread(fd, bytes, (size_t)stamp->st_size, 0) == stamp->st_size &&
+        bytes[stamp->st_size - 1] == '\n' && !memchr(bytes, '\n', (size_t)stamp->st_size - 1u) &&
+        !memchr(bytes, '\r', (size_t)stamp->st_size) &&
+        snag_lstat_at(session->dir_fd, path, &named) == 0 && snag_file_unchanged(stamp, &named);
+    (void)close(fd);
+    return valid ? json_loadb(bytes, (size_t)stamp->st_size, JSON_REJECT_DUPLICATES, NULL) : NULL;
+}
+
+static bool
+released_witness_matches(const struct app_state *app, const struct managed_new *managed,
+    const json_t *witness, const snag_file_info files[3], struct snag_journal_cursor *startup)
+{
+    const struct managed_resume *resume = managed->resume;
+    const json_t *proof = json_object_get(witness, "context_recovery_v1");
+    const char *operation = snag_json_bounded_string(json_object_get(proof, "operation"),
+        SNAG_ID_HEX_LEN);
+    const char *predecessor = snag_json_bounded_string(json_object_get(proof, "predecessor"),
+        SNAG_ID_HEX_LEN);
+    struct snag_journal_cursor floor;
+    if (!snag_json_exact_keys(witness,
+            "schema session instance directory lock journal startup auth_revision "
+            "context_recovery_v1") ||
+        !json_is_integer(json_object_get(witness, "schema")) ||
+        json_integer_value(json_object_get(witness, "schema")) != 1 ||
+        !managed_resume_string(witness, "session", app->session.id) ||
+        !managed_resume_string(witness, "instance", resume->released_instance) ||
+        !managed_resume_string(witness, "auth_revision", resume->auth_revision) ||
+        !snag_json_exact_keys(proof,
+            "operation predecessor config_sha256 role cut boundary status") ||
+        !snag_hex_is_lower(operation, SNAG_ID_HEX_LEN) ||
+        !snag_hex_is_lower(predecessor, SNAG_ID_HEX_LEN) ||
+        !strcmp(predecessor, resume->released_instance) ||
+        !managed_resume_string(proof, "role", resume->peer_end ? "startup" : "lead") ||
+        !managed_resume_string(proof, "status", "held") ||
+        !managed_resume_string(proof, "config_sha256", managed->config_sha256) ||
+        !read_recovery_startup(json_object_get(proof, "boundary"), &floor) ||
+        !read_recovery_startup(json_object_get(witness, "startup"), startup) ||
+        floor.next_seq - 1u != app->session.context_recovery_seq ||
+        startup->next_seq < floor.next_seq || startup->next_seq > app->session.next_seq ||
+        startup->offset < floor.offset || startup->offset > app->session.log_end)
+        return false;
+    const char *keys[] = {"directory", "lock", "journal"};
+    for (size_t i = 0u; i < 3u; ++i) {
+        json_t *expected = managed_cold_file_id(&files[i]);
+        bool matches = expected && json_equal(expected, json_object_get(witness, keys[i]));
+        json_decref(expected);
+        if (!matches) return false;
+    }
+    return true;
+}
+
+static int
+managed_released_start(struct app_state *app, const struct managed_new *managed,
+    char *error, size_t error_size)
+{
+    struct snag_session *session = &app->session;
+    const struct managed_resume *resume = managed->resume;
+    char path[sizeof(SNAG_MANAGED_RECOVERY_WITNESS_PREFIX ".json") + SNAG_ID_HEX_LEN];
+    (void)snprintf(path, sizeof(path),
+        SNAG_MANAGED_RECOVERY_WITNESS_PREFIX "%s.json", resume->released_instance);
+    snag_file_info files[3], after[3], witness_stamp, named, config;
+    if (!app->managed_team_fallback || app->managed_direct ||
+        !(app->managed_fixed_primary_selection || app->ui.managed_peer_startup) ||
+        !managed_cold_files(session, files)) goto refuse;
+    json_t *witness = read_released_witness(session, path, &witness_stamp);
+    if (released_witness_matches(app, managed, witness, files, &app->recovery_startup))
+        app->ui.context_recovery = json_copy(json_object_get(witness, "context_recovery_v1"));
+    json_decref(witness);
+    if (!app->ui.context_recovery || json_object_del(app->ui.context_recovery, "status") < 0 ||
+        managed_resume_restore_protection(app, resume, error, error_size) < 0 ||
+        !managed_cold_files(session, after) ||
+        snag_store_recheck_recovery_files(&app->store, session, &resume->cut) < 0 ||
+        !snag_file_unchanged(&files[2], &after[2]) ||
+        snag_lstat_at(session->dir_fd, path, &named) < 0 ||
+        !snag_file_unchanged(&witness_stamp, &named) ||
+        snag_lstat(app->config->source_path, &config) < 0 ||
+        !snag_file_unchanged(&app->update_resume_config, &config) ||
+        snag_session_binary_checkpoint_capture(session, &app->update_resume_start,
+            NULL, NULL, NULL, 0u) < 0 ||
+        snag_random_id(app->ui.view_instance) < 0 ||
+        !strcmp(app->ui.view_instance, resume->released_instance) ||
+        managed_resume_string(app->ui.context_recovery, "predecessor", app->ui.view_instance))
+        goto refuse;
+
+    app->recovery_startup.next_seq = session->next_seq;
+    app->recovery_startup.offset = session->log_end;
+    memcpy(app->recovery_startup.prev_sha256, session->prev_sha256,
+        sizeof(app->recovery_startup.prev_sha256));
+    app->update_resume_head = app->update_resume_start;
+    app->update_resume_journal = after[2];
+    /* The old operation is history. The new worker stays held through its FD5
+     * join and RUN and cannot release the old operation again. */
+    return 0;
+
+refuse:
+    return snag_fail(error, error_size, ESTALE, "released recovery evidence changed");
+}
+
+static bool
 managed_subscription_revision_admitted(void *opaque)
 {
     const struct app_state *app = opaque;
@@ -14622,6 +14806,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     bool signal_handlers_installed = false;
     bool managed_subscription = false;
     bool recovering = managed && managed->recovery_operation;
+    bool reopening = managed && managed->resume && managed->resume->released_instance;
 #if SNAJPAGENT_VM
     bool fork_rows = managed && json_object_get(managed->fork, "rows");
 #endif
@@ -14629,6 +14814,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     memset(&app, 0, sizeof(app));
     app.program = program;
     app.managed_owner = report_fd >= 0;
+    app.released_recovery = reopening;
     if (managed) {
         app.managed_config_sha256 = managed->config_sha256;
         app.managed_initial_sha256 = managed->initial_sha256;
@@ -14715,6 +14901,9 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
             if (recovering)
                 rc = snag_store_prepare_recovery_owner(&app.store, &app.session, cli->resume_id,
                     &managed->resume->cut, error, sizeof(error));
+            else if (reopening)
+                rc = snag_store_reopen_released_recovery(&app.store, &app.session, cli->resume_id,
+                    &managed->resume->cut, error, sizeof(error));
             else
 #endif
                 rc = snag_session_open_managed_resume(&app.store, &app.session, cli->resume_id,
@@ -14749,7 +14938,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     app.config_allow_create = cli->config_path == NULL;
     if (managed) {
 #if defined(__linux__) && SNAJPAGENT_VM
-        if ((managed->update_operation || recovering) &&
+        if ((managed->update_operation || recovering || reopening) &&
             snag_lstat(cli->config_path, &app.update_resume_config) < 0)
             goto invalid;
 #endif
@@ -15018,8 +15207,13 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
 #endif
             app.automatic_work_held = true;
 #if defined(__linux__) && SNAJPAGENT_VM
-            if (recovering && managed_context_start(&app, managed, error, sizeof(error)) < 0)
-                goto invalid;
+            if (recovering) {
+                if (managed_context_start(&app, managed, error, sizeof(error)) < 0)
+                    goto invalid;
+                app.managed_original_input_sequence = managed->resume->initial_seq;
+                memcpy(app.managed_original_input_request, managed->resume->initial_request,
+                    sizeof(app.managed_original_input_request));
+            }
 #endif
 #if SNAJPAGENT_VM
             if (!recovering) {
@@ -15031,8 +15225,15 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
                         managed->resume->peer_sha256, managed->context_sha256);
                     if (!app.ui.managed_peer_startup) goto invalid;
                 }
-                if (managed_resume_restore_protection(
-                        &app, managed->resume, error, sizeof(error)) < 0) {
+                int restored;
+#if defined(__linux__)
+                if (reopening)
+                    restored = managed_released_start(&app, managed, error, sizeof(error));
+                else
+#endif
+                    restored = managed_resume_restore_protection(
+                        &app, managed->resume, error, sizeof(error));
+                if (restored < 0) {
                     invalid_message = error;
                     goto invalid;
                 }
@@ -15198,7 +15399,8 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     app.ui.submit_direct = managed != NULL;
     app.ui.goal_access = app.ui.native && !managed && !app.managed_config_sha256;
 #if SNAJPAGENT_VM
-    app.ui.snapshot_ready_access = !recovering && app.ui.native && managed && !managed->fork &&
+    app.ui.snapshot_ready_access = !recovering && !reopening && app.ui.native && managed &&
+        !managed->fork &&
         !app.session.fork &&
         ((managed->initial_sha256 && !cli->resume) ||
             ((app.managed_resume || (app.managed_irc_v2 && app.ui.managed_peer_startup)) &&
@@ -15211,7 +15413,8 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
 #endif
     app.ui.queue_access = app.ui.native && managed && app.session.binary;
 #if defined(__linux__)
-    bool recovery_room = recovering && app.irc_supervised && app.ui.context_recovery &&
+    bool recovery_room = (recovering || reopening) && app.irc_supervised &&
+        app.ui.context_recovery &&
         (app.managed_fixed_primary_selection || app.ui.managed_peer_startup) &&
         !managed->update_operation;
     app.ui.room_reconnect_access = app.ui.native && app.managed_irc_v2 &&
@@ -15231,7 +15434,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     if (process && report_fd < 0) app.ui.submit_direct = true;
 #endif
 #if defined(__linux__) && SNAJPAGENT_VM
-    if (recovering && managed_cold_witness(&app) < 0) {
+    if ((recovering || reopening) && managed_cold_witness(&app) < 0) {
         invalid_message = "Cannot retain managed recovery owner evidence";
         goto report;
     }
@@ -15248,15 +15451,16 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
     if (snag_app_skills_refresh(&app, error, sizeof(error)) < 0) goto fail;
     (void)snag_ui_history_open(&app.ui, dotdir, app.session.dir_path);
     history_warning(&app);
-    bool replay_history = !recovering && (cli->resume || app.session.fork);
+    bool replay_history = !recovering && !reopening && (cli->resume || app.session.fork);
 #if SNAJPAGENT_VM
     /* Protected history already owns the caption and masked rows for this cut. */
     replay_history = replay_history && !app.protected_turn.annotated;
 #endif
-    if (snag_ui_orientation(&app.ui, &app.session, cli->resume && !recovering) < 0 ||
+    if (snag_ui_orientation(&app.ui, &app.session, cli->resume && !recovering && !reopening) < 0 ||
         (replay_history &&
             snag_ui_history(&app.ui, &app.session, config.resume_history_turns) < 0) ||
-        (cli->resume && !recovering && snag_goals_status(&app.session) != SNAG_GOAL_NONE &&
+        (cli->resume && !recovering && !reopening &&
+            snag_goals_status(&app.session) != SNAG_GOAL_NONE &&
             snag_app_goal_command(&app, "/goal", false) < 0) ||
         (cli->resume && app.session.pending_queue_count != 0u && !app.session.queue_armed &&
             app_warning(&app, "queued future turns are paused; use /next to continue FIFO") < 0)) {
@@ -15264,7 +15468,7 @@ run_owner(const struct snag_cli *cli, const char *program, struct snag_session_p
         goto out;
     }
 #if defined(__linux__) && SNAJPAGENT_VM
-    if (managed && report_fd >= 0 && !recovering &&
+    if (managed && report_fd >= 0 && !recovering && !reopening &&
         (managed->initial_sha256 || managed->peer || managed->resume || fork_rows) &&
         managed_cold_witness(&app) < 0) {
         invalid_message = "Cannot retain managed owner startup evidence";
@@ -15991,6 +16195,12 @@ snag_app_managed_new_main(int argc, char **argv)
     const char *update_operation = NULL;
     const char *recovery_operation = NULL, *recovery_predecessor = NULL;
 #ifdef __linux__
+    if (irc_v2 && argc >= 16 && !strcmp(argv[8], "--resume") &&
+        !strcmp(argv[12], "--resume-cut") && !strcmp(argv[14], "--released-recovery-v1") &&
+        snag_hex_is_lower(argv[15], SNAG_ID_HEX_LEN)) {
+        resume.released_instance = argv[15];
+        selection_index += 2;
+    }
     if (argc >= 16 && !strcmp(argv[14], "--update-resume") &&
         strlen(argv[15]) == SNAG_ID_HEX_LEN && snag_hex_is_lower(argv[15], SNAG_ID_HEX_LEN)) {
         update_operation = argv[15];
@@ -16043,7 +16253,8 @@ snag_app_managed_new_main(int argc, char **argv)
         peer = forking && strcmp(fork_address, "lead");
     }
     if ((creating || resuming || recovering || forking || (irc_v2 && peer)) &&
-        (!update_operation || resuming) && !strcmp(argv[2], "--dotdir") &&
+        (!update_operation || resuming) && (!resume.released_instance || resuming) &&
+        !strcmp(argv[2], "--dotdir") &&
         !strcmp(argv[4], "--config") &&
         !strcmp(argv[6], "--auth-dir") &&
         (irc_v2 == (context_sha256 != NULL)) && (!irc_v2 || (!selection &&

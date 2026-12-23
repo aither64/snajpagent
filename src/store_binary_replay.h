@@ -34,6 +34,8 @@ int snag_store_write_recovery_boundary(struct snag_store *,
  * An existing marker needs external reconciliation, never a new owner. */
 int snag_store_prepare_recovery_owner(struct snag_store *, struct snag_session *, const char *,
     const struct snag_managed_resume_cut *, char *, size_t);
+int snag_store_reopen_released_recovery(struct snag_store *, struct snag_session *, const char *,
+    const struct snag_managed_resume_cut *, char *, size_t);
 int snag_store_activate_recovery_owner(struct snag_store *, struct snag_session *,
     const struct snag_managed_resume_cut *, const json_t *, const json_t *,
     struct snag_journal_cursor *, char *, size_t);

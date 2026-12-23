@@ -104,6 +104,7 @@ struct app_state {
     bool managed_primary_selection, managed_fixed_primary_selection;
     bool managed_resume, member_resume_held;
     bool managed_startup_held, managed_startup_dispatch;
+    bool released_recovery;
     bool room_hold_observed, room_scheduler_ready;
     bool managed_scoped_goal_arm, managed_scoped_goal_work;
 #if SNAJPAGENT_VM
@@ -113,6 +114,7 @@ struct app_state {
     char managed_direct_dispatch_revision[SNAG_AUTH_REVISION_MAX + 1u];
     bool managed_subscription_transition, managed_subscription_gateway_covered;
     uint64_t managed_resume_hold_seq, recovery_turn_base;
+    struct snag_journal_cursor recovery_startup;
     snag_file_info update_resume_journal, update_resume_config;
     struct snag_binary_anchor update_resume_start, update_resume_head;
     char update_room_endpoint[SNAG_CONFIG_IRC_ENDPOINT_MAX + 1u];

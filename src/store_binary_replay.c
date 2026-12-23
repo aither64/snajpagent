@@ -1405,7 +1405,7 @@ recovery_index_extent(int directory, int index, uint64_t count)
 }
 
 static int
-recovery_predecessor(int fd, int index, const json_t *cut, struct recovery_origin *origin,
+recovery_index_through(int fd, int index, const json_t *cut, struct recovery_origin *origin,
     struct snag_binary_identity *identity, struct snag_binary_anchor *anchor,
     struct snag_binary_index_tree *tree)
 {
@@ -1424,14 +1424,14 @@ recovery_predecessor(int fd, int index, const json_t *cut, struct recovery_origi
             snag_binary_index_tree_append_batch(&index_bytes, tree, identity, anchor, &after,
                 batch.data, batch.size) < 0 ||
             recovery_index_bytes(index, anchor->next_seq - 1u, &index_bytes) < 0) goto done;
-        if (origin->startup && anchor->next_seq == 1u) {
+        if (origin && origin->startup && anchor->next_seq == 1u) {
             if (after.next_seq != 2u || !recovery_anchor_at(&after, origin->startup)) {
                 snag_errno(ESTALE);
                 goto done;
             }
             origin->matched = true;
         }
-        if (!origin->startup && !origin->matched) {
+        if (origin && !origin->startup && !origin->matched) {
             size_t offset = SNAG_BINARY_BATCH_HEADER_SIZE;
             for (uint32_t i = 0u; i < batch.count; ++i) {
                 struct snag_binary_record record;
@@ -1443,7 +1443,7 @@ recovery_predecessor(int fd, int index, const json_t *cut, struct recovery_origi
         }
         *anchor = after;
     }
-    if (!origin->matched || !recovery_anchor_at(anchor, cut)) {
+    if ((origin && !origin->matched) || !recovery_anchor_at(anchor, cut)) {
         snag_errno(ESTALE);
         goto done;
     }
@@ -1576,7 +1576,7 @@ static int
 recovery_adopt_owner(struct snag_session *owner, struct snag_session *reduced,
     const struct snag_binary_identity *identity, const struct snag_binary_anchor *after,
     const struct snag_binary_index_tree *tree, const struct snag_binary_checkpoint_sources *sources,
-    char *error, size_t error_size)
+    bool reopening, char *error, size_t error_size)
 {
     reduced->next_seq = after->next_seq;
     reduced->log_end = (int64_t)after->end;
@@ -1587,10 +1587,15 @@ recovery_adopt_owner(struct snag_session *owner, struct snag_session *reduced,
     struct snag_binary_checkpoint_index access = {.identity = *identity,
         .boundary = *after, .tree = *tree};
     const uint64_t empty[2] = {0};
+    if (reopening && snag_binary_producer_restore(&producer, owner->log_fd, after,
+            &access, sources, owner, NULL, NULL) < 0) return -1;
     if (snag_session_bind_binary(owner, identity, after, tree, &producer, sources, NULL,
             error, error_size) < 0 ||
         snag_session_binary_checkpoint_setup(owner, owner->dir_fd, empty, empty, &access,
-            error, error_size) < 0) return -1;
+            error, error_size) < 0) {
+        snag_binary_producer_free(&producer);
+        return -1;
+    }
     int index = snag_open_private_append_at(owner->dir_fd, "history.idx", false);
     if (index < 0) return -1;
     unsigned char root[32];
@@ -1602,6 +1607,51 @@ recovery_adopt_owner(struct snag_session *owner, struct snag_session *reduced,
         return -1;
     }
     return 0;
+}
+
+int
+snag_store_reopen_released_recovery(struct snag_store *store, struct snag_session *owner,
+    const char *id, const struct snag_managed_resume_cut *cut, char *error, size_t error_size)
+{
+    if (snag_store_open_recovery_files(store, owner, id, cut, error, error_size) < 0)
+        return -1;
+    if (owner->log_end < 0 || (uint64_t)owner->log_end != cut->end || cut->end > INT64_MAX)
+        return snag_fail(error, error_size, ESTALE, "released recovery journal is not at EOF");
+    struct snag_session reduced;
+    struct snag_binary_recovery verified;
+    struct snag_binary_checkpoint_sources sources = {0};
+    struct snag_binary_identity identity;
+    struct snag_binary_anchor through;
+    struct snag_binary_index_tree tree = {0};
+    snag_session_init(&reduced);
+    int rc = -1;
+    int index = snag_open_private_append_at(owner->dir_fd, "history.idx", false);
+    json_t *frontier = json_pack("{s:I,s:I,s:s}", "seq", (json_int_t)cut->seq,
+        "end", (json_int_t)cut->end, "sha256", cut->sha256);
+    if (!frontier || index < 0 ||
+        snag_store_reconcile_binary(owner, &reduced, NULL, NULL, &verified, &sources,
+            error, error_size) < 0) goto done;
+    if (!verified.crossed_recovery_boundary || verified.incomplete_tail_bytes ||
+        !reduced.context_recovery_seq || reduced.fork ||
+        !recovery_anchor_at(&verified.verified, frontier) ||
+        recovery_index_extent(owner->dir_fd, index, cut->seq) < 0 ||
+        recovery_index_through(owner->log_fd, index, frontier, NULL, &identity,
+            &through, &tree) < 0 ||
+        recovery_index_extent(owner->dir_fd, index, cut->seq) < 0 ||
+        snag_store_recheck_recovery_files(store, owner, cut) < 0 ||
+        recovery_adopt_owner(owner, &reduced, &identity, &through, &tree, &sources, true,
+            error, error_size) < 0 ||
+        !snag_session_update_cut_eligible(owner) || owner->pending_queue_count) {
+        snag_fail(error, error_size, ESTALE, "released recovery is not at a settled native cut");
+        goto done;
+    }
+    rc = 0;
+done:
+    if (index >= 0) (void)close(index);
+    json_decref(frontier);
+    snag_session_close(&reduced);
+    snag_binary_checkpoint_sources_free(&sources);
+    return rc;
 }
 
 static int
@@ -1635,7 +1685,8 @@ write_recovery_boundary(struct snag_store *store, struct snag_session *source,
             activate ? &sources : NULL, error, error_size) < 0) goto done;
     index = snag_open_private_append_at(source->dir_fd, "history.idx", false);
     if (index < 0 || verified.incomplete_tail_bytes ||
-        recovery_predecessor(source->log_fd, index, cut, &witness, &identity, &before, &tree) < 0) {
+        recovery_index_through(source->log_fd, index, cut, &witness, &identity,
+            &before, &tree) < 0) {
         snag_fail(error, error_size, ESTALE, "managed recovery cut or original role changed");
         goto done;
     }
@@ -1665,7 +1716,7 @@ write_recovery_boundary(struct snag_store *store, struct snag_session *source,
         goto done;
     }
     if (activate && recovery_adopt_owner(source, &reduced, &identity, &after, &tree, &sources,
-            error, error_size) < 0) goto done;
+            false, error, error_size) < 0) goto done;
     *boundary = (struct snag_journal_cursor){.offset = (int64_t)after.end,
         .next_seq = after.next_seq};
     bytes_hex(boundary->prev_sha256, after.digest, sizeof(after.digest));

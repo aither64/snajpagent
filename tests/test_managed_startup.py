@@ -39,7 +39,7 @@ class ManagedStartupTests(unittest.TestCase):
     def launch(self, name, *, peer=False, root=None, resume=None, context=None, refused=False,
                provider_options="", prompt="actual fixture user task", environment=None,
                auth_dir=None, goal_policy=False, irc_v2=True, fixed_primary=False, fork=None,
-               update_operation=None, context_recovery=None):
+               update_operation=None, context_recovery=None, released_instance=None):
         provider = None
         if root is None:
             temporary = tempfile.TemporaryDirectory(prefix="sjstartup-")
@@ -83,6 +83,8 @@ operator_nick = operator_{name}
             startup = ["--resume-cut", resume[1]]
             if update_operation is not None:
                 startup.extend(("--update-resume", update_operation))
+            if released_instance is not None:
+                startup.extend(("--released-recovery-v1", released_instance))
         elif fork:
             data = json.dumps(fork, separators=(",", ":")).encode()
             seed_fd = os.memfd_create("managed-role-seed", os.MFD_ALLOW_SEALING)

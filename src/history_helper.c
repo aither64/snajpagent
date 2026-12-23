@@ -2925,25 +2925,21 @@ protected_interval_lead_origin(struct protected_pager *pager,
 }
 
 static int
-protected_interval_record(void *opaque, const struct snag_binary_record *record, uint64_t sequence,
+protected_interval_begin(struct protected_pager *pager, const struct snag_binary_record *record,
+    uint64_t sequence,
     const struct snag_binary_cursor *before, const struct snag_binary_cursor *after,
-    const char *type, json_t *data)
+    const char *type, json_t *data, const struct snag_journal_cursor *startup_cut)
 {
-    struct protected_pager *pager = opaque;
-    if (pager->interval_started) {
-        /* Idle recovery does not authorize an automatic turn on a saved Goal. */
-        if (snag_string_in(type, "turn_started") && string_is(data, "input_kind", "goal"))
-            return snag_errno(ENOTSUP);
-        int rc = protected_pair_record(pager, record, sequence, before, after, type, data);
-        /* The Turns reducer cannot carry an unresolved process across a receipt. */
-        return !rc && pager->turn.unsettled_process ? snag_errno(ENOTSUP) : rc;
-    }
-
     uint64_t marker = pager->interval_floor.next_seq - 1u;
     bool boundary = snag_string_in(type, "context_recovery_boundary");
     if (sequence < marker) {
         /* Verify only the origin. No pre-boundary record reaches the turn reducer. */
         if (boundary) return snag_errno(ENOTSUP);
+        if (startup_cut && snag_string_in(type, "compaction_completed")) {
+            const char *summary = protected_id(data, "compact_id");
+            if (!summary) return snag_errno(EBADMSG);
+            memcpy(pager->turn.summary, summary, sizeof(pager->turn.summary));
+        }
         if (pager->startup) {
             if (sequence == 1u)
                 pager->interval_origin_proved =
@@ -2957,6 +2953,8 @@ protected_interval_record(void *opaque, const struct snag_binary_record *record,
     enum snag_binary_kind kind;
     struct snag_journal_cursor predecessor;
     const json_t *interval = pager->interval;
+    const char *successor = protected_id(data, "successor");
+    bool first_owner = !startup_cut || startup_cut->next_seq == pager->interval_floor.next_seq;
     if (sequence != marker || !boundary || !pager->interval_origin_proved ||
         snag_binary_event_kind("context_recovery_boundary", &kind) < 0 ||
         record->kind != (uint16_t)kind || record->flags || record->active_time ||
@@ -2964,7 +2962,7 @@ protected_interval_record(void *opaque, const struct snag_binary_record *record,
         !snag_json_exact_keys(data,
             "operation session predecessor successor config_sha256 role cut") ||
         !string_is(data, "session", pager->view.id) ||
-        !string_is(data, "successor", pager->instance) ||
+        !successor || (!strcmp(successor, pager->instance) != first_owner) ||
         !string_is(data, "role", pager->startup ? "startup" : "lead") ||
         !json_equal(json_object_get(data, "operation"), json_object_get(interval, "operation")) ||
         !json_equal(json_object_get(data, "predecessor"),
@@ -2972,6 +2970,8 @@ protected_interval_record(void *opaque, const struct snag_binary_record *record,
         !json_equal(json_object_get(data, "config_sha256"),
             json_object_get(interval, "config_sha256")) ||
         !read_watermark(json_object_get(data, "cut"), &predecessor) ||
+        (startup_cut && !json_equal(
+            json_object_get(data, "cut"), json_object_get(interval, "cut"))) ||
         predecessor.next_seq != marker || predecessor.offset < SNAG_BINARY_HEADER_SIZE ||
         !anchor_matches_tail(&before->before, &predecessor) ||
         !anchor_matches_tail(&after->before, &pager->interval_floor))
@@ -2979,6 +2979,22 @@ protected_interval_record(void *opaque, const struct snag_binary_record *record,
 
     pager->interval_started = true;
     return 0;
+}
+
+static int
+protected_interval_record(void *opaque, const struct snag_binary_record *record, uint64_t sequence,
+    const struct snag_binary_cursor *before, const struct snag_binary_cursor *after,
+    const char *type, json_t *data)
+{
+    struct protected_pager *pager = opaque;
+    if (!pager->interval_started)
+        return protected_interval_begin(pager, record, sequence, before, after, type, data, NULL);
+    /* Idle recovery does not authorize an automatic turn on a saved Goal. */
+    if (snag_string_in(type, "turn_started") && string_is(data, "input_kind", "goal"))
+        return snag_errno(ENOTSUP);
+    int rc = protected_pair_record(pager, record, sequence, before, after, type, data);
+    /* The Turns reducer cannot carry an unresolved process across a receipt. */
+    return !rc && pager->turn.unsettled_process ? snag_errno(ENOTSUP) : rc;
 }
 
 static size_t
@@ -3566,11 +3582,12 @@ struct protected_restore {
     snag_protected_scope_fn scope;
     void *opaque;
     const struct snag_wire_secrets *chat_masks;
+    struct snag_history_recovery *recovery;
     char provider[SNAG_CONFIG_PROVIDER_NAME_MAX + 1u], model[SNAG_MODEL_MAX_BYTES];
     char effort[SNAG_EFFORT_MAX_BYTES];
     const char *fixed_provider;
     char fixed_model[SNAG_MODEL_MAX_BYTES], fixed_effort[SNAG_EFFORT_MAX_BYTES];
-    bool completed;
+    bool completed, recovery_startup_verified;
 };
 
 static bool
@@ -3630,6 +3647,42 @@ protected_restore_record(void *opaque, const struct snag_binary_record *record, 
     const char *type, json_t *data)
 {
     struct protected_restore *restore = opaque;
+    struct protected_pager *pager = restore->pager;
+    if (restore->recovery) {
+        const struct snag_journal_cursor *startup = restore->recovery->startup;
+        if (seq + 1u == startup->next_seq) {
+            if (!anchor_matches_tail(&after->before, startup)) return snag_errno(ESTALE);
+            restore->recovery_startup_verified = true;
+        }
+        if (!pager->interval_started) {
+            /* The stable model at B need not be the original configured model. */
+            if (restore->fixed_provider && snag_string_in(type,
+                    "session_created model_selection_changed")) {
+                bool creation = !strcmp(type, "session_created");
+                const char *provider = snag_json_string(data,
+                    creation ? "default_provider" : "new_provider");
+                const char *model = snag_json_string(data,
+                    creation ? "default_model" : "new_model");
+                const char *effort = snag_json_string(data,
+                    creation ? "default_effort" : "new_effort");
+                if (!provider || strcmp(provider, restore->fixed_provider) ||
+                    !snag_strcpy(restore->fixed_model, sizeof(restore->fixed_model), model) ||
+                    !snag_strcpy(restore->fixed_effort, sizeof(restore->fixed_effort), effort))
+                    return snag_errno(ENOTSUP);
+            }
+            int rc = protected_interval_begin(pager, record, seq, before, after, type, data,
+                startup);
+            if (!rc && pager->interval_started) {
+                restore->recovery->turn_base = before->before.turns;
+                if (restore->fixed_provider && !restore->scope(restore->opaque,
+                        restore->fixed_provider, restore->fixed_model, restore->fixed_effort, NULL))
+                    return snag_errno(ENOTSUP);
+            }
+            return rc;
+        }
+        if (snag_string_in(type, "turn_started") && string_is(data, "input_kind", "goal"))
+            return snag_errno(ENOTSUP);
+    }
     if (restore->fork && seq == 2u && !json_equal(restore->fork, data))
         return snag_errno(ENOTSUP);
     bool bound = restore->pager->turn.mixed || restore->pager->turn.direct_subscription;
@@ -3677,7 +3730,8 @@ protected_restore_record(void *opaque, const struct snag_binary_record *record, 
             return snag_errno(ENOTSUP);
         }
     }
-    return protected_pair_record(restore->pager, record, seq, before, after, type, data);
+    int rc = protected_pair_record(pager, record, seq, before, after, type, data);
+    return !rc && restore->recovery && pager->turn.unsettled_process ? snag_errno(ENOTSUP) : rc;
 }
 
 static bool
@@ -3694,7 +3748,8 @@ writer_at_cut(const struct snag_session *writer, const struct snag_journal_curso
 int
 snag_history_restore_protected_turns(struct snag_store *store, struct snag_session *writer,
     const struct snag_journal_cursor *cut, uint64_t original, const char *request,
-    const json_t *startup, bool mixed, bool direct_subscription,
+    const json_t *startup, struct snag_history_recovery *recovery, bool mixed,
+    bool direct_subscription,
     const struct snag_wire_secrets *chat_masks, const struct snag_secret_set *base_masks,
     struct snag_secret_set *restored_masks, const struct snag_config *fixed_primary,
     snag_protected_scope_fn scope, void *opaque, struct snag_protected_turn *restored)
@@ -3724,6 +3779,13 @@ snag_history_restore_protected_turns(struct snag_store *store, struct snag_sessi
         .streamed = {.max = SNAG_MAX_PUBLIC_ITEM},
     };
     char instance[SNAG_ID_HEX_LEN + 1u] = "";
+    if (recovery && (event || !writer->context_recovery_seq || !mixed || direct_subscription ||
+            !chat_masks || !recovery->startup ||
+            !snag_hex_is_lower(recovery->instance, SNAG_ID_HEX_LEN) ||
+            !snag_strcpy(instance, sizeof(instance), recovery->instance))) {
+        json_decref(fork);
+        return snag_errno(ENOTSUP);
+    }
     struct protected_pager *pager = protected_pager_open(store, writer->id, instance,
         &input, NULL, fork, startup, true);
     json_decref(fork);
@@ -3737,9 +3799,27 @@ snag_history_restore_protected_turns(struct snag_store *store, struct snag_sessi
     pager->file_masks = restored_masks;
     pager->read.deadline = snag_monotonic_ms() + 5000u;
     pager->read.last = cut->next_seq - 1u;
+    if (recovery) {
+        pager->interval = json_incref((json_t *)recovery->proof);
+        if (!read_watermark(json_object_get(pager->interval, "boundary"), &pager->interval_floor) ||
+            pager->interval_floor.next_seq - 1u != writer->context_recovery_seq ||
+            pager->interval_floor.next_seq > recovery->startup->next_seq ||
+            recovery->startup->next_seq > cut->next_seq ||
+            (pager->interval_floor.next_seq == recovery->startup->next_seq &&
+                !same_tail(&pager->interval_floor, recovery->startup))) {
+            protected_pager_close(pager);
+            return snag_errno(ESTALE);
+        }
+        pager->clean_possible = false;
+        snag_history_scan_compare_index(pager->scan);
+        if (snag_history_scan_recheck(pager->scan, cut) < 0) {
+            protected_pager_close(pager);
+            return -1;
+        }
+    }
     struct protected_restore restore = {
         .pager = pager, .fork = fork_rows ? event : NULL,
-        .scope = scope, .opaque = opaque, .chat_masks = chat_masks,
+        .scope = scope, .opaque = opaque, .chat_masks = chat_masks, .recovery = recovery,
     };
     if (fixed_primary) {
         restore.fixed_provider = fixed_primary->provider;
@@ -3761,11 +3841,23 @@ snag_history_restore_protected_turns(struct snag_store *store, struct snag_sessi
     }
     bool empty = startup && pager->startup_verified && pager->startup_passive && !pager->count;
     if (fork_rows) empty = pager->fork_seen && !writer->turn_count;
+    uint64_t turn_base = 0u;
+    if (recovery) {
+        empty = pager->interval_started && !pager->count;
+        turn_base = recovery->turn_base;
+        if (!pager->interval_started || !restore.recovery_startup_verified ||
+            !snag_history_scan_index_verified(pager->scan) ||
+            snag_history_scan_recheck(pager->scan, cut) < 0 || pager->turn.irc_sources.len ||
+            json_object_size(pager->turn.queue) || json_object_size(pager->turn.steers))
+            rc = -1;
+    }
     bool closed = rc == 0 && (empty || ((bound || restore.completed) && pager->count)) &&
         (!fork_rows || (pager->fork_seen && (!startup || pager->startup_verified))) &&
         pager->turn_possible && !pager->turn_close &&
         !pager->turn.start && !pager->turn.input && !pager->turn.compact[0] &&
-        pager->count == writer->turn_count + fork_rows && checked == cut->next_seq - 1u &&
+        turn_base <= writer->turn_count &&
+        pager->count == writer->turn_count - turn_base + fork_rows &&
+        checked == cut->next_seq - 1u &&
         writer_at_cut(writer, cut) && protected_pager_source(pager, &input, cut) &&
         (!restore.fixed_provider || (!strcmp(restore.fixed_provider, writer->default_provider) &&
             !strcmp(restore.fixed_model, writer->default_model) &&
