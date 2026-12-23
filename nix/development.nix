@@ -73,6 +73,9 @@ in {
     buildInputs = libraries;
     # Channel-free nix-shell falls back to PATH before sourcing stdenv/setup.
     PATH = lib.makeBinPath [ pkgs.bashInteractive pkgs.coreutils ];
+    env = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+      SNAJPAGENT_TEST_STATIC_LIBC = "${pkgs.stdenv.cc.libc.static}/lib";
+    };
     shellHook = environment;
   };
   check = pkgs.stdenv.mkDerivation {

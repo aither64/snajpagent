@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Exercise closure detection with real executable, dynamic and invalid inputs."""
 import json
+import os
 import platform
 from pathlib import Path
 import shutil
@@ -32,7 +33,13 @@ class ClosureTests(unittest.TestCase):
 
     def test_static_executable_has_no_runtime_closure(self):
         binary = self.root / "static"
-        subprocess.run([self.cc, "-static", str(self.source), "-o", str(binary)], check=True)
+        compiler = self.cc
+        flags = ["-static"]
+        libc_dir = os.environ.get("SNAJPAGENT_TEST_STATIC_LIBC")
+        if libc_dir:
+            compiler = str(Path(os.environ["NIX_CC"]) / "bin" / "cc")
+            flags.append("-L" + libc_dir)
+        subprocess.run([compiler, *flags, str(self.source), "-o", str(binary)], check=True)
         result = self.check_file(binary)
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads((self.root / "report.json").read_text())
