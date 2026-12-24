@@ -1366,6 +1366,26 @@ prefix is capped at 32 MiB and the interval at 4 MiB and 100 records. The
 five-second deadline is cooperative. The caller can impose an earlier
 process deadline and rechecks custody and authority before using a reply.
 
+For a stopped managed Room, `operation: "room_close"` takes both file
+identities and bounds, `role` (`lead` or `member`), and the admitted
+`endpoint` (`team/` plus its ID), `connection` and `generation`.
+The caller holds stopped file custody, authenticates the lower cut and route,
+and independently proves the exact stopped owner and settled physical EOF.
+The helper verifies the binary session and complete batch anchors, requires
+`through` to equal physical EOF, and checks only the bounded added interval.
+The lead can have incoming agent channel QUITs at the admitted generation.
+Both local identities must then disconnect from the channel and connection
+at the next generation, followed by the unrouted endpoint removal. Each
+local channel disconnect must carry typed membership metadata with
+`joined=false` and `rejoin=true`. The admitted route identifies the endpoint,
+connection, generation and fixed `#team` channel. The suffix decoder validates
+the conversation and membership IDs, whose admitted values are outside this
+request. Other events, work flags, delivery effects and discarded transport
+bytes refuse.
+The response replaces `operation` with `type: "room_close"`, adds
+`session_id` and echoes the remaining request fields. The existing frame,
+interval and time limits apply. The authenticated lower prefix is not replayed.
+
 For an unprepared stop, set `operation` to `settled_eof` and send the
 expected `instance_id` and the `directory`, `lock`, and `journal` identities.
 The caller proves the exact stopped owner on a changed boot and keeps

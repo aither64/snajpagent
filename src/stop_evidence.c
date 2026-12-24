@@ -5,6 +5,7 @@
 #include "auth.h"
 #include "base.h"
 #include "fs.h"
+#include "irc.h"
 #include "json.h"
 #include "managed_cold.h"
 #include "store.h"
@@ -34,12 +35,19 @@ struct file_identity {
     uint64_t inode;
 };
 
+struct room_close_scope {
+    const char *endpoint, *connection;
+    uint64_t generation;
+    bool lead;
+};
+
 struct stop_request {
     struct file_identity directory;
     struct file_identity journal;
     struct snag_journal_cursor from;
     struct snag_journal_cursor through;
     const char *turn;
+    struct room_close_scope room;
 };
 
 struct stop_terminal {
@@ -120,29 +128,50 @@ same_bound(const struct snag_journal_cursor *a, const struct snag_journal_cursor
         !strcmp(a->prev_sha256, b->prev_sha256);
 }
 
+static bool
+read_room_close(const json_t *value, struct room_close_scope *room)
+{
+    const char *role = snag_json_bounded_string(json_object_get(value, "role"), 6u);
+    room->endpoint = snag_json_bounded_string(
+        json_object_get(value, "endpoint"), sizeof("team/") - 1u + SNAG_ID_HEX_LEN);
+    room->connection = snag_json_bounded_string(
+        json_object_get(value, "connection"), SNAG_ID_HEX_LEN);
+    if (!role || !snag_string_in(role, "lead member") || !room->endpoint ||
+        strncmp(room->endpoint, "team/", sizeof("team/") - 1u) ||
+        !snag_irc_stream_endpoint_valid(room->endpoint) || !room->connection ||
+        !snag_hex_is_lower(room->connection, SNAG_ID_HEX_LEN) ||
+        snag_json_integer_u64(value, "generation", &room->generation) < 0 ||
+        !room->generation || room->generation > INT64_MAX) return false;
+    room->lead = !strcmp(role, "lead");
+    return true;
+}
+
 static const char *
-parse_request(const json_t *value, struct stop_request *request)
+parse_request(const json_t *value, struct stop_request *request, bool room_close)
 {
     const json_t *turn = json_object_get(value, "turn_id");
-    if (!snag_json_exact_keys(value,
-            turn ? "directory journal from through turn_id" : "directory journal from through") ||
+    const char *keys = room_close ?
+        "operation directory journal from through role endpoint connection generation" :
+        turn ? "directory journal from through turn_id" : "directory journal from through";
+    if (!snag_json_exact_keys(value, keys) ||
         !read_identity(json_object_get(value, "directory"), &request->directory) ||
         !read_identity(json_object_get(value, "journal"), &request->journal) ||
         !read_bound(json_object_get(value, "from"), &request->from) ||
         !read_bound(json_object_get(value, "through"), &request->through)) {
         return "unsupported";
     }
+    if (room_close && !read_room_close(value, &request->room)) return "unsupported";
     if (turn) {
         request->turn = snag_json_bounded_string(turn, SNAG_ID_HEX_LEN);
         if (!request->turn || !snag_hex_is_lower(request->turn, SNAG_ID_HEX_LEN))
             return "unsupported";
     }
     const struct snag_journal_cursor *from = &request->from, *through = &request->through;
-    if (!same_bound(from, through) &&
+    if ((room_close || !same_bound(from, through)) &&
         (through->offset <= from->offset || through->next_seq <= from->next_seq)) {
         return "invalid_chain";
     }
-    if (from->offset > SNAG_STOP_PREFIX_BYTES ||
+    if ((!room_close && from->offset > SNAG_STOP_PREFIX_BYTES) ||
         through->offset - from->offset > SNAG_STOP_INTERVAL_BYTES ||
         through->next_seq - from->next_seq > SNAG_STOP_INTERVAL_RECORDS) return "limit";
     return NULL;
@@ -152,6 +181,13 @@ static bool
 matches_identity(const snag_file_info *info, const struct file_identity *expected)
 {
     return (uint64_t)info->st_dev == expected->device && (uint64_t)info->st_ino == expected->inode;
+}
+
+static bool
+named_stamp(int dir, const char *name, const snag_file_info *stamp)
+{
+    snag_file_info named;
+    return snag_lstat_at(dir, name, &named) == 0 && snag_file_unchanged(stamp, &named);
 }
 
 static bool
@@ -240,11 +276,67 @@ scan_turn(struct stop_scan *scan, const struct snag_binary_record *record, uint6
     return 0;
 }
 
+struct room_close_scan {
+    unsigned int disconnected;
+    bool ended;
+};
+
+static bool
+room_close_event(const struct room_close_scope *room, struct room_close_scan *state,
+    const struct snag_irc_event *event)
+{
+    const struct snag_irc_event_route *route = &event->route;
+    if (state->ended || !event->classified || event->historical || event->input ||
+        event->urgent || event->reply || event->reply_captured || event->echo_expected ||
+        strcmp(event->endpoint, room->endpoint)) return false;
+    if (!event->routed) {
+        state->ended = state->disconnected == 0x0fu && !event->local &&
+            event->kind == SNAG_IRC_DISCONNECTED && !strcmp(event->text, "endpoint removed");
+        return state->ended;
+    }
+    if (route->direction != SNAG_IRC_INCOMING || route->delivery != SNAG_IRC_DELIVERY_NONE ||
+        route->action || route->revised || route->send[0] || route->source[0] ||
+        route->kind == SNAG_IRC_QUERY || strcmp(route->connection, room->connection) ||
+        (route->kind == SNAG_IRC_CHANNEL && strcmp(event->room, "#team"))) return false;
+    if (event->kind == SNAG_IRC_QUIT)
+        return room->lead && !state->disconnected && !event->local &&
+            route->kind == SNAG_IRC_CHANNEL && route->identity == SNAG_IRC_AGENT &&
+            route->generation == room->generation;
+    if (event->kind != SNAG_IRC_DISCONNECTED || !event->local || route->joined ||
+        route->generation != room->generation + 1u || strcmp(event->text, "endpoint removed") ||
+        (route->kind == SNAG_IRC_CONNECTION_EVENTS && route->target[0])) return false;
+    if (route->kind == SNAG_IRC_CHANNEL && (!route->membership[0] || !route->rejoin))
+        return false;
+    /* Each local identity closes both its connection and its channel. */
+    unsigned int bit = 1u << (2u * (unsigned int)route->identity + (unsigned int)route->kind);
+    if (state->disconnected & bit) return false;
+    state->disconnected |= bit;
+    return true;
+}
+
+static bool
+scan_room_close(const struct room_close_scope *room, struct room_close_scan *state,
+    const struct snag_binary_record *record)
+{
+    if (record->active_time ||
+        (record->kind != SNAG_BINARY_IRC_EVENT && record->kind != SNAG_BINARY_IRC_EVENT_V2))
+        return false;
+    struct snag_irc_event event;
+    const char *type = NULL;
+    json_t *data = NULL;
+    bool matched = snag_binary_legacy_decode(record, &type, &data) == 0 &&
+        snag_irc_event_record_read(type, data, &event) == 0 &&
+        room_close_event(room, state, &event);
+    json_decref(data);
+    return matched;
+}
+
 static int
 scan_binary(struct snag_session *session, struct stop_scan *scan, struct snag_binary_anchor at,
-    const struct snag_binary_anchor *through)
+    const struct snag_binary_anchor *through, const struct room_close_scope *room)
 {
     struct snag_buf scratch = {.max = SNAG_BINARY_BATCH_MAX};
+    struct room_close_scan closing = {0};
     int rc = -1;
     while (at.end < through->end) {
         if (stop_expired(scan)) goto done;
@@ -258,6 +350,11 @@ scan_binary(struct snag_session *session, struct stop_scan *scan, struct snag_bi
         int step;
         while ((step = snag_binary_record_next(&batch, &position, &record, &sequence)) == 0) {
             if (stop_expired(scan)) goto done;
+            if (room) {
+                if (scan_room_close(room, &closing, &record)) continue;
+                errno = ENOTSUP;
+                goto done;
+            }
             if (record.kind >= 0x8000u && record.flags == SNAG_BINARY_RECORD_OPTIONAL) continue;
             if (record.flags ||
                 record.version > snag_binary_event_version((enum snag_binary_kind)record.kind)) {
@@ -271,6 +368,10 @@ scan_binary(struct snag_session *session, struct stop_scan *scan, struct snag_bi
     }
     if (at.end != through->end || at.next_seq != through->next_seq ||
         memcmp(at.digest, through->digest, sizeof(at.digest))) goto invalid;
+    if (room && !closing.ended) {
+        errno = ENOTSUP;
+        goto done;
+    }
     rc = 0;
     goto done;
 invalid:
@@ -336,7 +437,7 @@ verify_source(const char *dotdir, const char *id, const struct stop_request *req
             struct snag_binary_anchor upper;
             if (snag_session_binary_checkpoint_capture(&session, &upper, NULL, NULL, NULL, 0u) < 0)
                 goto recheck;
-            rc = scan_binary(&session, scan, lower, &upper);
+            rc = scan_binary(&session, scan, lower, &upper, NULL);
         } else {
             struct snag_journal_cursor cursor = request->from;
             rc = snag_session_each_event_forward(&session, &cursor, SNAG_STOP_INTERVAL_BYTES,
@@ -385,13 +486,6 @@ private_stamp(int fd, bool directory, snag_file_info *stamp)
     return snag_fstat(fd, stamp) == 0 &&
         (directory ? S_ISDIR(stamp->st_mode) : S_ISREG(stamp->st_mode)) &&
         stamp->st_uid == getuid() && !(stamp->st_mode & 077u);
-}
-
-static bool
-named_stamp(int dir, const char *name, const snag_file_info *stamp)
-{
-    snag_file_info named;
-    return snag_lstat_at(dir, name, &named) == 0 && snag_file_unchanged(stamp, &named);
 }
 
 static bool
@@ -459,18 +553,23 @@ matches_witness(const json_t *witness, const char *id, const char *instance,
 }
 
 static bool
+matches_hex(const unsigned char *bytes, size_t count, const char *hex_value)
+{
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0u; i < count; ++i) {
+        unsigned char byte = bytes[i];
+        if (hex_value[2u * i] != hex[byte >> 4u] ||
+            hex_value[2u * i + 1u] != hex[byte & 15u]) return false;
+    }
+    return true;
+}
+
+static bool
 anchor_matches_bound(const struct snag_binary_anchor *anchor,
     const struct snag_journal_cursor *bound)
 {
-    if (anchor->end != (uint64_t)bound->offset || anchor->next_seq != bound->next_seq)
-        return false;
-    static const char hex[] = "0123456789abcdef";
-    for (size_t i = 0u; i < sizeof(anchor->digest); ++i) {
-        unsigned char byte = anchor->digest[i];
-        if (bound->prev_sha256[2u * i] != hex[byte >> 4u] ||
-            bound->prev_sha256[2u * i + 1u] != hex[byte & 15u]) return false;
-    }
-    return true;
+    return anchor->end == (uint64_t)bound->offset && anchor->next_seq == bound->next_seq &&
+        matches_hex(anchor->digest, sizeof(anchor->digest), bound->prev_sha256);
 }
 
 static bool
@@ -520,13 +619,52 @@ read_recovery_boundary(int journal, const struct snag_session *state, const char
 
 static bool
 read_anchor(int fd, const struct snag_journal_cursor *bound, struct snag_buf *scratch,
-    struct snag_binary_anchor *anchor)
+    struct snag_binary_anchor *anchor, const char *id)
 {
     struct snag_binary_identity identity;
     uint64_t incomplete;
     return snag_binary_journal_tail(fd, (uint64_t)bound->offset, scratch,
                &identity, anchor, &incomplete) == 0 && !incomplete &&
-        anchor_matches_bound(anchor, bound);
+        anchor_matches_bound(anchor, bound) &&
+        (!id || matches_hex(identity.id, sizeof(identity.id), id));
+}
+
+static const char *
+verify_room_close(const char *dotdir, const char *id, const struct stop_request *request,
+    struct stop_scan *scan)
+{
+    struct snag_store store;
+    struct snag_session session;
+    snag_store_init(&store);
+    snag_session_init(&session);
+    struct snag_buf scratch = {.max = SNAG_BINARY_BATCH_MAX};
+    const char *failure = "custody";
+    if (snag_store_open_history(&store, dotdir, NULL, 0u) < 0 ||
+        snag_store_open_session_directory(&store, &session, id, NULL, 0u) < 0) goto done;
+    session.log_fd = snag_open_read_security_at(session.dir_fd, "journal.bin", false);
+    snag_file_info stamp;
+    bool native;
+    if (!source_matches(&session, request, &native) || !native ||
+        snag_fstat(session.log_fd, &stamp) < 0) goto done;
+
+    /* The caller pins a previously authenticated lower prefix and holds the
+     * stopped files. Verify its batch anchor without replaying that prefix. */
+    struct snag_binary_anchor lower, upper;
+    failure = "invalid_chain";
+    if (stamp.st_size == request->through.offset &&
+        read_anchor(session.log_fd, &request->from, &scratch, &lower, id) &&
+        read_anchor(session.log_fd, &request->through, &scratch, &upper, id)) {
+        snag_buf_free(&scratch);
+        if (scan_binary(&session, scan, lower, &upper, &request->room) == 0) failure = NULL;
+        else if (errno == ENOTSUP) failure = "unsupported";
+    }
+    if (!source_matches(&session, request, &native) || !native ||
+        !named_stamp(session.dir_fd, "journal.bin", &stamp)) failure = "custody";
+done:
+    snag_buf_free(&scratch);
+    snag_session_close(&session);
+    snag_store_close(&store);
+    return failure;
 }
 
 static int
@@ -560,11 +698,11 @@ recover_stopped_state(struct snag_session *source, struct snag_session *state, i
 
     struct snag_binary_anchor anchor;
     struct snag_buf scratch = {.max = SNAG_BINARY_BATCH_MAX};
-    bool matched = read_anchor(source->log_fd, &cut, &scratch, &anchor) &&
+    bool matched = read_anchor(source->log_fd, &cut, &scratch, &anchor, NULL) &&
         read_recovery_boundary(source->log_fd, state, instance, proof, startup,
             &replay.verified, &scratch, &anchor) &&
         (anchor_matches_bound(&anchor, startup) ||
-            read_anchor(source->log_fd, startup, &scratch, &anchor));
+            read_anchor(source->log_fd, startup, &scratch, &anchor, NULL));
     snag_buf_free(&scratch);
     return matched;
 }
@@ -578,7 +716,7 @@ startup_reaches_eof(const struct snag_session *session, const struct snag_journa
     bool matched = false;
     if (snag_session_binary_checkpoint_capture(session, &end, NULL, NULL, NULL, 0u) < 0 ||
         (uint64_t)startup->offset > end.end || stop_expired(scan) ||
-        !read_anchor(session->log_fd, startup, &scratch, &cursor))
+        !read_anchor(session->log_fd, startup, &scratch, &cursor, NULL))
         goto done;
 
     while (cursor.end < end.end && !stop_expired(scan)) {
@@ -732,12 +870,21 @@ snag_stop_evidence_main(int argc, char **argv)
                 argv[0], argv[1], value, &scan, !strcmp(operation, "update_eof"), &reply);
         } else {
             struct stop_request request = {0};
-            if (value) failure = parse_request(value, &request);
+            bool room_close = operation && !strcmp(operation, "room_close");
+            if (value) failure = parse_request(value, &request, room_close);
             if (!failure) {
                 scan.target = request.turn;
                 if (scan.target) memcpy(scan.active, scan.target, sizeof(scan.active));
-                failure = verify_source(argv[0], argv[1], &request, &scan);
-                if (!failure) reply = success_reply(value, argv[1], &scan);
+                failure = room_close ? verify_room_close(argv[0], argv[1], &request, &scan) :
+                    verify_source(argv[0], argv[1], &request, &scan);
+                if (!failure && room_close) {
+                    if (json_object_del(value, "operation") == 0 &&
+                        json_object_set_new(value, "type", json_string("room_close")) == 0 &&
+                        json_object_set_new(value, "session_id", json_string(argv[1])) == 0)
+                        reply = json_incref(value);
+                } else if (!failure) {
+                    reply = success_reply(value, argv[1], &scan);
+                }
             }
         }
     }

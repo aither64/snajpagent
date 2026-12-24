@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Verify exact turn-ending metadata against disposable native and JSONL sources."""
+"""Verify stopped evidence against disposable native and JSONL sources."""
 from contextlib import nullcontext
 import hashlib
 import json
@@ -192,6 +192,42 @@ def ending(kind, turn=TURN, origin="user", reason="cancelled"):
     return kind, data
 
 
+ROOM_ENDPOINT = "team/" + "a" * 32
+ROOM_CONNECTION = "b" * 32
+ROOM_GENERATION = 7
+
+
+def room_event(kind, *, identity=None, channel=True, generation=ROOM_GENERATION,
+               connection=ROOM_CONNECTION, endpoint=ROOM_ENDPOINT, local=False,
+               text="endpoint removed", nick="fixture", input_flag=False, source="",
+               channel_membership=True, rejoin=True):
+    """Encode the N binary IRC forms using synthetic admitted route identities."""
+    room = "#team" if channel else ""
+    flags = 8 | 64 | (2 if local else 0) | (32 if input_flag else 0)
+    payload = struct.pack("<BHQ", kind, flags, 1)
+    payload += b"".join(text_field(field) for field in (endpoint, room, nick, text))
+    if identity is None:
+        return 208, 0, payload
+    membership = local and channel and channel_membership
+    route_flags = (4 if membership else 0) | (8 if membership and kind == 1 else 0)
+    if membership and rejoin:
+        route_flags |= 16
+    payload += struct.pack("<BQBBBB", route_flags, generation, identity, int(channel), 0, 0)
+    payload += bytes.fromhex(connection) + bytes([1 + 2 * identity + int(channel)]) * 16
+    payload += b"".join(text_field(field) for field in ("", room, source))
+    if membership:
+        payload += bytes([10 + identity]) * 16
+    return 215, 0, payload
+
+
+def room_close_records(lead):
+    rows = [room_event(5, identity=1, nick=f"fixture-{peer}") for peer in range(14)] if lead else []
+    rows += [room_event(2, identity=identity, channel=channel, local=True,
+                        generation=ROOM_GENERATION + 1)
+             for identity in (1, 0) for channel in (False, True)]
+    return rows + [room_event(2)]
+
+
 class StopEvidenceTests(unittest.TestCase):
     def journal(self, native):
         temporary = tempfile.TemporaryDirectory(prefix="snag-stop-evidence-")
@@ -315,6 +351,78 @@ class StopEvidenceTests(unittest.TestCase):
         with source.path.open("ab") as journal:
             journal.write(b"uncommitted-tail")
         self.reply(source, request, error="invalid_chain")
+
+    def room_close_fixture(self, lead, rows=None):
+        source = self.journal(True)
+        source.append(("turn_cancel_requested", {"turn_id": TURN}), ending("turn_interrupted"))
+        admitted = source.append_binary([
+            room_event(1, identity=identity, local=True)
+            for identity in (1, 0)
+        ])
+        for row in room_close_records(lead) if rows is None else rows:
+            source.append_binary([row])
+        request = dict(source.request(lower=admitted), operation="room_close",
+                       role="lead" if lead else "member", endpoint=ROOM_ENDPOINT,
+                       connection=ROOM_CONNECTION, generation=ROOM_GENERATION)
+        return source, request
+
+    def test_room_close_verifies_full_lead_and_member_eof(self):
+        for lead in (True, False):
+            with self.subTest(lead=lead):
+                source, request = self.room_close_fixture(lead)
+                expected = {key: value for key, value in request.items() if key != "operation"}
+                self.reply(source, request, expected=dict(
+                    expected, type="room_close", session_id=source.session))
+
+    def test_room_close_refuses_crossed_identity_and_non_eof(self):
+        source, request = self.room_close_fixture(True)
+        for changes, error in (
+            ({"role": "member"}, "unsupported"),
+            ({"endpoint": "team/" + "c" * 32}, "unsupported"),
+            ({"connection": "c" * 32}, "unsupported"),
+            ({"generation": ROOM_GENERATION - 1}, "unsupported"),
+            ({"directory": dict(request["directory"], inode=1)}, "custody"),
+            ({"journal": dict(request["journal"], inode=1)}, "custody"),
+            ({"from": dict(request["from"], sha256="0" * 64)}, "invalid_chain"),
+            ({"from": dict(request["from"], end=request["from"]["end"] - 1)}, "invalid_chain"),
+            ({"through": dict(request["through"], sha256="0" * 64)}, "invalid_chain"),
+        ):
+            with self.subTest(changes=changes):
+                self.reply(source, request | changes, error=error)
+        upto = source.path.stat().st_size
+        source.append_binary([room_event(2)])
+        self.reply(source, request, error="invalid_chain")
+        with source.path.open("rb+") as journal:
+            journal.truncate(upto + 1)
+        self.reply(source, request, error="invalid_chain")
+
+    def test_room_close_refuses_non_teardown_records(self):
+        rows = room_close_records(False)
+        for crossed in (
+            [room_event(5, identity=1), *rows],
+            [room_event(7, identity=1, input_flag=True), *rows],
+            [room_event(2, identity=1, channel=False, local=True,
+                        generation=ROOM_GENERATION + 1, source="fixture-source"), *rows[1:]],
+            [(0x8FFE, 1, b"optional"), *rows],
+            [rows[0], *rows],
+            rows[:-2] + rows[-1:],
+            rows[:-1] + [room_event(2, text="endpoint removed; discarded 1 unsent transport bytes")],
+            rows + [rows[-1]],
+        ):
+            with self.subTest(case=crossed[0][0], count=len(crossed)):
+                source, request = self.room_close_fixture(False, crossed)
+                self.reply(source, request, error="unsupported")
+
+    def test_room_close_requires_rejoin_membership_for_both_channels(self):
+        for lead in (True, False):
+            for identity, offset in ((1, -4), (0, -2)):
+                for flags in ({"channel_membership": False}, {"rejoin": False}):
+                    with self.subTest(lead=lead, identity=identity, flags=flags):
+                        rows = room_close_records(lead)
+                        rows[offset] = room_event(2, identity=identity, local=True,
+                                                  generation=ROOM_GENERATION + 1, **flags)
+                        source, request = self.room_close_fixture(lead, rows)
+                        self.reply(source, request, error="unsupported")
 
     def recovery_boundary(self, source, role, predecessor, successor):
         cut = source.bound.copy()
