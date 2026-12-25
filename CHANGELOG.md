@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- Let managed viewers show verified older messages when they cannot verify the
+  latest history. If one Direct message is unresolved, its saved position must
+  match a verified batch boundary at or after the displayed history.
+
 - Managed leads now check for existing goals before proposing a new one. They
   get a reminder to finish available work before blocking their current goal.
 
