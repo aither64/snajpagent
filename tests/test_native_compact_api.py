@@ -1158,7 +1158,7 @@ def check_proactive_compact_bad_request(binary, *, failure_code="invalid_value",
             config.write_text(active_config)
             server.requests.clear()
             server.input_usage = 1
-            server.response_text = "Fixture continued with the retained goal."
+            server.response_text = "GoalContinued"
             if transient:
                 server.compact_prior_status = 500
             else:
@@ -1171,7 +1171,7 @@ def check_proactive_compact_bad_request(binary, *, failure_code="invalid_value",
             validates = (failure_code in ("invalid_value", None) and
                          error_extra is None and envelope_extra is None)
             if not hard and (transient or validates):
-                child.until(b"Fixture continued with the retained goal.", timeout=8)
+                child.until(server.response_text.encode(), timeout=8)
                 events = wait_event_count(state, "turn_completed", previous + 1)
                 turn_done = next(e for e in events if e["seq"] > cut and
                                  e["type"] == "turn_completed")
