@@ -598,6 +598,10 @@ the catalog lookup. If the lookup cannot qualify the credential before a
 turn's first response or after settled tool results, the owner can close
 the turn as a recovery interruption while the next request is still unsent.
 The protected receipt preserves the masked input and any earlier tool rows.
+For an image tool result, the owner verifies the journal asset's length
+and digest before dispatch. The protected request digest covers the
+rendered image. The chat projection retains the tool label without image
+data, so subsequent turns can extend the same verified history.
 An explicit new Submit requalifies the same account and selection.
 The standard path omits access programs. The Daybreak path uses an offered
 program and prefers Blue when both are offered.

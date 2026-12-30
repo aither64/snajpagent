@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Keep managed chat history available after the agent inspects an image.
+  You can send another message and read both replies in the same chat.
+
 - Let managed viewers show verified older messages when they cannot verify the
   latest history. If one Direct message is unresolved, its saved position must
   match a verified batch boundary at or after the displayed history.

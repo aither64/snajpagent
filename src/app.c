@@ -8405,7 +8405,9 @@ protected_render_matches(const struct app_state *app,
     return projection->journal_covered && !projection->uncovered_auxiliary_input &&
         source->next_seq == session->next_seq && source->offset == session->log_end &&
         !strcmp(source->prev_sha256, session->prev_sha256) &&
-        !snag_media_request_has_images(projection->create_request.value) &&
+        /* Managed tool images are journal assets. media_read verifies their
+         * size and digest, and protected_dispatch_matches checks the complete
+         * rendered request. The transcript only contains the tool labels. */
         !json_object_get(projection->create_request.value, "previous_response_id") &&
         !app->voice && !app->audio && !json_object_size(app->config->mcp_servers);
 }

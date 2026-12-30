@@ -3,6 +3,7 @@
 """Qualify managed Teams with the production binary and disposable providers."""
 
 from contextlib import closing, contextmanager
+import base64
 import errno
 import fcntl
 import hashlib
@@ -1050,6 +1051,38 @@ operator_nick = operator_{name}
         else:
             self.assertEqual(stopped["status"], "prepared", stopped)
             self.assertFalse(stopped["direct_covered"])
+
+    def test_image_tool_preserves_protected_history(self):
+        image = Path(self.auth).parent / "sample.png"
+        image.write_bytes(base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAABGUlEQVR4nO3RQQ2DAAAEQSzUJLaR"
+            "0irgQ0jvsXNZAZfM8bXpjvWB+gCMB2A8AOMBGA/AeADGAzAegPEAjAdgPADjARgPwHgAxgMw3hOA"
+            "z3npLgAA2gEA0A4AgHYAALQDAKAdAADtAABoBwBAOwAA2gEA0A4AgHYAALQDAKAdAADtAABoBwBA"
+            "OwAA2gEA0A4AgHYAALQDAKAdAADtAABoBwBAOwAA2gEA0A4AgHYAALQDAKAdAADtAABoBwBAOwAA"
+            "2gEA0A4AgHYAALQDAKAdAADtAABoBwBAOwAA2gEA0A4AgHYAALQDAKAdAADtAABo9w8Ae3EAxgMw"
+            "HoDxAIwHYDwA4wEYD8B4AMYDMB6A8QCMB2A8AOMBGO8HR50HZTXPDzUAAAAASUVORK5CYII="
+        ))
+        self.server.runtime_response = lambda _: response(text="Ready")
+        lead, _, initial, _ = self.start_fixed_primary(None)
+        view, journal, *_ = lead
+        start = len(self.server.calls)
+        replies = iter([
+            tool_response(1, name="view_image", arguments={"path": str(image)}),
+            response(text="Blue square"),
+            response(text="Next answer"),
+        ])
+        self.server.runtime_response = lambda _: next(replies)
+        for text, answer in (("Inspect the image", "Blue square"), ("Continue", "Next answer")):
+            receipt = view.result(view.submit(text))
+            self.assertEqual(receipt["status"], "committed")
+            state = self.idle_after_terminal(view, journal, receipt)
+            calls = [body for path, body in self.server.calls[start:] if path.endswith("/responses")]
+            self.assertIn("input_image", json.dumps(calls[1]["input"]))
+            page = self.protected(lead, self.watermark(state),
+                                  {"initial": {"seq": initial, "id": lead[5]}})
+            self.assertEqual(page["type"], "protected_turns_page", page.get("reason"))
+            self.assertIn(answer, [row["text"] for row in page["rows"]])
+            self.assertNotIn("data:image", json.dumps(page))
 
     def test_long_tool_turn_keeps_history_fallback_and_resume(self):
         cycles = 51
@@ -7997,6 +8030,7 @@ if __name__ == "__main__":
              "test_fixed_primary_catalog_allows_detach_and_rebind",
              "test_fixed_primary_refuses_login_expiry_during_catalog",
              ) if direct else (
+        "test_image_tool_preserves_protected_history",
         "test_gateway_retries_clean_rejection_after_tool",
         "test_gateway_retries_complete_stream_rejection_after_tool",
         "test_gateway_overload_cannot_mask_policy_reason",
